@@ -1,0 +1,2 @@
+import "cycle_a.vel" as A;
+print(A.x);

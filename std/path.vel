@@ -5,14 +5,22 @@ join2(a, b) ==> {
     else { -> a + "/" + b; }
 };
 basename(p) ==> {
-    s := str(p);
+    s <- str(p);
+    loop {
+        when len(s) > 1 and ends_with(s, "/") { s <- substr(s, 0, len(s) - 1); }
+        else { stop; }
+    }
     // last segment after /
     parts := split(s, "/");
     when len(parts) == 0 { -> ""; }
     else { -> parts[len(parts) - 1]; }
 };
 dirname(p) ==> {
-    s := str(p);
+    s <- str(p);
+    loop {
+        when len(s) > 1 and ends_with(s, "/") { s <- substr(s, 0, len(s) - 1); }
+        else { stop; }
+    }
     when not contains(s, "/") { -> "."; }
     parts := split(s, "/");
     when len(parts) <= 1 { -> "."; }
@@ -28,6 +36,7 @@ dirname(p) ==> {
 };
 extension(p) ==> {
     base := basename(p);
+    when starts_with(base, ".") and not contains(substr(base, 1, len(base) - 1), ".") { -> ""; }
     when not contains(base, ".") { -> ""; }
     else {
         parts := split(base, ".");

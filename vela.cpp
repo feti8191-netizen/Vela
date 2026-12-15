@@ -283,7 +283,8 @@ private:
         Token t;
         t.type = Tok::Number;
         t.lexeme = text;
-        t.num = std::stod(text);
+        try { t.num = std::stod(text); }
+        catch (...) { throw ParseError(l, "number literal out of range: " + text); }
         t.line = l;
         return t;
     }
@@ -892,6 +893,8 @@ struct Interpreter {
     std::vector<std::pair<EnvPtr, StmtPtr>> defers;
     size_t deferScope = 0;
     std::vector<std::string> callStack;
+    std::vector<std::string> errorStack; // snapshot for error reporting after unwind
+    std::unordered_set<std::string> loadingModules;
 
     Interpreter();
     void run(const std::vector<StmtPtr>& program);
@@ -935,71 +938,140 @@ static std::string quoteString(const std::string& s) {
     return r;
 }
 
+// UTF-8 code-point helpers: Vela strings are UTF-8 text (SPEC section 1),
+// so len/index/slice/chars count characters, not bytes. Invalid bytes are
+// treated as single characters so malformed input never crashes or splits.
+static std::vector<std::string> utf8Chars(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = 1;
+        if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        if (len > 1) {
+            if (i + len > s.size()) len = 1;
+            else {
+                for (size_t k = 1; k < len; k++) {
+                    if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) { len = 1; break; }
+                }
+            }
+        }
+        out.push_back(s.substr(i, len));
+        i += len;
+    }
+    return out;
+}
+static size_t utf8Len(const std::string& s) { return utf8Chars(s).size(); }
+
+static std::string valueToString(const Value& v, bool nested,
+                                 std::unordered_set<const void*>& seen, int depth);
 std::string Value::toString(bool nested) const {
-    switch (kind) {
-        case Kind::Nil:  return "nil";
-        case Kind::Num:  return numToString(n);
-        case Kind::Bool: return b ? "true" : "false";
-        case Kind::Str:  return nested ? quoteString(s) : s;
-        case Kind::Arr: {
+    std::unordered_set<const void*> seen;
+    return valueToString(*this, nested, seen, 0);
+}
+static std::string valueToString(const Value& self, bool nested,
+                                 std::unordered_set<const void*>& seen, int depth) {
+    const Value& v = self;
+    (void)depth;
+    // Cycle guard: a value that contains itself prints as [...] / %{...}
+    const void* selfPtr = nullptr;
+    if (v.kind == Value::Kind::Arr) selfPtr = v.arr.get();
+    if (v.kind == Value::Kind::Map) selfPtr = v.map.get();
+    if (selfPtr) {
+        if (seen.count(selfPtr))
+            return v.kind == Value::Kind::Arr ? "[...]" : "%{...}";
+        seen.insert(selfPtr);
+    }
+    struct SeenGuard {
+        std::unordered_set<const void*>& seen; const void* p;
+        ~SeenGuard() { if (p) seen.erase(p); }
+    } guard{seen, selfPtr};
+    switch (v.kind) {
+        case Value::Kind::Nil:  return "nil";
+        case Value::Kind::Num:  return numToString(v.n);
+        case Value::Kind::Bool: return v.b ? "true" : "false";
+        case Value::Kind::Str:  return nested ? quoteString(v.s) : v.s;
+        case Value::Kind::Arr: {
             std::string r = "[";
-            for (size_t i = 0; i < arr->size(); i++) {
+            for (size_t i = 0; i < v.arr->size(); i++) {
                 if (i) r += ", ";
-                r += (*arr)[i].toString(true);
+                r += valueToString((*v.arr)[i], true, seen, depth + 1);
             }
             r += "]";
             return r;
         }
-        case Kind::Map: {
-            auto rit = map->find("__record");
-            if (rit != map->end() && rit->second.kind == Kind::Str) {
-                std::string r = rit->second.s + "{";
+        case Value::Kind::Map: {
+            auto tit = v.map->find("__tag");
+            if (tit != v.map->end() && tit->second.kind == Value::Kind::Str) {
+                std::string r = tit->second.s + "(";
                 bool first = true;
-                for (const auto& kv : *map) {
-                    if (kv.first == "__record") continue;
+                for (size_t i = 0;; i++) {
+                    auto ait = v.map->find(std::to_string(i));
+                    if (ait == v.map->end()) break;
                     if (!first) r += ", ";
                     first = false;
-                    r += kv.first + ": " + kv.second.toString(true);
+                    r += valueToString(ait->second, true, seen, depth + 1);
+                }
+                r += ")";
+                return r;
+            }
+            auto eit = v.map->find("__enum");
+            if (eit != v.map->end() && eit->second.kind == Value::Kind::Str) {
+                return "<enum " + eit->second.s + ">";
+            }
+            auto rit = v.map->find("__record");
+            if (rit != v.map->end() && rit->second.kind == Value::Kind::Str) {
+                std::string r = rit->second.s + "{";
+                bool first = true;
+                for (const auto& kv : *v.map) {
+                    if (kv.first == "__record") continue;
+                    if (kv.second.kind == Value::Kind::Func || kv.second.kind == Value::Kind::Native) continue;
+                    if (!first) r += ", ";
+                    first = false;
+                    r += kv.first + ": " + valueToString(kv.second, true, seen, depth + 1);
                 }
                 r += "}";
                 return r;
             }
-            if (map->count("__set")) {
+            if (v.map->count("__set")) {
                 std::string r = "#{";
                 bool first = true;
-                for (const auto& kv : *map) {
+                for (const auto& kv : *v.map) {
                     if (kv.first == "__set") continue;
                     if (!first) r += ", ";
                     first = false;
-                    r += kv.second.toString(true);
+                    r += valueToString(kv.second, true, seen, depth + 1);
                 }
                 r += "}";
                 return r;
             }
             std::string r = "%{";
             bool first = true;
-            for (const auto& kv : *map) {
+            for (const auto& kv : *v.map) {
                 if (!first) r += ", ";
                 first = false;
-                r += quoteString(kv.first) + ": " + kv.second.toString(true);
+                r += quoteString(kv.first) + ": " + valueToString(kv.second, true, seen, depth + 1);
             }
             r += "}";
             return r;
         }
-        case Kind::Range: {
-            return "<range " + std::to_string(static_cast<long long>(rangeStart)) +
-                   (rangeIncl ? " through " : " to ") +
-                   std::to_string(static_cast<long long>(rangeEnd)) + ">";
+        case Value::Kind::Range: {
+            return "<range " + std::to_string(static_cast<long long>(v.rangeStart)) +
+                   (v.rangeIncl ? " through " : " to ") +
+                   std::to_string(static_cast<long long>(v.rangeEnd)) + ">";
         }
-        case Kind::Func:
-            return (func && !func->name.empty() && func->name != "<lambda>")
-                       ? ("<fn " + func->name + ">") : "<fn>";
-        case Kind::Native: return "<native fn>";
+        case Value::Kind::Func:
+            return (v.func && !v.func->name.empty() && v.func->name != "<lambda>")
+                       ? ("<fn " + v.func->name + ">") : "<fn>";
+        case Value::Kind::Native: return "<native fn>";
     }
     return "nil";
 }
 
-static bool valuesEqual(const Value& a, const Value& b) {
+static bool valuesEqual(const Value& a, const Value& b, int depth = 0) {
+    if (depth > 200) return a.arr == b.arr && a.map == b.map; // cycle guard
     if (a.kind != b.kind) return false;
     switch (a.kind) {
         case Value::Kind::Nil:  return true;
@@ -1009,14 +1081,14 @@ static bool valuesEqual(const Value& a, const Value& b) {
         case Value::Kind::Arr: {
             if (a.arr->size() != b.arr->size()) return false;
             for (size_t i = 0; i < a.arr->size(); i++)
-                if (!valuesEqual((*a.arr)[i], (*b.arr)[i])) return false;
+                if (!valuesEqual((*a.arr)[i], (*b.arr)[i], depth + 1)) return false;
             return true;
         }
         case Value::Kind::Map: {
             if (a.map->size() != b.map->size()) return false;
             for (const auto& kv : *a.map) {
                 auto it = b.map->find(kv.first);
-                if (it == b.map->end() || !valuesEqual(kv.second, it->second)) return false;
+                if (it == b.map->end() || !valuesEqual(kv.second, it->second, depth + 1)) return false;
             }
             return true;
         }
@@ -1074,11 +1146,13 @@ static void checkType(const Value& v, const std::string& type, int line, bool is
     if      (type == "num")  ok = v.kind == Value::Kind::Num;
     else if (type == "str")  ok = v.kind == Value::Kind::Str;
     else if (type == "bool") ok = v.kind == Value::Kind::Bool;
-    else if (type == "arr")  ok = v.kind == Value::Kind::Arr;
-    else if (type == "map")  ok = v.kind == Value::Kind::Map;
-    else if (type == "fn")   ok = v.kind == Value::Kind::Func || v.kind == Value::Kind::Native;
+    else if (type == "arr" || type == "array")  ok = v.kind == Value::Kind::Arr;
+    else if (type == "map")  ok = v.kind == Value::Kind::Map && !v.map->count("__set");
+    else if (type == "set")  ok = v.kind == Value::Kind::Map && v.map->count("__set");
+    else if (type == "range") ok = v.kind == Value::Kind::Range;
+    else if (type == "fn" || type == "function")   ok = v.kind == Value::Kind::Func || v.kind == Value::Kind::Native;
     else if (type == "nil")  ok = v.kind == Value::Kind::Nil;
-    else throw RuntimeError(line, "unknown type '" + type + "'");
+    else ok = (typeName(v) == type); // record / enum type names
 
     if (!ok) {
         throw RuntimeError(line, std::string(isReturn ? "return" : "binding") +
@@ -1089,6 +1163,7 @@ static void checkType(const Value& v, const std::string& type, int line, bool is
 
 static long long toIndex(double d, int line) {
     if (!std::isfinite(d)) throw RuntimeError(line, "index must be a finite number");
+    if (d != std::floor(d)) throw RuntimeError(line, "index must be a whole number");
     return static_cast<long long>(d);
 }
 
@@ -1109,7 +1184,18 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
                 return Value::Bool(b.map->count(a.s) > 0);
             return Value::Bool(false);
         }
-        throw RuntimeError(line, "'in' expects a list, string, map, or set on the right — example: 3 in nums");
+        if (b.kind == Value::Kind::Range && a.kind == Value::Kind::Num) {
+            double step = b.rangeStep == 0 ? 1.0 : b.rangeStep;
+            double lo = std::min(b.rangeStart, b.rangeEnd);
+            double hi = std::max(b.rangeStart, b.rangeEnd);
+            bool inside = b.rangeIncl ? (a.n >= lo && a.n <= hi)
+                                      : (step > 0 ? (a.n >= lo && a.n < hi)
+                                                  : (a.n > lo && a.n <= hi));
+            if (!inside) return Value::Bool(false);
+            double k = (a.n - b.rangeStart) / step;
+            return Value::Bool(std::abs(k - std::round(k)) < 1e-9);
+        }
+        throw RuntimeError(line, "'in' expects a list, string, map, set, or range on the right — example: 3 in nums");
     }
     if (op == "+") {
         if (a.kind == Value::Kind::Nil || b.kind == Value::Kind::Nil)
@@ -1187,10 +1273,11 @@ static Value indexGet(const Value& obj, const Value& idx, int line) {
     if (obj.kind == Value::Kind::Str) {
         if (idx.kind != Value::Kind::Num) throw RuntimeError(line, "string index must be a number");
         long long i = toIndex(idx.n, line);
-        long long n = static_cast<long long>(obj.s.size());
+        auto chars = utf8Chars(obj.s);
+        long long n = static_cast<long long>(chars.size());
         if (i < 0) i += n;
         if (i < 0 || i >= n) throw RuntimeError(line, "string index out of bounds");
-        return Value::Str(std::string(1, obj.s[static_cast<size_t>(i)]));
+        return Value::Str(chars[static_cast<size_t>(i)]);
     }
     if (obj.kind == Value::Kind::Map) {
         if (idx.kind != Value::Kind::Str) throw RuntimeError(line, "map key must be a string");
@@ -1338,6 +1425,8 @@ Value CallExpr::eval(const EnvPtr& env, Interpreter& I) {
                 bool found = false;
                 for (size_t i = 0; i < fn->params.size(); i++) {
                     if (fn->params[i].name == a.name) {
+                        if (filled[i])
+                            throw RuntimeError(line, "argument '" + a.name + "' was given more than once");
                         vals[i] = v;
                         filled[i] = true;
                         found = true;
@@ -1425,6 +1514,17 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
         auto it = obj.map->find(field);
         if (it == obj.map->end()) {
             if (optional) return Value::Nil();
+            auto eit = obj.map->find("__enum");
+            if (eit != obj.map->end() && eit->second.kind == Value::Kind::Str) {
+                std::string variants;
+                for (const auto& kv : *obj.map) {
+                    if (kv.first == "__enum") continue;
+                    if (!variants.empty()) variants += ", ";
+                    variants += kv.first;
+                }
+                throw RuntimeError(line, "enum '" + eit->second.s + "' has no variant '" + field +
+                                          "' (variants: " + variants + ")");
+            }
             return Value::Nil();
         }
         return it->second;
@@ -1474,7 +1574,8 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
         return Value::Arr(out);
     }
     if (obj.kind == Value::Kind::Str) {
-        long long n = static_cast<long long>(obj.s.size());
+        auto uchars = utf8Chars(obj.s);
+        long long n = static_cast<long long>(uchars.size());
         long long s, e;
         if (stepVal > 0) {
             s = resolve(start, 0, n);
@@ -1489,10 +1590,10 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
         std::string out;
         if (stepVal > 0) {
             for (long long i = s; i < e; i += stepVal)
-                if (i >= 0 && i < n) out += obj.s[static_cast<size_t>(i)];
+                if (i >= 0 && i < n) out += uchars[static_cast<size_t>(i)];
         } else {
             for (long long i = s; i > e; i += stepVal)
-                if (i >= 0 && i < n) out += obj.s[static_cast<size_t>(i)];
+                if (i >= 0 && i < n) out += uchars[static_cast<size_t>(i)];
         }
         return Value::Str(out);
     }
@@ -1523,6 +1624,8 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
 
     std::string actual = ::typeName(v);
     if (actual == this->typeName) return Value::Bool(true);
+    if (this->typeName == "array" && actual == "arr") return Value::Bool(true);
+    if (this->typeName == "function" && actual == "fn") return Value::Bool(true);
 
     if (v.kind == Value::Kind::Map) {
         if (v.map->count("__set") && this->typeName == "set")
@@ -1574,6 +1677,8 @@ Value RangeExpr::eval(const EnvPtr& env, Interpreter& I) {
         if (sv.kind != Value::Kind::Num) throw RuntimeError(line, "range step must be a number");
         st = sv.n;
     }
+    if (st == 0.0) throw RuntimeError(line, "range step cannot be 0");
+    if (!std::isfinite(s.n) || !std::isfinite(e.n) || !std::isfinite(st)) throw RuntimeError(line, "range bounds must be finite");
     return Value::Range(s.n, e.n, inclusive, st);
 }
 
@@ -1659,7 +1764,7 @@ Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
             try {
                 if (!truthy(arm.guard->eval(binds, I))) continue;
             } catch (const RuntimeError&) {
-                continue; // guard type errors => arm does not match
+                continue; // guard type errors => arm does not match (see examples/12)
             }
         }
         if (arm.blockBody) return arm.blockBody->exec(binds, I);
@@ -1801,6 +1906,18 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
         if (obj.kind != Value::Kind::Map) {
             throw RuntimeError(line, "cannot assign field on type " + typeName(obj));
         }
+        auto rit = obj.map->find("__record");
+        if (rit != obj.map->end() && rit->second.kind == Value::Kind::Str) {
+            auto rt = I.recordTypes.find(rit->second.s);
+            if (rt != I.recordTypes.end()) {
+                bool declared = false;
+                for (const auto& df : rt->second->fields) {
+                    if (df.first == fe->field) { declared = true; checkType(v, df.second, line); }
+                }
+                if (!declared)
+                    throw RuntimeError(line, "record '" + rit->second.s + "' has no field '" + fe->field + "'");
+            }
+        }
         (*obj.map)[fe->field] = v;
         return Value::Nil();
     }
@@ -1896,6 +2013,9 @@ Value ForRangeStmt::exec(const EnvPtr& env, Interpreter& I) {
     }
     if (!std::isfinite(s) || !std::isfinite(e) || !std::isfinite(st)) {
         throw RuntimeError(line, "range bounds must be finite");
+    }
+    if (var == "__times" && (e < 0 || e != std::floor(e))) {
+        throw RuntimeError(line, "repeat N times needs a whole number of times, got " + numToString(e));
     }
     auto cont = [&](double i) {
         if (st > 0) return inclusive ? (i <= e) : (i < e);
@@ -2008,9 +2128,9 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
     }
 
     if (it.kind == Value::Kind::Str) {
-        for (char c : it.s) {
+        for (const auto& c : utf8Chars(it.s)) {
             EnvPtr iter = std::make_shared<Env>(env);
-            iter->define(var, Value::Str(std::string(1, c)), false);
+            iter->define(var, Value::Str(c), false);
             try {
                 body->exec(iter, I);
             } catch (const BreakSignal&) {
@@ -2092,10 +2212,12 @@ Value TryCatchStmt::exec(const EnvPtr& env, Interpreter& I) {
     try {
         return tryBlock->exec(env, I);
     } catch (const ErrorSignal& e) {
+        I.errorStack.clear();
         auto local = std::make_shared<Env>(env);
         if (!catchVar.empty()) local->define(catchVar, e.value, true);
         return catchBlock->exec(local, I);
     } catch (const RuntimeError& e) {
+        I.errorStack.clear();
         auto local = std::make_shared<Env>(env);
         if (!catchVar.empty()) local->define(catchVar, Value::Str(e.what()), true);
         return catchBlock->exec(local, I);
@@ -2218,7 +2340,19 @@ Value RecordConstructExpr::eval(const EnvPtr& env, Interpreter& I) {
     auto m = std::make_shared<std::map<std::string, Value>>();
     (*m)["__record"] = Value::Str(typeName);
     for (const auto& f : fields) {
+        bool declared = false;
+        for (const auto& df : it->second->fields) if (df.first == f.first) declared = true;
+        if (!declared)
+            throw RuntimeError(line, "record '" + typeName + "' has no field '" + f.first + "'");
+        if (m->count(f.first))
+            throw RuntimeError(line, "record '" + typeName + "' field '" + f.first + "' was given more than once");
         (*m)[f.first] = f.second->eval(env, I);
+    }
+    for (const auto& df : it->second->fields) {
+        auto fit = m->find(df.first);
+        if (fit == m->end())
+            throw RuntimeError(line, "record '" + typeName + "' is missing field '" + df.first + "'");
+        checkType(fit->second, df.second, line);
     }
     // Attach methods (shared Function objects; call uses method-self sugar when first param is self)
     for (const auto& meth : it->second->methods) {
@@ -2289,6 +2423,10 @@ Value Interpreter::call(const Value& callee, std::vector<Value>& args, int line)
     } catch (const ContinueSignal&) {
         callStack.pop_back();
         throw RuntimeError(line, "'next'/'skip' only works inside a loop or repeat");
+    } catch (...) {
+        if (errorStack.empty()) errorStack = callStack;
+        callStack.pop_back();
+        throw;
     }
 
     callStack.pop_back();
@@ -2584,7 +2722,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("len", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1) throw RuntimeError(0, "len expects 1 argument");
         const Value& v = args[0];
-        if (v.kind == Value::Kind::Str) return Value::Num(static_cast<double>(v.s.size()));
+        if (v.kind == Value::Kind::Str) return Value::Num(static_cast<double>(utf8Len(v.s)));
         if (v.kind == Value::Kind::Arr) return Value::Num(static_cast<double>(v.arr->size()));
         if (v.kind == Value::Kind::Map) {
             // Sets store a "__set" marker; records store "__record" — don't count markers
@@ -2818,7 +2956,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         const std::string& s = args[0].s;
         const std::string& sep = args[1].s;
         if (sep.empty()) {
-            for (char c : s) out->push_back(Value::Str(std::string(1, c)));
+            for (const auto& c : utf8Chars(s)) out->push_back(Value::Str(c));
             return Value::Arr(out);
         }
         size_t start = 0;
@@ -2848,21 +2986,23 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             throw RuntimeError(0, "substr expects a string, start, and length");
         long long start = static_cast<long long>(args[1].n);
         long long len = static_cast<long long>(args[2].n);
-        const std::string& s = args[0].s;
-        long long n = static_cast<long long>(s.size());
+        auto uchars = utf8Chars(args[0].s);
+        long long n = static_cast<long long>(uchars.size());
         if (start < 0) start += n;
         if (start < 0) start = 0;
         if (start > n) start = n;
         if (len < 0) len = 0;
         if (start + len > n) len = n - start;
-        return Value::Str(s.substr(static_cast<size_t>(start), static_cast<size_t>(len)));
+        std::string out;
+        for (long long i = start; i < start + len; i++) out += uchars[static_cast<size_t>(i)];
+        return Value::Str(out);
     });
 
     def("find", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "find expects 2 strings");
         size_t p = args[0].s.find(args[1].s);
-        return Value::Num(p == std::string::npos ? -1.0 : static_cast<double>(p));
+        return Value::Num(p == std::string::npos ? -1.0 : static_cast<double>(utf8Len(args[0].s.substr(0, p))));
     });
 
     auto addMath1 = [&](const std::string& name, std::function<double(double)> fn) {
@@ -2943,20 +3083,37 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         throw RuntimeError(0, "contains expects an array, string, map, or set");
     });
 
-    def("sorted", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "sorted expects an array");
+    def("sorted", [this](std::vector<Value>& args) -> Value {
+        if (args.empty() || args.size() > 2 || args[0].kind != Value::Kind::Arr)
+            throw RuntimeError(0, "sorted expects an array and an optional compare function");
         auto out = std::make_shared<std::vector<Value>>(*args[0].arr);
-        std::sort(out->begin(), out->end(), [](const Value& a, const Value& b) {
-            if (a.kind == Value::Kind::Num && b.kind == Value::Kind::Num) return a.n < b.n;
-            return a.toString(false) < b.toString(false);
-        });
+        if (args.size() == 2) {
+            Value cmp = args[1];
+            std::sort(out->begin(), out->end(), [&](const Value& a, const Value& b) {
+                std::vector<Value> ca{a, b};
+                Value r = call(cmp, ca, 0);
+                if (r.kind == Value::Kind::Bool) return r.b;
+                if (r.kind == Value::Kind::Num) return r.n < 0;
+                throw RuntimeError(0, "sorted compare function must return a number or bool");
+            });
+        } else {
+            std::sort(out->begin(), out->end(), [](const Value& a, const Value& b) {
+                if (a.kind == Value::Kind::Num && b.kind == Value::Kind::Num) return a.n < b.n;
+                return a.toString(false) < b.toString(false);
+            });
+        }
         return Value::Arr(out);
     });
 
     def("reverse", [](std::vector<Value>& args) -> Value {
+        if (args.size() == 1 && args[0].kind == Value::Kind::Str) {
+            auto cs = utf8Chars(args[0].s);
+            std::string out;
+            for (auto it = cs.rbegin(); it != cs.rend(); ++it) out += *it;
+            return Value::Str(out);
+        }
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "reverse expects an array");
+            throw RuntimeError(0, "reverse expects an array or string");
         auto out = std::make_shared<std::vector<Value>>(*args[0].arr);
         std::reverse(out->begin(), out->end());
         return Value::Arr(out);
@@ -2997,16 +3154,22 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     });
 
     def("range", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
-            throw RuntimeError(0, "range expects two numbers");
-        return Value::Range(args[0].n, args[1].n, false);
+        for (const auto& a : args)
+            if (a.kind != Value::Kind::Num) throw RuntimeError(0, "range expects numbers");
+        if (args.size() == 1) return Value::Range(0, args[0].n, false);
+        if (args.size() == 2) return Value::Range(args[0].n, args[1].n, false);
+        if (args.size() == 3) {
+            if (args[2].n == 0) throw RuntimeError(0, "range step cannot be 0");
+            return Value::Range(args[0].n, args[1].n, false, args[2].n);
+        }
+        throw RuntimeError(0, "range expects 1 to 3 numbers: range(end), range(start, end), or range(start, end, step)");
     });
 
     def("chars", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "chars expects a string");
         auto out = std::make_shared<std::vector<Value>>();
-        for (char c : args[0].s) out->push_back(Value::Str(std::string(1, c)));
+        for (const auto& c : utf8Chars(args[0].s)) out->push_back(Value::Str(c));
         return Value::Arr(out);
     });
 
@@ -3054,33 +3217,42 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Str(s);
     });
     def("index_of", [](std::vector<Value>& args) -> Value {
+        if (args.size() == 2 && args[0].kind == Value::Kind::Arr) {
+            for (size_t i = 0; i < args[0].arr->size(); i++)
+                if (valuesEqual((*args[0].arr)[i], args[1])) return Value::Num(static_cast<double>(i));
+            return Value::Num(-1);
+        }
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
-            throw RuntimeError(0, "index_of expects (string, substring)");
+            throw RuntimeError(0, "index_of expects (string, substring) or (array, value)");
         auto p = args[0].s.find(args[1].s);
         if (p == std::string::npos) return Value::Num(-1);
-        return Value::Num(static_cast<double>(p));
+        return Value::Num(static_cast<double>(utf8Len(args[0].s.substr(0, p))));
     });
     def("pad_left", [](std::vector<Value>& args) -> Value {
         if (args.size() < 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Num)
             throw RuntimeError(0, "pad_left expects (string, width, [fill])");
         std::string s = args[0].s;
         size_t w = static_cast<size_t>(args[1].n > 0 ? args[1].n : 0);
-        char fill = ' ';
+        std::string fill = " ";
         if (args.size() >= 3 && args[2].kind == Value::Kind::Str && !args[2].s.empty())
-            fill = args[2].s[0];
-        if (s.size() >= w) return Value::Str(s);
-        return Value::Str(std::string(w - s.size(), fill) + s);
+            fill = utf8Chars(args[2].s)[0];
+        if (utf8Len(s) >= w) return Value::Str(s);
+        std::string pad;
+        for (size_t i = utf8Len(s); i < w; i++) pad += fill;
+        return Value::Str(pad + s);
     });
     def("pad_right", [](std::vector<Value>& args) -> Value {
         if (args.size() < 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Num)
             throw RuntimeError(0, "pad_right expects (string, width, [fill])");
         std::string s = args[0].s;
         size_t w = static_cast<size_t>(args[1].n > 0 ? args[1].n : 0);
-        char fill = ' ';
+        std::string fill = " ";
         if (args.size() >= 3 && args[2].kind == Value::Kind::Str && !args[2].s.empty())
-            fill = args[2].s[0];
-        if (s.size() >= w) return Value::Str(s);
-        return Value::Str(s + std::string(w - s.size(), fill));
+            fill = utf8Chars(args[2].s)[0];
+        if (utf8Len(s) >= w) return Value::Str(s);
+        std::string pad;
+        for (size_t i = utf8Len(s); i < w; i++) pad += fill;
+        return Value::Str(s + pad);
     });
 def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
@@ -3262,12 +3434,14 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     // ---- JSON (minimal) ----
     def("json_stringify", [](std::vector<Value>& args) -> Value {
         if (args.size() < 1) throw RuntimeError(0, "json_stringify expects a value");
-        std::function<std::string(const Value&)> ser;
-        ser = [&](const Value& v) -> std::string {
+        std::function<std::string(const Value&, int)> ser;
+        ser = [&](const Value& v, int depth) -> std::string {
+            if (depth > 200) throw RuntimeError(0, "json_stringify: value is nested too deeply or contains a cycle");
             switch (v.kind) {
                 case Value::Kind::Nil: return "null";
                 case Value::Kind::Bool: return v.b ? "true" : "false";
                 case Value::Kind::Num: {
+                    if (!std::isfinite(v.n)) return "null";
                     std::ostringstream o; o << std::setprecision(15) << v.n; return o.str();
                 }
                 case Value::Kind::Str: {
@@ -3277,6 +3451,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                         else if (c == '\\') r += "\\\\";
                         else if (c == '\n') r += "\\n";
                         else if (c == '\t') r += "\\t";
+                        else if (c == '\r') r += "\\r";
+                        else if (static_cast<unsigned char>(c) < 0x20) {
+                            char buf[8];
+                            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
+                            r += buf;
+                        }
                         else r += c;
                     }
                     return r + "\"";
@@ -3285,7 +3465,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     std::string r = "[";
                     for (size_t i = 0; i < v.arr->size(); i++) {
                         if (i) r += ",";
-                        r += ser((*v.arr)[i]);
+                        r += ser((*v.arr)[i], depth + 1);
                     }
                     return r + "]";
                 }
@@ -3296,14 +3476,14 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                         if (kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_') continue;
                         if (!first) r += ",";
                         first = false;
-                        r += ser(Value::Str(kv.first)) + ":" + ser(kv.second);
+                        r += ser(Value::Str(kv.first), depth + 1) + ":" + ser(kv.second, depth + 1);
                     }
                     return r + "}";
                 }
                 default: return "null";
             }
         };
-        return Value::Str(ser(args[0]));
+        return Value::Str(ser(args[0], 0));
     });
 
     def("json_parse", [](std::vector<Value>& args) -> Value {
@@ -3312,13 +3492,14 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         const std::string& s = args[0].s;
         size_t i = 0;
         auto skip = [&]() { while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) i++; };
-        std::function<Value()> parse;
-        parse = [&]() -> Value {
+        std::function<Value(int)> parse;
+        parse = [&](int depth) -> Value {
+            if (depth > 200) throw RuntimeError(0, "json: nested too deeply");
             skip();
             if (i >= s.size()) throw RuntimeError(0, "json: unexpected end");
-            if (s[i] == 'n') { i += 4; return Value::Nil(); }
-            if (s[i] == 't') { i += 4; return Value::Bool(true); }
-            if (s[i] == 'f') { i += 5; return Value::Bool(false); }
+            if (s.compare(i, 4, "null") == 0) { i += 4; return Value::Nil(); }
+            if (s.compare(i, 4, "true") == 0) { i += 4; return Value::Bool(true); }
+            if (s.compare(i, 5, "false") == 0) { i += 5; return Value::Bool(false); }
             if (s[i] == '"') {
                 i++;
                 std::string out;
@@ -3327,11 +3508,53 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                         char e = s[++i];
                         if (e == 'n') out += '\n';
                         else if (e == 't') out += '\t';
+                        else if (e == 'r') out += '\r';
+                        else if (e == 'b') out += '\b';
+                        else if (e == 'f') out += '\f';
+                        else if (e == 'u') {
+                            auto hex4 = [&]() -> unsigned {
+                                if (i + 4 >= s.size()) throw RuntimeError(0, "json: bad \\u escape");
+                                unsigned v = 0;
+                                for (int k = 1; k <= 4; k++) {
+                                    char h = s[i + k];
+                                    v <<= 4;
+                                    if (h >= '0' && h <= '9') v += static_cast<unsigned>(h - '0');
+                                    else if (h >= 'a' && h <= 'f') v += static_cast<unsigned>(h - 'a' + 10);
+                                    else if (h >= 'A' && h <= 'F') v += static_cast<unsigned>(h - 'A' + 10);
+                                    else throw RuntimeError(0, "json: bad \\u escape");
+                                }
+                                i += 4;
+                                return v;
+                            };
+                            unsigned cp = hex4();
+                            if (cp >= 0xD800 && cp <= 0xDBFF && i + 2 < s.size() &&
+                                s[i + 1] == '\\' && s[i + 2] == 'u') {
+                                i += 2;
+                                unsigned lo = hex4();
+                                if (lo >= 0xDC00 && lo <= 0xDFFF)
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            }
+                            if (cp < 0x80) out += static_cast<char>(cp);
+                            else if (cp < 0x800) {
+                                out += static_cast<char>(0xC0 | (cp >> 6));
+                                out += static_cast<char>(0x80 | (cp & 0x3F));
+                            } else if (cp < 0x10000) {
+                                out += static_cast<char>(0xE0 | (cp >> 12));
+                                out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                                out += static_cast<char>(0x80 | (cp & 0x3F));
+                            } else {
+                                out += static_cast<char>(0xF0 | (cp >> 18));
+                                out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+                                out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                                out += static_cast<char>(0x80 | (cp & 0x3F));
+                            }
+                        }
                         else out += e;
                         i++;
                     } else out += s[i++];
                 }
-                if (i < s.size()) i++;
+                if (i >= s.size()) throw RuntimeError(0, "json: unterminated string");
+                i++;
                 return Value::Str(out);
             }
             if (s[i] == '[') {
@@ -3340,7 +3563,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 skip();
                 if (i < s.size() && s[i] == ']') { i++; return Value::Arr(arr); }
                 while (true) {
-                    arr->push_back(parse());
+                    arr->push_back(parse(depth + 1));
                     skip();
                     if (i < s.size() && s[i] == ',') { i++; continue; }
                     break;
@@ -3357,12 +3580,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 if (i < s.size() && s[i] == '}') { i++; return Value::Map(m); }
                 while (true) {
                     skip();
-                    Value k = parse();
+                    Value k = parse(depth + 1);
                     if (k.kind != Value::Kind::Str) throw RuntimeError(0, "json: object key must be string");
                     skip();
                     if (i >= s.size() || s[i] != ':') throw RuntimeError(0, "json: expected :");
                     i++;
-                    (*m)[k.s] = parse();
+                    (*m)[k.s] = parse(depth + 1);
                     skip();
                     if (i < s.size() && s[i] == ',') { i++; continue; }
                     break;
@@ -3379,7 +3602,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             try { return Value::Num(std::stod(s.substr(start, i - start))); }
             catch (...) { throw RuntimeError(0, "json: invalid number"); }
         };
-        return parse();
+        Value result = parse(0);
+        skip();
+        if (i != s.size()) throw RuntimeError(0, "json: unexpected trailing characters");
+        return result;
     });
 
     // ---- More collections ----
@@ -4032,6 +4258,7 @@ public:
 private:
     std::vector<Token> toks;
     size_t pos = 0;
+    int desCounter = 0;
 
     const Token& peek(size_t off = 0) const {
         size_t p = pos + off;
@@ -4409,7 +4636,7 @@ private:
             // Expand into multiple binds via a small block
             std::vector<StmtPtr> stmts;
             // tmp := val
-            std::string tmp = "__des" + std::to_string(l);
+            std::string tmp = "__des" + std::to_string(l) + "_" + std::to_string(desCounter++);
             stmts.push_back(std::make_shared<BindStmt>(
                 std::make_shared<VarExpr>(tmp, l), "any", op.lexeme, val, l));
             for (size_t i = 0; i < names.size(); i++) {
@@ -4453,7 +4680,7 @@ private:
             ExprPtr val = expression();
             expect(Tok::Semi, "expected ';' after binding");
             std::vector<StmtPtr> stmts;
-            std::string tmp = "__desm" + std::to_string(l);
+            std::string tmp = "__desm" + std::to_string(l) + "_" + std::to_string(desCounter++);
             stmts.push_back(std::make_shared<BindStmt>(
                 std::make_shared<VarExpr>(tmp, l), "any", op.lexeme, val, l));
             for (const auto& b : bindings) {
@@ -4576,8 +4803,17 @@ private:
             return std::make_shared<ForEachStmt>(std::move(names), iterable, body, l);
         }
         // repeat 5 times { ... }  — no variable needed
+        if (check(Tok::Ident) && peek(1).type == Tok::Ident && peek(1).lexeme == "times") {
+            Token varTok = advance(); advance(); // name, times
+            auto body = block();
+            auto start = std::make_shared<LiteralExpr>(Value::Num(0), l);
+            auto end = std::make_shared<VarExpr>(varTok.lexeme, l);
+            return std::make_shared<ForRangeStmt>("__times", start, end, false, body, l, nullptr);
+        }
         if (check(Tok::Number)) {
             Token numTok = advance();
+            if (numTok.num < 0 || numTok.num != std::floor(numTok.num))
+                throw ParseError(numTok.line, "repeat N times needs a whole number of times — example: repeat 5 times { ... }");
             if (!(check(Tok::Ident) && peek().lexeme == "times"))
                 throw ParseError(peek().line, "expected 'times' after number — example: repeat 5 times { ... }");
             advance(); // times
@@ -5260,8 +5496,14 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
     if (!dirStack.empty() && !path.empty() && path[0] != '/') {
         full = dirStack.back() + "/" + path;
     }
+    {
+        char* rp = realpath(full.c_str(), nullptr);
+        if (rp) { full = rp; free(rp); }
+    }
     auto it = moduleCache.find(full);
     if (it != moduleCache.end()) return it->second;
+    if (loadingModules.count(full))
+        throw RuntimeError(line, "circular import of module '" + path + "'");
 
     std::ifstream in(full, std::ios::binary);
     if (!in && full != path) {
@@ -5282,17 +5524,26 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
     size_t slash = full.find_last_of('/');
     if (slash != std::string::npos) dir = full.substr(0, slash);
 
+    {
+        char* rp = realpath(full.c_str(), nullptr);
+        if (rp) { full = rp; free(rp); }
+    }
+    if (loadingModules.count(full))
+        throw RuntimeError(line, "circular import of module '" + path + "'");
     EnvPtr modEnv = std::make_shared<Env>(global);
     dirStack.push_back(dir);
+    loadingModules.insert(full);
     try {
         Lexer lex(src);
         Parser parser(lex.scan());
         auto prog = parser.parseProgram();
         for (auto& s : prog) s->exec(modEnv, *this);
     } catch (...) {
+        loadingModules.erase(full);
         dirStack.pop_back();
         throw;
     }
+    loadingModules.erase(full);
     dirStack.pop_back();
     moduleCache[full] = modEnv;
     return modEnv;
@@ -5315,10 +5566,24 @@ static void reportError(const std::string& kind, int line, const std::string& ms
         std::cerr << "  " << std::string(col, ' ') << "^\n";
         std::cerr << "  (check this line: matching { } and ; if needed)\n";
     }
-    if (g_activeInterp && !g_activeInterp->callStack.empty()) {
-        std::cerr << "call stack (most recent last):\n";
-        for (const auto& frame : g_activeInterp->callStack)
-            std::cerr << "  in " << frame << '\n';
+    if (g_activeInterp) {
+        const auto& frames = !g_activeInterp->errorStack.empty()
+                                 ? g_activeInterp->errorStack
+                                 : g_activeInterp->callStack;
+        if (!frames.empty()) {
+            std::cerr << "call stack (most recent last):\n";
+            size_t show = frames.size();
+            for (size_t i = 0; i < show; i++) {
+                if (show > 24 && i == 8) {
+                    std::cerr << "  ... (" << (show - 16) << " more frames) ...\n";
+                    i = show - 9;
+                    continue;
+                }
+                std::cerr << "  in " << frames[i] << '\n';
+            }
+        }
+        g_activeInterp->errorStack.clear();
+        g_activeInterp->callStack.clear();
     }
 }
 static void setSource(const std::string& src) {
@@ -5333,14 +5598,14 @@ static void setSource(const std::string& src) {
 
 int runSource(const std::string& src, bool replMode, const std::string& baseDir) {
     setSource(src);
+    Interpreter I;
+    g_activeInterp = &I;
     try {
         Lexer lex(src);
         std::vector<Token> toks = lex.scan();
         Parser parser(std::move(toks));
         std::vector<StmtPtr> prog = parser.parseProgram();
 
-        Interpreter I;
-        g_activeInterp = &I;
         I.dirStack.push_back(baseDir);
         if (replMode) {
             for (const auto& s : prog) {
@@ -5367,6 +5632,7 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir)
 
 static int runSourceOn(Interpreter& I, const std::string& src) {
     setSource(src);
+    g_activeInterp = &I;
     try {
         Lexer lex(src);
         Parser parser(lex.scan());
@@ -5428,6 +5694,7 @@ static void repl() {
                 for (const auto& kv : I.global->vars) {
                     if (kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_') continue;
                     if (kv.second.kind == Value::Kind::Native) continue;
+                    if (kv.first == "PI" || kv.first == "E" || kv.first == "TAU" || kv.first == "INF") continue;
                     std::cout << "  " << kv.first << " = " << kv.second.toString(true) << '\n';
                 }
                 continue;
@@ -5459,7 +5726,13 @@ static void repl() {
         }
         if (braces > 0 || inStr) continue;
 
-        runSourceOn(I, pending);
+        {
+            std::string src = pending;
+            size_t last = src.find_last_not_of(" \t\r\n");
+            if (last != std::string::npos && src[last] != ';' && src[last] != '}')
+                src += ";\n";
+            runSourceOn(I, src);
+        }
         pending.clear();
     }
     std::cout << '\n';
@@ -5478,9 +5751,14 @@ int main(int argc, char** argv) {
     std::string path;
     bool dumpTokens = false;
 
+    bool argsOnly = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
-        if (a == "--tokens") {
+        if (argsOnly) {
+            g_programArgs.push_back(a);
+        } else if (a == "--") {
+            argsOnly = true;
+        } else if (a == "--tokens") {
             dumpTokens = true;
         } else if (a == "--version" || a == "-V") {
             std::cout << "Vela 1.0.0\n";
@@ -5488,13 +5766,14 @@ int main(int argc, char** argv) {
         } else if (a == "--help" || a == "-h") {
             std::cout << "Vela — interpreted programming language\n"
                       << "  vela                 start the REPL\n"
-                      << "  vela <file.vel>      run a Vela program\n"
+                      << "  vela <file.vel> [args...]  run a Vela program (args() reads the rest)\n"
                       << "  --tokens             dump lexer tokens and exit\n"
                       << "  --version            print version and exit\n"
                       << "  --help               show this help\n";
             return 0;
-        } else if (!a.empty() && a[0] != '-') {
-            path = a;
+        } else if (!a.empty() && (a[0] != '-' || !path.empty())) {
+            if (path.empty()) path = a;
+            else g_programArgs.push_back(a);
         } else {
             std::cerr << "error: unknown option '" << a << "'\n";
             return 1;

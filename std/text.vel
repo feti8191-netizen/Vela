@@ -1,12 +1,16 @@
 // std/text — extra text helpers on top of builtins
 lines(s) ==> split(s, "\n");
 words(s) ==> {
-    // split on spaces then drop empties
-    parts := split(trim(s), " ");
+    // split on any whitespace (space, tab, newline, carriage return)
     out <- [];
-    repeat w in parts {
-        when w != "" { push(out, w); }
+    cur <- "";
+    repeat c in chars(str(s)) {
+        when c == " " or c == "\t" or c == "\n" or c == "\r" {
+            when cur != "" { push(out, cur); cur <- ""; }
+        }
+        else { cur <- cur + c; }
     }
+    when cur != "" { push(out, cur); }
     -> out;
 };
 count_char(s, ch) ==> {

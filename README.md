@@ -76,7 +76,7 @@ print(save_art("hello.bmp"));
 | Command | Meaning |
 |---------|---------|
 | `./vela` | REPL |
-| `./vela file.vel` | Run a program |
+| `./vela file.vel [args...]` | Run a program (`args()` reads the rest) |
 | `./vela --tokens file.vel` | Dump tokens |
 | `./vela --version` | Version |
 | `./vela --help` | Help |

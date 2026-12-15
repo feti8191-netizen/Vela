@@ -65,3 +65,20 @@ Nil, number, string, bool, array, map, set, range, function, native, record inst
 
 - Smoke tests: programs under `examples/`
 - Interpreter entry: `./vela` and `./vela file.vel`
+
+## 9. Audit clarifications (2026-12-15)
+
+- Strings are UTF-8 text: `len`, indexing, slices, `chars`, `substr`,
+  `reverse`, and `repeat c in s` count characters, not bytes.
+- Record construction checks declared fields: missing, unknown, duplicate,
+  or wrongly-typed fields are runtime errors. Assigning a declared record
+  field checks its type. Accessing an undeclared enum variant is an error.
+- A value that contains itself prints with `[...]` / `%{...}` instead of
+  crashing; `json_stringify` on a cycle throws.
+- Circular imports are a runtime error. Modules are cached by resolved path.
+- `repeat n times` accepts a whole-number variable as well as a literal.
+- CLI: `./vela file.vel a b` and `./vela file.vel -- a b` pass `a`, `b` to
+  `args()`. REPL expressions may omit the trailing `;`.
+- `sorted(xs, cmp)`, `range(end)`, `range(start, end, step)`,
+  `reverse(string)`, and `index_of(array, value)` are supported.
+- Runtime errors inside functions print a bounded call stack.
