@@ -21,3 +21,10 @@ count_char(s, ch) ==> {
     }
     -> n;
 };
+repeat_text(s, n) ==> {
+    // repeat a text n times: repeat_text("ha", 3) is "hahaha"
+    when n < 0 { throw "repeat_text count must not be negative"; }
+    out <- "";
+    repeat n times { out <- out + str(s); }
+    -> out;
+};
