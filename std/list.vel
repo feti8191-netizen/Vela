@@ -30,3 +30,15 @@ drop(xs, n) ==> {
 };
 rev(xs) ==> reverse(xs);
 sorted_list(xs) ==> sorted(xs);
+chunks(xs, n) ==> {
+    // split a list into pieces of size n: chunks([1,2,3,4,5], 2) is [[1,2],[3,4],[5]]
+    when n <= 0 { throw "chunks size must be positive"; }
+    out <- [];
+    cur <- [];
+    repeat x in xs {
+        push(cur, x);
+        when len(cur) == n { push(out, cur); cur <- []; }
+    }
+    when len(cur) > 0 { push(out, cur); }
+    -> out;
+};
