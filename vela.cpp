@@ -1140,6 +1140,14 @@ static std::string typeName(const Value& v) {
     return "?";
 }
 
+// Identity key for set membership / unique(): type-tagged so values that
+// print the same but are different types stay different members
+// (1 vs "1", nil vs "nil", true vs "true"). Nested strings are quoted.
+static std::string setKey(const Value& v) {
+    if (v.kind == Value::Kind::Num && v.n == 0) return "num\x1f" "0"; // -0 == 0
+    return typeName(v) + "\x1f" + v.toString(true);
+}
+
 static void checkType(const Value& v, const std::string& type, int line, bool isReturn = false) {
     if (type.empty() || type == "any") return;
     bool ok = false;
@@ -1179,7 +1187,7 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
             return Value::Bool(b.s.find(a.s) != std::string::npos);
         if (b.kind == Value::Kind::Map) {
             if (b.map->count("__set"))
-                return Value::Bool(b.map->count(a.toString(false)) > 0);
+                return Value::Bool(b.map->count(setKey(a)) > 0);
             if (a.kind == Value::Kind::Str)
                 return Value::Bool(b.map->count(a.s) > 0);
             return Value::Bool(false);
@@ -2383,6 +2391,12 @@ Value Interpreter::call(const Value& callee, std::vector<Value>& args, int line)
     }
 
     auto fn = callee.func;
+    // A repeated parameter name would silently shadow the earlier one
+    for (size_t i = 0; i < fn->params.size(); i++)
+        for (size_t j = i + 1; j < fn->params.size(); j++)
+            if (fn->params[i].name == fn->params[j].name)
+                throw RuntimeError(line, "function '" + fn->name + "' uses parameter name '" +
+                                             fn->params[i].name + "' more than once — give each parameter its own name");
     // Count required (no default) params
     size_t required = 0;
     for (const auto& p : fn->params) {
@@ -3074,7 +3088,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         }
         if (args[0].kind == Value::Kind::Map) {
             if (args[0].map->count("__set")) {
-                return Value::Bool(args[0].map->count(args[1].toString(false)) > 0);
+                return Value::Bool(args[0].map->count(setKey(args[1])) > 0);
             }
             if (args[1].kind == Value::Kind::Str)
                 return Value::Bool(args[0].map->count(args[1].s) > 0);
@@ -3272,7 +3286,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         auto m = std::make_shared<std::map<std::string, Value>>();
         (*m)["__set"] = Value::Bool(true);
         for (auto& a : args) {
-            (*m)[a.toString(false)] = a;
+            (*m)[setKey(a)] = a;
         }
         return Value::Map(m);
     });
@@ -3280,20 +3294,20 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("set_has", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map)
             throw RuntimeError(0, "set_has expects (set, value)");
-        return Value::Bool(args[0].map->count(args[1].toString(false)) > 0);
+        return Value::Bool(args[0].map->count(setKey(args[1])) > 0);
     });
 
     def("set_add", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map)
             throw RuntimeError(0, "set_add expects (set, value)");
-        (*args[0].map)[args[1].toString(false)] = args[1];
+        (*args[0].map)[setKey(args[1])] = args[1];
         return args[0];
     });
 
     def("set_remove", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map)
             throw RuntimeError(0, "set_remove expects (set, value)");
-        args[0].map->erase(args[1].toString(false));
+        args[0].map->erase(setKey(args[1]));
         return args[0];
     });
 
@@ -3627,7 +3641,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         auto out = std::make_shared<std::vector<Value>>();
         std::unordered_set<std::string> seen;
         for (const auto& v : *args[0].arr) {
-            std::string k = v.toString(false);
+            std::string k = setKey(v);
             if (seen.insert(k).second) out->push_back(v);
         }
         return Value::Arr(out);
@@ -4259,6 +4273,20 @@ private:
     std::vector<Token> toks;
     size_t pos = 0;
     int desCounter = 0;
+    // Recursion guards: deeply nested code (thousands of '(' or blocks)
+    // must be a clean parse error, never a stack-overflow crash.
+    int exprDepth = 0;
+    int stmtDepth = 0;
+    struct DepthGuard {
+        int& depth;
+        DepthGuard(int& d, int limit, int line) : depth(d) {
+            if (++depth > limit) {
+                --depth;
+                throw ParseError(line, "code is nested too deeply — split it into smaller pieces with names, example: part := (...); then use part");
+            }
+        }
+        ~DepthGuard() { --depth; }
+    };
 
     const Token& peek(size_t off = 0) const {
         size_t p = pos + off;
@@ -4300,6 +4328,11 @@ private:
     }
 
     StmtPtr statement() {
+        DepthGuard guard(stmtDepth, 512, peek().line);
+        return statementInner();
+    }
+
+    StmtPtr statementInner() {
         if (check(Tok::Draw)) {
             int l = advance().line;
             if (check(Tok::LBrace))
@@ -4802,6 +4835,21 @@ private:
             auto body = block();
             return std::make_shared<ForEachStmt>(std::move(names), iterable, body, l);
         }
+        // repeat (expr) times { ... } — count from any expression, read once
+        // example: repeat (len(items)) times { ... }
+        if (check(Tok::LParen)) {
+            advance();
+            ExprPtr count = expression();
+            expect(Tok::RParen, "expected ')' after repeat count — example: repeat (len(items)) times { ... }");
+            if (!(check(Tok::Ident) && peek().lexeme == "times"))
+                throw ParseError(peek().line, "expected 'times' after repeat count — example: repeat (len(items)) times { ... }");
+            advance(); // times
+            auto body = block();
+            auto start = std::make_shared<LiteralExpr>(Value::Num(0), l);
+            return std::make_shared<ForRangeStmt>("__times", start, count, false, body, l, nullptr);
+        }
+        if (check(Tok::Minus))
+            throw ParseError(peek().line, "repeat N times needs a whole number of times, not a negative count — example: repeat 5 times { ... }");
         // repeat 5 times { ... }  — no variable needed
         if (check(Tok::Ident) && peek(1).type == Tok::Ident && peek(1).lexeme == "times") {
             Token varTok = advance(); advance(); // name, times
@@ -4854,9 +4902,13 @@ private:
         return std::make_shared<ReturnStmt>(v, l);
     }
 
-    ExprPtr expression() { return assignment(); }
+    ExprPtr expression() {
+        DepthGuard guard(exprDepth, 1024, peek().line);
+        return assignment();
+    }
 
     ExprPtr assignment() {
+        DepthGuard guard(exprDepth, 2048, peek().line);
         ExprPtr e = ternary();
         if (check(Tok::PlusEq) || check(Tok::MinusEq) || check(Tok::StarEq) ||
             check(Tok::SlashEq) || check(Tok::PercentEq)) {
@@ -4871,6 +4923,7 @@ private:
     }
 
     ExprPtr ternary() {
+        DepthGuard guard(exprDepth, 2048, peek().line);
         ExprPtr c = nullCoal();
         if (match(Tok::Question)) {
             int l = prevLine();
@@ -5056,6 +5109,7 @@ private:
     }
 
     ExprPtr unary() {
+        DepthGuard guard(exprDepth, 2048, peek().line);
         if (check(Tok::Minus) || check(Tok::Bang) || check(Tok::Tilde)) {
             Token op = advance();
             ExprPtr e = unary();
@@ -5408,6 +5462,7 @@ private:
     }
 
     Pattern parsePattern() {
+        DepthGuard guard(exprDepth, 2048, peek().line);
         Pattern p;
         p.line = peek().line;
         if (check(Tok::Number)) {

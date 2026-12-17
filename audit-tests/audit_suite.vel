@@ -121,4 +121,29 @@ check("json round trip", json_parse(json_stringify(%{a: [1, true, nil]})) == %{a
 // stop/next/return outside their home throw
 check("stop outside loop throws", throws(() ==> { stop; }));
 
+// Sets / unique: same print, different type = different member
+check("set num vs str", len(#{1, "1"}) == 2);
+check("set nil vs str", len(#{nil, "nil"}) == 2);
+check("set bool vs str", len(#{true, "true"}) == 2);
+check("set membership typed", not ("1" in #{1}) and not (1 in #{"1"}));
+check("set contains typed", contains(#{2}, 2) and not contains(#{2}, "2"));
+check("unique typed", unique([1, "1", 1, "1"]) == [1, "1"]);
+check("set neg zero", len(#{-0, 0}) == 1);
+
+// Duplicate parameter names throw instead of silently shadowing
+dup_params(a, a) ==> a;
+check("duplicate params throw", throws(() ==> dup_params(1, 2)));
+
+// repeat (expr) times: count from an expression, read once
+expr_ticks <- 0;
+repeat (1 + 2) times { expr_ticks <- expr_ticks + 1; }
+check("repeat expression times", expr_ticks == 3);
+count_calls <- 0;
+count_three() ==> { count_calls <- count_calls + 1; -> 3; };
+once_ticks <- 0;
+repeat (count_three()) times { once_ticks <- once_ticks + 1; }
+check("repeat expression read once", once_ticks == 3 and count_calls == 1);
+check("repeat expression negative throws", throws(() ==> { repeat (0 - 1) times { }; }));
+check("repeat expression fraction throws", throws(() ==> { repeat (2.5) times { }; }));
+
 print("audit suite:", passed, "checks passed");

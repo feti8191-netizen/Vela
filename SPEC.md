@@ -82,3 +82,15 @@ Nil, number, string, bool, array, map, set, range, function, native, record inst
 - `sorted(xs, cmp)`, `range(end)`, `range(start, end, step)`,
   `reverse(string)`, and `index_of(array, value)` are supported.
 - Runtime errors inside functions print a bounded call stack.
+
+## 10. Audit clarifications (2026-12-17)
+
+- Set membership and `unique` are typed: `1` and `"1"` (likewise `nil` /
+  `"nil"`, `true` / `"true"`) are different members.
+- A function that repeats a parameter name is an error when called,
+  instead of the later parameter silently shadowing the earlier one.
+- `repeat (expr) times { ... }` takes its count from any expression
+  (example: `repeat (len(items)) times { ... }`), read once; the count
+  must be a whole number, like the literal and variable forms.
+- Code nested extremely deeply (thousands of parentheses, brackets, or
+  blocks) is a clean parse error, never a crash.
