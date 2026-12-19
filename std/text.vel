@@ -28,3 +28,27 @@ repeat_text(s, n) ==> {
     repeat n times { out <- out + str(s); }
     -> out;
 };
+title_case(s) ==> {
+    // "hello world" -> "Hello World"
+    out <- "";
+    up_next <- true;
+    repeat ch in chars(s) {
+        when up_next { out <- out + upper(ch); } else { out <- out + lower(ch); }
+        up_next <- ch == " ";
+    }
+    -> out;
+};
+pad_left(s, width, fill := " ") ==> {
+    // pad_left("7", 3, "0") is "007"; text already wide enough is unchanged
+    text := str(s);
+    missing := width - len(chars(text));
+    when missing <= 0 { -> text; }
+    -> repeat_text(fill, missing) + text;
+};
+pad_right(s, width, fill := " ") ==> {
+    // pad_right("hi", 5, ".") is "hi..."
+    text := str(s);
+    missing := width - len(chars(text));
+    when missing <= 0 { -> text; }
+    -> text + repeat_text(fill, missing);
+};
