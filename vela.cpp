@@ -369,10 +369,64 @@ private:
                     case 'n':  out += '\n'; break;
                     case 't':  out += '\t'; break;
                     case 'r':  out += '\r'; break;
+                    case 'b':  out += '\b'; break;
+                    case 'f':  out += '\f'; break;
                     case '\\': out += '\\'; break;
                     case '"':  out += '"';  break;
                     case '0':  out += '\0'; break;
-                    default:   out += e;    break;
+                    case 'u': {
+                        // \uXXXX (with surrogate pairs), like JSON. This used
+                        // to silently drop the backslash: "\u00e9" became the
+                        // literal text u00e9 instead of é.
+                        auto hex4 = [&]() -> unsigned {
+                            if (pos + 4 > src.size())
+                                throw ParseError(l, "bad \\u escape in string — write \\u followed by 4 hex digits, e.g. \\u00e9");
+                            unsigned v = 0;
+                            for (int k = 0; k < 4; k++) {
+                                char h = src[pos++];
+                                v <<= 4;
+                                if (h >= '0' && h <= '9') v += static_cast<unsigned>(h - '0');
+                                else if (h >= 'a' && h <= 'f') v += static_cast<unsigned>(h - 'a' + 10);
+                                else if (h >= 'A' && h <= 'F') v += static_cast<unsigned>(h - 'A' + 10);
+                                else throw ParseError(l, "bad \\u escape in string — write \\u followed by 4 hex digits, e.g. \\u00e9");
+                            }
+                            return v;
+                        };
+                        unsigned cp = hex4();
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (pos + 2 <= src.size() && src[pos] == '\\' && src[pos + 1] == 'u') {
+                                pos += 2;
+                                unsigned lo = hex4();
+                                if (lo < 0xDC00 || lo > 0xDFFF)
+                                    throw ParseError(l, "bad \\u escape in string — high surrogate must be followed by a low surrogate \\uDC00-\\uDFFF");
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            } else {
+                                throw ParseError(l, "bad \\u escape in string — lone high surrogate; write the character directly or use a surrogate pair");
+                            }
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            throw ParseError(l, "bad \\u escape in string — lone low surrogate; write the character directly or use a surrogate pair");
+                        }
+                        if (cp < 0x80) out += static_cast<char>(cp);
+                        else if (cp < 0x800) {
+                            out += static_cast<char>(0xC0 | (cp >> 6));
+                            out += static_cast<char>(0x80 | (cp & 0x3F));
+                        } else if (cp < 0x10000) {
+                            out += static_cast<char>(0xE0 | (cp >> 12));
+                            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                            out += static_cast<char>(0x80 | (cp & 0x3F));
+                        } else {
+                            out += static_cast<char>(0xF0 | (cp >> 18));
+                            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+                            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                            out += static_cast<char>(0x80 | (cp & 0x3F));
+                        }
+                        break;
+                    }
+                    default:
+                        // Unknown escapes used to silently drop the backslash
+                        // ("\d" became "d", breaking regex patterns quietly).
+                        throw ParseError(l, std::string("unknown escape '\\") + e +
+                                            "' in string — valid escapes are \\n \\t \\r \\b \\f \\\\ \\\" \\0 and \\uXXXX; for a literal backslash write \\\\");
                 }
             } else {
                 if (c == '\n') line++;
@@ -1185,6 +1239,18 @@ static long long toIndex(double d, int line) {
     return static_cast<long long>(d);
 }
 
+// Bitwise operands must be whole numbers in 64-bit range. Casting a
+// fraction (5.5 & 3) or a huge/infinite double straight to long long
+// silently truncated or was undefined behaviour.
+static long long toBitwiseInt(double d, int line, const std::string& op) {
+    if (!std::isfinite(d) || d != std::floor(d))
+        throw RuntimeError(line, "operator '" + op + "' needs whole numbers (got " +
+                                     numToString(d) + ") — round it first with floor(...), ceil(...) or round(...)");
+    if (d < -9223372036854775808.0 || d >= 9223372036854775808.0)
+        throw RuntimeError(line, "operator '" + op + "' operand is too large for 64-bit bitwise math");
+    return static_cast<long long>(d);
+}
+
 static Value applyBinary(const std::string& op, const Value& a, const Value& b, int line) {
     if (op == "in") {
         // value in collection (readable membership)
@@ -1242,7 +1308,8 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
             if (op == ">")  return Value::Bool(a.s >  b.s);
             return Value::Bool(a.s >= b.s);
         }
-        throw RuntimeError(line, "operator '" + op + "' expects two numbers or two strings");
+        throw RuntimeError(line, "operator '" + op + "' expects two numbers or two strings (got " +
+                                     typeName(a) + " and " + typeName(b) + ")");
     }
 
     if (a.kind == Value::Kind::Nil || b.kind == Value::Kind::Nil)
@@ -1262,18 +1329,22 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         return Value::Num(std::fmod(x, y));
     }
     if (op == "**") return Value::Num(std::pow(x, y));
-    // Bitwise (operate on integer values)
-    long long ix = static_cast<long long>(x);
-    long long iy = static_cast<long long>(y);
+    // Bitwise (operate on whole-number values only)
+    long long ix = toBitwiseInt(x, line, op);
+    long long iy = toBitwiseInt(y, line, op);
     if (op == "&")  return Value::Num(static_cast<double>(ix & iy));
     if (op == "|")  return Value::Num(static_cast<double>(ix | iy));
     if (op == "^")  return Value::Num(static_cast<double>(ix ^ iy));
     if (op == "<<") {
-        if (iy < 0 || iy >= 63) throw RuntimeError(line, "shift amount out of range");
+        if (iy < 0 || iy >= 63)
+            throw RuntimeError(line, "shift amount out of range — '<<' shifts by a whole number from 0 to 62");
+        if (ix < 0 || ix > (9223372036854775807LL >> iy))
+            throw RuntimeError(line, "shift result is too large for 64-bit bitwise math");
         return Value::Num(static_cast<double>(ix << iy));
     }
     if (op == ">>") {
-        if (iy < 0 || iy >= 63) throw RuntimeError(line, "shift amount out of range");
+        if (iy < 0 || iy >= 63)
+            throw RuntimeError(line, "shift amount out of range — '>>' shifts by a whole number from 0 to 62");
         return Value::Num(static_cast<double>(ix >> iy));
     }
     throw RuntimeError(line, "unknown operator '" + op + "'");
@@ -1299,6 +1370,19 @@ static Value indexGet(const Value& obj, const Value& idx, int line) {
     }
     if (obj.kind == Value::Kind::Map) {
         if (idx.kind != Value::Kind::Str) throw RuntimeError(line, "map key must be a string");
+        // Shaped values (record / enum payload / set) use dot access for
+        // their fixed fields; ["..."] must not leak internals or read a
+        // typo as nil.
+        auto rit = obj.map->find("__record");
+        if (rit != obj.map->end() && rit->second.kind == Value::Kind::Str)
+            throw RuntimeError(line, "record '" + rit->second.s + "' fields use dot access, e.g. value." +
+                                         idx.s + " — not value[\"" + idx.s + "\"]");
+        auto tit = obj.map->find("__tag");
+        if (tit != obj.map->end() && tit->second.kind == Value::Kind::Str)
+            throw RuntimeError(line, "enum value '" + tit->second.s + "' fields use dot access, e.g. value." +
+                                         idx.s + " — not value[\"" + idx.s + "\"]");
+        if (obj.map->count("__set"))
+            throw RuntimeError(line, "a set cannot be indexed — use contains(s, x) or repeat x in s");
         auto it = obj.map->find(idx.s);
         if (it == obj.map->end()) return Value::Nil();
         return it->second;
@@ -1318,6 +1402,17 @@ static void indexSet(Value& obj, const Value& idx, const Value& val, int line) {
     }
     if (obj.kind == Value::Kind::Map) {
         if (idx.kind != Value::Kind::Str) throw RuntimeError(line, "map key must be a string");
+        // Index assignment must not bypass record field/type checks or
+        // corrupt a set / enum payload's internal shape.
+        auto rit = obj.map->find("__record");
+        if (rit != obj.map->end() && rit->second.kind == Value::Kind::Str)
+            throw RuntimeError(line, "record '" + rit->second.s + "' fields use dot access, e.g. value." +
+                                         idx.s + " <- ... — not value[\"" + idx.s + "\"] <- ...");
+        auto tit = obj.map->find("__tag");
+        if (tit != obj.map->end() && tit->second.kind == Value::Kind::Str)
+            throw RuntimeError(line, "enum value '" + tit->second.s + "' cannot be changed — make a new one instead");
+        if (obj.map->count("__set"))
+            throw RuntimeError(line, "a set cannot be index-assigned — use set_add(s, x) / set_remove(s, x)");
         (*obj.map)[idx.s] = val;
         return;
     }
@@ -1390,7 +1485,7 @@ Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     if (op == "!") return Value::Bool(!truthy(v));
     if (op == "~") {
         if (v.kind != Value::Kind::Num) throw RuntimeError(line, "unary '~' expects a number");
-        return Value::Num(static_cast<double>(~static_cast<long long>(v.n)));
+        return Value::Num(static_cast<double>(~toBitwiseInt(v.n, line, "~")));
     }
     throw RuntimeError(line, "unknown unary operator '" + op + "'");
 }
@@ -1529,8 +1624,18 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
         throw RuntimeError(line, "cannot access field on nil");
     }
     if (obj.kind == Value::Kind::Map) {
+        // Records, enum payloads and sets have a fixed shape: reading a
+        // field they do not have is a typo, not nil. (Writing such a field
+        // and reading an unknown enum variant already threw; a plain map
+        // still returns nil for a missing key, and ?. still returns nil.)
+        auto rit = obj.map->find("__record");
+        auto tit = obj.map->find("__tag");
+        bool isSet = obj.map->count("__set") > 0;
+        bool shaped = (rit != obj.map->end() && rit->second.kind == Value::Kind::Str) ||
+                      (tit != obj.map->end() && tit->second.kind == Value::Kind::Str) || isSet;
         auto it = obj.map->find(field);
-        if (it == obj.map->end()) {
+        bool internalKey = field.size() >= 2 && field[0] == '_' && field[1] == '_';
+        if (it == obj.map->end() || (shaped && internalKey)) {
             if (optional) return Value::Nil();
             auto eit = obj.map->find("__enum");
             if (eit != obj.map->end() && eit->second.kind == Value::Kind::Str) {
@@ -1543,6 +1648,30 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
                 throw RuntimeError(line, "enum '" + eit->second.s + "' has no variant '" + field +
                                           "' (variants: " + variants + ")");
             }
+            if (rit != obj.map->end() && rit->second.kind == Value::Kind::Str) {
+                std::string fields;
+                for (const auto& kv : *obj.map) {
+                    if (kv.first == "__record") continue;
+                    if (!fields.empty()) fields += ", ";
+                    fields += kv.first;
+                }
+                throw RuntimeError(line, "record '" + rit->second.s + "' has no field '" + field +
+                                          "' (fields: " + fields + ")");
+            }
+            if (tit != obj.map->end() && tit->second.kind == Value::Kind::Str) {
+                std::string fields;
+                for (const auto& kv : *obj.map) {
+                    if (kv.first == "__tag") continue;
+                    if (!kv.first.empty() && kv.first[0] >= '0' && kv.first[0] <= '9') continue;
+                    if (!fields.empty()) fields += ", ";
+                    fields += kv.first;
+                }
+                throw RuntimeError(line, "enum value '" + tit->second.s + "' has no field '" + field +
+                                          "' (fields: " + fields + ")");
+            }
+            if (isSet)
+                throw RuntimeError(line, "a set has no field '" + field +
+                                          "' — use len(s), contains(s, x), or repeat x in s");
             return Value::Nil();
         }
         return it->second;
@@ -1619,7 +1748,6 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
 }
 
 Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
-    (void)I;
     Value v = operand->eval(env, I);
 
     // Readable emptiness checks: x is empty / x is not empty
@@ -1666,12 +1794,41 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
             eit->second.s == this->typeName)
             return Value::Bool(true);
     }
-    // Unit enum variant string: "Color.Red" matches Color
+    // Unit enum variant string: "Color.Red" matches Color — but only when
+    // Color really is a declared enum, so any dotted string ("a.b" is a)
+    // does not accidentally pass a type check.
     if (v.kind == Value::Kind::Str) {
-        std::string prefix = this->typeName + ".";
-        if (v.s.size() > prefix.size() && v.s.compare(0, prefix.size(), prefix) == 0)
-            return Value::Bool(true);
+        Value* enumVal = env->lookup(this->typeName);
+        if (enumVal && enumVal->kind == Value::Kind::Map) {
+            auto eit = enumVal->map->find("__enum");
+            if (eit != enumVal->map->end() && eit->second.kind == Value::Kind::Str &&
+                eit->second.s == this->typeName) {
+                std::string prefix = this->typeName + ".";
+                if (v.s.size() > prefix.size() && v.s.compare(0, prefix.size(), prefix) == 0 &&
+                    enumVal->map->count(v.s.substr(prefix.size())))
+                    return Value::Bool(true);
+            }
+        }
     }
+    // A type name that is neither built in nor declared is almost always a
+    // typo (1 is number / x is Ponit). It used to silently return false,
+    // so the check never fired. A matching record/enum value above still
+    // returns true even if its type was declared in another module.
+    static const char* builtins[] = {"num", "str", "bool", "arr", "array", "map",
+                                     "set", "range", "fn", "function", "nil", "any"};
+    bool known = false;
+    for (const char* b : builtins) if (this->typeName == b) known = true;
+    if (!known && I.recordTypes.count(this->typeName)) known = true;
+    if (!known && I.traits.count(this->typeName)) known = true;
+    if (!known && env->lookup(this->typeName)) known = true;
+    if (!known) {
+        std::string base = this->typeName.substr(0, this->typeName.find('.'));
+        if (base != this->typeName && (I.recordTypes.count(base) || env->lookup(base))) known = true;
+    }
+    if (!known)
+        throw RuntimeError(line, "unknown type '" + this->typeName + "' in 'is' check — built-in types are " +
+                                     "num, str, bool, arr, map, set, range, fn, nil (or a record/enum you declared); " +
+                                     "check the spelling");
     return Value::Bool(false);
 }
 
@@ -1934,7 +2091,21 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
                 }
                 if (!declared)
                     throw RuntimeError(line, "record '" + rit->second.s + "' has no field '" + fe->field + "'");
+            } else if (!obj.map->count(fe->field)) {
+                throw RuntimeError(line, "record '" + rit->second.s + "' has no field '" + fe->field + "'");
             }
+        } else {
+            // Sets and enum values have a fixed shape; adding a field
+            // would corrupt their internals (a set would gain a member
+            // that is not a member, an enum payload would desync).
+            auto tit = obj.map->find("__tag");
+            if (tit != obj.map->end() && tit->second.kind == Value::Kind::Str)
+                throw RuntimeError(line, "enum value '" + tit->second.s + "' cannot be changed — make a new one instead");
+            if (obj.map->count("__set"))
+                throw RuntimeError(line, "a set has no fields to assign — use set_add(s, x) / set_remove(s, x)");
+            auto eit = obj.map->find("__enum");
+            if (eit != obj.map->end() && eit->second.kind == Value::Kind::Str)
+                throw RuntimeError(line, "enum '" + eit->second.s + "' cannot be changed — its variants are fixed");
         }
         (*obj.map)[fe->field] = v;
         return Value::Nil();
@@ -3124,7 +3295,11 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                 std::vector<Value> ca{a, b};
                 Value r = call(cmp, ca, 0);
                 if (r.kind == Value::Kind::Bool) return r.b;
-                if (r.kind == Value::Kind::Num) return r.n < 0;
+                if (r.kind == Value::Kind::Num) {
+                    if (std::isnan(r.n))
+                        throw RuntimeError(0, "sorted compare function returned nan — it must return a number (negative, 0, or positive) or bool for every pair");
+                    return r.n < 0;
+                }
                 throw RuntimeError(0, "sorted compare function must return a number or bool");
             });
         } else {
@@ -3133,6 +3308,8 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             // back to text comparison, which is not a consistent ordering
             // (undefined behaviour inside std::sort) and silently hid bugs.
             for (const Value& v : *out) {
+                if (v.kind == Value::Kind::Num && std::isnan(v.n))
+                    throw RuntimeError(0, "sorted cannot order nan — nan is neither smaller nor larger than any number; remove it or pass a compare function");
                 if (v.kind != Value::Kind::Num && v.kind != Value::Kind::Str)
                     throw RuntimeError(0, "sorted expects all numbers or all strings (got " + typeName(v) + ") — pass a compare function for other values");
                 if (v.kind != (*out)[0].kind)
@@ -3482,7 +3659,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 case Value::Kind::Nil: return "null";
                 case Value::Kind::Bool: return v.b ? "true" : "false";
                 case Value::Kind::Num: {
-                    if (!std::isfinite(v.n)) return "null";
+                    // JSON has no nan/inf; writing null silently changed
+                    // the data. Fail loudly instead.
+                    if (!std::isfinite(v.n))
+                        throw RuntimeError(0, "json_stringify: " + numToString(v.n) +
+                                                  " has no JSON form — replace it with a finite number or nil first");
                     std::ostringstream o; o << std::setprecision(15) << v.n; return o.str();
                 }
                 case Value::Kind::Str: {
@@ -3511,18 +3692,50 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     return r + "]";
                 }
                 case Value::Kind::Map: {
+                    // Shaped values must not leak their internal markers:
+                    // a set used to encode as {"num\\u001f1":1,...} and an
+                    // enum payload as {"0":2,"r":2}. A set is a JSON array
+                    // of its members; a record is an object of its fields
+                    // (methods skipped); enum values have no JSON form.
+                    if (v.map->count("__set")) {
+                        std::string r = "[";
+                        bool first = true;
+                        for (const auto& kv : *v.map) {
+                            if (kv.first == "__set") continue;
+                            if (!first) r += ",";
+                            first = false;
+                            r += ser(kv.second, depth + 1);
+                        }
+                        return r + "]";
+                    }
+                    auto tit = v.map->find("__tag");
+                    if (tit != v.map->end() && tit->second.kind == Value::Kind::Str)
+                        throw RuntimeError(0, "json_stringify: enum value '" + tit->second.s +
+                                                  "' has no JSON form — convert it to a map or string first");
+                    auto eit = v.map->find("__enum");
+                    if (eit != v.map->end() && eit->second.kind == Value::Kind::Str)
+                        throw RuntimeError(0, "json_stringify: enum '" + eit->second.s +
+                                                  "' itself has no JSON form — stringify one of its values instead");
+                    bool isRecord = v.map->count("__record") > 0;
                     std::string r = "{";
                     bool first = true;
                     for (const auto& kv : *v.map) {
-                        if (kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_') continue;
+                        if (kv.first == "__record") continue;
+                        if (isRecord && (kv.second.kind == Value::Kind::Func ||
+                                         kv.second.kind == Value::Kind::Native)) continue;
                         if (!first) r += ",";
                         first = false;
                         r += ser(Value::Str(kv.first), depth + 1) + ":" + ser(kv.second, depth + 1);
                     }
                     return r + "}";
                 }
-                default: return "null";
+                case Value::Kind::Range:
+                    throw RuntimeError(0, "json_stringify: a range has no JSON form — convert it with range(...) values in an array first");
+                case Value::Kind::Func:
+                case Value::Kind::Native:
+                    throw RuntimeError(0, "json_stringify: a function has no JSON form — remove it or replace it with data first");
             }
+            return "null";
         };
         return Value::Str(ser(args[0], 0));
     });
@@ -3552,6 +3765,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                         else if (e == 'r') out += '\r';
                         else if (e == 'b') out += '\b';
                         else if (e == 'f') out += '\f';
+                        else if (e == '"') out += '"';
+                        else if (e == '\\') out += '\\';
+                        else if (e == '/') out += '/';
                         else if (e == 'u') {
                             auto hex4 = [&]() -> unsigned {
                                 if (i + 4 >= s.size()) throw RuntimeError(0, "json: bad \\u escape");
@@ -3568,12 +3784,16 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                                 return v;
                             };
                             unsigned cp = hex4();
-                            if (cp >= 0xD800 && cp <= 0xDBFF && i + 2 < s.size() &&
-                                s[i + 1] == '\\' && s[i + 2] == 'u') {
+                            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                                if (!(i + 2 < s.size() && s[i + 1] == '\\' && s[i + 2] == 'u'))
+                                    throw RuntimeError(0, "json: lone high surrogate in \\u escape");
                                 i += 2;
                                 unsigned lo = hex4();
-                                if (lo >= 0xDC00 && lo <= 0xDFFF)
-                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                if (lo < 0xDC00 || lo > 0xDFFF)
+                                    throw RuntimeError(0, "json: high surrogate not followed by a low surrogate in \\u escape");
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                                throw RuntimeError(0, "json: lone low surrogate in \\u escape");
                             }
                             if (cp < 0x80) out += static_cast<char>(cp);
                             else if (cp < 0x800) {
@@ -3590,7 +3810,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                                 out += static_cast<char>(0x80 | (cp & 0x3F));
                             }
                         }
-                        else out += e;
+                        else throw RuntimeError(0, std::string("json: invalid escape '\\") + e + "' in string");
                         i++;
                     } else out += s[i++];
                 }
@@ -5646,8 +5866,53 @@ static std::string hintFor(const std::string& msg) {
         return "The right side of / or % became 0. Guard it first, e.g.  when b != 0 { ... }";
     if (has("index out of bounds"))
         return "Indexes start at 0, so the last item is at len(xs) - 1. Negative indexes count from the end: xs[-1] is last.";
-    if (has("expects numbers") || has("expects two numbers"))
-        return "One side is not a number. Convert text with num(...) or try_num(...), and check for nil before math.";
+    if (has("expects numbers") || has("expects two numbers")) {
+        if (has("got arr") || has("and arr"))
+            return "Lists do not do math directly. Work on one item (xs[0]) or build a new list with map/filter; join lists with concat(a, b).";
+        if (has("got map") || has("and map") || has("got set") || has("and set"))
+            return "Maps and sets do not do math directly. Use a value inside it, e.g. m[\"count\"] or len(s).";
+        if (has("got bool") || has("and bool"))
+            return "true/false are not numbers in Vela. Decide with when first, e.g.  when flag { x <- 1; }";
+        if (has("got str") || has("and str"))
+            return "One side is text. Convert it with num(...) or try_num(...) and check for nil before math; text joins with + only.";
+        return "Check both sides of the operator: math needs numbers, comparisons need two numbers or two strings. type(x) tells you what a value is.";
+    }
+    if (has("needs whole numbers") || has("shift amount") || has("bitwise"))
+        return "Bitwise operators (& | ^ << >> ~) work on whole numbers only. Round first with floor(...)/round(...); shifts go from 0 to 62.";
+    if (has("cannot index") || has("cannot index-assign"))
+        return "Only lists, strings and maps can be indexed with [ ]. Check type(x); records use dot access (p.x).";
+    if (has("'in' expects"))
+        return "Put the collection on the right:  3 in nums,  \"a\" in word,  \"key\" in m. The right side must be a list, string, map, set or range.";
+    if (has("a set has no field") || has("cannot be changed") || has("cannot be index-assigned") || has("a set cannot be indexed"))
+        return "Sets and enum values have a fixed shape. Change a set with set_add(s, x) / set_remove(s, x); make a new enum value instead of editing one.";
+    if (has("has no field") || has("has no variant"))
+        return "Check the spelling against the record/enum definition — the message lists the real fields/variants. For a maybe-missing value use ?. which gives nil.";
+    if (has("fields use dot access"))
+        return "Records and enum values use dot access for their fixed fields:  p.x  and  p.x <- 5;  (maps use m[\"key\"]).";
+    if (has("unknown type") && has("'is' check"))
+        return "Vela types are num, str, bool, arr, map, set, range, fn, nil — or a record/enum name you declared. type(x) shows a value's type.";
+    if (has("json_stringify:") || has("json:"))
+        return "JSON can hold nil, bool, finite numbers, strings, arrays and maps. Convert sets/records are handled; functions, ranges, enum values, nan and inf must be replaced with plain data first.";
+    if ((has("min expects") || has("max expects")) && has("numbers"))
+        return "min(a, b) and max(a, b) take exactly two numbers. For a whole list use the std/stats helpers or fold with reduce.";
+    if (has("sorted cannot order nan"))
+        return "Filter nan out first (x == x is false only for nan), or pass a compare function that decides where nan goes.";
+    if (has("sorted compare function"))
+        return "The compare function must return a number (negative = a first, positive = b first) or bool for every pair, e.g.  sorted(xs, (a, b) ==> a - b);";
+    if (has("expects") && has("argument(s)"))
+        return "Count the values inside the ( ) and compare with the definition; enum payloads take exactly their declared fields.";
+    if (has("uses parameter name") && has("more than once"))
+        return "Each parameter needs its own name, e.g.  add(a, b) ==> a + b;  — a repeated name would hide the first value.";
+    if (has("unknown record type") || has("unknown trait") || has("impl for unknown"))
+        return "Declare the record/trait before using it, and check the spelling — names are case-sensitive.";
+    if (has("cannot access field on type"))
+        return "Only maps, records and enum values have fields with . — check type(x); lists/strings use [index] and len(x).";
+    if (has("slice"))
+        return "Slices look like xs[1:3] or xs[::2] on a list or string, with whole-number bounds; step cannot be 0.";
+    if (has("assertion failed"))
+        return "An assert(...) check was false. Print the values involved just before it to see which side is wrong.";
+    if (has("unknown escape") || has("bad \\u escape"))
+        return "Valid string escapes: \\n \\t \\r \\b \\f \\\\ \\\" \\0 and \\uXXXX (e.g. \\u00e9 is é). For a regex pattern write the backslash twice: \"\\\\d+\".";
     if (has("with nil"))
         return "A value here is nil (nothing). Find where it should have been set, or guard with  when x != nil { ... }  or  x ?? fallback.";
     if (has("immutable") || has("cannot change"))

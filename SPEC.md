@@ -107,3 +107,31 @@ Nil, number, string, bool, array, map, set, range, function, native, record inst
 Parse errors show line, source line, caret, and a syntax hint. Runtime errors
 show line, source line, caret, and the specific cause (including operand
 types for operator errors) — no generic syntax hint.
+
+## 11. No silent wrong answers (2026-12-20)
+
+- String escapes: `\n \t \r \b \f \\ \" \0` and `\uXXXX` (surrogate pairs
+  allowed). Any other escape (e.g. `\d` — write `"\\d"` for regex) is a
+  parse error, never a silently dropped backslash.
+- Records, enum payloads and sets have a fixed shape: reading or writing a
+  field they do not have is a runtime error listing the real fields.
+  `value?.field` still gives `nil`, and a plain map still gives `nil` for a
+  missing key. Record/enum fields use dot access; `p["x"]` is an error, so
+  index assignment cannot bypass record field/type checks. Enum values and
+  sets cannot gain fields; change a set with `set_add`/`set_remove`.
+- `x is Type`: `Type` must be a built-in (`num str bool arr/array map set
+  range fn/function nil any empty`) or a declared record/enum/trait name.
+  An unknown name is a runtime error, not silently `false`. A dotted string
+  only matches `is EnumName` when that enum is declared and has that variant.
+- Bitwise `& | ^ << >> ~` need whole numbers in 64-bit range; fractions,
+  `nan`/`inf` and overflowing shifts are runtime errors, never truncation.
+- `sorted` cannot order `nan`, and a compare function returning `nan`
+  is a runtime error.
+- `json_stringify`: a set encodes as a JSON array of its members, a record
+  as an object of its fields (methods skipped), plain map keys are kept
+  as-is. Functions, ranges, enum values, `nan` and `inf` have no JSON form
+  and throw instead of silently becoming `null`. `json_parse` rejects
+  invalid escapes and lone surrogates.
+- Error hints name the actual problem (operand kinds for operator errors)
+  and cover indexing, `in`, fields, `is`, JSON, bitwise, sorted compare,
+  enum arity, duplicate parameters, unknown record/trait, slices and asserts.

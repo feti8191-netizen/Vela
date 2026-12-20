@@ -52,3 +52,6 @@ Goal: a serious, powerful language — not a toy. Milestones, in order:
    tested in the audit suite and documented.
 5. **Tooling** — formatter, `vela check`, editor/LSP support, package manager.
 6. **Robustness** — malformed programs always clean-error; never segfault/hang.
+   (2026-12-20 evening: silent-wrong-answer sweep — JSON internal-key leaks,
+   record typo fields, unknown `is` types, string/bitwise/sorted truncation
+   all now clean errors with hints; see SPEC §11.)

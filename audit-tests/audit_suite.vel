@@ -160,4 +160,56 @@ check("sorted mixed kinds throws", throws(() ==> sorted([3, "a", 1])));
 check("sorted bools throws", throws(() ==> sorted([true, false])));
 check("sorted empty ok", sorted([]) == []);
 
+// No silent wrong answers (2026-12-20 deep session, evening)
+// JSON: sets encode as arrays, records as field objects, internals never leak
+check("json set is array", json_stringify(#{2, 1}) == "[1,2]");
+record JsonPoint { x: num, double() ==> self.x * 2 }
+check("json record fields only", json_stringify(new JsonPoint{x: 3}) == "{\"x\":3}");
+check("json keeps __ keys", json_stringify(%{__a: 1}) == "{\"__a\":1}");
+check("json function throws", throws(() ==> json_stringify(print)));
+check("json range throws", throws(() ==> json_stringify(1 to 3)));
+check("json nan throws", throws(() ==> json_stringify(sqrt(-1))));
+check("json inf throws", throws(() ==> json_stringify(1e308 * 10)));
+enum JsonShape { Circle(r) }
+check("json enum payload throws", throws(() ==> json_stringify(JsonShape.Circle(2))));
+check("json bad escape throws", throws(() ==> json_parse("\"\\q\"")));
+check("json lone surrogate throws", throws(() ==> json_parse("\"\\ud800\"")));
+
+// Shaped values: typo field reads/writes throw, ?. and plain maps stay nil
+check("record typo field throws", throws(() ==> p.z));
+check("record optional typo is nil", p?.z == nil);
+check("record index read throws", throws(() ==> p["x"]));
+check("record index write throws", throws(() ==> { p["x"] <- "s"; }));
+plain := %{a: 1};
+check("map missing key still nil", plain.missing == nil and plain["missing"] == nil);
+shape1 := JsonShape.Circle(2);
+check("enum payload typo field throws", throws(() ==> shape1.z));
+check("enum payload field ok", shape1.r == 2);
+check("enum payload write throws", throws(() ==> { shape1.r <- 5; }));
+set1 <- #{1, 2};
+check("set field write throws", throws(() ==> { set1.foo <- 9; }));
+check("set index throws", throws(() ==> set1[0]));
+
+// String escapes: \uXXXX decodes (unknown escapes are a parse error,
+// covered by audit runner: print("\d+");)
+check("unicode escape", "\u00e9" == "é" and len("\u00e9") == 1);
+check("unicode surrogate pair", len("\ud83d\ude00") == 1);
+
+// Bitwise: whole numbers only, no silent truncation
+check("bitwise ok", (5 & 3) == 1 and (1 << 10) == 1024 and ~5 == -6);
+check("bitwise fraction throws", throws(() ==> 5.5 & 3));
+check("shift fraction throws", throws(() ==> 8 >> 1.5));
+check("bitwise nan throws", throws(() ==> sqrt(-1) & 3));
+
+// is: unknown type names throw instead of silently false
+check("is known types", (1 is num) and ("s" is str) and not (1 is str));
+check("is unknown type throws", throws(() ==> 1 is number));
+check("is typo type throws", throws(() ==> p is Ponit));
+check("is dotted string not enum", not ("hello.world" is Status));
+check("is unit variant", Status.Ok is Status);
+
+// sorted: nan has no order
+check("sorted nan throws", throws(() ==> sorted([3, sqrt(-1), 1])));
+check("sorted cmp nan throws", throws(() ==> sorted([3, 1, 2], (u, v) ==> sqrt(-1))));
+
 print("audit suite:", passed, "checks passed");
