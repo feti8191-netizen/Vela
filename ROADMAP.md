@@ -34,3 +34,21 @@ Vela is an **interpreted** language with a C++17 tree-walking implementation, RE
 ## Design boundary
 
 Vela runs by interpreting source. OS access is through **explicit builtins** (files, env, processes). That is intentional for a readable scripting-oriented language.
+
+## Toward a powerful language (2026-12-20)
+
+Goal: a serious, powerful language — not a toy. Milestones, in order:
+
+1. **Errors like a real language** — line + source snippet + specific hints on
+   every parse/runtime error. (In progress: runtime errors no longer carry the
+   generic parse hint; `+` errors name both operand types.)
+2. **SPEC completion** — SPEC.md must cover everything the interpreter does
+   (match, records, enums, traits, destructuring, interpolation, modules,
+   std surface). Implementation/SPEC disagreement is a bug in one of them.
+3. **Performance** — profile dispatch/collections/strings, benchmark real
+   programs (fib, sort, string building, map-heavy) before/after every change.
+   Tree-walking is the ceiling; a **bytecode VM** is the milestone that lifts it.
+4. **Stdlib depth** — daily-driver text/list/map/set/math, every function
+   tested in the audit suite and documented.
+5. **Tooling** — formatter, `vela check`, editor/LSP support, package manager.
+6. **Robustness** — malformed programs always clean-error; never segfault/hang.

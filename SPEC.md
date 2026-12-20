@@ -94,3 +94,16 @@ Nil, number, string, bool, array, map, set, range, function, native, record inst
   must be a whole number, like the literal and variable forms.
 - Code nested extremely deeply (thousands of parentheses, brackets, or
   blocks) is a clean parse error, never a crash.
+
+## std/map helpers (2026-12-20)
+
+- `merge(a, b)` — new map, `b` wins on shared keys, inputs unchanged.
+- `map_values(m, f)` — new map, `f` applied to every value.
+- `pick(m, wanted)` / `omit(m, unwanted)` — new map with only / without keys.
+- `invert(m)` — keys and values swapped; values become text keys via `str()`.
+
+## Error reporting (2026-12-20)
+
+Parse errors show line, source line, caret, and a syntax hint. Runtime errors
+show line, source line, caret, and the specific cause (including operand
+types for operator errors) — no generic syntax hint.

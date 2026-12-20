@@ -146,4 +146,18 @@ check("repeat expression read once", once_ticks == 3 and count_calls == 1);
 check("repeat expression negative throws", throws(() ==> { repeat (0 - 1) times { }; }));
 check("repeat expression fraction throws", throws(() ==> { repeat (2.5) times { }; }));
 
+// std/map power helpers (2026-12-20 deep session)
+import "std/map.vel" as MP;
+check("map merge b wins", MP.merge(%{a: 1, b: 2}, %{b: 9, c: 3}) == %{a: 1, b: 9, c: 3});
+check("map merge keeps inputs", MP.merge(%{a: 1}, %{a: 2}) == %{a: 2});
+check("map_values", MP.map_values(%{a: 1, b: 2}, (x) ==> x * 10) == %{a: 10, b: 20});
+check("map pick", MP.pick(%{a: 1, b: 2, c: 3}, ["a", "c", "zz"]) == %{a: 1, c: 3});
+check("map omit", MP.omit(%{a: 1, b: 2, c: 3}, ["b"]) == %{a: 1, c: 3});
+check("map invert", MP.invert(%{a: "x", b: "y"}) == %{"x": "a", "y": "b"});
+
+check("sorted strings lexical", sorted(["banana", "apple"]) == ["apple", "banana"]);
+check("sorted mixed kinds throws", throws(() ==> sorted([3, "a", 1])));
+check("sorted bools throws", throws(() ==> sorted([true, false])));
+check("sorted empty ok", sorted([]) == []);
+
 print("audit suite:", passed, "checks passed");

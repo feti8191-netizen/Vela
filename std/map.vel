@@ -11,3 +11,38 @@ key_list(m) ==> keys(m);
 value_list(m) ==> values(m);
 size_map(m) ==> len(m);
 has_key(m, key) ==> has(m, key);
+merge(a, b) ==> {
+    // new map: all of a, then b wins on shared keys; inputs unchanged
+    out <- %{};
+    repeat k in keys(a) { out[k] <- a[k]; }
+    repeat k in keys(b) { out[k] <- b[k]; }
+    -> out;
+};
+map_values(m, f) ==> {
+    // new map with f applied to every value; keys unchanged
+    out <- %{};
+    repeat k in keys(m) { out[k] <- f(m[k]); }
+    -> out;
+};
+pick(m, wanted) ==> {
+    // new map keeping only the wanted keys that exist
+    out <- %{};
+    repeat k in wanted {
+        when has(m, k) { out[k] <- m[k]; }
+    }
+    -> out;
+};
+omit(m, unwanted) ==> {
+    // new map without the unwanted keys
+    out <- %{};
+    repeat k in keys(m) {
+        when not (k in unwanted) { out[k] <- m[k]; }
+    }
+    -> out;
+};
+invert(m) ==> {
+    // swap keys and values; values become text keys via str()
+    out <- %{};
+    repeat k in keys(m) { out[str(m[k])] <- k; }
+    -> out;
+};

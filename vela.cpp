@@ -220,8 +220,18 @@ public:
                 case ']': emit(Tok::RBracket, "]"); break;
                 case ',': emit(Tok::Comma, ","); break;
                 case ';': emit(Tok::Semi, ";"); break;
-                default:
-                    throw ParseError(l, std::string("unexpected character '") + c + "'");
+                default: {
+                    // Report the whole UTF-8 character, never a raw byte
+                    // (a lone continuation byte is invalid UTF-8 output).
+                    size_t start = pos - 1;
+                    size_t len = 1;
+                    unsigned char lead = static_cast<unsigned char>(c);
+                    if ((lead & 0xE0) == 0xC0) len = 2;
+                    else if ((lead & 0xF0) == 0xE0) len = 3;
+                    else if ((lead & 0xF8) == 0xF0) len = 4;
+                    if (start + len > src.size()) len = src.size() - start;
+                    throw ParseError(l, "unexpected character '" + src.substr(start, len) + "'");
+                }
             }
         }
         Token eof; eof.type = Tok::Eof; eof.line = line;
@@ -1214,7 +1224,7 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         if (a.kind == Value::Kind::Num && b.kind == Value::Kind::Num) {
             return Value::Num(a.n + b.n);
         }
-        throw RuntimeError(line, "operator '+' expects numbers or strings");
+        throw RuntimeError(line, "operator '+' expects numbers or strings (got " + typeName(a) + " and " + typeName(b) + ")");
     }
     if (op == "==") return Value::Bool(valuesEqual(a, b));
     if (op == "!=") return Value::Bool(!valuesEqual(a, b));
@@ -2384,7 +2394,14 @@ struct DepthGuard {
 
 Value Interpreter::call(const Value& callee, std::vector<Value>& args, int line) {
     if (callee.kind == Value::Kind::Native) {
-        return callee.native->fn(args);
+        try {
+            return callee.native->fn(args);
+        } catch (const RuntimeError& e) {
+            // Builtins do not know the caller's line; attach it here so
+            // every error points at the line that caused it.
+            if (e.line == 0) throw RuntimeError(line, e.what());
+            throw;
+        }
     }
     if (callee.kind != Value::Kind::Func) {
         throw RuntimeError(line, "cannot call a value of type " + typeName(callee) + " (need a function)");
@@ -3111,9 +3128,19 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                 throw RuntimeError(0, "sorted compare function must return a number or bool");
             });
         } else {
+            // Default order is defined only within one kind: numbers
+            // numerically, strings lexically. Mixing kinds used to fall
+            // back to text comparison, which is not a consistent ordering
+            // (undefined behaviour inside std::sort) and silently hid bugs.
+            for (const Value& v : *out) {
+                if (v.kind != Value::Kind::Num && v.kind != Value::Kind::Str)
+                    throw RuntimeError(0, "sorted expects all numbers or all strings (got " + typeName(v) + ") — pass a compare function for other values");
+                if (v.kind != (*out)[0].kind)
+                    throw RuntimeError(0, "sorted cannot mix numbers and strings — pass a compare function to define the order");
+            }
             std::sort(out->begin(), out->end(), [](const Value& a, const Value& b) {
-                if (a.kind == Value::Kind::Num && b.kind == Value::Kind::Num) return a.n < b.n;
-                return a.toString(false) < b.toString(false);
+                if (a.kind == Value::Kind::Num) return a.n < b.n;
+                return a.s < b.s;
             });
         }
         return Value::Arr(out);
@@ -5609,37 +5636,99 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
 // ---------------------------------------------------------------------------
 static std::vector<std::string> g_sourceLines;
 
+// Plain-language "how to fix" hints for the most common errors, so the
+// output teaches instead of just failing.
+static std::string hintFor(const std::string& msg) {
+    auto has = [&](const char* needle) { return msg.find(needle) != std::string::npos; };
+    if (has("undefined variable"))
+        return "Check the spelling, or create the name first:  x := value;  (fixed)  or  x <- value;  (changeable).";
+    if (has("division by zero") || has("modulo by zero"))
+        return "The right side of / or % became 0. Guard it first, e.g.  when b != 0 { ... }";
+    if (has("index out of bounds"))
+        return "Indexes start at 0, so the last item is at len(xs) - 1. Negative indexes count from the end: xs[-1] is last.";
+    if (has("expects numbers") || has("expects two numbers"))
+        return "One side is not a number. Convert text with num(...) or try_num(...), and check for nil before math.";
+    if (has("with nil"))
+        return "A value here is nil (nothing). Find where it should have been set, or guard with  when x != nil { ... }  or  x ?? fallback.";
+    if (has("immutable") || has("cannot change"))
+        return "Names made with := never change. Create it with <- instead if it needs to change:  score <- 0;";
+    if (has("already exists"))
+        return ":= creates a name only once. To change an existing value use  name <- new_value;";
+    if (has("expects") && has("arguments, got"))
+        return "Count the values inside the ( ) and compare with the function's parameters; defaults (name := value) may be skipped.";
+    if (has("missing argument"))
+        return "This parameter has no default, so every call must pass it.";
+    if (has("unknown argument name"))
+        return "Named arguments use :=, like  greet(who := \"Ada\");  — check the parameter name spelling.";
+    if (has("cannot call a value"))
+        return "Only functions can be called with ( ). Check that this name still holds a function.";
+    if (has("cannot access field on nil"))
+        return "The value before the . is nil. Guard it:  when x != nil { print(x.field); }";
+    if (has("has no variant"))
+        return "Check the variant spelling against the enum definition.";
+    if (has("map key must be a string"))
+        return "Map keys are text:  m[\"name\"]  not  m[1].";
+    if (has("no matching arm"))
+        return "Add a final catch-all arm:  _ => ...";
+    if (has("maximum call depth"))
+        return "A function is calling itself too deeply — check the stopping condition (the base case).";
+    if (has("unterminated string"))
+        return "A \" is missing its closing \". Strings cannot span lines; use \\n for a new line inside text.";
+    if (has("unexpected character"))
+        return "Vela does not use this character here. Names use letters, digits and _; check for a stray symbol.";
+    if (has("expected ';'"))
+        return "Every statement ends with ; — add it at the end of the line above if it is missing.";
+    if (has("expected '}'") || has("expected '{'"))
+        return "Braces come in pairs { }. Count them in this block; each { needs its own }.";
+    if (has("expected ')'") || has("expected '('"))
+        return "Parentheses come in pairs ( ). Count them on this line.";
+    if (has("expected ']'") || has("expected '['"))
+        return "Brackets come in pairs [ ]. Count them on this line.";
+    if (has("sorted cannot mix") || has("sorted expects"))
+        return "Sort one kind at a time, or pass a compare function:  sorted(xs, (a, b) ==> a - b);";
+    if (has("pop from empty"))
+        return "The list is empty. Check  when len(xs) > 0 { ... }  before pop.";
+    if (has("only works inside a loop"))
+        return "stop/next only make sense inside repeat/until/loop.";
+    return "";
+}
+
 static void reportError(const std::string& kind, int line, const std::string& msg) {
-    std::cerr << kind;
-    if (line > 0) std::cerr << " [line " << line << "]";
-    std::cerr << ": " << msg << '\n';
+    bool isParse = kind.find("parse") != std::string::npos;
+    std::cerr << "\n  " << (isParse ? "Syntax error" : "Runtime error");
+    if (line > 0) std::cerr << " on line " << line;
+    std::cerr << "\n\n";
     if (line > 0 && line <= static_cast<int>(g_sourceLines.size())) {
         const std::string& srcLine = g_sourceLines[static_cast<size_t>(line - 1)];
-        std::cerr << "  " << srcLine << '\n';
+        std::cerr << "    " << line << " | " << srcLine << "\n";
         size_t col = 0;
         while (col < srcLine.size() && (srcLine[col] == ' ' || srcLine[col] == '\t')) col++;
-        std::cerr << "  " << std::string(col, ' ') << "^\n";
-        std::cerr << "  (check this line: matching { } and ; if needed)\n";
+        std::cerr << "    " << std::string(std::to_string(line).size(), ' ')
+                  << " | " << std::string(col, ' ') << "^\n\n";
     }
+    std::cerr << "  What happened: " << msg << "\n";
+    std::string hint = hintFor(msg);
+    if (!hint.empty()) std::cerr << "  How to fix:    " << hint << "\n";
     if (g_activeInterp) {
         const auto& frames = !g_activeInterp->errorStack.empty()
                                  ? g_activeInterp->errorStack
                                  : g_activeInterp->callStack;
-        if (!frames.empty()) {
-            std::cerr << "call stack (most recent last):\n";
+        if (frames.size() > 1) {
+            std::cerr << "\n  Called from (oldest first):\n";
             size_t show = frames.size();
             for (size_t i = 0; i < show; i++) {
-                if (show > 24 && i == 8) {
-                    std::cerr << "  ... (" << (show - 16) << " more frames) ...\n";
-                    i = show - 9;
+                if (show > 12 && i == 5) {
+                    std::cerr << "    ... (" << (show - 10) << " more calls) ...\n";
+                    i = show - 6;
                     continue;
                 }
-                std::cerr << "  in " << frames[i] << '\n';
+                std::cerr << "    in " << frames[i] << "\n";
             }
         }
         g_activeInterp->errorStack.clear();
         g_activeInterp->callStack.clear();
     }
+    std::cerr << "\n";
 }
 static void setSource(const std::string& src) {
     g_sourceLines.clear();
