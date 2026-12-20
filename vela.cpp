@@ -482,7 +482,7 @@ struct Env {
 struct ReturnSignal   { Value value; };
 struct BreakSignal    {};
 struct ContinueSignal {};
-struct ErrorSignal    { Value value; };
+struct ErrorSignal    { Value value; int line = 0; };
 
 // ---------------------------------------------------------------------------
 // Expression AST
@@ -2223,7 +2223,7 @@ Value DeferStmt::exec(const EnvPtr& env, Interpreter& I) {
 }
 
 Value ThrowStmt::exec(const EnvPtr& env, Interpreter& I) {
-    throw ErrorSignal{value->eval(env, I)};
+    throw ErrorSignal{value->eval(env, I), line};
 }
 
 Value TryCatchStmt::exec(const EnvPtr& env, Interpreter& I) {
@@ -5695,8 +5695,10 @@ static std::string hintFor(const std::string& msg) {
 
 static void reportError(const std::string& kind, int line, const std::string& msg) {
     bool isParse = kind.find("parse") != std::string::npos;
-    std::cerr << "\n  " << (isParse ? "Syntax error" : "Runtime error");
-    if (line > 0) std::cerr << " on line " << line;
+    std::cerr << "\n  " << (isParse ? "Syntax error" : (kind == "thrown error" ? "Your program threw an error" : "Runtime error"));
+    bool lineInFile = line > 0 && line <= static_cast<int>(g_sourceLines.size());
+    if (lineInFile) std::cerr << " on line " << line;
+    else if (line > 0) std::cerr << " (inside a library function)";
     std::cerr << "\n\n";
     if (line > 0 && line <= static_cast<int>(g_sourceLines.size())) {
         const std::string& srcLine = g_sourceLines[static_cast<size_t>(line - 1)];
@@ -5766,7 +5768,7 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir)
     } catch (const RuntimeError& e) {
         reportError("runtime error", e.line, e.what());
     } catch (const ErrorSignal& e) {
-        reportError("runtime error", 0, e.value.toString(false));
+        reportError("thrown error", e.line, e.value.toString(false));
     } catch (const std::exception& e) {
         reportError("error", 0, e.what());
     }
@@ -5791,7 +5793,7 @@ static int runSourceOn(Interpreter& I, const std::string& src) {
     } catch (const RuntimeError& e) {
         reportError("runtime error", e.line, e.what());
     } catch (const ErrorSignal& e) {
-        reportError("runtime error", 0, e.value.toString(false));
+        reportError("thrown error", e.line, e.value.toString(false));
     } catch (const std::exception& e) {
         reportError("error", 0, e.what());
     }
