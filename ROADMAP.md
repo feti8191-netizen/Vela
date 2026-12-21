@@ -7,10 +7,10 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 
 ## Status snapshot (2026-12-21)
 
-- Version **1.0.0** (`./vela --version`). "1.0" means the language in the
+- Version **1.1.0** (`./vela --version`). "1.x" means the language in the
   README is implemented and exercised; it does not mean a frozen spec, a
-  stable std surface, or a package ecosystem. What a future 1.1 / 2.0
-  would promise is not yet defined.
+  stable std surface, or a package ecosystem. What a future 2.0 would
+  promise is not yet defined.
 - **77/77 examples pass** (01–65 language/std, 70–80 art, plus a helper
   module), including `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
 - **33 standard-library modules** in `std/`.

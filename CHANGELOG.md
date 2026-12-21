@@ -4,7 +4,14 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, and the std smoke test pass
 before a change is recorded here).
 
-## Unreleased — 2026-12-21
+## v1.1.0 — 2026-12-21
+
+First release since v1.0.0. It collects the December 2026 deep-audit
+work: crash and silent-wrong-answer fixes, understandable errors,
+standard-library growth, faster string building, and a full
+documentation overhaul (README, TUTORIAL, SPEC, ROADMAP, explain)
+with every code example run against the interpreter. Details by date
+below; the entries after this section are part of v1.1.0.
 
 ### Fixed
 

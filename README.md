@@ -10,7 +10,7 @@ single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 77
 example programs, 33 standard-library modules written in Vela itself, and a
 built-in drawing system that saves pictures as BMP/PPM files.
 
-Version **1.0.0** means the language below is implemented and exercised by
+Version **1.1.0** means the language below is implemented and exercised by
 the examples; it does not mean a frozen spec or a package ecosystem — see
 [Honest limits](#honest-limits) and [ROADMAP.md](ROADMAP.md).
 
@@ -257,7 +257,7 @@ current working directory.
 | `./vela file.vel [args...]` | Run a program; `args()` returns the extra arguments as an array of strings |
 | `./vela file.vel -- [args...]` | Same, but arguments may start with `-` (without `--`, `--help` / `--version` / `--tokens` anywhere are taken by Vela itself, not passed to your program) |
 | `./vela --tokens file.vel` | Dump lexer tokens (`line<TAB>lexeme`) — a debugging aid |
-| `./vela --version` (or `-V`) | Print version (`Vela 1.0.0`) |
+| `./vela --version` (or `-V`) | Print version (`Vela 1.1.0`) |
 | `./vela --help` (or `-h`) | Print help |
 
 Exit code is `0` on success and `1` on any error (syntax error, runtime

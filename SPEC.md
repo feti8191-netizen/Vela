@@ -2,7 +2,7 @@
 
 Vela is an **interpreted**, dynamically typed language with its own syntax.
 This document is the topical reference for the language as implemented by
-`vela.cpp` (version `Vela 1.0.0`): lexical structure, values, bindings,
+`vela.cpp` (version `Vela 1.1.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, the command line and REPL, the 139 built-in
 functions, the 33-module standard library, and known limits.
@@ -806,7 +806,7 @@ Full signatures are in §13.9.
 ./vela file.vel [args...]   run a program; args() returns the args
 ./vela file.vel -- args     args after -- may start with '-'
 ./vela --tokens file.vel    dump line + lexeme per token
-./vela --version            (also -V) prints "Vela 1.0.0"
+./vela --version            (also -V) prints "Vela 1.1.0"
 ./vela --help               (also -h)
 ```
 
