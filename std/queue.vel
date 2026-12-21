@@ -1,27 +1,99 @@
-// std/queue — queue as array (front = index 0)
+// std/queue — a first-in, first-out queue held as a plain array
+//
+// Import:  import "std/queue.vel" as Q;
+// Then:    q := Q.empty(); Q.enqueue(q, job); pair := Q.take_front(q);
+//
+// The front of the queue is index 0, the back is the last element.
+// A queue IS an array, so [1, 2, 3] is already a queue with 1 at the
+// front, and printing a queue shows its contents front-first.
+//
+// Mutation, precisely: enqueue() changes the array you pass in.
+// take_front() does not — it hands back a new, shorter array and
+// leaves yours untouched, so you must keep the returned queue:
+//     pair := Q.take_front(q);   // pair is [value, new_queue]
+//     job := pair[0]; q <- pair[1];
+// Forgetting q <- pair[1] means taking the same front forever.
+//
+// Cost: enqueue is one push. take_front copies every remaining
+// element, so draining a queue of n items costs O(n^2) copies in
+// total. Fine for job lists; the wrong tool for huge streams.
+//
+// Every function throws a clear message when handed a non-array
+// instead of quietly treating a string's letters as queue items.
+
+// empty() -> arr
+//   A new empty queue. Each call makes a fresh array.
 empty() ==> [];
+
+// enqueue(q, x) -> the same queue q
+//   Adds x at the back of q, mutating q in place, and returns q
+//   itself (the same array, not a copy) so calls can chain or be
+//   ignored — Q.enqueue(q, x); alone is enough. Any value can be
+//   queued, including nil. Throws when q is not an array.
 enqueue(q, x) ==> {
+    when type(q) != "arr" {
+        throw "queue.enqueue expects a queue (array), got " + type(q);
+    }
     push(q, x);
     -> q;
 };
-// returns [value, new_queue] (nil value if empty)
+
+// take_front(q) -> [value, new_queue]
+//   Removes the front item by value: returns a two-element array
+//   [front_value, queue_without_it]. q itself is NOT changed; the
+//   returned queue is a fresh array (its items are the same values,
+//   shared, not copied). On an empty queue it returns [nil, q] —
+//   the same q back — so draining in a loop needs no special case.
+//   Ambiguity to know: a stored nil also comes back as value nil.
+//   Tell "empty" from "stored nil" with is_empty(q) before taking.
+//   Throws when q is not an array.
 take_front(q) ==> {
+    when type(q) != "arr" {
+        throw "queue.take_front expects a queue (array), got " + type(q);
+    }
     when len(q) == 0 { -> [nil, q]; }
     else {
-        x := q[0];
-        rest <- [];
-        i <- 1;
+        _queue_x := q[0];
+        _queue_rest <- [];
+        _queue_i <- 1;
         loop {
-            when i >= len(q) { stop; }
-            push(rest, q[i]);
-            i <- i + 1;
+            when _queue_i >= len(q) { stop; }
+            push(_queue_rest, q[_queue_i]);
+            _queue_i <- _queue_i + 1;
         }
-        -> [x, rest];
+        -> [_queue_x, _queue_rest];
     }
 };
+
+// front(q) -> value or nil
+//   The front item without removing it; q is unchanged. nil when
+//   the queue is empty — and also when the front item IS nil, so
+//   pair it with is_empty(q) when nil is a real queued value.
+//   Throws when q is not an array.
 front(q) ==> {
+    when type(q) != "arr" {
+        throw "queue.front expects a queue (array), got " + type(q);
+    }
     when len(q) == 0 { -> nil; }
     else { -> q[0]; }
 };
-size(q) ==> len(q);
-is_empty(q) ==> len(q) == 0;
+
+// size(q) -> num
+//   How many items are waiting. Throws when q is not an array.
+size(q) ==> {
+    when type(q) != "arr" {
+        throw "queue.size expects a queue (array), got " + type(q);
+    }
+    -> len(q);
+};
+
+// is_empty(q) -> bool
+//   true when nothing is waiting. This is the reliable emptiness
+//   test — front()/take_front() returning nil is not, since nil
+//   can be a stored item. Throws when q is not an array.
+is_empty(q) ==> {
+    when type(q) != "arr" {
+        throw "queue.is_empty expects a queue (array), got " + type(q);
+    }
+    -> len(q) == 0;
+};

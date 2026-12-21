@@ -1,11 +1,47 @@
-// std/chunk — split lists into fixed-size pieces
-// uses builtin chunks when available; pure fallback also provided
+// std/chunk — split a list into fixed-size pieces or windows
+//
+// Import:
+//   import "std/chunk.vel" as Chunk;
+//   Chunk.of([1, 2, 3, 4, 5], 2)     // [[1, 2], [3, 4], [5]]
+//   Chunk.slide([1, 2, 3, 4], 3)     // [[1, 2, 3], [2, 3, 4]]
+//
+// Conventions for this module:
+//   * of cuts the list into consecutive, non-overlapping pieces
+//     (batches); slide gives every overlapping window of size n
+//     (moving averages, "last 3 readings" checks).
+//   * Neither function changes the list you pass in; pieces/windows
+//     are new lists sharing the original items.
+//   * A size that is not a positive finite whole number throws — it never
+//     quietly gives [] (an empty result would look like "no data"
+//     and hide the bug). This matches list.chunks and the chunks /
+//     windows builtins.
+
+// of(xs, n) — consecutive pieces of size n; the last piece may be
+// shorter. of([], n) is []. n larger than len(xs) gives one piece
+// holding a copy of xs.
+// Throws: xs is not a list; n is not a positive whole number.
 of(xs, n) ==> {
-    when n <= 0 { -> []; }
-    else { -> chunks(xs, n); }
+    when not (xs is arr) { throw "chunk.of: xs must be a list, got " + type(xs); }
+    when not (n is num) or n != floor(n) or n <= 0 or n - n != 0 {
+        throw "chunk.of: n must be a positive finite whole number, got " + str(n);
+    }
+    // Answer oversize n here: the builtin would cast a huge n to a
+    // machine integer, which is undefined for very large values.
+    when len(xs) == 0 { -> []; }
+    when n >= len(xs) { -> [xs[0:len(xs)]]; }
+    -> chunks(xs, n);
 };
-// windows of size n (sliding)
+
+// slide(xs, n) — every overlapping window of size n, in order:
+// slide([1, 2, 3, 4], 2) is [[1, 2], [2, 3], [3, 4]]. When n is
+// larger than len(xs) there are no full windows, so the result is
+// []; slide([], n) is [].
+// Throws: xs is not a list; n is not a positive whole number.
 slide(xs, n) ==> {
-    when n <= 0 { -> []; }
-    else { -> windows(xs, n); }
+    when not (xs is arr) { throw "chunk.slide: xs must be a list, got " + type(xs); }
+    when not (n is num) or n != floor(n) or n <= 0 or n - n != 0 {
+        throw "chunk.slide: n must be a positive finite whole number, got " + str(n);
+    }
+    when n > len(xs) { -> []; }
+    -> windows(xs, n);
 };

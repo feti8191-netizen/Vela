@@ -396,6 +396,15 @@ embedded in the interpreter; that keeps it readable and hackable, at the
 honest cost that the files have to be present. TUTORIAL Part E covers
 imports and what ships in `std/`.
 
+The library is 33 modules with 191 public functions, and it follows
+the same checked-edges stance as the core: bad input throws a message
+naming the function instead of being quietly rounded, clamped,
+swapped, or stringified into a plausible wrong answer, and each
+module header states whether a function mutates what you pass in or
+returns a new value. Units are honest too — the built-in `now()` is
+milliseconds since the epoch, while `std/time`'s `now_sec()` is true
+seconds.
+
 Host access is through named builtins — files (`read_file`, `write_file`,
 `list_dir`), environment (`getenv`, `setenv`), time (`now`, `sleep`),
 program (`args()`, `exit`, `platform`), and process execution (`run`,

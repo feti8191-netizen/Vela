@@ -1,0 +1,719 @@
+// =====================================================================
+// Vela core scenarios — real programs, not isolated asserts.
+//
+// WHY THIS FILE EXISTS
+// audit_suite.vel pins down individual regressions ("this exact thing
+// once broke; it must never break again"). That is necessary but not
+// sufficient: a language can pass 144 two-line checks and still fall
+// apart when features are COMBINED the way a real program combines
+// them. Each scenario below is a small, coherent program a real user
+// might write — a shop, a log pipeline, a batch file job, a state
+// machine, recursive/closure machinery, a dedup/grouping report —
+// with documented intent and EXACT expected outputs asserted at the
+// end of each scenario. If a refactor breaks feature interaction
+// (records + enums + match + maps + closures + errors together),
+// something here should go red.
+//
+// HOW TO RUN (from the repo root):
+//   ./vela audit-tests/scenarios_core.vel
+// Success prints each scenario's report and a final check count.
+// Any failed expectation throws "FAILED: <name>" and stops the run.
+//
+// Money is integer cents everywhere: exact arithmetic, no float noise.
+// =====================================================================
+
+import "../std/check.vel" as C;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> {
+    try { f(); } catch e { -> true; }
+    -> false;
+};
+
+// =====================================================================
+// SCENARIO 1 — A small shop: catalog, orders, discounts, stock, status
+//
+// Combines: records with typed fields + methods, enums with payloads
+// (discounts), a unit-variant enum (order status), match for pricing
+// and for legal status transitions, a map as the catalog, validation
+// that must be atomic (a rejected order changes NO stock), and
+// try/catch around expected business failures.
+// =====================================================================
+print("--- Scenario 1: shop / orders ---");
+
+record Product { sku: str, name: str, price_cents: num, stock: num }
+record Order {
+    id: num,
+    customer: str,
+    lines: array,          // [%{sku, qty, unit_cents}, ...]
+    status: any,           // an OrderStatus value
+    discount: any,         // a Discount value
+    subtotal() ==> reduce(self.lines,
+                          (acc, line) ==> acc + line.qty * line.unit_cents, 0),
+}
+enum OrderStatus { Placed, Paid, Shipped, Delivered, Cancelled }
+enum Discount { NoDiscount, Percent(p), Fixed(amount) }
+
+catalog := %{
+    "BOOK": new Product{sku: "BOOK", name: "Vela Handbook", price_cents: 1200, stock: 5},
+    "PEN":  new Product{sku: "PEN",  name: "Sail Pen",      price_cents: 250,  stock: 20},
+    "BAG":  new Product{sku: "BAG",  name: "Canvas Bag",    price_cents: 3400, stock: 2},
+};
+
+// Place an order from [sku, qty] requests. Two passes on purpose:
+// validate EVERYTHING first, only then touch stock — so a bad line
+// late in the list cannot leave earlier lines already deducted.
+place_order(id, customer, requests, discount) ==> {
+    repeat [sku, qty] in requests {
+        unless has(catalog, sku) { throw "unknown sku: " + sku; }
+        when qty <= 0 { throw "qty must be positive for " + sku; }
+        when catalog[sku].stock < qty {
+            throw "insufficient stock for " + sku;
+        }
+    }
+    lines <- [];
+    repeat [sku, qty] in requests {
+        product := catalog[sku];
+        product.stock <- product.stock - qty;
+        push(lines, %{sku: sku, qty: qty, unit_cents: product.price_cents});
+    }
+    -> new Order{id: id, customer: customer, lines: lines,
+                 status: OrderStatus.Placed, discount: discount};
+};
+
+// Pricing rules live in one match over the discount enum.
+discount_cents(order) ==> match order.discount {
+    Discount.NoDiscount => 0,
+    Discount.Percent(p) => floor(order.subtotal() * p / 100),
+    Discount.Fixed(amount) => min(amount, order.subtotal()),
+    _ => 0,
+};
+goods_cents(order) ==> order.subtotal() - discount_cents(order);
+shipping_cents(order) ==> {
+    when order.status == OrderStatus.Cancelled { -> 0; }
+    when goods_cents(order) >= 5000 { -> 0; }   // free shipping threshold
+    -> 499;
+};
+total_cents(order) ==> goods_cents(order) + shipping_cents(order);
+
+status_name(order) ==> match order.status {
+    OrderStatus.Placed => "Placed",
+    OrderStatus.Paid => "Paid",
+    OrderStatus.Shipped => "Shipped",
+    OrderStatus.Delivered => "Delivered",
+    OrderStatus.Cancelled => "Cancelled",
+    _ => "Unknown",
+};
+
+// Legal lifecycle only: Placed -> Paid -> Shipped -> Delivered, with
+// cancellation (and restocking) allowed before shipping. Anything
+// else is a programming/business error and throws.
+advance(order, event) ==> {
+    next_status := match [order.status, event] {
+        [OrderStatus.Placed, "pay"] => OrderStatus.Paid,
+        [OrderStatus.Paid, "ship"] => OrderStatus.Shipped,
+        [OrderStatus.Shipped, "deliver"] => OrderStatus.Delivered,
+        [OrderStatus.Placed, "cancel"] => OrderStatus.Cancelled,
+        [OrderStatus.Paid, "cancel"] => OrderStatus.Cancelled,
+        _ => nil,
+    };
+    when next_status == nil {
+        throw "cannot " + event + " an order that is " + status_name(order);
+    }
+    when next_status == OrderStatus.Cancelled {
+        repeat line in order.lines {
+            catalog[line.sku].stock <- catalog[line.sku].stock + line.qty;
+        }
+    }
+    order.status <- next_status;
+    -> order;
+};
+
+receipt(order) ==> {
+    parts := map(order.lines,
+                 (line) ==> str(line.qty) + "x " + line.sku);
+    -> "Order #" + str(order.id) + " " + order.customer + ": "
+        + join(parts, ", ")
+        + " | subtotal " + str(order.subtotal())
+        + " - discount " + str(discount_cents(order))
+        + " + shipping " + str(shipping_cents(order))
+        + " = " + str(total_cents(order)) + " cents"
+        + " [" + status_name(order) + "]";
+};
+
+order1 := place_order(1, "Ada", [["BOOK", 2], ["PEN", 4]], Discount.Percent(10));
+order2 := place_order(2, "Grace", [["BAG", 1], ["BOOK", 1]], Discount.Fixed(600));
+order3 := place_order(3, "Lin", [["PEN", 2]], Discount.NoDiscount);
+
+advance(order1, "pay");
+advance(order1, "ship");
+advance(order2, "pay");
+advance(order2, "cancel");       // restocks BAG + BOOK
+// order3 stays Placed (not yet paid).
+
+print(receipt(order1));
+print(receipt(order2));
+print(receipt(order3));
+
+// A rejected order must be atomic: no stock moves, even though the
+// first line (PEN x1) was fine and only the second line fails.
+stock_before := [catalog["BOOK"].stock, catalog["PEN"].stock, catalog["BAG"].stock];
+check("shop: over-order throws",
+      throws(() ==> place_order(4, "Omar", [["PEN", 1], ["BAG", 99]],
+                                Discount.NoDiscount)));
+check("shop: unknown sku throws",
+      throws(() ==> place_order(5, "Omar", [["WIDGET", 1]], Discount.NoDiscount)));
+check("shop: rejected orders left stock untouched",
+      [catalog["BOOK"].stock, catalog["PEN"].stock, catalog["BAG"].stock]
+          == stock_before);
+check("shop: illegal transition throws (ship before pay)",
+      throws(() ==> advance(order3, "ship")));
+check("shop: illegal transition throws (cancel after ship)",
+      throws(() ==> advance(order1, "cancel")));
+
+// Exact money: 2*1200 + 4*250 = 3400; 10% off = 340; +499 shipping.
+check("shop: order1 subtotal", order1.subtotal() == 3400);
+check("shop: order1 total", total_cents(order1) == 3559);
+check("shop: order1 receipt",
+      receipt(order1) == "Order #1 Ada: 2x BOOK, 4x PEN | subtotal 3400"
+          + " - discount 340 + shipping 499 = 3559 cents [Shipped]");
+// Cancelled: goods were 4600 - 600 = 4000, shipping drops to 0.
+check("shop: cancelled order total has no shipping",
+      total_cents(order2) == 4000 and status_name(order2) == "Cancelled");
+check("shop: order3 total", total_cents(order3) == 999);
+// Stock: BOOK 5-2-1+1=3, PEN 20-4-2=14, BAG 2-1+1=2.
+check("shop: final stock",
+      [catalog["BOOK"].stock, catalog["PEN"].stock, catalog["BAG"].stock]
+          == [3, 14, 2]);
+
+// End-of-day report: money actually collected vs still outstanding.
+orders := [order1, order2, order3];
+collected := reduce(
+    filter(orders, (o) ==> o.status == OrderStatus.Paid
+                        or o.status == OrderStatus.Shipped
+                        or o.status == OrderStatus.Delivered),
+    (acc, o) ==> acc + total_cents(o), 0);
+outstanding := reduce(
+    filter(orders, (o) ==> o.status == OrderStatus.Placed),
+    (acc, o) ==> acc + total_cents(o), 0);
+print("collected:", collected, "outstanding:", outstanding);
+check("shop: collected vs outstanding", collected == 3559 and outstanding == 999);
+
+// =====================================================================
+// SCENARIO 2 — Log pipeline: parse, filter, aggregate, report
+//
+// Combines: split/trim/try_num parsing with a malformed line that
+// must be skipped (not crash the batch), array + map destructuring,
+// closures that manufacture predicates (slower_than, level_is),
+// pipes chaining map/filter, grouping into a map, reduce for totals,
+// and a sorted exact-text report.
+// =====================================================================
+print("--- Scenario 2: log pipeline ---");
+
+raw_lines := [
+    "2026-12-21T09:00 | INFO  | ada   | login    | 120",
+    "2026-12-21T09:01 | INFO  | grace | login    | 80",
+    "2026-12-21T09:02 | WARN  | ada   | upload   | 450",
+    "2026-12-21T09:03 | ERROR | lin   | upload   | 900",
+    "2026-12-21T09:04 | INFO  | lin   | download | 200",
+    "2026-12-21T09:05 | ERROR | ada   | download | 700",
+    "2026-12-21T09:06 | INFO  | grace | upload   | 150",
+    "this line is not a log line at all",
+    "2026-12-21T09:07 | WARN  | grace | login    | 300",
+];
+
+// Parse one line into a map, or nil if it is malformed. Returning
+// nil (instead of throwing) is the right contract for a pipeline:
+// one bad line must not lose the other eight.
+parse_log_line(line) ==> {
+    fields := map(split(line, "|"), trim);
+    when len(fields) != 5 { -> nil; }
+    [ts, level, user, action, ms_text] := fields;
+    ms := try_num(ms_text);
+    when ms == nil { -> nil; }
+    -> %{ts: ts, level: level, user: user, action: action, ms: ms};
+};
+
+// Predicate factories: each call captures its own threshold/level.
+slower_than(limit) ==> (entry) ==> entry.ms > limit;
+level_is(wanted) ==> (entry) ==> entry.level == wanted;
+describe(entry) ==> {
+    %{user: user, action: action, ms: ms} := entry;
+    -> user + " " + action + " " + str(ms);
+};
+
+entries := raw_lines |> map(parse_log_line)
+                     |> filter((entry) ==> entry != nil);
+check("pipeline: malformed line skipped, 8 of 9 kept", len(entries) == 8);
+
+slow := entries |> filter(slower_than(400)) |> map(describe);
+errors := entries |> filter(level_is("ERROR")) |> map(describe);
+print("slow (>400ms):", slow);
+print("errors:", errors);
+check("pipeline: slow requests",
+      slow == ["ada upload 450", "lin upload 900", "ada download 700"]);
+check("pipeline: error requests",
+      errors == ["lin upload 900", "ada download 700"]);
+
+// Aggregates: per-level counts, per-user total time, slowest entry.
+level_counts := %{};
+user_ms := %{};
+repeat entry in entries {
+    level_counts[entry.level] <- (level_counts[entry.level] ?? 0) + 1;
+    user_ms[entry.user] <- (user_ms[entry.user] ?? 0) + entry.ms;
+}
+total_ms := reduce(entries, (acc, entry) ==> acc + entry.ms, 0);
+slowest := reduce(entries,
+                  (best, entry) ==> entry.ms > best.ms ? entry : best,
+                  entries[0]);
+users := sorted(unique(map(entries, (entry) ==> entry.user)));
+
+report_lines := map(sorted(keys(user_ms)),
+                    (user) ==> user + ": " + str(user_ms[user]) + "ms");
+print("per-user time:", join(report_lines, ", "));
+print("levels:", level_counts, "total:", total_ms, "ms");
+
+check("pipeline: level counts",
+      level_counts == %{INFO: 4, WARN: 2, ERROR: 2});
+check("pipeline: total and average time",
+      total_ms == 2900 and total_ms / len(entries) == 362.5);
+check("pipeline: per-user totals",
+      user_ms == %{ada: 1270, grace: 530, lin: 1100});
+check("pipeline: report text",
+      join(report_lines, ", ") == "ada: 1270ms, grace: 530ms, lin: 1100ms");
+check("pipeline: slowest entry", describe(slowest) == "lin upload 900");
+check("pipeline: users", users == ["ada", "grace", "lin"]);
+
+// =====================================================================
+// SCENARIO 3 — Batch file job: errors, defer cleanup, retry
+//
+// Combines: try/catch per item so one bad file does not kill the
+// batch, error wrapping with context (rethrow), defer guaranteeing
+// cleanup/audit on BOTH success and throw paths (LIFO order), JSON
+// parsing/validation, and a retry helper driven by a flaky closure.
+// The "filesystem" is an in-memory map so the scenario is hermetic:
+// no real files are read or written.
+// =====================================================================
+print("--- Scenario 3: batch file job ---");
+
+fake_fs := %{
+    "config.json": "{\"name\": \"vela\", \"retries\": 3}",
+    "users.json": "[{\"name\": \"Ada\"}, {\"name\": \"Lin\"}]",
+    "broken.json": "{not json",
+    "notes.txt": "remember to water the plants",
+};
+trail <- [];   // audit trail: proves defer ran, and in what order
+
+process_one(path) ==> {
+    // Registered first, runs LAST (defer is LIFO): audit after close.
+    defer push(trail, "audit:" + path);
+    defer push(trail, "close:" + path);
+    unless has(fake_fs, path) { throw "missing file: " + path; }
+    unless ends_with(path, ".json") { throw "unsupported file: " + path; }
+    parsed <- nil;
+    try {
+        parsed <- json_parse(fake_fs[path]);
+    } catch e {
+        // Wrap with context; the caller should not have to guess
+        // WHICH file was broken.
+        throw "invalid JSON in " + path;
+    }
+    when parsed is map { -> path + ":object(" + str(len(keys(parsed))) + " keys)"; }
+    when parsed is array { -> path + ":array(" + str(len(parsed)) + " items)"; }
+    -> path + ":other";
+};
+
+process_all(paths) ==> {
+    defer push(trail, "batch done");
+    ok <- [];
+    failed <- [];
+    repeat path in paths {
+        try {
+            push(ok, process_one(path));
+        } catch e {
+            push(failed, path + ": " + str(e));
+        }
+    }
+    -> [ok, failed];
+};
+
+[batch_ok, batch_failed] := process_all(
+    ["config.json", "broken.json", "users.json", "notes.txt", "ghost.json"]);
+print("ok:", batch_ok);
+print("failed:", batch_failed);
+print("trail:", trail);
+
+check("batch: successes summarised exactly",
+      batch_ok == ["config.json:object(2 keys)", "users.json:array(2 items)"]);
+check("batch: failures carry context, batch continued past each",
+      batch_failed == [
+          "broken.json: invalid JSON in broken.json",
+          "notes.txt: unsupported file: notes.txt",
+          "ghost.json: missing file: ghost.json",
+      ]);
+// Every file — good, broken, unsupported, missing — got close+audit,
+// in LIFO defer order, and the batch-level defer ran last of all.
+check("batch: defer cleanup ran for every file, LIFO, batch last",
+      trail == [
+          "close:config.json", "audit:config.json",
+          "close:broken.json", "audit:broken.json",
+          "close:users.json", "audit:users.json",
+          "close:notes.txt", "audit:notes.txt",
+          "close:ghost.json", "audit:ghost.json",
+          "batch done",
+      ]);
+
+// Retry: a flaky operation that fails twice, then succeeds. The
+// attempt counter lives in the closure, like a real connection.
+make_flaky(failures_before_success) ==> {
+    attempts <- 0;
+    -> () ==> {
+        attempts <- attempts + 1;
+        when attempts <= failures_before_success {
+            throw "connection reset (attempt " + str(attempts) + ")";
+        }
+        -> "payload after " + str(attempts) + " attempts";
+    };
+};
+retry(operation, max_attempts) ==> {
+    attempt <- 0;
+    loop {
+        attempt <- attempt + 1;
+        try {
+            -> [operation(), attempt];
+        } catch e {
+            when attempt >= max_attempts { throw e; }
+        }
+    }
+};
+[retry_result, retry_attempts] := retry(make_flaky(2), 5);
+print("retry:", retry_result);
+check("batch: retry succeeds on third attempt",
+      retry_result == "payload after 3 attempts" and retry_attempts == 3);
+check("batch: retry gives up after max attempts and rethrows",
+      throws(() ==> retry(make_flaky(99), 3)));
+
+// =====================================================================
+// SCENARIO 4 — State machine: a data loader with retries
+//
+// Combines: payload enums for BOTH state and events, match on the
+// [state, event] pair, guards deciding retry-vs-give-up and
+// empty-result handling, and a driven event sequence whose full
+// trace is asserted. Invalid transitions throw instead of silently
+// staying put — a loader that accepts Success while Idle is a bug
+// the type of program below should surface immediately.
+// =====================================================================
+print("--- Scenario 4: loader state machine ---");
+
+enum LoadState { Idle, Loading(attempt), Ready(count), Failed(reason) }
+enum LoadEvent { Start, Success(count), Fail(reason), Reset }
+
+invalid_transition(state, event) ==> {
+    throw "invalid transition: " + str(state) + " + " + str(event);
+};
+
+transition(state, event) ==> match [state, event] {
+    [LoadState.Idle, LoadEvent.Start] => LoadState.Loading(1),
+    [LoadState.Failed(r), LoadEvent.Start] => LoadState.Loading(1),
+    // Guard: failures retry while attempts remain...
+    [LoadState.Loading(n), LoadEvent.Fail(r)] when n < 3
+        => LoadState.Loading(n + 1),
+    // ...and become a terminal failure on the third attempt.
+    [LoadState.Loading(n), LoadEvent.Fail(r)] => LoadState.Failed(r),
+    [LoadState.Loading(n), LoadEvent.Success(c)] when c > 0
+        => LoadState.Ready(c),
+    [LoadState.Loading(n), LoadEvent.Success(c)]
+        => LoadState.Failed("empty result"),
+    [_, LoadEvent.Reset] => LoadState.Idle,
+    _ => invalid_transition(state, event),
+};
+
+describe_state(state) ==> match state {
+    LoadState.Idle => "Idle",
+    LoadState.Loading(n) => "Loading(attempt " + str(n) + ")",
+    LoadState.Ready(c) => "Ready(" + str(c) + " rows)",
+    LoadState.Failed(r) => "Failed(" + r + ")",
+    _ => "Unknown",
+};
+
+// Drive a whole session and record the trace a UI would render.
+drive(events) ==> {
+    state <- LoadState.Idle;
+    trace <- [describe_state(state)];
+    repeat event in events {
+        state <- transition(state, event);
+        push(trace, describe_state(state));
+    }
+    -> trace;
+};
+
+happy_trace := drive([
+    LoadEvent.Start,
+    LoadEvent.Fail("timeout"),
+    LoadEvent.Fail("timeout"),
+    LoadEvent.Success(42),
+    LoadEvent.Reset,
+]);
+print("happy path:", join(happy_trace, " -> "));
+check("state machine: retry-then-succeed trace",
+      happy_trace == ["Idle", "Loading(attempt 1)", "Loading(attempt 2)",
+                      "Loading(attempt 3)", "Ready(42 rows)", "Idle"]);
+
+sad_trace := drive([
+    LoadEvent.Start,
+    LoadEvent.Fail("dns"),
+    LoadEvent.Fail("dns"),
+    LoadEvent.Fail("dns"),
+    LoadEvent.Start,              // a failed loader may be restarted
+    LoadEvent.Success(0),         // ...but zero rows is still a failure
+]);
+print("sad path:", join(sad_trace, " -> "));
+check("state machine: give-up, restart, empty-result trace",
+      sad_trace == ["Idle", "Loading(attempt 1)", "Loading(attempt 2)",
+                    "Loading(attempt 3)", "Failed(dns)",
+                    "Loading(attempt 1)", "Failed(empty result)"]);
+
+check("state machine: Success while Idle is invalid",
+      throws(() ==> transition(LoadState.Idle, LoadEvent.Success(5))));
+check("state machine: Start while Loading is invalid",
+      throws(() ==> transition(LoadState.Loading(1), LoadEvent.Start)));
+
+// =====================================================================
+// SCENARIO 5 — Recursion + closures: accounts, memoised fib, a tree
+//
+// Combines: closure-private state (a bank account whose balance no
+// outside code can touch directly), independent closure instances,
+// memoised recursion with an observable call count (proving the
+// cache works, not just that the answer is right), recursion over
+// a nested tree, and recursive binary search with a sentinel
+// default argument.
+// =====================================================================
+print("--- Scenario 5: recursion + closures ---");
+
+// The balance exists only inside the closure. The returned map is
+// the account's whole public interface.
+make_account(owner, opening_cents) ==> {
+    balance <- opening_cents;
+    -> %{
+        owner: owner,
+        deposit: (amount) ==> {
+            when amount <= 0 { throw "deposit must be positive"; }
+            balance <- balance + amount;
+            -> balance;
+        },
+        withdraw: (amount) ==> {
+            when amount > balance { throw "insufficient funds for " + owner; }
+            balance <- balance - amount;
+            -> balance;
+        },
+        balance: () ==> balance,
+    };
+};
+
+ada_account := make_account("Ada", 1000);
+lin_account := make_account("Lin", 500);
+ada_account.deposit(250);
+ada_account.withdraw(400);
+print("Ada balance:", ada_account.balance(), "Lin balance:", lin_account.balance());
+check("closures: account arithmetic", ada_account.balance() == 850);
+check("closures: accounts are independent", lin_account.balance() == 500);
+check("closures: overdraft throws and changes nothing",
+      throws(() ==> ada_account.withdraw(9999))
+          and ada_account.balance() == 850);
+
+// Memoised fib: naive fib(30) is ~2.7M calls; with the cache it is
+// 59 (each new n costs one fresh call plus one cache hit). The call
+// counter makes the speedup itself assertable.
+make_memo_fib() ==> {
+    cache := %{};
+    calls <- 0;
+    fib <- nil;
+    fib <- (n) ==> {
+        calls <- calls + 1;
+        key := str(n);
+        when has(cache, key) { -> cache[key]; }
+        result := n < 2 ? n : fib(n - 1) + fib(n - 2);
+        cache[key] <- result;
+        -> result;
+    };
+    -> %{fib: fib, calls: () ==> calls, cached: () ==> len(keys(cache))};
+};
+memo := make_memo_fib();
+fib30 := memo.fib(30);
+print("fib(30) =", fib30, "in", memo.calls(), "calls,",
+      memo.cached(), "cached values");
+check("recursion: memoised fib value", fib30 == 832040);
+check("recursion: memoisation actually prunes calls",
+      memo.calls() == 59 and memo.cached() == 31);
+
+// A folder tree: recursive size, file count, and path listing.
+tree := %{name: "project", size: 0, children: [
+    %{name: "README.md", size: 1200, children: []},
+    %{name: "src", size: 0, children: [
+        %{name: "main.vel", size: 3400, children: []},
+        %{name: "util.vel", size: 800, children: []},
+    ]},
+    %{name: "data", size: 0, children: [
+        %{name: "rows.json", size: 5600, children: []},
+    ]},
+]};
+total_size(node) ==> node.size
+    + reduce(node.children, (acc, child) ==> acc + total_size(child), 0);
+count_files(node) ==> {
+    when len(node.children) == 0 { -> 1; }
+    -> reduce(node.children, (acc, child) ==> acc + count_files(child), 0);
+};
+list_paths(node, prefix) ==> {
+    here := prefix == "" ? node.name : prefix + "/" + node.name;
+    when len(node.children) == 0 { -> [here]; }
+    -> flatten(map(node.children, (child) ==> list_paths(child, here)));
+};
+paths := list_paths(tree, "");
+print("tree:", total_size(tree), "bytes,", count_files(tree), "files");
+print("paths:", paths);
+check("recursion: tree size and file count",
+      total_size(tree) == 11000 and count_files(tree) == 4);
+check("recursion: tree paths in order",
+      paths == ["project/README.md", "project/src/main.vel",
+                "project/src/util.vel", "project/data/rows.json"]);
+
+// Recursive binary search; hi defaults to a sentinel meaning
+// "end of array", resolved on the first call.
+binary_search(xs, target, lo := 0, hi := -1) ==> {
+    when hi < 0 { hi <- len(xs) - 1; }
+    when lo > hi { -> -1; }
+    mid := floor((lo + hi) / 2);
+    when xs[mid] == target { -> mid; }
+    when xs[mid] < target { -> binary_search(xs, target, mid + 1, hi); }
+    -> binary_search(xs, target, lo, mid - 1);
+};
+sorted_ids := [3, 7, 11, 18, 25, 42, 57, 90];
+check("recursion: binary search hits and misses",
+      binary_search(sorted_ids, 3) == 0
+          and binary_search(sorted_ids, 42) == 5
+          and binary_search(sorted_ids, 90) == 7
+          and binary_search(sorted_ids, 26) == -1
+          and binary_search([], 1) == -1);
+
+// =====================================================================
+// SCENARIO 6 — Dedup + grouping report: rosters, signups, sales
+//
+// Combines: set algebra (union/intersect/difference) over workshop
+// rosters, typed de-duplication of a signup list with duplicates,
+// counting into a map, grouping rows by key with destructuring in
+// the loop, and sorted exact-text reports. This is the shape of
+// everyday data-cleaning code: messy lists in, trustworthy report
+// out, with the totals cross-checked two independent ways.
+// =====================================================================
+print("--- Scenario 6: dedup + grouping report ---");
+
+morning := #{"ada", "grace", "lin", "omar"};
+evening := #{"grace", "lin", "mia"};
+everyone := set_union(morning, evening);
+both := set_intersect(morning, evening);
+morning_only := set_difference(morning, evening);
+
+// Sets iterate in sorted order, so reports built from them are stable.
+names_of(roster) ==> {
+    out <- [];
+    repeat name in roster { push(out, name); }
+    -> out;
+};
+print("everyone:", names_of(everyone));
+print("both sessions:", names_of(both), "morning only:", names_of(morning_only));
+check("sets: union / intersect / difference",
+      names_of(everyone) == ["ada", "grace", "lin", "mia", "omar"]
+          and names_of(both) == ["grace", "lin"]
+          and names_of(morning_only) == ["ada", "omar"]);
+
+// Raw signups arrive with duplicates; the report must not.
+signups := ["ada", "grace", "ada", "lin", "grace", "mia", "omar", "ada"];
+signup_counts := %{};
+repeat name in signups {
+    signup_counts[name] <- (signup_counts[name] ?? 0) + 1;
+}
+unique_signups := unique(signups);
+signup_report := map(sorted(keys(signup_counts)),
+                     (name) ==> name + ":" + str(signup_counts[name]));
+print("signups:", join(signup_report, ", "));
+check("dedup: unique keeps first-seen order",
+      unique_signups == ["ada", "grace", "lin", "mia", "omar"]);
+check("dedup: signup counts report",
+      join(signup_report, ", ")
+          == "ada:3, grace:2, lin:1, mia:1, omar:1");
+// Cross-check: counts must sum back to the raw list length.
+check("dedup: counts sum to raw total",
+      sum(values(signup_counts)) == len(signups));
+
+// Sales rows grouped by region: totals, counts, grand total.
+sales := [["North", 120], ["South", 200], ["East", 50],
+          ["North", 80], ["East", 50], ["East", 100]];
+by_region := %{};
+repeat [region, amount] in sales {
+    when not has(by_region, region) { by_region[region] <- []; }
+    push(by_region[region], amount);
+}
+region_report := map(sorted(keys(by_region)), (region) ==>
+    region + ": " + str(len(by_region[region])) + " sales, "
+        + str(sum(by_region[region])) + " total");
+grand_total := reduce(sales, (acc, row) ==> acc + row[1], 0);
+print(join(region_report, " | "));
+print("grand total:", grand_total);
+check("grouping: region report",
+      region_report == ["East: 3 sales, 200 total",
+                        "North: 2 sales, 200 total",
+                        "South: 1 sales, 200 total"]);
+check("grouping: grouped totals match raw grand total",
+      grand_total == 600
+          and sum(map(values(by_region), sum)) == grand_total);
+
+// Tags across posts: flatten, dedupe, sort — a one-line pipeline.
+post_tags := [["vela", "audit"], ["audit", "tests"], ["vela", "release"]];
+all_tags := sorted(unique(flatten(post_tags)));
+print("tags:", all_tags);
+check("dedup: tag pipeline", all_tags == ["audit", "release", "tests", "vela"]);
+
+// =====================================================================
+// SCENARIO 7 — Module isolation: library locals stay in the library
+//
+// REGRESSION (found by audit group C, 2026-12-21): a `<-` local
+// inside an imported module's function must be a fresh local, even
+// when the CALLER has a global with the same name. std/text's
+// words() builds its result in locals called _text_out/_text_cur
+// (renamed with a prefix as a workaround — that hides the bug for
+// common names, it does not fix the language). So this scenario
+// deliberately gives the caller globals with exactly those names:
+// calling words() must still work and must leave both caller
+// globals untouched. With `<-` caller globals it was even worse:
+// the library silently overwrote the caller's variable with its
+// own result list.
+//
+// This scenario is last on purpose: until the scope bug is fixed
+// in the interpreter it fails here, after every other scenario
+// has passed, so the failure points at exactly this promise.
+// =====================================================================
+print("--- Scenario 7: module isolation ---");
+
+_text_out := "mine";
+_text_cur := "also mine";
+import "std/text.vel" as TextModule;
+isolation_result <- nil;
+isolation_error <- nil;
+try {
+    isolation_result <- TextModule.words("one two three");
+} catch e {
+    isolation_error <- e;
+}
+print("words:", isolation_result, "caller _text_out:", _text_out,
+      "error:", isolation_error);
+check("module locals do not collide with caller globals",
+      isolation_error == nil
+          and isolation_result == ["one", "two", "three"]
+          and _text_out == "mine"
+          and _text_cur == "also mine");
+
+print("scenarios_core:", passed, "checks passed (7 scenarios)");

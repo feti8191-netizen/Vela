@@ -1669,43 +1669,123 @@ Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single p
 
 ## E2. What ships in `std/` — all 33 modules
 
-Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. This is the complete list:
+Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. There
+are 191 public functions across the 33 modules. This is the complete
+list:
 
 | Module | Functions |
 |--------|-----------|
 | `std/art.vel` | pick_ink, blob, ring, ngon, star, checker, bar |
 | `std/bag.vel` | empty, add, count_of, to_list, size |
-| `std/check.vel` | assert_true, assert_eq, assert_nil |
+| `std/check.vel` | assert_true, assert_false, assert_eq, assert_nil, assert_near |
 | `std/chunk.vel` | of, slide |
 | `std/convert.vel` | to_num, to_str, to_bool, to_int |
-| `std/counter.vel` | empty, inc, get_count, total |
-| `std/encode.vel` | to_hex, to_json, from_json |
+| `std/counter.vel` | empty, inc, get_count, total, most_common |
+| `std/encode.vel` | to_hex, from_hex, to_json, from_json |
 | `std/env.vel` | get, set, platform_name, argv, working_dir |
-| `std/find.vel` | index_of, includes, find_first |
+| `std/find.vel` | index_of, includes, find_first, find_first_or |
 | `std/fmt.vel` | num_pad, map_line, bracket, repeat_str |
 | `std/io.vel` | read, write, append, exists, remove, list |
 | `std/iter.vel` | foreach, filter_map, fold, enumerate_list |
-| `std/json.vel` | parse, stringify |
-| `std/list.vel` | head, tail, last, sum_list, map_list, filter_list, uniq, flat, len_list, is_empty, take, drop, rev, sorted_list, chunks |
-| `std/logic.vel` | all_true, any_true, if_then |
+| `std/json.vel` | parse, stringify, stringify_pretty |
+| `std/list.vel` | head, head_or, tail, last, last_or, sum_list, map_list, filter_list, uniq, flat, len_list, is_empty, take, drop, rev, sorted_list, chunks |
+| `std/logic.vel` | all_true, any_true, none_true, if_then |
 | `std/map.vel` | get, put, key_list, value_list, size_map, has_key, merge, map_values, pick, omit, invert |
-| `std/math.vel` | clamp, abs_num, sign, minmax, lerp, in_range, even, odd |
-| `std/memo.vel` | empty, has_key, get, set, get_or |
+| `std/math.vel` | clamp, abs_num, sign, minmax, lerp, in_range, even, odd, round_to |
+| `std/memo.vel` | empty, has_key, get, set, get_or, size |
 | `std/pair.vel` | of, first, second, swap |
 | `std/path.vel` | join2, basename, dirname, extension |
 | `std/queue.vel` | empty, enqueue, take_front, front, size, is_empty |
-| `std/rand.vel` | unit, int_between, pick |
+| `std/rand.vel` | unit, int_between, pick, chance, shuffle |
 | `std/range.vel` | ints, ints_by |
-| `std/result.vel` | ok, err, is_ok, is_err, unwrap_or, map_ok |
-| `std/set.vel` | new_set, add, remove, has_item, unite, common, without |
-| `std/sort.vel` | asc, desc, sorted_copy |
+| `std/result.vel` | ok, err, is_ok, is_err, unwrap_or, unwrap, map_ok, and_then |
+| `std/set.vel` | new_set, from_list, to_list, add, remove, has_item, unite, common, without |
+| `std/sort.vel` | asc, desc, sorted_copy, by_key, by_key_desc |
 | `std/stack.vel` | empty, push_s, pop_s, peek, size, is_empty |
-| `std/stats.vel` | mean, min_of, max_of, sum_sq, count |
+| `std/stats.vel` | mean, min_of, max_of, sum_sq, count, median, variance, stdev |
 | `std/str.vel` | upper, lower, pad, pad_end, contains_str, starts, ends, strip, chars_of, replace_all, is_blank, join_with |
 | `std/table.vel` | col, where_eq, nrows |
 | `std/text.vel` | lines, words, count_char, repeat_text, title_case, pad_left, pad_right |
 | `std/time.vel` | now_sec, sleep_ms, sleep_sec |
 | `std/util.vel` | identity, default, coalesce, repeat_val |
+
+A few `_`-prefixed helpers (for example `rand._trunc0`) are also
+reachable, because Vela modules export every top-level name. They are
+internal plumbing, not part of the public list above — do not call
+them; they may change without notice.
+
+### The std contract: no silent wrong answers
+
+Every std module file opens with a header documenting each function —
+arguments, return value, what throws, and whether it changes what you
+pass in. Read the header of a module before you rely on it; the rules
+they all share are:
+
+- **Bad input throws, with a message naming the function.** A number
+  where text belongs, a negative or fractional count, reversed bounds
+  (`clamp(x, 10, 0)`, `int_between(6, 1)`) — these are errors, never
+  quietly rounded, clamped, or swapped into a plausible answer.
+- **`nil` answers are deliberate and documented.** `convert.to_num`
+  and `to_int` answer `nil` when a value has no numeric meaning (check
+  before doing maths); `list.head`/`last` and `find.find_first`
+  answer `nil` for "nothing there", with `head_or`/`last_or`/
+  `find_first_or` taking a fallback for when `nil` is a real item.
+- **Most functions return new values.** The mutating ones —
+  `bag.add`, `counter.inc`, `map.put`, `memo.set`, `queue.enqueue`,
+  `set.add`/`remove`, `stack.push_s`/`pop_s` — say so in their
+  headers. Careful with `queue.take_front`: it does *not* change your
+  queue, it returns `[value, new_queue]`, and you must keep the new
+  queue or you will take the same front forever.
+
+Some behaviours worth knowing by name:
+
+```vela
+import "std/text.vel" as T;
+import "std/fmt.vel" as F;
+import "std/convert.vel" as Conv;
+import "std/encode.vel" as Enc;
+print(T.lines("a\r\nb"));
+print(T.title_case("mary-jane watson"));
+print(T.pad_left("7", 5, "ab"));
+print(F.num_pad(-7, 5));
+print(Conv.to_bool("false"), Conv.to_num(true));
+print(Enc.from_hex(Enc.to_hex("Hi")));
+```
+
+**Output:**
+
+```text
+["a", "b"]
+Mary-Jane Watson
+abab7
+-0007
+false 1
+Hi
+```
+
+That is: `lines` removes the `\r` from Windows CRLF endings;
+`title_case` starts a word after a hyphen as well as after whitespace;
+padding repeats a multi-character fill as a pattern cut to exactly
+the requested width (`"abab7"` is exactly 5 characters — an empty or
+`nil` fill throws instead of padding with nothing or `"nil"`);
+`num_pad` keeps the minus sign in front of the zeros; `to_bool`
+understands only recognized words (`"true"/"1"/"yes"/"on"` and
+`"false"/"0"/"no"/"off"/""`) and throws on anything else instead of
+calling every non-empty string true; and `from_hex` undoes `to_hex`.
+
+More of the same honesty, in one breath: `json.stringify_pretty`
+writes indented JSON for files humans read, and bad JSON or values
+with no JSON form throw named errors instead of becoming `null`;
+`bag` keys are typed, so the number `1` and the text `"1"` are
+different items; `map.invert` throws if two values would land on the
+same key instead of silently dropping one; `sort.desc` and
+`sort.by_key_desc` are stable, so tied entries keep their original
+order; `stats.variance` is population variance (divide by n);
+`result` readers validate the shape, so a hand-made `%{ok: true}`
+with no value throws instead of passing as a success; `io.read` on a
+directory throws instead of looking like an empty file; and
+`time.now_sec()` returns true **seconds** since the epoch (the
+built-in `now()` is milliseconds — Part I).
 
 Use `std/check.vel` to write small tests in Vela itself — a failed check throws with a message, a passed one is silent:
 
@@ -1721,8 +1801,32 @@ print("checks ok");
 checks ok
 ```
 
----
+### Running Vela's own test suites
 
+The repository ships its regression suites in `audit-tests/`. Run
+them from the repo root (so `std/...` imports resolve):
+
+```bash
+./vela audit-tests/audit_suite.vel            # 166 checks in 28 sections
+./vela audit-tests/std_all.vel                # 80 behaviour checks, all 33 std modules
+./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
+./vela audit-tests/scenarios_text.vel         # 131 checks
+./vela audit-tests/scenarios_collections.vel  # 194 checks
+./vela audit-tests/scenarios_math.vel         # 113 checks
+./vela audit-tests/scenarios_system.vel       # 82 checks
+```
+
+`audit_suite.vel` pins individual promises (things that once broke:
+crashes and silent wrong answers). `std_all.vel` uses every std
+module the way a real program would. The `scenarios_*.vel` files are
+whole small programs — a shop, a receipt formatter, a grade report, a
+file job — with exact expected outputs asserted, proving the features
+work *combined*, not just one call at a time. A failure throws
+`FAILED: <name>` and stops at the first broken promise; success
+prints the check count. (`scenarios_system.vel` expects to run from
+the repo root with no extra command-line arguments.)
+
+---
 # Part F — Errors
 
 ## F1. `try` / `catch` / `throw`
@@ -2482,7 +2586,7 @@ These are always available without `import`. This is the complete list; the sign
 
 - `ask("prompt")` / `readline("prompt")` → the typed line as a string, or `nil` at end of input (A6).
 - `args()` → list of command-line arguments after the file name (`./vela prog.vel -- hello` gives `["hello"]`).
-- `exit()` ends the program; `sleep(seconds)` pauses; `now()` is the current time in seconds.
+- `exit()` ends the program; `sleep(seconds)` pauses; `now()` is the current time in **milliseconds** since the epoch. For seconds, import `std/time.vel` and call `now_sec()` (E2).
 
 ### Types and conversion
 

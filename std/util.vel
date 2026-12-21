@@ -1,20 +1,54 @@
-// std/util — small general helpers
+// std/util — small general helpers that do not belong anywhere
+// more specific: passing a value through, filling in for nil,
+// and building a list of repeats.
+//
+// Import (from the repo root, or adjust the path to your file):
+//     import "std/util.vel" as Util;
+//     Util.default(nickname, "friend")
+//     Util.repeat_val(0, 3)        // [0, 0, 0]
+//
+// Conventions: only nil counts as "missing" — 0, "" and false are
+// real values and are never replaced. Bad counts throw instead
+// of silently producing a shorter or longer list.
+
+// identity(x) — x itself, unchanged. Useful as a do-nothing
+//   function argument: map_ok(result, Util.identity), or as the
+//   starting point when building a pipeline with |>.
 identity(x) ==> x;
+
+// default(x, fallback) — x, unless x is nil, then fallback.
+//   default(0, 42) is 0: zero is a value, not a gap.
 default(x, fallback) ==> {
     when x == nil { -> fallback; }
     else { -> x; }
 };
+
+// coalesce(a, b) — the first non-nil of the two: a unless a is
+//   nil, then b (which may itself be nil). Same behaviour as
+//   default; both names are kept because existing code uses
+//   each. Read coalesce as "a, or failing that b" when chaining
+//   optional settings: coalesce(user_choice, system_default).
 coalesce(a, b) ==> {
     when a == nil { -> b; }
     else { -> a; }
 };
+
+// repeat_val(x, n) — a new list holding x exactly n times:
+//   repeat_val("x", 3) is ["x", "x", "x"], repeat_val(x, 0) is [].
+//   Every slot holds the same value, so for maps/arrays they all
+//   share one object — mutating one mutates them all.
+//   Throws when n is negative or not a whole number (n = 2.5
+//   used to quietly produce 3 items, n = -2 an empty list).
 repeat_val(x, n) ==> {
-    out <- [];
-    i <- 0;
-    loop {
-        when i >= n { stop; }
-        push(out, x);
-        i <- i + 1;
+    when not (n is num) or n < 0 or n > 10000000 or n != floor(n) {
+        throw "repeat_val count must be a whole number >= 0, got " +
+              str(n);
     }
-    -> out;
+    _util_out <- [];
+    _util_i <- 0;
+    until _util_i >= n {
+        push(_util_out, x);
+        _util_i <- _util_i + 1;
+    }
+    -> _util_out;
 };

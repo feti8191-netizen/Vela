@@ -1,3 +1,167 @@
-// std/json — JSON parse / stringify wrappers
-parse(s) ==> json_parse(s);
-stringify(v) ==> json_stringify(v);
+// std/json — JSON: parse text to data, write data as text, pretty or compact.
+//
+// Import (from the repository root, or adjust the path to your file):
+//     import "std/json.vel" as J;
+//     cfg := J.parse("{\"name\": \"Ada\", \"tags\": [\"a\", \"b\"]}");
+//     print(cfg.name);                    // "Ada"
+//     print(J.stringify(cfg));            // compact, one line
+//     print(J.stringify_pretty(cfg));     // indented, for files humans read
+//
+// Contract:
+//   - parse takes JSON text and validates it; bad input throws a message
+//     naming parse and the parser's reason, never a half-decoded value.
+//   - stringify/stringify_pretty take data and throw when a value has no
+//     JSON form (function, range, enum value, nan, inf, cycle) instead of
+//     silently writing null in its place.
+//   - Numbers are written with 15 significant digits (Vela's printed
+//     form), so a number needing more precision does not round-trip
+//     exactly: parse(stringify(0.123456789012345678)) differs from the
+//     original in the last digits. Ordinary values round-trip fine.
+//   - std/encode to_json/from_json are the same format under other names.
+// This module is self-contained: it imports nothing. Local names carry
+// a _json_ prefix so they can never collide with, or overwrite, a
+// same-named global in your program.
+
+// parse(s) — JSON text to a value: parse("{\"a\":1}") is %{"a": 1}.
+//   s:       string holding one JSON value. Surrounding whitespace is
+//            fine; trailing junk after the value is an error. Objects
+//            become maps, arrays become lists, null becomes nil, numbers
+//            become Vela numbers, and a repeated object key keeps its
+//            last value. Nesting deeper than 200 levels is rejected.
+//   returns: the decoded value: parse("null") is nil, parse("[1, 2]")
+//            is [1, 2], parse("\"hi\"") is "hi".
+//   throws:  when s is not a string, or the text is not valid JSON
+//            (including bad escapes and lone surrogates).
+parse(s) ==> {
+    when type(s) != "str" {
+        throw "parse(s): s must be a string of JSON text, got " + type(s) +
+              " — pass text such as \"{\\\"a\\\":1}\"";
+    }
+    try {
+        -> json_parse(s);
+    } catch e {
+        throw "parse(s): invalid JSON — " + str(e);
+    }
+};
+
+// stringify(v) — a value as compact JSON text, one line, no extra spaces.
+//   v:       data: nil, bool, finite number, string, list, map. A set
+//            becomes a JSON array of its members and a record an object
+//            of its fields (methods are skipped). Map keys are written
+//            in alphabetical order, so the same data always produces the
+//            same text: stringify(%{b: 2, a: 1}) is "{\"a\":1,\"b\":2}".
+//   returns: the JSON text; parse of it gives the same data back (sets
+//            and records come back as plain lists/maps), except that
+//            numbers are written with 15 significant digits, so a
+//            number needing more precision comes back rounded.
+//   throws:  when v holds something JSON cannot represent — a function,
+//            a range, an enum value, nan, inf, a cycle, or nesting
+//            deeper than 200 levels.
+stringify(v) ==> {
+    try {
+        -> json_stringify(v);
+    } catch e {
+        throw "stringify(v): " + str(e);
+    }
+};
+
+// stringify_pretty(v, indent := "  ") — a value as indented JSON text.
+//   Same data rules and errors as stringify, but maps and lists are
+//   spread over lines with `indent` repeated per nesting level, the form
+//   you want for a config file a human will open:
+//       stringify_pretty(%{a: [1, 2]}) is
+//       {
+//         "a": [
+//           1,
+//           2
+//         ]
+//       }
+//   Empty maps/lists stay "{}" / "[]" on one line. A record is spread
+//   over lines like a map, holding only its fields: the internal
+//   __record marker and its methods are skipped, exactly as in
+//   stringify, so they never leak into the text. A set value is
+//   written compactly on its line as an array. Keys are alphabetical,
+//   as in stringify.
+//   indent:  string repeated per level, two spaces by default; "\t" and
+//            even "" (newlines only) are allowed.
+//   returns: the JSON text, with no trailing newline; parse of it gives
+//            the same data back (records as plain maps; numbers rounded
+//            to 15 significant digits, as in stringify).
+//   throws:  when indent is not a string, or v has no JSON form (see
+//            stringify).
+stringify_pretty(v, indent := "  ") ==> {
+    when type(indent) != "str" {
+        throw "stringify_pretty(v, indent): indent must be a string, got " +
+              type(indent) + " — pass an indent such as \"  \" or \"\\t\"";
+    }
+    // The pad for one nesting level: indent repeated `depth` times.
+    _json_pad_for(depth) ==> {
+        _json_out <- "";
+        _json_i <- 0;
+        until _json_i >= depth {
+            _json_out <- _json_out + indent;
+            _json_i <- _json_i + 1;
+        }
+        -> _json_out;
+    };
+    _json_render(value, depth) ==> {
+        when depth > 200 {
+            throw "stringify_pretty(v, indent): value is nested too deeply" +
+                  " or contains a cycle — JSON text cannot hold it";
+        }
+        when type(value) == "map" {
+            _json_keys := keys(value);
+            when len(_json_keys) == 0 { -> "{}"; }
+            _json_parts <- [];
+            repeat _json_key in _json_keys {
+                // json_stringify quotes and escapes the key correctly.
+                push(_json_parts, _json_pad_for(depth + 1) + json_stringify(_json_key) + ": " +
+                            _json_render(value[_json_key], depth + 1));
+            }
+            -> "{\n" + join(_json_parts, ",\n") + "\n" + _json_pad_for(depth) + "}";
+        }
+        // A record (type is its name, not "map") expands like a map
+        // over its fields only. keys/values come back in the same
+        // alphabetical order; the __record marker and method values
+        // are skipped, matching stringify. A hand-made map carrying
+        // __record is indistinguishable from a record and is treated
+        // the same way, again matching stringify.
+        when type(value) != "nil" and type(value) != "bool" and
+             type(value) != "num" and type(value) != "str" and
+             type(value) != "arr" and type(value) != "map" and
+             type(value) != "set" and type(value) != "fn" and
+             type(value) != "range" and has(value, "__record") {
+            _json_keys := keys(value);
+            _json_values := values(value);
+            _json_parts <- [];
+            _json_i <- 0;
+            until _json_i >= len(_json_keys) {
+                _json_key := _json_keys[_json_i];
+                _json_field := _json_values[_json_i];
+                when _json_key != "__record" and type(_json_field) != "fn" {
+                    push(_json_parts, _json_pad_for(depth + 1) + json_stringify(_json_key) + ": " +
+                                _json_render(_json_field, depth + 1));
+                }
+                _json_i <- _json_i + 1;
+            }
+            when len(_json_parts) == 0 { -> "{}"; }
+            -> "{\n" + join(_json_parts, ",\n") + "\n" + _json_pad_for(depth) + "}";
+        }
+        when type(value) == "arr" {
+            when len(value) == 0 { -> "[]"; }
+            _json_parts <- [];
+            repeat _json_item in value {
+                push(_json_parts, _json_pad_for(depth + 1) + _json_render(_json_item, depth + 1));
+            }
+            -> "[\n" + join(_json_parts, ",\n") + "\n" + _json_pad_for(depth) + "]";
+        }
+        // Scalars (and sets, which become arrays) go
+        // through the builtin, which also rejects nan/inf/functions.
+        try {
+            -> json_stringify(value);
+        } catch e {
+            throw "stringify_pretty(v, indent): " + str(e);
+        }
+    };
+    -> _json_render(v, 0);
+};

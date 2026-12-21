@@ -1,0 +1,381 @@
+// scenarios_text — real multi-step programs over the text/string/format/
+// encode/convert/json standard modules, with exact expected output.
+//
+// Run from the repository root:  ./vela audit-tests/scenarios_text.vel
+//
+// Four scenarios, the way a person would actually use these modules:
+//   1. Clean up a messy CRLF report into tidy summary lines.
+//   2. Format a shop receipt as an aligned text table.
+//   3. Read a nested JSON config whose values arrive as strings, convert
+//      them to real types, and write it back compact and pretty.
+//   4. Encode a message with accents and an emoji to hex and back.
+// Then an edge-case section pins the error contracts (what throws, what
+// answers nil, what is preserved). Every public function of std/text,
+// std/str, std/fmt, std/encode, std/convert and std/json is used below.
+//
+// The caller globals right after the imports deliberately reuse names
+// like `out`, `n` and `parts` with := — module locals use distinctive
+// _text_/_str_/_fmt_/_encode_/_convert_/_json_ names, so none of these
+// may break a module call or be overwritten by one.
+
+import "../std/text.vel" as T;
+import "../std/str.vel" as S;
+import "../std/fmt.vel" as F;
+import "../std/encode.vel" as Enc;
+import "../std/convert.vel" as Conv;
+import "../std/json.vel" as J;
+
+// Colliding caller globals (see header). If a module local ever loses its
+// distinctive prefix, the scenarios below start throwing here.
+out := "caller-out";
+cur := "caller-cur";
+n := 99;
+chunk := "caller-chunk";
+left := 99;
+text := "caller-text";
+missing := 99;
+reps := 99;
+pattern := "caller-pattern";
+piece := "caller-piece";
+c := "caller-c";
+ch := "caller-ch";
+word := "caller-word";
+parts := "caller-parts";
+bytes := "caller-bytes";
+digits := "caller-digits";
+i := 99;
+j := 99;
+s := "caller-s";
+w := 99;
+fill := "caller-fill";
+width := 99;
+sep := "caller-sep";
+k := "caller-k";
+a := 99;
+item := "caller-item";
+total := 99;
+
+_sc_passed <- 0;
+check(_sc_name, _sc_cond) ==> {
+    when not _sc_cond { throw "FAILED: " + _sc_name; }
+    _sc_passed <- _sc_passed + 1;
+};
+check_eq(_sc_name, _sc_got, _sc_expected) ==> {
+    when _sc_got != _sc_expected {
+        throw "FAILED: " + _sc_name + " (got " + str(_sc_got) +
+              ", expected " + str(_sc_expected) + ")";
+    }
+    _sc_passed <- _sc_passed + 1;
+};
+throws(_sc_f) ==> {
+    try { _sc_f(); } catch _sc_e { -> true; }
+    -> false;
+};
+
+// ---------------------------------------------------------------------
+// Scenario 1: messy report cleanup pipeline.
+// A Windows-style report arrives with CRLF endings, blank lines, shouting
+// case, tabs and stray spaces. Clean it into tidy title-case lines, then
+// summarize it. Uses lines, is_blank, strip, lower, title_case, starts,
+// ends, contains_str, replace_all, words, count_char, chars_of, upper,
+// join_with.
+// ---------------------------------------------------------------------
+_sc_raw_report := "  weekly REPORT\r\n" +
+                  "\r\n" +
+                  "sales were UP in dubai-store\r\n" +
+                  "notes: 3 new sign-ups!!\r\n" +
+                  "   \r\n" +
+                  "next: hire-mary-jane\tsoon\r\n";
+
+_sc_clean_lines <- [];
+_sc_word_total <- 0;
+repeat _sc_line in T.lines(_sc_raw_report) {
+    when not S.is_blank(_sc_line) {
+        _sc_tidy <- T.title_case(S.lower(S.strip(_sc_line)));
+        when S.starts(_sc_tidy, "Notes") {
+            _sc_tidy <- S.replace_all(_sc_tidy, "Sign-Ups", "Signups");
+        }
+        push(_sc_clean_lines, _sc_tidy);
+        _sc_word_total <- _sc_word_total + len(T.words(_sc_tidy));
+    }
+}
+
+check_eq("report cleaned lines", _sc_clean_lines, [
+    "Weekly Report",
+    "Sales Were Up In Dubai-Store",
+    "Notes: 3 New Signups!!",
+    "Next: Hire-Mary-Jane\tSoon"
+]);
+check_eq("report word total", _sc_word_total, 14);
+check("report line ends with Soon", S.ends(_sc_clean_lines[3], "Soon"));
+check("report mentions Dubai-Store", S.contains_str(_sc_clean_lines[1], "Dubai-Store"));
+
+_sc_summary := S.join_with(_sc_clean_lines, " | ");
+check_eq("report summary", _sc_summary,
+    "Weekly Report | Sales Were Up In Dubai-Store | " +
+    "Notes: 3 New Signups!! | Next: Hire-Mary-Jane\tSoon");
+check_eq("report letter e count", T.count_char(_sc_summary, "e"), 12);
+check_eq("first word characters", S.chars_of(T.words(_sc_clean_lines[0])[0]),
+         ["W", "e", "e", "k", "l", "y"]);
+check_eq("report headline shouted", S.upper(_sc_clean_lines[0]), "WEEKLY REPORT");
+print("scenario 1 summary:", _sc_summary);
+
+// ---------------------------------------------------------------------
+// Scenario 2: receipt / table formatting.
+// Align item names, quantities and amounts into a 24-character receipt.
+// Uses bracket, title_case, num_pad, pad, pad_end, pad_left, pad_right,
+// repeat_str, repeat_text, map_line, join_with.
+// ---------------------------------------------------------------------
+_sc_items := [
+    %{name: "coffee", qty: 2, amount: 700},
+    %{name: "croissant", qty: 1, amount: 450},
+    %{name: "orange juice", qty: 3, amount: 900}
+];
+_sc_receipt_lines <- [];
+push(_sc_receipt_lines, F.bracket(T.title_case("vela store receipt"), "== ", " =="));
+push(_sc_receipt_lines, "order " + F.num_pad(7, 4));
+push(_sc_receipt_lines, F.repeat_str("-", 24));
+_sc_amount_total <- 0;
+repeat _sc_item in _sc_items {
+    push(_sc_receipt_lines,
+         S.pad_end(_sc_item.name, 14) + S.pad(_sc_item.qty, 3, " ") +
+         "  " + F.num_pad(_sc_item.amount, 5));
+    _sc_amount_total <- _sc_amount_total + _sc_item.amount;
+}
+push(_sc_receipt_lines, T.repeat_text("-", 24));
+push(_sc_receipt_lines,
+     S.pad_end("total", 14) + S.pad("", 3, " ") + "  " +
+     F.num_pad(_sc_amount_total, 5));
+push(_sc_receipt_lines, F.bracket(F.map_line(%{paid: true, method: "card"})));
+push(_sc_receipt_lines, T.pad_right(T.pad_left("thank you", 16), 24));
+
+_sc_receipt := S.join_with(_sc_receipt_lines, "\n");
+check_eq("receipt exact text", _sc_receipt,
+    "== Vela Store Receipt ==\n" +
+    "order 0007\n" +
+    "------------------------\n" +
+    "coffee          2  00700\n" +
+    "croissant       1  00450\n" +
+    "orange juice    3  00900\n" +
+    "------------------------\n" +
+    "total              02050\n" +
+    "[method=card, paid=true]\n" +
+    "       thank you        ");
+check_eq("pad and num_pad agree", S.pad(7, 4), F.num_pad(7, 4));
+print(_sc_receipt);
+
+// ---------------------------------------------------------------------
+// Scenario 3: nested JSON config roundtrip.
+// The config file stores numbers and booleans as strings (a common mess).
+// Parse it, convert each value to its real type with a nil check, then
+// write it back compact and pretty and read both forms again.
+// Uses J.parse, strip, title_case, to_bool, to_int, to_num, to_str,
+// J.stringify, J.stringify_pretty, Enc.to_json, Enc.from_json.
+// ---------------------------------------------------------------------
+_sc_raw_config := "{\"shop\": {\"name\": \"  vela store \", \"open\": \"yes\", " +
+                  "\"limit\": \"12.9\", \"ratio\": \"0.5\", " +
+                  "\"closed_days\": [\"fri\"], \"note\": null}, \"debug\": \"false\"}";
+_sc_parsed := J.parse(_sc_raw_config);
+
+_sc_limit := Conv.to_int(_sc_parsed.shop.limit);
+check("config limit converted", _sc_limit != nil);
+_sc_ratio := Conv.to_num(_sc_parsed.shop.ratio);
+check("config ratio converted", _sc_ratio != nil);
+
+_sc_config := %{
+    debug: Conv.to_bool(_sc_parsed.debug),
+    shop: %{
+        closed_days: _sc_parsed.shop.closed_days,
+        limit: _sc_limit,
+        name: T.title_case(S.strip(_sc_parsed.shop.name)),
+        note: _sc_parsed.shop.note,
+        open: Conv.to_bool(_sc_parsed.shop.open),
+        ratio: _sc_ratio
+    }
+};
+check_eq("config debug is really false", _sc_config.debug, false);
+check_eq("config name cleaned", _sc_config.shop.name, "Vela Store");
+check_eq("config limit as text", Conv.to_str(_sc_config.shop.limit), "12");
+
+_sc_compact := J.stringify(_sc_config);
+check_eq("config compact json", _sc_compact,
+    "{\"debug\":false,\"shop\":{\"closed_days\":[\"fri\"],\"limit\":12," +
+    "\"name\":\"Vela Store\",\"note\":null,\"open\":true,\"ratio\":0.5}}");
+check_eq("config roundtrip", J.parse(_sc_compact), _sc_config);
+check_eq("encode to_json matches stringify", Enc.to_json(_sc_config), _sc_compact);
+check_eq("encode from_json roundtrip", Enc.from_json(_sc_compact), _sc_config);
+
+_sc_pretty := J.stringify_pretty(_sc_config);
+check_eq("config pretty json", _sc_pretty,
+    "{\n" +
+    "  \"debug\": false,\n" +
+    "  \"shop\": {\n" +
+    "    \"closed_days\": [\n" +
+    "      \"fri\"\n" +
+    "    ],\n" +
+    "    \"limit\": 12,\n" +
+    "    \"name\": \"Vela Store\",\n" +
+    "    \"note\": null,\n" +
+    "    \"open\": true,\n" +
+    "    \"ratio\": 0.5\n" +
+    "  }\n" +
+    "}");
+check_eq("pretty roundtrip", J.parse(_sc_pretty), _sc_config);
+print(_sc_pretty);
+
+// ---------------------------------------------------------------------
+// Scenario 4: encode roundtrip.
+// A message with an arrow, an accent and an emoji goes to hex and back,
+// byte for byte. Uses Enc.to_hex, Enc.from_hex, S.upper.
+// ---------------------------------------------------------------------
+_sc_message := "Vela → café 😀";
+_sc_hex := Enc.to_hex(_sc_message);
+check_eq("message hex", _sc_hex, "56656c6120e2869220636166c3a920f09f9880");
+check_eq("hex roundtrip", Enc.from_hex(_sc_hex), _sc_message);
+check_eq("uppercase hex decodes", Enc.from_hex(S.upper(_sc_hex)), _sc_message);
+check_eq("empty hex roundtrip", Enc.from_hex(Enc.to_hex("")), "");
+print("scenario 4 hex:", _sc_hex);
+
+// ---------------------------------------------------------------------
+// Edge cases: preserved behavior, nil contracts, honest throws.
+// ---------------------------------------------------------------------
+// Preserved, documented behavior.
+check_eq("lines of empty", T.lines(""), [""]);
+check_eq("lines trailing newline", T.lines("a\n"), ["a", ""]);
+check_eq("lines lone CR kept mid-line", T.lines("a\rb"), ["a\rb"]);
+check_eq("words of empty", T.words("  \t "), []);
+check_eq("title_case apostrophe", T.title_case("don't stop"), "Don't Stop");
+check_eq("pad already wide", T.pad_left("hello", 3), "hello");
+check_eq("pad pattern fill exact width", T.pad_left("7", 5, "ab"), "abab7");
+check_eq("str pad pattern fill", S.pad("7", 5, "ab"), "abab7");
+check_eq("pad_end pattern fill", S.pad_end("7", 5, "ab"), "7abab");
+check_eq("num_pad negative zero fill", F.num_pad(-7, 5), "-0007");
+check_eq("num_pad negative space fill", F.num_pad(-7, 5, " "), "   -7");
+check_eq("contains empty", S.contains_str("abc", ""), true);
+check_eq("starts empty", S.starts("abc", ""), true);
+check_eq("ends empty", S.ends("abc", ""), true);
+check_eq("replace empty src is no-op", S.replace_all("abc", "", "x"), "abc");
+check_eq("join empty list", S.join_with([], "-"), "");
+check_eq("join numbers", S.join_with([1, 2, 3], "-"), "1-2-3");
+check_eq("is_blank nil", S.is_blank(nil), true);
+check_eq("is_blank spaces", S.is_blank("  \t"), true);
+check_eq("bracket custom", F.bracket("x", "<", ">"), "<x>");
+check_eq("map_line empty", F.map_line(%{}), "");
+check_eq("repeat zero", F.repeat_str("ha", 0), "");
+
+// Conversion contracts: nil means "no numeric meaning", never a guess.
+check_eq("to_num junk", Conv.to_num("nope"), nil);
+check_eq("to_num nil", Conv.to_num(nil), nil);
+check_eq("to_num list", Conv.to_num([]), nil);
+check_eq("to_num bool", Conv.to_num(true), 1);
+check_eq("to_num hex text", Conv.to_num("0x10"), 16);
+check_eq("to_int truncates toward zero", Conv.to_int(-2.9), -2);
+check_eq("to_int nil", Conv.to_int(nil), nil);
+check_eq("to_int inf is nil", Conv.to_int("inf"), nil);
+check_eq("to_int nan is nil", Conv.to_int("nan"), nil);
+check_eq("to_bool false text", Conv.to_bool(" False "), false);
+check_eq("to_bool zero text", Conv.to_bool("0"), false);
+check_eq("to_bool nil", Conv.to_bool(nil), false);
+check_eq("to_bool number", Conv.to_bool(2), true);
+check_eq("to_str nil", Conv.to_str(nil), "nil");
+
+// Honest throws instead of silent traps.
+check("lines number throws", throws(() ==> T.lines(42)));
+check("words nil throws", throws(() ==> T.words(nil)));
+check("count_char long ch throws", throws(() ==> T.count_char("banana", "an")));
+check("repeat_text negative throws", throws(() ==> T.repeat_text("ha", -1)));
+check("repeat_text fraction throws", throws(() ==> T.repeat_text("ha", 2.5)));
+check("title_case nil throws", throws(() ==> T.title_case(nil)));
+check("pad_left empty fill throws", throws(() ==> T.pad_left("7", 3, "")));
+check("pad_left nil fill throws", throws(() ==> T.pad_left("7", 3, nil)));
+check("pad_left fraction width throws", throws(() ==> T.pad_left("7", 3.5, "0")));
+check("pad_right negative width throws", throws(() ==> T.pad_right("7", -1)));
+check("upper number throws", throws(() ==> S.upper(42)));
+check("lower nil throws", throws(() ==> S.lower(nil)));
+check("strip number throws", throws(() ==> S.strip(42)));
+check("chars_of number throws", throws(() ==> S.chars_of(42)));
+check("contains_str number throws", throws(() ==> S.contains_str(123, "2")));
+check("starts nil throws", throws(() ==> S.starts("abc", nil)));
+check("ends nil throws", throws(() ==> S.ends("abc", nil)));
+check("replace_all number throws", throws(() ==> S.replace_all(111, "1", "2")));
+check("is_blank zero throws", throws(() ==> S.is_blank(0)));
+check("join_with text throws", throws(() ==> S.join_with("abc", "-")));
+check("join_with nil sep throws", throws(() ==> S.join_with(["a"], nil)));
+check("pad nil throws", throws(() ==> S.pad(nil, 3)));
+check("pad_end empty fill throws", throws(() ==> S.pad_end("hi", 5, "")));
+check("num_pad text throws", throws(() ==> F.num_pad("7", 3)));
+check("map_line list throws", throws(() ==> F.map_line([1, 2])));
+check("map_line set throws", throws(() ==> F.map_line(#{1, 2})));
+check("bracket nil side throws", throws(() ==> F.bracket("x", nil, nil)));
+check("repeat_str negative throws", throws(() ==> F.repeat_str("ha", -1)));
+check("repeat_str fraction throws", throws(() ==> F.repeat_str("ha", 2.5)));
+check("to_hex number throws", throws(() ==> Enc.to_hex(42)));
+check("to_hex nil throws", throws(() ==> Enc.to_hex(nil)));
+check("from_hex odd throws", throws(() ==> Enc.from_hex("486")));
+check("from_hex bad digit throws", throws(() ==> Enc.from_hex("48zz")));
+check("from_hex invalid utf8 throws", throws(() ==> Enc.from_hex("ff")));
+check("from_hex truncated utf8 throws", throws(() ==> Enc.from_hex("c3")));
+check("from_hex overlong throws", throws(() ==> Enc.from_hex("c080")));
+check("from_hex surrogate throws", throws(() ==> Enc.from_hex("eda080")));
+check("to_json function throws", throws(() ==> Enc.to_json(print)));
+check("from_json junk throws", throws(() ==> Enc.from_json("{nope")));
+check("from_json number throws", throws(() ==> Enc.from_json(42)));
+check("to_bool maybe throws", throws(() ==> Conv.to_bool("maybe")));
+check("to_bool list throws", throws(() ==> Conv.to_bool([])));
+check("parse number throws", throws(() ==> J.parse(42)));
+check("parse junk throws", throws(() ==> J.parse("{\"a\":1} junk")));
+check("stringify nan throws", throws(() ==> J.stringify(sqrt(-1))));
+check("stringify_pretty nil indent throws",
+      throws(() ==> J.stringify_pretty(%{a: 1}, nil)));
+check("stringify_pretty nested function throws",
+      throws(() ==> J.stringify_pretty(%{f: print})));
+
+// Hardening: non-finite counts/widths throw instead of hanging, and
+// absurd sizes hit the documented ~10,000,000-character cap.
+_sc_inf := try_num("inf");
+_sc_nan := sqrt(-1);
+check("repeat_text inf throws", throws(() ==> T.repeat_text("ha", _sc_inf)));
+check("repeat_text nan throws", throws(() ==> T.repeat_text("ha", _sc_nan)));
+check("repeat_text over cap throws",
+      throws(() ==> T.repeat_text("ab", 6000000)));
+check("pad_left inf width throws", throws(() ==> T.pad_left("7", _sc_inf)));
+check("pad_right inf width throws", throws(() ==> T.pad_right("7", _sc_inf)));
+check("pad_right over-cap width throws",
+      throws(() ==> T.pad_right("7", 10000001)));
+check("pad inf width throws", throws(() ==> S.pad("7", _sc_inf)));
+check("pad_end inf width throws", throws(() ==> S.pad_end("7", _sc_inf)));
+check("pad_end nan width throws", throws(() ==> S.pad_end("7", _sc_nan)));
+check("num_pad inf width throws", throws(() ==> F.num_pad(7, _sc_inf)));
+check("repeat_str inf throws", throws(() ==> F.repeat_str("ha", _sc_inf)));
+check("repeat_str over cap throws",
+      throws(() ==> F.repeat_str("ab", 6000000)));
+
+// Hardening: stringify_pretty expands a record over its fields only —
+// no __record marker, no methods, no throw — nested records included.
+record ScPoint { x: num, y: num, double() ==> self.x * 2, }
+_sc_point := new ScPoint{x: 3, y: 4};
+check_eq("stringify_pretty record fields only",
+         J.stringify_pretty(_sc_point),
+         "{\n  \"x\": 3,\n  \"y\": 4\n}");
+check_eq("stringify_pretty nested record fields only",
+         J.stringify_pretty(%{p: _sc_point}),
+         "{\n  \"p\": {\n    \"x\": 3,\n    \"y\": 4\n  }\n}");
+check_eq("stringify record fields only", J.stringify(_sc_point),
+         "{\"x\":3,\"y\":4}");
+
+// Numbers are written with 15 significant digits, so this one does
+// not round-trip exactly — pinned here so the header stays honest.
+check_eq("stringify 15 significant digits",
+         J.stringify(0.123456789012345678), "0.123456789012346");
+check("stringify precision loss is real",
+      J.parse(J.stringify(0.123456789012345678)) != 0.123456789012345678);
+
+// The colliding caller globals survived every call above, untouched.
+check_eq("caller out untouched", out, "caller-out");
+check_eq("caller n untouched", n, 99);
+check_eq("caller parts untouched", parts, "caller-parts");
+check_eq("caller i untouched", i, 99);
+check_eq("caller s untouched", s, "caller-s");
+check_eq("caller total untouched", total, 99);
+
+print("scenarios_text:", _sc_passed, "checks passed");

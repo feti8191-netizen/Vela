@@ -1,0 +1,477 @@
+// Vela std scenarios, group C: math, stats, rand, logic, check,
+// result, counter, memo, util — exercised as real multi-step
+// programs, not one-call probes.
+// Run from repo root: ./vela audit-tests/scenarios_math.vel
+//
+// Every public function of the nine modules is covered where it
+// would really be used:
+//   1. class grade / statistics report
+//      math: clamp abs_num sign minmax lerp in_range even odd
+//            round_to
+//      stats: mean min_of max_of sum_sq count median variance
+//             stdev
+//      logic: all_true any_true none_true if_then
+//   2. budget / loan calculation
+//      counter: empty inc get_count total most_common
+//      util: identity default coalesce repeat_val
+//   3. validation pipeline
+//      result: ok err is_ok is_err unwrap_or unwrap map_ok
+//              and_then
+//      check: assert_true assert_false assert_eq assert_nil
+//             assert_near (passing and failing)
+//   4. memoised computation with counter proof
+//      memo: empty has_key get set get_or size
+//   5. random helpers, bounds only — never flaky
+//      rand: unit _trunc0 int_between pick chance shuffle
+//   6. honest errors: bad input throws, never a silent wrong answer
+//
+// Expected outputs are stated next to each check and were worked
+// out by hand before running.
+
+import "../std/math.vel" as Math;
+import "../std/stats.vel" as Stats;
+import "../std/rand.vel" as Rand;
+import "../std/logic.vel" as Logic;
+import "../std/check.vel" as Check;
+import "../std/result.vel" as Result;
+import "../std/counter.vel" as Counter;
+import "../std/memo.vel" as Memo;
+import "../std/util.vel" as Util;
+
+passed <- 0;
+check(name, cond) ==> {
+    Check.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> {
+    try { f(); } catch e { -> true; }
+    -> false;
+};
+
+// ------------------------------------------------------------------
+// 1. Class grade / statistics report
+// Four students scored 90, 70, 100, 80 (kept unsorted on purpose:
+// median must not reorder the teacher's list).
+// By hand: mean = 340/4 = 85; sorted 70,80,90,100 so median =
+// (80+90)/2 = 85; min 70, max 100; sum of squares =
+// 8100+4900+10000+6400 = 29400; variance = (25+225+225+25)/4 =
+// 125; stdev = sqrt(125) = 11.1803398875...
+scores := [90, 70, 100, 80];
+check("report count", Stats.count(scores) == 4);
+check("report mean", Stats.mean(scores) == 85);
+check("report median", Stats.median(scores) == 85);
+check("median leaves input order alone", scores == [90, 70, 100, 80]);
+check("report min/max", Stats.min_of(scores) == 70 and
+      Stats.max_of(scores) == 100);
+check("report sum_sq", Stats.sum_sq(scores) == 29400);
+check("report variance", Stats.variance(scores) == 125);
+Check.assert_near(Stats.stdev(scores), 11.1803398875, 0.000001,
+                  "report stdev");
+passed <- passed + 1;
+check("median of odd count is the middle value",
+      Stats.median([3, 1, 2]) == 2);
+check("variance/stdev of one value are 0",
+      Stats.variance([85]) == 0 and Stats.stdev([85]) == 0);
+
+// Empty class: no honest average exists, so nil — but counting
+// and summing nothing are honestly 0.
+Check.assert_nil(Stats.mean([]), "mean of empty class");
+Check.assert_nil(Stats.min_of([]), "min of empty class");
+Check.assert_nil(Stats.max_of([]), "max of empty class");
+Check.assert_nil(Stats.median([]), "median of empty class");
+Check.assert_nil(Stats.variance([]), "variance of empty class");
+Check.assert_nil(Stats.stdev([]), "stdev of empty class");
+passed <- passed + 6;
+check("sum_sq/count of empty class are 0",
+      Stats.sum_sq([]) == 0 and Stats.count([]) == 0);
+
+// The teacher curves every score up by 5, capped at 100:
+// 90->95, 70->75, 100->100 (clamped), 80->85; new mean 355/4=88.75.
+curved <- [];
+repeat grade_score in scores {
+    push(curved, Math.clamp(grade_score + 5, 0, 100));
+}
+check("curved scores", curved == [95, 75, 100, 85]);
+check("curved mean", Stats.mean(curved) == 88.75);
+check("clamp below/inside/above",
+      Math.clamp(-3, 0, 100) == 0 and Math.clamp(50, 0, 100) == 50 and
+      Math.clamp(140, 0, 100) == 100);
+
+// Report-card rounding and direction of change.
+check("round_to cents", Math.round_to(123.456, 2) == 123.46);
+check("round_to whole, halves away from zero",
+      Math.round_to(2.5) == 3 and Math.round_to(-2.5) == -3);
+check("abs_num", Math.abs_num(-7) == 7 and Math.abs_num(7) == 7 and
+      Math.abs_num(0) == 0);
+check("sign of improvement/decline/flat",
+      Math.sign(100 - 70) == 1 and Math.sign(70 - 100) == -1 and
+      Math.sign(0) == 0);
+check("minmax orders the pair",
+      Math.minmax(90, 70) == [70, 90] and Math.minmax(70, 90) == [70, 90]);
+check("lerp halfway from 70 to 100 is the class mean",
+      Math.lerp(70, 100, 0.5) == 85);
+check("lerp ends and documented extrapolation",
+      Math.lerp(70, 100, 0) == 70 and Math.lerp(70, 100, 1) == 100 and
+      Math.lerp(70, 100, 1.5) == 115);
+check("in_range includes both ends",
+      Math.in_range(0, 0, 100) and Math.in_range(100, 0, 100) and
+      not Math.in_range(101, 0, 100) and not Math.in_range(-1, 0, 100));
+
+// Seat numbers for the exam: even seats sit by the window.
+check("even/odd seats", Math.even(4) and Math.odd(7) and
+      not Math.even(7) and not Math.odd(4));
+check("even/odd of negatives and zero",
+      Math.even(-4) and Math.odd(-3) and Math.even(0));
+
+// Pass/fail logic over the whole report.
+check("all_true: class passed every bar",
+      Logic.all_true([Stats.mean(scores) >= 50,
+                      Stats.min_of(scores) >= 50,
+                      Stats.max_of(scores) <= 100]));
+check("all_true stops being true with one failure",
+      not Logic.all_true([true, true, false]));
+check("any_true: somebody scored full marks",
+      Logic.any_true([false, Stats.max_of(scores) == 100, false]));
+check("none_true: no alarm conditions",
+      Logic.none_true([Stats.mean(scores) < 50,
+                       Stats.min_of(scores) < 0]));
+check("logic empty-list answers",
+      Logic.all_true([]) and not Logic.any_true([]) and
+      Logic.none_true([]));
+check("if_then picks pass/fail wording",
+      Logic.if_then(Stats.mean(scores) >= 50, "pass", "fail") == "pass" and
+      Logic.if_then(false, "pass", "fail") == "fail");
+
+print("class report: mean", Stats.mean(scores),
+      "median", Stats.median(scores),
+      "stdev", Math.round_to(Stats.stdev(scores), 2),
+      "curved mean", Stats.mean(curved));
+
+// ------------------------------------------------------------------
+// 2. Budget / loan calculation
+// Borrow 12000, repay 1050 a month for 12 months:
+// total repaid 12600, interest 600, mean payment 1050.
+principal := 12000;
+monthly := 1050;
+payments := Util.repeat_val(monthly, 12);
+check("12 monthly payments", Stats.count(payments) == 12 and
+      payments[0] == 1050 and payments[11] == 1050);
+check("repeat_val zero times is empty", Util.repeat_val(monthly, 0) == []);
+total_repaid := Stats.mean(payments) * Stats.count(payments);
+check("total repaid", total_repaid == 12600);
+interest := total_repaid - principal;
+check("interest paid", interest == 600);
+Check.assert_near(interest / principal, 0.05, 0.000001,
+                  "interest is 5% of principal");
+passed <- passed + 1;
+check("payment clamped to a 1000 budget cap",
+      Math.clamp(monthly, 0, 1000) == 1000);
+check("overdrawn balance magnitude/direction",
+      Math.abs_num(-250) == 250 and Math.sign(-250) == -1);
+
+// Optional settings: only nil means "not set"; 0 is a real choice.
+fee_setting := nil;
+check("default fills a missing fee", Util.default(fee_setting, 25) == 25);
+check("default keeps a real zero fee", Util.default(0, 25) == 0);
+check("coalesce falls through nil", Util.coalesce(nil, 10) == 10);
+check("coalesce keeps zero, may stay nil",
+      Util.coalesce(0, 10) == 0 and Util.coalesce(nil, nil) == nil);
+check("identity passes a value through",
+      Util.identity(42) == 42 and Util.identity(nil) == nil);
+
+// Monthly spending by category, counted with a counter:
+// rent 1200, food 600 + 150 = 750, transport 300; total 2250;
+// biggest category rent. A refund counts food back down by 50.
+spending := Counter.empty();
+Counter.inc(spending, "rent", 1200);
+Counter.inc(spending, "food", 600);
+Counter.inc(spending, "food", 150);
+Counter.inc(spending, "transport", 300);
+check("counter adds amounts per key",
+      Counter.get_count(spending, "food") == 750 and
+      Counter.get_count(spending, "rent") == 1200);
+check("counter unknown key is 0, not an error",
+      Counter.get_count(spending, "travel") == 0);
+check("counter total", Counter.total(spending) == 2250);
+check("counter most_common is rent",
+      Counter.most_common(spending) == ["rent", 1200]);
+Counter.inc(spending, "food", -50);
+check("counter counts down for a refund",
+      Counter.get_count(spending, "food") == 700 and
+      Counter.total(spending) == 2200);
+check("counter default amount is 1 and inc returns the counter",
+      Counter.get_count(Counter.inc(Counter.empty(), "a"), "a") == 1);
+check("most_common tie goes to first key, empty gives nil",
+      Counter.most_common(%{b: 3, a: 3}) == ["a", 3] and
+      Counter.most_common(Counter.empty()) == nil and
+      Counter.total(Counter.empty()) == 0);
+
+print("loan: repaid", total_repaid, "interest", interest,
+      "biggest spend", Counter.most_common(spending));
+
+// ------------------------------------------------------------------
+// 3. Validation pipeline with check/result
+// Parse a score from text, range-check it, round it — each step
+// returns a result; a failure anywhere flows to the end as err
+// and later steps never run (proven with the steps counter).
+pipeline_steps := Counter.empty();
+parse_score(text) ==> {
+    Counter.inc(pipeline_steps, "parse");
+    _parsed := try_num(text);
+    when _parsed == nil {
+        -> Result.err("score is not a number: " + text);
+    }
+    -> Result.ok(_parsed);
+};
+check_range(value) ==> {
+    Counter.inc(pipeline_steps, "range");
+    when not Math.in_range(value, 0, 100) {
+        -> Result.err("score out of range 0..100: " + str(value));
+    }
+    -> Result.ok(value);
+};
+validate_score(text) ==> {
+    _step1 := Result.and_then(parse_score(text), check_range);
+    -> Result.map_ok(_step1, (v) ==> Math.round_to(v, 0));
+};
+
+good := validate_score("85.4");
+check("pipeline accepts and rounds 85.4 to 85",
+      Result.is_ok(good) and not Result.is_err(good) and
+      Result.unwrap(good) == 85);
+check("pipeline ran parse+range once each",
+      Counter.get_count(pipeline_steps, "parse") == 1 and
+      Counter.get_count(pipeline_steps, "range") == 1);
+
+not_a_number := validate_score("abc");
+check("pipeline rejects text as err, range step never ran",
+      Result.is_err(not_a_number) and
+      Counter.get_count(pipeline_steps, "range") == 1);
+check("err carries its message",
+      not_a_number == %{ok: false, error: "score is not a number: abc"});
+check("unwrap_or falls back on err, keeps value on ok",
+      Result.unwrap_or(not_a_number, 0) == 0 and
+      Result.unwrap_or(good, 0) == 85);
+
+too_big := validate_score("150");
+check("pipeline rejects 150 at the range step",
+      Result.is_err(too_big) and
+      too_big.error == "score out of range 0..100: 150");
+check("map_ok on err never calls its function",
+      Result.map_ok(too_big, (v) ==> v + 1) == too_big);
+check("identity through map_ok changes nothing",
+      Result.unwrap(Result.map_ok(Result.ok(7), Util.identity)) == 7);
+check("ok(nil) is still a success",
+      Result.is_ok(Result.ok(nil)) and
+      Result.unwrap(Result.ok(nil)) == nil);
+
+// unwrap on err throws the stored message, exactly.
+unwrap_message <- "";
+try { Result.unwrap(Result.err("boom")); } catch e {
+    unwrap_message <- e;
+}
+check("unwrap throws the error message", unwrap_message == "boom");
+
+// The check helpers themselves: passing forms return true,
+// failing forms throw their message with the values attached.
+check("assert_true/assert_false pass",
+      Check.assert_true(1 == 1) and Check.assert_false(1 == 2));
+Check.assert_eq([1, 2], [1, 2], "assert_eq compares lists by content");
+Check.assert_nil(nil, "assert_nil passes on nil");
+Check.assert_near(11.18, 11.1803398875, 0.01, "assert_near passes close");
+passed <- passed + 3;
+
+eq_message <- "";
+try { Check.assert_eq(1, 2, "one is not two"); } catch e {
+    eq_message <- e;
+}
+check("assert_eq failure message shows got/expected",
+      eq_message == "one is not two (got 1, expected 2)");
+check("assert_true failure throws",
+      throws(() ==> Check.assert_true(false, "nope")));
+check("assert_false failure throws",
+      throws(() ==> Check.assert_false(true, "nope")));
+check("assert_nil failure throws",
+      throws(() ==> Check.assert_nil(5, "nope")));
+check("assert_near failure throws when too far",
+      throws(() ==> Check.assert_near(1, 2, 0.5, "too far")));
+
+print("pipeline: 85.4 ->", Result.unwrap(good),
+      "| abc ->", not_a_number.error);
+
+// ------------------------------------------------------------------
+// 4. Memoised computation with counter proof
+// An "expensive" square that counts its own runs: asking twice
+// for 9 must compute once. Then memoised fib(15) = 610 must run
+// its body exactly 14 times (once per n from 2 to 15).
+compute_runs := Counter.empty();
+expensive_square(n) ==> {
+    Counter.inc(compute_runs, "square");
+    -> n * n;
+};
+square_cache := Memo.empty();
+check("memo starts empty", Memo.size(square_cache) == 0 and
+      not Memo.has_key(square_cache, "9") and
+      Memo.get(square_cache, "9", -1) == -1);
+first_9 := Memo.get_or(square_cache, "9", () ==> expensive_square(9));
+second_9 := Memo.get_or(square_cache, "9", () ==> expensive_square(9));
+check("memoised square answers 81 both times",
+      first_9 == 81 and second_9 == 81);
+check("counter proves it computed only once",
+      Counter.get_count(compute_runs, "square") == 1);
+check("second key computes again",
+      Memo.get_or(square_cache, "10", () ==> expensive_square(10)) == 100 and
+      Counter.get_count(compute_runs, "square") == 2 and
+      Memo.size(square_cache) == 2);
+Memo.set(square_cache, "manual", 42);
+check("set/get/has_key round trip",
+      Memo.has_key(square_cache, "manual") and
+      Memo.get(square_cache, "manual") == 42 and
+      Memo.size(square_cache) == 3);
+// A stored nil is present: get_or must not recompute it.
+Memo.set(square_cache, "nothing", nil);
+check("stored nil counts as present",
+      Memo.has_key(square_cache, "nothing") and
+      Memo.get_or(square_cache, "nothing",
+                  () ==> expensive_square(99)) == nil and
+      Counter.get_count(compute_runs, "square") == 2);
+// A failing computation is not cached; the retry can succeed.
+flaky_cache := Memo.empty();
+check("get_or failure throws and stores nothing",
+      throws(() ==> Memo.get_or(flaky_cache, "k",
+                                () ==> { throw "not yet"; })) and
+      not Memo.has_key(flaky_cache, "k"));
+check("get_or retry after failure succeeds",
+      Memo.get_or(flaky_cache, "k", () ==> 7) == 7);
+
+fib_cache := Memo.empty();
+fib_runs := Counter.empty();
+fib_memo(n) ==> {
+    when n < 2 { -> n; }
+    -> Memo.get_or(fib_cache, str(n), () ==> {
+        Counter.inc(fib_runs, "fib");
+        -> fib_memo(n - 1) + fib_memo(n - 2);
+    });
+};
+check("memoised fib(15) is 610", fib_memo(15) == 610);
+check("fib body ran once per n=2..15",
+      Counter.total(fib_runs) == 14 and Memo.size(fib_cache) == 14);
+check("asking again is free",
+      fib_memo(15) == 610 and Counter.total(fib_runs) == 14);
+
+print("memo: square computed", Counter.get_count(compute_runs, "square"),
+      "times for 3 asks; fib(15) =", fib_memo(15));
+
+// ------------------------------------------------------------------
+// 5. Random helpers — bounds and membership only, never exact
+// values, so this section cannot flake. The degenerate cases
+// (single choice, probability 0 and 1) are exact by definition.
+rand_bad <- 0;
+repeat 200 times {
+    _unit := Rand.unit();
+    when not (_unit >= 0 and _unit < 1) { rand_bad <- rand_bad + 1; }
+    _roll := Rand.int_between(1, 6);
+    when not (Math.in_range(_roll, 1, 6) and _roll == floor(_roll)) {
+        rand_bad <- rand_bad + 1;
+    }
+    _picked := Rand.pick(["a", "b", "c"]);
+    when not (_picked == "a" or _picked == "b" or _picked == "c") {
+        rand_bad <- rand_bad + 1;
+    }
+}
+check("200 rounds of unit/int_between/pick stay in bounds",
+      rand_bad == 0);
+check("int_between with equal bounds is exact",
+      Rand.int_between(5, 5) == 5);
+check("pick of empty is nil, of one is that one",
+      Rand.pick([]) == nil and Rand.pick(["only"]) == "only");
+check("chance(0) never, chance(1) always",
+      Rand.chance(0) == false and Rand.chance(1) == true);
+check("_trunc0 truncates toward zero",
+      Rand._trunc0(3.9) == 3 and Rand._trunc0(-3.9) == -3 and
+      Rand._trunc0(4) == 4);
+deck := [1, 2, 3, 4, 5, 6];
+shuffled := Rand.shuffle(deck);
+check("shuffle keeps every card exactly once",
+      sorted(shuffled) == [1, 2, 3, 4, 5, 6] and
+      Stats.count(shuffled) == 6);
+check("shuffle leaves the input deck unchanged",
+      deck == [1, 2, 3, 4, 5, 6]);
+check("shuffle of empty/singleton is an equal copy",
+      Rand.shuffle([]) == [] and Rand.shuffle(["x"]) == ["x"]);
+
+// ------------------------------------------------------------------
+// 6. Honest errors: each of these used to (or could) return a
+// quiet wrong answer; now each throws a readable message.
+check("clamp backwards bounds throw",
+      throws(() ==> Math.clamp(5, 10, 0)));
+check("in_range backwards bounds throw",
+      throws(() ==> Math.in_range(5, 10, 0)));
+check("even/odd of a fraction throw",
+      throws(() ==> Math.even(2.5)) and throws(() ==> Math.odd(2.5)));
+check("round_to bad places throw",
+      throws(() ==> Math.round_to(1.5, -1)) and
+      throws(() ==> Math.round_to(1.5, 1.5)));
+check("stats reject non-arrays",
+      throws(() ==> Stats.count("abc")) and
+      throws(() ==> Stats.mean(%{a: 1})) and
+      throws(() ==> Stats.median("abc")));
+check("median rejects non-numbers",
+      throws(() ==> Stats.median(["a", "b", "c"])));
+check("int_between backwards bounds throw (no silent swap)",
+      throws(() ==> Rand.int_between(6, 1)));
+check("int_between fractional bounds throw",
+      throws(() ==> Rand.int_between(1.5, 6)));
+check("pick/shuffle reject non-arrays",
+      throws(() ==> Rand.pick("abc")) and
+      throws(() ==> Rand.shuffle(5)));
+check("chance outside 0..1 throws",
+      throws(() ==> Rand.chance(1.5)) and throws(() ==> Rand.chance(-0.2)));
+check("logic rejects non-arrays",
+      throws(() ==> Logic.all_true("ab")) and
+      throws(() ==> Logic.any_true(5)) and
+      throws(() ==> Logic.none_true(nil)));
+check("assert_near rejects negative tolerance and non-numbers",
+      throws(() ==> Check.assert_near(1, 1, -1)) and
+      throws(() ==> Check.assert_near("a", 1, 1)));
+check("result readers reject forged results",
+      throws(() ==> Result.is_ok(%{})) and
+      throws(() ==> Result.is_err(%{ok: true})) and
+      throws(() ==> Result.unwrap_or(5, 0)) and
+      throws(() ==> Result.map_ok(%{ok: false}, Util.identity)));
+check("and_then rejects a step returning a non-result",
+      throws(() ==> Result.and_then(Result.ok(1), (v) ==> v + 1)));
+check("counter rejects non-number amounts and values",
+      throws(() ==> Counter.inc(Counter.empty(), "a", "x")) and
+      throws(() ==> Counter.total(%{a: "x"})) and
+      throws(() ==> Counter.get_count(%{a: "x"}, "a")) and
+      throws(() ==> Counter.most_common(%{a: "x"})));
+check("memo get_or rejects a non-function",
+      throws(() ==> Memo.get_or(Memo.empty(), "k", 42)));
+check("repeat_val rejects negative/fractional counts",
+      throws(() ==> Util.repeat_val("x", -2)) and
+      throws(() ==> Util.repeat_val("x", 2.5)));
+
+// Hardening regressions: nan/inf must throw, never silently answer.
+_hard_nan := sqrt(-1);
+check("hardening: math nan/inf throw",
+      throws(() ==> Math.odd(INF)) and throws(() ==> Math.sign(_hard_nan)) and
+      throws(() ==> Math.clamp(_hard_nan, 0, 10)) and
+      throws(() ==> Math.minmax(_hard_nan, 1)) and
+      throws(() ==> Math.round_to(1.5, INF)));
+check("hardening: rand/stats/check nan throw",
+      throws(() ==> Rand.chance(_hard_nan)) and
+      throws(() ==> Rand.int_between(INF, INF)) and
+      throws(() ==> Stats.min_of([_hard_nan, 1])) and
+      throws(() ==> Stats.max_of([1, _hard_nan])) and
+      throws(() ==> Stats.variance([INF])) and
+      throws(() ==> Check.assert_near(1, 2, _hard_nan)) and
+      Check.assert_near(INF, INF, 0));
+check("hardening: result/counter/memo/util forged+inf throw",
+      throws(() ==> Result.is_ok(%{ok: true, value: 1, error: "x"})) and
+      throws(() ==> Result.map_ok(Result.err("e"), "nope")) and
+      throws(() ==> Counter.most_common(%{a: _hard_nan})) and
+      throws(() ==> Memo.size(#{1, 2})) and
+      throws(() ==> Util.repeat_val(0, INF)));
+
+print("scenarios_math:", passed, "checks passed");

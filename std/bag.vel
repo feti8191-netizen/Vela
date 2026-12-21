@@ -1,31 +1,151 @@
-// std/bag — multiset-ish helpers on maps (value = count)
+// std/bag — a bag (multiset): items held with a count of each
+//
+// Import:
+//   import "std/bag.vel" as Bag;
+//   stock := Bag.empty();
+//   Bag.add(stock, "apple", 3);
+//   Bag.add(stock, "pear");
+//   Bag.count_of(stock, "apple")   // 3
+//   Bag.size(stock)                // 4
+//
+// How it works, and what to know:
+//   * A bag is a plain map from a tagged text key to a count, e.g.
+//     %{"str:apple": 3}. Map keys must be text in Vela, so the tag
+//     keeps items of different kinds apart: the number 1 and the
+//     text "1" are different items with different counts (they used
+//     to collide). Use count_of/to_list/size to read a bag; do not
+//     build or edit the tagged keys by hand.
+//   * Items may be text, numbers, booleans or nil. Lists, maps, sets
+//     and functions throw: there is no honest text key for them.
+//     Number items are keyed by their printed form, so a number with
+//     more precision than Vela prints (15 significant digits) comes
+//     back from to_list rounded to that printed form. inf and nan
+//     items throw in add/count_of: they have no honest key either
+//     (nan is not even equal to itself). A hand-forged bag whose
+//     keys/counts no add could have made throws in to_list, size
+//     and count_of instead of being silently reinterpreted.
+//   * add CHANGES the bag you pass in (and returns it, so calls can
+//     chain). count_of, to_list and size only read.
+//   * Counts are whole numbers and only ever grow through add;
+//     amount must be a positive whole number. To take items out,
+//     build a fresh bag or track removals in your own map.
+//   * Bad input throws with a message naming the function.
+
+// empty() — a new empty bag, ready for add.
 empty() ==> %{};
+
+// add(b, item, amount := 1) — add amount copies of item to b IN
+// PLACE and return b itself. Every other name holding the same bag
+// sees the change.
+// Throws: b is not a map; item is a list, map, set, function, inf
+// or nan; amount is not a positive finite whole number.
 add(b, item, amount := 1) ==> {
-    when has(b, str(item)) { b[str(item)] <- b[str(item)] + amount; }
-    else { b[str(item)] <- amount; }
+    when not (b is map) { throw "bag.add: b must be a bag (a map), got " + type(b); }
+    when not (amount is num) or amount != floor(amount) or amount <= 0 or
+         amount - amount != 0 {
+        throw "bag.add: amount must be a positive finite whole number, got " + str(amount);
+    }
+    when item is num and item - item != 0 {
+        throw "bag.add: item must not be inf or nan, got " + str(item);
+    }
+    _bag_key <- "";
+    when item is str { _bag_key <- "str:" + item; }
+    else when item is num { _bag_key <- "num:" + str(item); }
+    else when item is bool { _bag_key <- "bool:" + str(item); }
+    else when item is nil { _bag_key <- "nil:"; }
+    else {
+        throw "bag.add: item must be text, a number, a boolean or nil, got " + type(item);
+    }
+    when has(b, _bag_key) {
+        when not (b[_bag_key] is num) or b[_bag_key] != floor(b[_bag_key]) or b[_bag_key] < 0 or b[_bag_key] - b[_bag_key] != 0 {
+            throw "bag.add: this bag is damaged — the count for " + str(item) + " is " + str(b[_bag_key]) + ", not a finite whole number";
+        }
+        b[_bag_key] <- b[_bag_key] + amount;
+    }
+    else { b[_bag_key] <- amount; }
     -> b;
 };
+
+// count_of(b, item) — how many copies of item b holds; 0 when item
+// was never added. Throws: b is not a map; item is a list, map, set,
+// function, inf or nan (such an item can never be in a bag); or the
+// stored count is damaged (not a finite whole number >= 0).
 count_of(b, item) ==> {
-    k := str(item);
-    when has(b, k) { -> b[k]; }
+    when not (b is map) { throw "bag.count_of: b must be a bag (a map), got " + type(b); }
+    when item is num and item - item != 0 {
+        throw "bag.count_of: item must not be inf or nan, got " + str(item);
+    }
+    _bag_key <- "";
+    when item is str { _bag_key <- "str:" + item; }
+    else when item is num { _bag_key <- "num:" + str(item); }
+    else when item is bool { _bag_key <- "bool:" + str(item); }
+    else when item is nil { _bag_key <- "nil:"; }
+    else {
+        throw "bag.count_of: item must be text, a number, a boolean or nil, got " + type(item);
+    }
+    when has(b, _bag_key) {
+        when not (b[_bag_key] is num) or b[_bag_key] != floor(b[_bag_key]) or b[_bag_key] < 0 or b[_bag_key] - b[_bag_key] != 0 {
+            throw "bag.count_of: this bag is damaged — the count for " + str(item) + " is " + str(b[_bag_key]) + ", not a finite whole number";
+        }
+        -> b[_bag_key];
+    }
     else { -> 0; }
 };
-// expand bag to a flat list (order not guaranteed)
+
+// to_list(b) — new list holding every item as many times as its
+// count, with items back in their original kind (numbers stay
+// numbers, text stays text). Order is not promised; sort the result
+// yourself when order matters and items can be ordered.
+// Throws: b is not a map, or b holds a key/count no bag.add could
+// have made (a hand-edited or damaged bag).
 to_list(b) ==> {
-    out <- [];
-    repeat k in keys(b) {
-        n <- b[k];
-        i <- 0;
+    when not (b is map) { throw "bag.to_list: b must be a bag (a map), got " + type(b); }
+    _bag_items <- [];
+    repeat _bag_key in keys(b) {
+        _bag_count := b[_bag_key];
+        when not (_bag_count is num) or _bag_count != floor(_bag_count) or _bag_count < 0 or _bag_count - _bag_count != 0 {
+            throw "bag.to_list: this bag is damaged — the count at key \"" + _bag_key + "\" is " + str(_bag_count) + ", not a finite whole number";
+        }
+        _bag_item <- nil;
+        when _bag_key[0:4] == "str:" { _bag_item <- _bag_key[4:len(_bag_key)]; }
+        else when _bag_key[0:4] == "num:" {
+            _bag_item <- try_num(_bag_key[4:len(_bag_key)]);
+            when _bag_item is nil or _bag_item - _bag_item != 0 {
+                throw "bag.to_list: this bag is damaged — key \"" + _bag_key + "\" does not hold a finite number; build bags with bag.empty and bag.add";
+            }
+        }
+        else when _bag_key[0:5] == "bool:" {
+            _bag_payload := _bag_key[5:len(_bag_key)];
+            when _bag_payload != "true" and _bag_payload != "false" {
+                throw "bag.to_list: this bag is damaged — key \"" + _bag_key + "\" is not bool:true or bool:false; build bags with bag.empty and bag.add";
+            }
+            _bag_item <- _bag_payload == "true";
+        }
+        else when _bag_key == "nil:" { _bag_item <- nil; }
+        else {
+            throw "bag.to_list: this bag is damaged — key \"" + _bag_key + "\" is not a bag item key; build bags with bag.empty and bag.add";
+        }
+        _bag_i <- 0;
         loop {
-            when i >= n { stop; }
-            push(out, k);
-            i <- i + 1;
+            when _bag_i >= _bag_count { stop; }
+            push(_bag_items, _bag_item);
+            _bag_i <- _bag_i + 1;
         }
     }
-    -> out;
+    -> _bag_items;
 };
+
+// size(b) — total number of items in b, counting copies:
+// a bag with 3 apples and 1 pear has size 4.
+// Throws: b is not a map, or a count in b is not a whole number.
 size(b) ==> {
-    t <- 0;
-    repeat k in keys(b) { t <- t + b[k]; }
-    -> t;
+    when not (b is map) { throw "bag.size: b must be a bag (a map), got " + type(b); }
+    _bag_total <- 0;
+    repeat _bag_key in keys(b) {
+        when not (b[_bag_key] is num) or b[_bag_key] != floor(b[_bag_key]) or b[_bag_key] < 0 or b[_bag_key] - b[_bag_key] != 0 {
+            throw "bag.size: this bag is damaged — the count at key \"" + _bag_key + "\" is " + str(b[_bag_key]) + ", not a finite whole number";
+        }
+        _bag_total <- _bag_total + b[_bag_key];
+    }
+    -> _bag_total;
 };

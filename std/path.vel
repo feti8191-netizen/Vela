@@ -1,46 +1,133 @@
-// std/path — simple path string helpers (no OS path API beyond strings)
+// std/path — path-string helpers (pure string work, no disk access)
+//
+// Import:  import "std/path.vel" as P;
+// Then:    P.join2("src", "main.vel"), P.basename(p), ...
+//
+// Only "/" is a separator. Backslashes are ordinary characters, so a
+// Windows-style "a\b" is one segment here, not two. Nothing is checked
+// against the disk: these functions happily split paths that do not
+// exist, and they do not resolve "." or ".." segments.
+//
+// basename/dirname/extension accept any value and work on str(value),
+// so basename(123) is "123". join2 is stricter: both parts must be
+// strings and it throws otherwise, because silently stringifying a
+// wrong-typed part hides bugs at exactly the join point.
+
+// join2(a, b) -> str
+//   Joins two path pieces with exactly one "/":
+//     join2("a", "b")    is "a/b"
+//     join2("a/", "b")   is "a/b"   (extra slashes collapse)
+//     join2("a//", "/b") is "a/b"   (b is treated as relative: its
+//                                    leading slashes are dropped, it
+//                                    never replaces a)
+//     join2("", "b")     is "b"     (empty piece adds nothing)
+//     join2("a", "")     is "a"
+//     join2("/", "b")    is "/b"    (root keeps its slash)
+//     join2("a", "/")    is "a/"
+//   Throws when either part is not a string.
 join2(a, b) ==> {
-    when a == "" { -> b; }
-    else when ends_with(a, "/") { -> a + b; }
-    else { -> a + "/" + b; }
+    when type(a) != "str" or type(b) != "str" {
+        throw "path.join2 expects two strings, got " + type(a) + " and " + type(b);
+    }
+    when a == "" {
+        _path_right <- b;
+        loop {
+            when starts_with(_path_right, "/") { _path_right <- substr(_path_right, 1, len(_path_right) - 1); }
+            else { stop; }
+        }
+        -> _path_right;
+    }
+    when b == "" { -> a; }
+    _path_left <- a;
+    loop {
+        when len(_path_left) > 1 and ends_with(_path_left, "/") { _path_left <- substr(_path_left, 0, len(_path_left) - 1); }
+        else { stop; }
+    }
+    _path_right <- b;
+    loop {
+        when starts_with(_path_right, "/") { _path_right <- substr(_path_right, 1, len(_path_right) - 1); }
+        else { stop; }
+    }
+    when _path_right == "" {
+        when _path_left == "/" { -> "/"; }
+        else { -> _path_left + "/"; }
+    }
+    when _path_left == "/" { -> "/" + _path_right; }
+    else { -> _path_left + "/" + _path_right; }
 };
+
+// basename(p) -> str
+//   The last segment of the path: basename("/home/u/file.vel") is
+//   "file.vel". Trailing slashes are ignored first, so
+//   basename("a/b/") is "b", not "". The root and the empty path
+//   have no last segment: basename("/") is "" and basename("") is "".
+//   Repeated slashes collapse: basename("a//b") is "b".
 basename(p) ==> {
-    s <- str(p);
+    _path_s <- str(p);
     loop {
-        when len(s) > 1 and ends_with(s, "/") { s <- substr(s, 0, len(s) - 1); }
+        when len(_path_s) > 1 and ends_with(_path_s, "/") { _path_s <- substr(_path_s, 0, len(_path_s) - 1); }
         else { stop; }
     }
-    // last segment after /
-    parts := split(s, "/");
-    when len(parts) == 0 { -> ""; }
-    else { -> parts[len(parts) - 1]; }
+    _path_parts := split(_path_s, "/");
+    when len(_path_parts) == 0 { -> ""; }
+    else { -> _path_parts[len(_path_parts) - 1]; }
 };
+
+// dirname(p) -> str
+//   Everything before the last segment:
+//     dirname("/home/u/file.vel") is "/home/u"
+//     dirname("/file.vel")        is "/"   (parent of a root file)
+//     dirname("file.vel")         is "."   (no directory part)
+//     dirname("")                 is "."
+//     dirname("/")                is "/"
+//   Trailing and repeated slashes are ignored: dirname("a/b/") is
+//   "a" and dirname("a//b") is "a", dirname("//a/b") is "/a".
+//   "." and ".." segments are kept as written, never resolved.
 dirname(p) ==> {
-    s <- str(p);
+    _path_s <- str(p);
     loop {
-        when len(s) > 1 and ends_with(s, "/") { s <- substr(s, 0, len(s) - 1); }
+        when len(_path_s) > 1 and ends_with(_path_s, "/") { _path_s <- substr(_path_s, 0, len(_path_s) - 1); }
         else { stop; }
     }
-    when not contains(s, "/") { -> "."; }
-    parts := split(s, "/");
-    when len(parts) <= 1 { -> "."; }
-    out <- parts[0];
-    i <- 1;
-    loop {
-        when i >= len(parts) - 1 { stop; }
-        out <- out + "/" + parts[i];
-        i <- i + 1;
+    _path_absolute := starts_with(_path_s, "/");
+    _path_segs <- [];
+    repeat _path_part in split(_path_s, "/") {
+        when _path_part != "" { push(_path_segs, _path_part); }
     }
-    when out == "" { -> "/"; }
-    else { -> out; }
+    when len(_path_segs) <= 1 {
+        when _path_absolute { -> "/"; }
+        else { -> "."; }
+    }
+    _path_out <- _path_segs[0];
+    _path_i <- 1;
+    loop {
+        when _path_i >= len(_path_segs) - 1 { stop; }
+        _path_out <- _path_out + "/" + _path_segs[_path_i];
+        _path_i <- _path_i + 1;
+    }
+    when _path_absolute { -> "/" + _path_out; }
+    else { -> _path_out; }
 };
+
+// extension(p) -> str
+//   The part after the last "." in the basename, without the dot:
+//     extension("file.vel")    is "vel"
+//     extension("a.tar.gz")    is "gz"    (last dot wins)
+//     extension("noext")       is ""
+//     extension("a.")          is ""      (trailing dot, no extension)
+//     extension(".vel")        is ""      (a dotfile name, not an
+//                                          extension — the leading dot
+//                                          belongs to the name)
+//     extension(".a.b")        is "b"
+//     extension("dir.name/f")  is ""      (dots in directories do
+//                                          not count)
 extension(p) ==> {
-    base := basename(p);
-    when starts_with(base, ".") and not contains(substr(base, 1, len(base) - 1), ".") { -> ""; }
-    when not contains(base, ".") { -> ""; }
+    _path_base := basename(p);
+    when starts_with(_path_base, ".") and not contains(substr(_path_base, 1, len(_path_base) - 1), ".") { -> ""; }
+    when not contains(_path_base, ".") { -> ""; }
     else {
-        parts := split(base, ".");
-        when len(parts) < 2 { -> ""; }
-        else { -> parts[len(parts) - 1]; }
+        _path_parts := split(_path_base, ".");
+        when len(_path_parts) < 2 { -> ""; }
+        else { -> _path_parts[len(_path_parts) - 1]; }
     }
 };

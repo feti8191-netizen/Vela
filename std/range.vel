@@ -1,33 +1,89 @@
-// std/range — numeric range helpers
-// inclusive list of integers from a through b
+// std/range — lists of whole numbers from a start to an end
+//
+// Import:
+//   import "std/range.vel" as Range;
+//   Range.ints(1, 4)          // [1, 2, 3, 4]
+//   Range.ints_by(0, 10, 3)   // [0, 3, 6, 9]
+//   Range.ints_by(5, 1, -2)   // [5, 3, 1]
+//
+// Conventions for this module:
+//   * Both ends are inclusive: ints(1, 4) holds 1 and 4. (Vela's
+//     built-in `1 to 4` range value excludes the end; these helpers
+//     build a plain list and include it.)
+//   * An empty span is a valid empty list, not an error: ints(4, 1)
+//     is [], and ints_by with a step pointing away from the end is
+//     []. But a step of 0 throws — it can never arrive anywhere, and
+//     quietly giving [] would hide the bug.
+//   * Bounds and step must be finite: inf/nan throw instead of
+//     looping forever or quietly giving a one-item list. A step too
+//     small to change the current value (at 2^53, adding 1 changes
+//     nothing) also throws instead of looping forever.
+//   * The whole list is built in memory, so keep spans reasonable.
+//   * Bad input throws with a message naming the function.
+
+// ints(a, b) — every whole number from a up to and including b, in
+// order. ints(3, 3) is [3]; ints(4, 1) is [] (use ints_by with a
+// negative step to count down).
+// Throws: a or b is not a finite whole number, or 1 cannot advance
+// from a value in the span (see the module header).
 ints(a, b) ==> {
-    out <- [];
-    i <- a;
+    when not (a is num) or a != floor(a) or a - a != 0 { throw "range.ints: a must be a finite whole number, got " + str(a); }
+    when not (b is num) or b != floor(b) or b - b != 0 { throw "range.ints: b must be a finite whole number, got " + str(b); }
+    _range_out <- [];
+    _range_i <- a;
     loop {
-        when i > b { stop; }
-        push(out, i);
-        i <- i + 1;
+        when _range_i > b { stop; }
+        push(_range_out, _range_i);
+        when _range_i == b { stop; }
+        _range_next := _range_i + 1;
+        when _range_next == _range_i {
+            throw "range.ints: adding 1 cannot advance from " + str(_range_i) +
+                  " — numbers that large have no next whole number; use ints_by with a larger step";
+        }
+        _range_i <- _range_next;
     }
-    -> out;
+    -> _range_out;
 };
-// step may be negative
+
+// ints_by(a, b, step) — whole numbers starting at a, moving by
+// step, stopping before passing b; b itself is included when the
+// steps land on it. step may be negative to count down:
+// ints_by(5, 1, -2) is [5, 3, 1]. A step pointing away from b
+// gives [].
+// Throws: a, b or step is not a finite whole number; step is 0; or
+// step cannot advance from a value in the span.
 ints_by(a, b, step) ==> {
-    out <- [];
-    when step == 0 { -> out; }
-    i <- a;
+    when not (a is num) or a != floor(a) or a - a != 0 { throw "range.ints_by: a must be a finite whole number, got " + str(a); }
+    when not (b is num) or b != floor(b) or b - b != 0 { throw "range.ints_by: b must be a finite whole number, got " + str(b); }
+    when not (step is num) or step != floor(step) or step - step != 0 { throw "range.ints_by: step must be a finite whole number, got " + str(step); }
+    when step == 0 { throw "range.ints_by: step must not be 0 — it would never reach the end"; }
+    _range_out <- [];
+    _range_i <- a;
     when step > 0 {
         loop {
-            when i > b { stop; }
-            push(out, i);
-            i <- i + step;
+            when _range_i > b { stop; }
+            push(_range_out, _range_i);
+            when _range_i == b { stop; }
+            _range_next := _range_i + step;
+            when _range_next == _range_i {
+                throw "range.ints_by: step " + str(step) + " cannot advance from " +
+                      str(_range_i) + " — numbers that large need a larger step";
+            }
+            _range_i <- _range_next;
         }
     }
     else {
         loop {
-            when i < b { stop; }
-            push(out, i);
-            i <- i + step;
+            when _range_i < b { stop; }
+            push(_range_out, _range_i);
+            when _range_i == b { stop; }
+            _range_next := _range_i + step;
+            when _range_next == _range_i {
+                throw "range.ints_by: step " + str(step) + " cannot advance from " +
+                      str(_range_i) + " — numbers that large need a larger step";
+            }
+            _range_i <- _range_next;
         }
     }
-    -> out;
+    -> _range_out;
 };

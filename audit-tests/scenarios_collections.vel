@@ -1,0 +1,476 @@
+// Vela collections scenarios — real small programs over the std
+// collection modules (list, map, set, bag, sort, chunk, find, iter,
+// range, pair), with exact expected results asserted throughout.
+// Every exported function of those ten modules is exercised at least
+// once, including the error cases that must throw instead of
+// silently returning a wrong-looking empty result.
+//
+// Run from repo root: ./vela audit-tests/scenarios_collections.vel
+// Expected final line: scenarios_collections: all <n> checks passed
+
+import "../std/check.vel" as C;
+import "../std/list.vel" as L;
+import "../std/map.vel" as Map;
+import "../std/set.vel" as Set;
+import "../std/bag.vel" as Bag;
+import "../std/sort.vel" as Sort;
+import "../std/chunk.vel" as Chunk;
+import "../std/find.vel" as Find;
+import "../std/iter.vel" as Iter;
+import "../std/range.vel" as Range;
+import "../std/pair.vel" as Pair;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+eq(name, got, want) ==> {
+    C.assert_eq(got, want, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> {
+    try { f(); } catch e { -> true; }
+    -> false;
+};
+
+// =====================================================================
+// 1. A small shop: catalog (map), stock (bag), orders (list of maps),
+//    customer tags (set). Prices in whole coins.
+// =====================================================================
+
+catalog := %{apple: 3, pear: 4, fig: 9, plum: 5};
+eq("catalog keys sorted", Map.key_list(catalog), ["apple", "fig", "pear", "plum"]);
+eq("catalog values line up with keys", Map.value_list(catalog), [3, 9, 4, 5]);
+eq("catalog size", Map.size_map(catalog), 4);
+check("has_key finds fig", Map.has_key(catalog, "fig"));
+check("has_key misses mango", not Map.has_key(catalog, "mango"));
+eq("get with fallback", Map.get(catalog, "mango", 0), 0);
+eq("get stored value", Map.get(catalog, "fig"), 9);
+
+// Sale day: 1 coin off everything, as a NEW catalog; original intact.
+sale := Map.map_values(catalog, (price) ==> price - 1);
+eq("sale catalog", sale, %{apple: 2, pear: 3, fig: 8, plum: 4});
+eq("original catalog unchanged by map_values", catalog.fig, 9);
+
+// Weekend price overrides win over the sale catalog; inputs intact.
+weekend := Map.merge(sale, %{fig: 10, mango: 7});
+eq("merge override wins", weekend.fig, 10);
+eq("merge adds new key", weekend.mango, 7);
+eq("merge leaves sale unchanged", Map.has_key(sale, "mango"), false);
+
+// A price list for the window: only fruit we stock, without the fig.
+window := Map.pick(weekend, ["apple", "pear", "kiwi"]);
+eq("pick keeps existing wanted keys only", window, %{apple: 2, pear: 3});
+no_fig := Map.omit(weekend, ["fig", "kiwi"]);
+eq("omit drops named keys, ignores missing", no_fig, %{apple: 2, mango: 7, pear: 3, plum: 4});
+eq("omit leaves input unchanged", Map.has_key(weekend, "fig"), true);
+
+// Who is on duty: invert a role map for the reverse lookup.
+duty := %{ada: "till", bo: "stockroom", cy: "door"};
+eq("invert swaps keys and values", Map.invert(duty),
+   %{till: "ada", stockroom: "bo", door: "cy"});
+
+// put mutates in place and returns the same map.
+till := %{coins: 40};
+returned := Map.put(till, "notes", 12);
+eq("put returns the map", returned, %{coins: 40, notes: 12});
+eq("put changed the original", till.notes, 12);
+
+// Stock as a bag: copies counted, size counts copies.
+stock := Bag.empty();
+Bag.add(stock, "apple", 12);
+Bag.add(stock, "pear", 7);
+Bag.add(stock, "apple", 3);
+Bag.add(stock, "fig");
+eq("bag count_of apple", Bag.count_of(stock, "apple"), 15);
+eq("bag count_of never added", Bag.count_of(stock, "mango"), 0);
+eq("bag size counts copies", Bag.size(stock), 23);
+eq("bag to_list expands copies", Sort.asc(Bag.to_list(stock)),
+   ["apple", "apple", "apple", "apple", "apple", "apple", "apple",
+    "apple", "apple", "apple", "apple", "apple", "apple", "apple",
+    "apple", "fig", "pear", "pear", "pear", "pear", "pear", "pear", "pear"]);
+
+// The number 1 and the text "1" are different bag items.
+labels := Bag.empty();
+Bag.add(labels, 1, 2);
+Bag.add(labels, "1", 5);
+eq("bag number item count", Bag.count_of(labels, 1), 2);
+eq("bag text item count", Bag.count_of(labels, "1"), 5);
+eq("bag to_list keeps kinds", Bag.to_list(labels), [1, 1, "1", "1", "1", "1", "1"]);
+
+// Today's orders.
+orders := [
+    %{id: 101, item: "apple", qty: 2, paid: true},
+    %{id: 102, item: "fig", qty: 1, paid: false},
+    %{id: 103, item: "pear", qty: 4, paid: true},
+    %{id: 104, item: "apple", qty: 1, paid: true},
+    %{id: 105, item: "plum", qty: 3, paid: false}
+];
+eq("first order id", L.head(orders).id, 101);
+eq("last order id", L.last(orders).id, 105);
+eq("head_or on empty queue", L.head_or([], "no orders"), "no orders");
+eq("last_or on empty queue", L.last_or([], "no orders"), "no orders");
+eq("tail drops the first order", L.map_list(L.tail(orders), (o) ==> o.id),
+   [102, 103, 104, 105]);
+eq("take first two orders", L.map_list(L.take(orders, 2), (o) ==> o.id), [101, 102]);
+eq("drop first three orders", L.map_list(L.drop(orders, 3), (o) ==> o.id), [104, 105]);
+eq("take past the end copies all", L.len_list(L.take(orders, 99)), 5);
+eq("drop past the end is empty", L.drop(orders, 99), []);
+eq("rev newest first", L.map_list(L.rev(orders), (o) ==> o.id),
+   [105, 104, 103, 102, 101]);
+eq("orders untouched by rev/take/drop", L.head(orders).id, 101);
+check("is_empty on no orders", L.is_empty([]));
+check("is_empty false with orders", not L.is_empty(orders));
+
+// Paid orders, their items, and the money taken (catalog prices).
+paid := L.filter_list(orders, (o) ==> o.paid);
+eq("paid order ids", L.map_list(paid, (o) ==> o.id), [101, 103, 104]);
+eq("items sold, duplicates removed", L.uniq(L.map_list(paid, (o) ==> o.item)),
+   ["apple", "pear"]);
+eq("takings", L.sum_list(L.map_list(paid, (o) ==> catalog[o.item] * o.qty)), 25);
+eq("empty takings", L.sum_list([]), 0);
+
+// Baskets arriving as nested lists flatten one level.
+baskets := [["apple", "pear"], ["fig"], [], ["plum", "apple"]];
+eq("flat baskets", L.flat(baskets), ["apple", "pear", "fig", "plum", "apple"]);
+eq("sorted_list of prices", L.sorted_list([9, 3, 5, 4]), [3, 4, 5, 9]);
+
+// Pack orders into delivery boxes of two (list.chunks).
+boxes := L.chunks(L.map_list(orders, (o) ==> o.id), 2);
+eq("list.chunks boxes", boxes, [[101, 102], [103, 104], [105]]);
+
+// Customer tags as sets.
+ada_tags := Set.from_list(["regular", "early", "regular"]);
+eq("from_list collapses duplicates", Set.to_list(ada_tags), ["early", "regular"]);
+bo_tags := #{"early", "bulk"};
+eq("unite all tags", Set.to_list(Set.unite(ada_tags, bo_tags)),
+   ["bulk", "early", "regular"]);
+eq("common tags", Set.to_list(Set.common(ada_tags, bo_tags)), ["early"]);
+eq("without bulk buyers", Set.to_list(Set.without(ada_tags, bo_tags)), ["regular"]);
+check("has_item regular", Set.has_item(ada_tags, "regular"));
+check("unite left inputs unchanged", not Set.has_item(ada_tags, "bulk"));
+
+vip := Set.new_set();
+Set.add(vip, "ada");
+Set.add(vip, "ada");
+Set.add(vip, "bo");
+eq("add mutates, duplicates collapse", Set.to_list(vip), ["ada", "bo"]);
+Set.remove(vip, "bo");
+Set.remove(vip, "nobody");
+eq("remove mutates, missing is harmless", Set.to_list(vip), ["ada"]);
+
+print("shop: takings 25 coins, stock", Bag.size(stock), "items,",
+      L.len_list(paid), "paid orders");
+
+// =====================================================================
+// 2. Leaderboard: descending scores, ties keep sign-up order.
+// =====================================================================
+
+players := [
+    %{name: "Ada", score: 9},
+    %{name: "Bo", score: 12},
+    %{name: "Cy", score: 12},
+    %{name: "Di", score: 7},
+    %{name: "El", score: 9}
+];
+board := Sort.by_key_desc(players, (p) ==> p.score);
+eq("leaderboard names, ties in sign-up order",
+   L.map_list(board, (p) ==> p.name), ["Bo", "Cy", "Ada", "El", "Di"]);
+eq("by_key ascending, ties in sign-up order",
+   L.map_list(Sort.by_key(players, (p) ==> p.score), (p) ==> p.name),
+   ["Di", "Ada", "El", "Bo", "Cy"]);
+eq("by_key on text keys",
+   L.map_list(Sort.by_key(players, (p) ==> p.name), (p) ==> p.name),
+   ["Ada", "Bo", "Cy", "Di", "El"]);
+eq("players list itself unchanged", L.head(players).name, "Ada");
+
+scores := [9, 12, 12, 7, 9];
+eq("sort.asc", Sort.asc(scores), [7, 9, 9, 12, 12]);
+eq("sort.desc", Sort.desc(scores), [12, 12, 9, 9, 7]);
+eq("sort.sorted_copy", Sort.sorted_copy(scores), [7, 9, 9, 12, 12]);
+eq("scores unchanged by sorting", scores, [9, 12, 12, 7, 9]);
+eq("sort.desc text", Sort.desc(["pear", "apple", "fig"]), ["pear", "fig", "apple"]);
+
+print("leaderboard:", L.map_list(board, (p) ==> p.name));
+
+// =====================================================================
+// 3. Chunked batches and sliding windows (temperature readings).
+// =====================================================================
+
+readings := [10, 12, 11, 15, 14, 13, 18];
+eq("chunk.of batches of 3", Chunk.of(readings, 3),
+   [[10, 12, 11], [15, 14, 13], [18]]);
+eq("chunk.of matches list.chunks", Chunk.of(readings, 3), L.chunks(readings, 3));
+eq("chunk.of empty", Chunk.of([], 3), []);
+eq("chunk.of oversized piece", Chunk.of([1, 2], 5), [[1, 2]]);
+eq("chunk.slide windows of 3", Chunk.slide(readings, 3),
+   [[10, 12, 11], [12, 11, 15], [11, 15, 14], [15, 14, 13], [14, 13, 18]]);
+eq("chunk.slide wider than list", Chunk.slide([1, 2], 3), []);
+
+// Moving totals over each window, as a pipeline.
+window_totals := L.map_list(Chunk.slide(readings, 3), (w) ==> L.sum_list(w));
+eq("sliding window totals", window_totals, [33, 38, 40, 42, 45]);
+
+print("window totals:", window_totals);
+
+// =====================================================================
+// 4. Search and filter pipeline over the orders (find + iter).
+// =====================================================================
+
+eq("index_of pear order item", Find.index_of(L.map_list(orders, (o) ==> o.item), "pear"), 2);
+eq("index_of missing", Find.index_of([1, 2], 9), -1);
+check("includes apple", Find.includes(["apple", "pear"], "apple"));
+check("includes is exact, 1 is not \"1\"", not Find.includes([1, 2], "1"));
+
+first_unpaid := Find.find_first(orders, (o) ==> not o.paid);
+eq("find_first unpaid order", first_unpaid.id, 102);
+eq("find_first no match is nil",
+   Find.find_first(orders, (o) ==> o.qty > 99), nil);
+eq("find_first_or fallback",
+   Find.find_first_or(orders, (o) ==> o.qty > 99, "all small"), "all small");
+
+// Pipeline: unpaid orders -> "id:item" labels, total qty folded,
+// positions enumerated, and a foreach side effect collecting ids.
+labels_unpaid := Iter.filter_map(orders, (o) ==> {
+    when o.paid { -> nil; }
+    -> str(o.id) + ":" + o.item;
+});
+eq("filter_map unpaid labels", labels_unpaid, ["102:fig", "105:plum"]);
+
+total_qty := Iter.fold(orders, 0, (total, o) ==> total + o.qty);
+eq("fold total quantity", total_qty, 11);
+eq("fold empty gives init", Iter.fold([], 42, (total, o) ==> total + 1), 42);
+
+eq("enumerate_list positions", Iter.enumerate_list(["a", "b", "c"]),
+   [[0, "a"], [1, "b"], [2, "c"]]);
+
+seen_ids <- [];
+foreach_result := Iter.foreach(orders, (o) ==> { push(seen_ids, o.id); });
+eq("foreach visited in order", seen_ids, [101, 102, 103, 104, 105]);
+eq("foreach returns nil", foreach_result, nil);
+
+print("unpaid:", labels_unpaid, "total qty", total_qty);
+
+// =====================================================================
+// 5. Ranges and pairs: a week of delivery slots.
+// =====================================================================
+
+eq("ints inclusive both ends", Range.ints(1, 4), [1, 2, 3, 4]);
+eq("ints single day", Range.ints(3, 3), [3]);
+eq("ints empty span", Range.ints(4, 1), []);
+eq("ints_by step 3", Range.ints_by(0, 10, 3), [0, 3, 6, 9]);
+eq("ints_by counting down", Range.ints_by(5, 1, -2), [5, 3, 1]);
+eq("ints_by step away from end", Range.ints_by(1, 5, -1), []);
+
+// Slots as [day, hour] pairs; swap to [hour, day] for a timetable.
+slots := L.map_list(Range.ints(1, 3), (day) ==> Pair.of(day, 9));
+eq("pair.of slots", slots, [[1, 9], [2, 9], [3, 9]]);
+eq("pair.first", Pair.first(L.head(slots)), 1);
+eq("pair.second", Pair.second(L.head(slots)), 9);
+eq("pair.swap", Pair.swap(L.head(slots)), [9, 1]);
+eq("swap left the pair unchanged", L.head(slots), [1, 9]);
+
+print("slots:", slots);
+
+// =====================================================================
+// 6. Bad input throws — never a silent wrong-looking result.
+// =====================================================================
+
+check("list.head non-list throws", throws(() ==> L.head(5)));
+check("list.take negative throws", throws(() ==> L.take([1, 2], -1)));
+check("list.drop negative throws", throws(() ==> L.drop([1, 2], -1)));
+check("list.take fractional throws", throws(() ==> L.take([1, 2], 1.5)));
+check("list.chunks zero throws", throws(() ==> L.chunks([1], 0)));
+check("list.sum_list text item throws", throws(() ==> L.sum_list(["a"])));
+check("list.map_list non-function throws", throws(() ==> L.map_list([1], 5)));
+
+check("map.get non-map throws", throws(() ==> Map.get([1], "a")));
+check("map.get non-text key throws", throws(() ==> Map.get(%{a: 1}, 1)));
+check("map.put non-text key throws", throws(() ==> Map.put(%{}, 1, "x")));
+check("map.merge non-map throws", throws(() ==> Map.merge(%{}, [1])));
+check("map.pick non-list throws", throws(() ==> Map.pick(%{a: 1}, "a")));
+check("map.omit non-text key throws", throws(() ==> Map.omit(%{a: 1}, [1])));
+check("map.invert duplicate values throw",
+      throws(() ==> Map.invert(%{a: "x", b: "x"})));
+check("map.invert 1 and \"1\" collide and throw",
+      throws(() ==> Map.invert(%{a: 1, b: "1"})));
+check("map.invert list value throws", throws(() ==> Map.invert(%{a: [1]})));
+
+check("set.add non-set throws", throws(() ==> Set.add([1], 2)));
+check("set.unite non-set throws", throws(() ==> Set.unite(#{1}, [2])));
+check("set.from_list non-list throws", throws(() ==> Set.from_list(5)));
+check("set.to_list non-set throws", throws(() ==> Set.to_list([1])));
+
+check("bag.add negative amount throws", throws(() ==> Bag.add(Bag.empty(), "x", -1)));
+check("bag.add zero amount throws", throws(() ==> Bag.add(Bag.empty(), "x", 0)));
+check("bag.add fractional amount throws", throws(() ==> Bag.add(Bag.empty(), "x", 1.5)));
+check("bag.add list item throws", throws(() ==> Bag.add(Bag.empty(), [1])));
+check("bag.count_of list item throws", throws(() ==> Bag.count_of(Bag.empty(), [1])));
+check("bag.to_list damaged bag throws", throws(() ==> Bag.to_list(%{apple: 2})));
+
+check("sort.asc mixed items throw", throws(() ==> Sort.asc([1, "a"])));
+check("sort.desc non-list throws", throws(() ==> Sort.desc(5)));
+check("sort.by_key mixed keys throw",
+      throws(() ==> Sort.by_key([1, "a"], (x) ==> x)));
+check("sort.by_key bad key kind throws",
+      throws(() ==> Sort.by_key([[1]], (x) ==> x)));
+
+check("chunk.of zero throws", throws(() ==> Chunk.of([1], 0)));
+check("chunk.of negative throws", throws(() ==> Chunk.of([1], -2)));
+check("chunk.slide zero throws", throws(() ==> Chunk.slide([1], 0)));
+check("chunk.slide fractional throws", throws(() ==> Chunk.slide([1], 1.5)));
+
+check("find.index_of non-list throws", throws(() ==> Find.index_of(5, 1)));
+check("find.find_first non-function throws",
+      throws(() ==> Find.find_first([1], 5)));
+
+check("iter.foreach non-function throws", throws(() ==> Iter.foreach([1], 5)));
+check("iter.fold non-list throws", throws(() ==> Iter.fold(5, 0, (a, b) ==> a)));
+check("iter.filter_map non-function throws",
+      throws(() ==> Iter.filter_map([1], "x")));
+
+check("range.ints fractional throws", throws(() ==> Range.ints(1.5, 3)));
+check("range.ints_by step zero throws", throws(() ==> Range.ints_by(0, 5, 0)));
+check("range.ints_by fractional step throws",
+      throws(() ==> Range.ints_by(0, 5, 0.5)));
+
+check("pair.first long list throws", throws(() ==> Pair.first([1, 2, 3])));
+check("pair.second text throws", throws(() ==> Pair.second("ab")));
+check("pair.swap map throws", throws(() ==> Pair.swap(%{a: 1})));
+
+// =====================================================================
+// 6b. Hardening: nan/inf and forged-bag regressions. Each of these
+// used to hang, silently mis-order, or silently reinterpret damage.
+// =====================================================================
+
+hard_inf := try_num("inf");
+hard_nan := sqrt(-1);
+hard_big := 9007199254740992;   // 2^53: adding 1 changes nothing
+
+check("sort.asc nan throws", throws(() ==> Sort.asc([2, hard_nan, 1])));
+check("sort.desc nan throws", throws(() ==> Sort.desc([2, hard_nan, 1])));
+check("sort.by_key nan key throws",
+      throws(() ==> Sort.by_key([2, hard_nan], (x) ==> x)));
+check("sort.by_key_desc nan key throws",
+      throws(() ==> Sort.by_key_desc([2, hard_nan], (x) ==> x)));
+eq("sort.desc inf orders at the ends",
+   Sort.desc([1, hard_inf, -hard_inf]), [hard_inf, 1, -hard_inf]);
+
+check("range.ints inf end throws", throws(() ==> Range.ints(1, hard_inf)));
+check("range.ints -inf start throws",
+      throws(() ==> Range.ints(-hard_inf, 3)));
+check("range.ints nan throws", throws(() ==> Range.ints(1, hard_nan)));
+check("range.ints_by inf step throws",
+      throws(() ==> Range.ints_by(0, 10, hard_inf)));
+check("range.ints_by -inf step throws",
+      throws(() ==> Range.ints_by(0, -10, -hard_inf)));
+check("range.ints_by inf end throws",
+      throws(() ==> Range.ints_by(0, hard_inf, 2)));
+check("range.ints no-progress at 2^53 throws",
+      throws(() ==> Range.ints(hard_big, hard_big + 10)));
+eq("range.ints single huge value", Range.ints(hard_big, hard_big),
+   [hard_big]);
+check("range.ints_by step 1 no-progress throws",
+      throws(() ==> Range.ints_by(hard_big, hard_big + 10, 1)));
+eq("range.ints_by step 2 at 2^53 progresses",
+   len(Range.ints_by(hard_big, hard_big + 10, 2)), 6);
+check("range.ints_by downward no-progress throws",
+      throws(() ==> Range.ints_by(-hard_big, -hard_big - 10, -1)));
+
+check("chunk.of inf throws", throws(() ==> Chunk.of([1, 2], hard_inf)));
+check("chunk.slide inf throws", throws(() ==> Chunk.slide([1, 2], hard_inf)));
+check("chunk.of nan throws", throws(() ==> Chunk.of([1, 2], hard_nan)));
+check("list.chunks inf throws", throws(() ==> L.chunks([1, 2], hard_inf)));
+eq("chunk.of huge finite size is one piece",
+   Chunk.of([1, 2, 3], 100000000000000000000), [[1, 2, 3]]);
+eq("chunk.slide huge finite size is no windows",
+   Chunk.slide([1, 2, 3], 100000000000000000000), []);
+
+check("bag.to_list forged bool key throws",
+      throws(() ==> Bag.to_list(%{"bool:yes": 1})));
+eq("bag.to_list real bool keys", Bag.to_list(%{"bool:true": 1}), [true]);
+check("bag.to_list forged num key throws",
+      throws(() ==> Bag.to_list(%{"num:abc": 1})));
+check("bag.to_list empty num key throws",
+      throws(() ==> Bag.to_list(%{"num:": 1})));
+check("bag.to_list inf num key throws",
+      throws(() ==> Bag.to_list(%{"num:inf": 1})));
+check("bag.to_list nan num key throws",
+      throws(() ==> Bag.to_list(%{"num:nan": 1})));
+check("bag.to_list inf count throws",
+      throws(() ==> Bag.to_list(%{"str:a": hard_inf})));
+check("bag.count_of negative stored count throws",
+      throws(() ==> Bag.count_of(%{"str:a": -3}, "a")));
+check("bag.count_of text stored count throws",
+      throws(() ==> Bag.count_of(%{"str:a": "x"}, "a")));
+check("bag.count_of inf stored count throws",
+      throws(() ==> Bag.count_of(%{"str:a": hard_inf}, "a")));
+check("bag.add inf item throws",
+      throws(() ==> Bag.add(Bag.empty(), hard_inf)));
+check("bag.add nan item throws",
+      throws(() ==> Bag.add(Bag.empty(), hard_nan)));
+check("bag.add inf amount throws",
+      throws(() ==> Bag.add(Bag.empty(), "a", hard_inf)));
+check("bag.count_of inf item throws",
+      throws(() ==> Bag.count_of(Bag.empty(), hard_inf)));
+check("bag.size inf count throws",
+      throws(() ==> Bag.size(%{"str:a": hard_inf})));
+
+eq("find.index_of nan never matches",
+   Find.index_of([1, hard_nan], hard_nan), -1);
+eq("find.includes nan never matches",
+   Find.includes([hard_nan], hard_nan), false);
+
+// =====================================================================
+// 7. Caller globals must not collide with module locals. In Vela a
+//    module function's `name <- ...` local can collide with a
+//    same-named caller global (an immutable := global makes the call
+//    throw; a mutable one would be silently overwritten), so the
+//    collection modules use distinctive local names. Here every
+//    ordinary local name is taken by an immutable caller global and
+//    the calls must still work and leave the globals untouched.
+// =====================================================================
+
+t := 99;
+out := "caller out";
+cur := "caller cur";
+k := "caller k";
+i := 7;
+n := 8;
+v := "caller v";
+acc := "caller acc";
+item := "caller item";
+decorated := "caller decorated";
+ordered := "caller ordered";
+drop_keys := "caller drop_keys";
+new_key := "caller new_key";
+x := "caller x";
+xs := "caller xs";
+
+eq("collision: list.chunks", L.chunks([1, 2, 3], 2), [[1, 2], [3]]);
+eq("collision: map.merge", Map.merge(%{a: 1}, %{b: 2}), %{a: 1, b: 2});
+eq("collision: map.omit", Map.omit(%{a: 1, b: 2}, ["b"]), %{a: 1});
+eq("collision: map.invert", Map.invert(%{a: "x"}), %{x: "a"});
+eq("collision: set.from_list/to_list",
+   Set.to_list(Set.from_list(["b", "a", "b"])), ["a", "b"]);
+collision_bag := Bag.empty();
+Bag.add(collision_bag, "apple", 2);
+eq("collision: bag.size", Bag.size(collision_bag), 2);
+eq("collision: bag.to_list", Bag.to_list(collision_bag), ["apple", "apple"]);
+eq("collision: sort.by_key", Sort.by_key([[2], [1]], (p) ==> p[0]), [[1], [2]]);
+eq("collision: sort.by_key_desc",
+   Sort.by_key_desc([[1], [2]], (p) ==> p[0]), [[2], [1]]);
+eq("collision: sort.desc", Sort.desc([1, 3, 2]), [3, 2, 1]);
+eq("collision: find.index_of", Find.index_of(["a", "b"], "b"), 1);
+eq("collision: iter.filter_map",
+   Iter.filter_map([1, 2], (num) ==> num * 10), [10, 20]);
+eq("collision: iter.fold", Iter.fold([1, 2, 3], 0, (total, num) ==> total + num), 6);
+eq("collision: iter.enumerate_list", Iter.enumerate_list(["a"]), [[0, "a"]]);
+eq("collision: range.ints", Range.ints(1, 3), [1, 2, 3]);
+eq("collision: range.ints_by", Range.ints_by(0, 4, 2), [0, 2, 4]);
+check("collision: caller globals untouched",
+      t == 99 and out == "caller out" and i == 7 and acc == "caller acc"
+      and item == "caller item" and xs == "caller xs");
+
+print("scenarios_collections: all", passed, "checks passed");

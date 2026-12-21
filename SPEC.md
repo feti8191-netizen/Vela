@@ -852,7 +852,7 @@ expectation.
 | `args()` | CLI arguments as an array of strings |
 | `exit([code])` | Exit the process; a non-number code exits 0 |
 | `sleep(seconds)` | Pause; negative is a no-op |
-| `now()` | **Milliseconds** since the epoch (std/time's `now_sec` therefore returns ms) |
+| `now()` | **Milliseconds** since the epoch (std/time's `now_sec` divides by 1000 and returns true seconds, §14) |
 | `platform()` | `"linux"` / `"macos"` / `"windows"`, by compile-time |
 | `getenv(name)` | Environment variable, or `nil` if unset |
 | `setenv(name, value)` | Set an environment variable |
@@ -980,55 +980,95 @@ deterministic [0, 1); `art_pixel` / `art_get_pixel` access pixels;
 by extension; `rgb(r, g, b)` / `rgba(r, g, b, a)` build colours (components
 clamp).
 
-## 14. Standard library (33 modules, 170 functions)
+## 14. Standard library (33 modules, 191 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`. Import
 resolution depends on the importing file's directory and the working
 directory, so std is reachable only when `std/` sits next to your program
-or you run from the repo root.
+or you run from the repo root. Each module file opens with a header that
+is the detailed contract for its functions (arguments, returns, what
+throws, what mutates); this section is the map, the headers are the
+territory.
 
-Conventions differ per module (throw vs `nil` vs `[]` on bad input, mutate
-vs copy) and several std names shadow built-ins inside their own module
-(noted below). Where a module's behaviour is surprising, it is noted in the
-right column; otherwise the export names are the contract and the module
-source is the detail.
+**Shared contract.** Bad input throws a message naming the function,
+what it got, and how to fix the call — std never silently guesses:
+wrong types are not quietly turned into text (`"42"`, `"nil"`),
+negative/fractional counts and widths are not rounded or clamped into
+a plausible-looking answer, and reversed bounds are not swapped.
+The deliberate exceptions are documented per function: conversions
+that answer `nil` (`convert.to_num`/`to_int`), lookups that answer
+`nil` for "nothing there" (`list.head`/`last`, `find.find_first`,
+`rand.pick`, `stack.pop_s`, `queue.front`, `counter.most_common`,
+empty-input `stats` averages), and fallback parameters
+(`list.head_or`/`last_or`, `find.find_first_or`, `map.get`,
+`memo.get`, `env.get`, `result.unwrap_or`). Where `nil` is a real
+stored value and would be ambiguous, the `_or`/`is_empty`/`has_key`
+forms exist to tell "missing" from "stored nil".
 
-| Module | Exports | Notes |
-|--------|---------|-------|
-| `std/art.vel` | `pick_ink blob ring ngon star checker bar` | Drawing helpers on the global canvas (§11) |
-| `std/bag.vel` | `empty add count_of to_list size` | Keys via `str(item)`, so `1`/`"1"` collide; `to_list` yields strings |
-| `std/check.vel` | `assert_true assert_eq assert_nil` | Throw strings on failure |
-| `std/chunk.vel` | `of slide` | `n <= 0` gives `[]`, unlike built-in `chunks`, which throws |
-| `std/convert.vel` | `to_num to_str to_bool to_int` | `to_bool` disagrees with `bool()` for `[]`/`%{}` (returns true) |
-| `std/counter.vel` | `empty inc get_count total` | |
-| `std/encode.vel` | `to_hex to_json from_json` | |
-| `std/env.vel` | `get set platform_name argv working_dir` | |
-| `std/find.vel` | `index_of includes find_first` | `index_of` shadows the built-in inside the module |
-| `std/fmt.vel` | `num_pad map_line bracket repeat_str` | `repeat_str` is linear-time, unlike `text.repeat_text` |
-| `std/io.vel` | `read write append exists remove list` | |
-| `std/iter.vel` | `foreach filter_map fold enumerate_list` | |
-| `std/json.vel` | `parse stringify` | |
-| `std/list.vel` | `head tail last sum_list map_list filter_list uniq flat len_list is_empty take drop rev sorted_list chunks` | Own `chunks` implementation; shadows the built-in inside the module |
-| `std/logic.vel` | `all_true any_true if_then` | `if_then` arguments evaluate eagerly — it is not a conditional |
-| `std/map.vel` | `get put key_list value_list size_map has_key merge map_values pick omit invert` | See below |
-| `std/math.vel` | `clamp abs_num sign minmax lerp in_range even odd` | `sign` shadows the built-in |
-| `std/memo.vel` | `empty has_key get set get_or` | |
-| `std/pair.vel` | `of first second swap` | |
-| `std/path.vel` | `join2 basename dirname extension` | `/` separators only; no Windows separators |
-| `std/queue.vel` | `empty enqueue take_front front size is_empty` | `take_front` returns `[value, new_queue]`; does not mutate |
-| `std/rand.vel` | `unit _trunc0 int_between pick` | `int_between` swaps lo/hi if reversed |
-| `std/range.vel` | `ints ints_by` | Inclusive at both ends; step 0 gives `[]` |
-| `std/result.vel` | `ok err is_ok is_err unwrap_or map_ok` | Plain maps `%{ok: ..., value/error: ...}` |
-| `std/set.vel` | `new_set add remove has_item unite common without` | |
-| `std/sort.vel` | `asc desc sorted_copy` | |
-| `std/stack.vel` | `empty push_s pop_s peek size is_empty` | `pop_s` on empty gives `nil`, unlike built-in `pop` |
-| `std/stats.vel` | `mean min_of max_of sum_sq count` | Empty input gives `nil` for `mean`/`min_of`/`max_of` |
-| `std/str.vel` | `upper lower pad pad_end contains_str starts ends strip chars_of replace_all is_blank join_with` | |
-| `std/table.vel` | `col where_eq nrows` | |
-| `std/text.vel` | `lines words count_char repeat_text title_case pad_left pad_right` | `pad_left`/`pad_right` shadow the built-ins; `repeat_text(s, n)` requires a whole-number `n` and builds by doubling, so large repeats stay fast |
-| `std/time.vel` | `now_sec sleep_ms sleep_sec` | **Known limit:** `now_sec` returns milliseconds, because `now()` does (§13.1) |
-| `std/util.vel` | `identity default coalesce repeat_val` | |
+**Mutation contract.** Most functions return new values and leave
+their inputs untouched. The ones that change what you pass in say so
+in their header and return the same value for chaining: `bag.add`,
+`counter.inc`, `map.put`, `memo.set`/`get_or`, `queue.enqueue`,
+`set.add`/`remove`, `stack.push_s`/`pop_s`. Note the asymmetry in
+`queue`: `enqueue` mutates, but `take_front` does **not** — it
+returns `[value, new_queue]` and you must keep the new queue.
+Returned lists/maps share their nested items with the input (shallow
+copies), so editing a nested list is visible through both.
+
+**Internal helpers.** Vela modules export every top-level name, so
+six internal helpers are technically reachable even though they are
+not public API and may change without notice: `check._check_need_num`,
+`counter._counter_need_num`, `logic._logic_need_list`,
+`result._result_need`, `stats._stats_need_list`, and `rand._trunc0`.
+That makes 197 exported names in total: 191 public functions plus
+these 6 helpers. Do not call the `_`-prefixed ones.
+
+| Module | Exports (public) | Notes |
+|--------|------------------|-------|
+| `std/art.vel` | `pick_ink blob ring ngon star checker bar` | Drawing helpers on the global canvas (§11); canvas state they set stays set. `checker(cell, c0, c1)` draws exactly `ceil(w/cell)` × `ceil(h/cell)` squares (partial at the edges) and throws when `cell` is not positive — `cell` 0 used to loop forever. `star` points must be a whole number ≥ 2; fractional `ngon` sides throw |
+| `std/bag.vel` | `empty add count_of to_list size` | Multiset; `add` mutates. Keys are typed: `1` and `"1"` are different items with different counts, and `to_list` returns items in their original kind (numbers stay numbers). Items must be text/number/bool/nil; amount must be a positive whole number |
+| `std/check.vel` | `assert_true assert_false assert_eq assert_nil assert_near` | Return `true` on pass, throw the message (a string) on failure. `assert_near(a, b, tolerance)` is for computed decimals; negative tolerance or non-numbers throw |
+| `std/chunk.vel` | `of slide` | `of` = consecutive pieces, `slide` = overlapping windows; neither mutates. A size that is not a positive whole number **throws** (it used to quietly give `[]`) |
+| `std/convert.vel` | `to_num to_str to_bool to_int` | `to_num`/`to_int` answer `nil` for no numeric meaning and never throw; `to_num(true)` is `1`, `to_num(false)` is `0`; `to_int` truncates toward zero and answers `nil` for inf/nan. `to_bool` accepts only recognized forms — `"true"/"1"/"yes"/"on"`, `"false"/"0"/"no"/"off"/""` (case/space-insensitive), bools, numbers (0 false, nan throws), `nil` false — and **throws** on anything else (`"maybe"`, `"2"`, `[]`) instead of calling it true |
+| `std/counter.vel` | `empty inc get_count total most_common` | Text-keyed counting map; `inc` mutates (amount may be fractional/negative). `most_common` is `[key, count]`, `nil` when empty, ties broken by sorted key order. Non-number stored values throw |
+| `std/encode.vel` | `to_hex from_hex to_json from_json` | `from_hex` is the inverse of `to_hex` (UTF-8 bytes, two digits per byte); odd length, non-hex digits, and invalid UTF-8 throw with the position named. `to_json`/`from_json` are the `std/json` format under other names; validation failures throw messages naming the function |
+| `std/env.vel` | `get set platform_name argv working_dir` | `get(name, fallback)` returns the fallback only when unset (set-to-`""` returns `""`); empty names and names containing `=` throw in both `get` and `set`. `set` stores `str(value)` for this process only; there is no unset |
+| `std/find.vel` | `index_of includes find_first find_first_or` | Exact typed equality (`1` does not match `"1"`); `index_of` shadows the built-in inside the module. `find_first` answers `nil` on no match; `find_first_or(xs, pred, fallback)` when `nil` could be a real match |
+| `std/fmt.vel` | `num_pad map_line bracket repeat_str` | `num_pad(-7, 5)` is `"-0007"` — sign-aware zero padding (other fills pad the sign as ordinary text). `repeat_str` throws on negative/fractional counts and builds by doubling. `map_line` rejects non-maps (a set no longer prints its internal markers) |
+| `std/io.vel` | `read write append exists remove list` | `read` on a directory **throws** (the raw built-in silently returned `""`, like an empty file). Failed read/write/append/list throw naming the path; only `exists`/`remove` report failure as `false`. Parent directories are never created |
+| `std/iter.vel` | `foreach filter_map fold enumerate_list` | Nothing mutates the input list. `filter_map` drops `nil` results, so `nil` can never be a kept value |
+| `std/json.vel` | `parse stringify stringify_pretty` | `stringify_pretty(v, indent := "  ")` is the indented form for files humans read; empty maps/lists stay `{}`/`[]`. All three validate and throw named errors: bad JSON, trailing junk, and values with no JSON form (function/range/enum/nan/inf/cycle) never become silent `null` |
+| `std/list.vel` | `head head_or tail last last_or sum_list map_list filter_list uniq flat len_list is_empty take drop rev sorted_list chunks` | Nothing mutates; returned lists are new (items shared). `head`/`last` answer `nil` when empty — `head_or`/`last_or` take a fallback. `take`/`drop` **throw** on negative or fractional counts. Own `chunks` implementation; shadows the built-in inside the module |
+| `std/logic.vel` | `all_true any_true none_true if_then` | Truthiness per element; empty list: `all_true`/`none_true` true, `any_true` false. `if_then` arguments evaluate eagerly — it is not a conditional |
+| `std/map.vel` | `get put key_list value_list size_map has_key merge map_values pick omit invert` | `put` mutates; everything else returns new maps. See below |
+| `std/math.vel` | `clamp abs_num sign minmax lerp in_range even odd round_to` | `clamp`/`in_range` **throw** on reversed bounds (`lo > hi`) instead of swapping or answering false; `even`/`odd` throw on fractional numbers. `round_to(x, places := 0)` rounds halves away from zero; negative/fractional `places` throws. `sign` shadows the built-in inside the module |
+| `std/memo.vel` | `empty has_key get set get_or size` | Plain map cache; `set`/`get_or` mutate. A stored `nil` counts as present; if the compute function throws, nothing is cached. No size limit or eviction |
+| `std/pair.vel` | `of first second swap` | A pair is a plain two-item list; `first`/`second`/`swap` throw on anything that is not exactly two items. `swap` returns a new pair |
+| `std/path.vel` | `join2 basename dirname extension` | `/` separators only; no Windows separators, no `.`/`..` resolution. `join2` collapses repeated slashes to exactly one (`join2("a//", "/b")` is `"a/b"`; `b` never replaces `a`) and throws on non-strings; `dirname` likewise ignores trailing/repeated slashes (`dirname("a//b")` is `"a"`, `dirname("//a/b")` is `"/a"`) |
+| `std/queue.vel` | `empty enqueue take_front front size is_empty` | FIFO held as a plain array. `enqueue` mutates and returns the same queue; `take_front` returns `[value, new_queue]` and does **not** mutate — keep the returned queue. Non-array input throws |
+| `std/rand.vel` | `unit int_between pick chance shuffle` | No seed API: test bounds/membership, never exact values. `int_between(lo, hi)` is inclusive and **throws** on reversed or fractional bounds (no silent swap). `chance(p)` throws outside 0..1 (`chance(0)` always false, `chance(1)` always true); `shuffle` returns a new array, input unchanged; `pick([])` is `nil` |
+| `std/range.vel` | `ints ints_by` | Inclusive at both ends, plain lists. An empty span is `[]`, but `ints_by` step 0 **throws**; fractional bounds/step throw |
+| `std/result.vel` | `ok err is_ok is_err unwrap_or unwrap map_ok and_then` | Plain maps `%{ok: true, value: ...}` / `%{ok: false, error: ...}`, shape-validated by every reader: a forged or half-built result (`%{}`, `%{ok: true}` with no value) throws instead of being read as ok/err. `unwrap` throws the error message on `err`; `and_then` chains result-returning steps and throws if a step returns a non-result |
+| `std/set.vel` | `new_set from_list to_list add remove has_item unite common without` | `add`/`remove` mutate in place and return the set; `unite`/`common`/`without` return new sets. Membership is typed (`1` ≠ `"1"`). `to_list` order is not promised — sort it yourself when order matters |
+| `std/sort.vel` | `asc desc sorted_copy by_key by_key_desc` | Every function returns a new list; input never changes. Sorting is **stable**, including `desc`/`by_key_desc` — equal items/keys keep their original order (ties never flip). `by_key`/`by_key_desc` sort maps/records/pairs by a key function; keys must be all numbers or all text |
+| `std/stack.vel` | `empty push_s pop_s peek size is_empty` | LIFO held as a plain array; `push_s`/`pop_s` mutate. `pop_s` on empty gives `nil`, unlike built-in `pop`. Non-array input throws |
+| `std/stats.vel` | `mean min_of max_of sum_sq count median variance stdev` | Empty input: `mean`/`min_of`/`max_of`/`median`/`variance`/`stdev` give `nil`, `sum_sq`/`count` give 0. `median` averages the two middle values on an even count and does not reorder the input. `variance` is **population** variance (divide by n, not n−1); `stdev` is its square root. Non-array input and non-number elements throw |
+| `std/str.vel` | `upper lower pad pad_end contains_str starts ends strip chars_of replace_all is_blank join_with` | Text arguments must be strings and throw otherwise (padding also accepts a number). Padding follows the exact-width pattern rule (below). `is_blank(nil)` is true on purpose; `is_blank(0)`/`is_blank(false)` throw |
+| `std/table.vel` | `col where_eq nrows` | Array-of-maps rows; nothing mutates, result rows are the same maps. Missing key: `col` gives `nil`, `where_eq` never matches (not even `nil` — only an explicitly stored `nil` matches). Non-array rows, non-string keys, and non-map rows (including records) throw |
+| `std/text.vel` | `lines words count_char repeat_text title_case pad_left pad_right` | `lines` strips the `\r` of CRLF endings (`"a\r\nb"` → `["a", "b"]`). `title_case` starts a word after whitespace **or a hyphen** (`"mary-jane watson"` → `"Mary-Jane Watson"`; apostrophes stay inside a word). `pad_left`/`pad_right` shadow the built-ins inside the module and follow the exact-width pattern rule (below); `repeat_text` requires a whole-number count ≥ 0 and builds by doubling |
+| `std/time.vel` | `now_sec sleep_ms sleep_sec` | `now_sec()` returns **true seconds** since the epoch as a fractional number. (It used to return milliseconds by passing `now()` through; the built-in `now()` is still milliseconds — §13.1. Code that treated `now_sec()` as ms must switch to `now()`.) Negative sleeps are no-ops; non-numbers throw |
+| `std/util.vel` | `identity default coalesce repeat_val` | Only `nil` counts as missing — `0`, `""`, and `false` are real values. `repeat_val` throws on negative/fractional counts; repeated maps/arrays are shared, not copied |
+
+**The exact-width padding rule** (shared by `text.pad_left`/
+`text.pad_right`, `str.pad`/`str.pad_end`, and `fmt.num_pad`): a fill
+longer than one character repeats as a pattern and is cut to exactly
+the missing width, so a padded result is always exactly `width`
+characters when padding was needed — `pad_left("7", 5, "ab")` is
+`"abab7"`, never an overshoot. An empty or `nil` fill, and a
+negative, fractional, or non-number width, throw. (The built-in
+`pad_left`/`pad_right` differ: they keep only the fill's first
+character and truncate fractional widths, §13.4.)
 
 `std/map.vel` helpers in detail:
 
@@ -1036,8 +1076,11 @@ source is the detail.
 - `map_values(m, f)` — new map, `f` applied to every value.
 - `pick(m, wanted)` / `omit(m, unwanted)` — new map with only / without
   the given keys.
-- `invert(m)` — keys and values swapped; values become text keys via
-  `str()`.
+- `invert(m)` — keys and values swapped; values become text keys
+  (`1` becomes `"1"`, `true` becomes `"true"`). It **throws** when two
+  values would land on the same key — including `1` and `"1"` — and on
+  values with no honest text key (`nil`, lists, maps, sets,
+  functions), so inverting never silently drops an entry.
 
 ## 15. Limits and known defects
 
@@ -1058,7 +1101,7 @@ the broken behaviour.
 | Canvas | 1..8192 per side, one global canvas, BMP/PPM export (§11) |
 | Regex | ECMAScript syntax via the host regex engine, byte-based, not Unicode-aware |
 | Random | `random()` in [0, 1), seeded from OS entropy, no seed API |
-| Time | `now()` is milliseconds since the epoch; `cpu_time()` is process seconds |
+| Time | Built-in `now()` is milliseconds since the epoch; std/time `now_sec()` is true seconds; `cpu_time()` is process seconds |
 | Memory | No language-level limit; `mem_usage()` reports RSS |
 | Platform | `platform()` is compile-time; `run()` needs a POSIX shell; paths use `/` |
 | Determinism | Map/set iteration and printing order is sorted internal key order; `list_dir` order is unspecified |
@@ -1081,4 +1124,4 @@ Known defects in the current implementation:
 | `contains` vs `in` | `contains(range, x)` throws while `x in range` works (§4.4) |
 | Interpolation | `"${"in"}"` is a parse error; interpolated expressions cannot contain string literals (§1.5) |
 | Native arity | Extra arguments to some natives are silently ignored; `exit("x")` exits 0; `sleep(-1)` is a no-op (§13) |
-| `str()`-key collisions | `group_by`, std/bag, and similar key by `str()`, so `1` and `"1"` collide (§13.5, §14) |
+| `str()`-key collisions | `group_by` keys by `str()` of the callback result, so `1` and `"1"` collide (§13.5). (std/bag no longer has this defect: its keys are typed, §14) |

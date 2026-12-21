@@ -1,8 +1,86 @@
-// std/set — set helpers (#{...} and set builtins)
+// std/set — helpers for sets (#{...}: each item held at most once)
+//
+// Import:
+//   import "std/set.vel" as Set;
+//   tags := Set.from_list(["red", "blue", "red"]);
+//   Set.has_item(tags, "red")   // true
+//   Set.to_list(tags)           // ["blue", "red"]
+//
+// Conventions for this module:
+//   * add and remove CHANGE the set you pass in (and return it, so
+//     calls can chain). unite, common and without leave both inputs
+//     untouched and return a NEW set.
+//   * Membership is exact: 1 and "1" are different items, and lists
+//     or maps compare by their contents.
+//   * Bad input throws with a message naming the function.
+//   * len(s) gives the item count; there is no size function here
+//     because the builtin already says it.
+
+// new_set() — a new empty set, ready for add.
 new_set() ==> #{};
-add(s, x) ==> set_add(s, x);
-remove(s, x) ==> set_remove(s, x);
-has_item(s, x) ==> set_has(s, x);
-unite(a, b) ==> set_union(a, b);
-common(a, b) ==> set_intersect(a, b);
-without(a, b) ==> set_difference(a, b);
+
+// from_list(xs) — new set holding each item of xs once; duplicates
+// in xs collapse. Throws: xs is not a list.
+from_list(xs) ==> {
+    when not (xs is arr) { throw "set.from_list: xs must be a list, got " + type(xs); }
+    _set_out <- #{};
+    repeat x in xs { set_add(_set_out, x); }
+    -> _set_out;
+};
+
+// to_list(s) — new list of s's items. Order is not promised (today
+// numbers and text come out sorted, but do not rely on it — sort the
+// result yourself when order matters). Throws: s is not a set.
+to_list(s) ==> {
+    when not (s is set) { throw "set.to_list: s must be a set, got " + type(s); }
+    _set_out <- [];
+    repeat x in s { push(_set_out, x); }
+    -> _set_out;
+};
+
+// add(s, x) — put x into s IN PLACE and return s itself. Adding an
+// item s already holds changes nothing. Every other name holding
+// the same set sees the change; use unite(s, #{x}) for a copy.
+// Throws: s is not a set.
+add(s, x) ==> {
+    when not (s is set) { throw "set.add: s must be a set, got " + type(s); }
+    -> set_add(s, x);
+};
+
+// remove(s, x) — take x out of s IN PLACE and return s itself.
+// Removing an item s does not hold changes nothing.
+// Throws: s is not a set.
+remove(s, x) ==> {
+    when not (s is set) { throw "set.remove: s must be a set, got " + type(s); }
+    -> set_remove(s, x);
+};
+
+// has_item(s, x) — true when x is in s. Throws: s is not a set.
+has_item(s, x) ==> {
+    when not (s is set) { throw "set.has_item: s must be a set, got " + type(s); }
+    -> set_has(s, x);
+};
+
+// unite(a, b) — NEW set with every item of a and of b.
+// Neither input changes. Throws: a or b is not a set.
+unite(a, b) ==> {
+    when not (a is set) { throw "set.unite: a must be a set, got " + type(a); }
+    when not (b is set) { throw "set.unite: b must be a set, got " + type(b); }
+    -> set_union(a, b);
+};
+
+// common(a, b) — NEW set with only the items held by both a and b.
+// Neither input changes. Throws: a or b is not a set.
+common(a, b) ==> {
+    when not (a is set) { throw "set.common: a must be a set, got " + type(a); }
+    when not (b is set) { throw "set.common: b must be a set, got " + type(b); }
+    -> set_intersect(a, b);
+};
+
+// without(a, b) — NEW set with the items of a that are not in b.
+// Neither input changes. Throws: a or b is not a set.
+without(a, b) ==> {
+    when not (a is set) { throw "set.without: a must be a set, got " + type(a); }
+    when not (b is set) { throw "set.without: b must be a set, got " + type(b); }
+    -> set_difference(a, b);
+};

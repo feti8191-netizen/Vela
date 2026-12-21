@@ -1,6 +1,120 @@
-// std/sort — sorting helpers (uses builtin sorted when present)
-asc(xs) ==> sorted(xs);
-// simple reverse of sorted for desc
-desc(xs) ==> reverse(sorted(xs));
-// sort copy without mutating intent
-sorted_copy(xs) ==> sorted(xs);
+// std/sort — sorting lists without changing the original
+//
+// Import:
+//   import "std/sort.vel" as Sort;
+//   Sort.asc([3, 1, 2])                          // [1, 2, 3]
+//   Sort.desc([3, 1, 2])                         // [3, 2, 1]
+//   players := [%{name: "Ada", score: 9}, %{name: "Bo", score: 12}];
+//   Sort.by_key_desc(players, (p) ==> p.score)       // Bo first
+//
+// Conventions for this module:
+//   * Every function returns a NEW list; the list you pass in never
+//     changes. Items inside are shared, not copied.
+//   * Sorting is stable: items that compare equal keep the order
+//     they had in the input — in desc and by_key_desc too, so tied
+//     leaderboard entries stay in sign-up order instead of flipping.
+//   * asc/desc/sorted_copy order the items themselves, so items must
+//     be all numbers or all text. by_key/by_key_desc order by a key function
+//     instead, which is how lists of maps, pairs or records sort.
+//   * A nan item/key throws in every function here: nan is neither
+//     smaller nor larger than any number, so it has no place in an
+//     ordering (a comparator that pretends otherwise is not
+//     transitive and the result would be arbitrary). inf and -inf
+//     order normally, at the two ends.
+//   * Bad input throws with a message naming the function.
+
+// asc(xs) — new list sorted smallest first.
+// Throws: xs is not a list, items are not all numbers / all text,
+// or an item is nan.
+asc(xs) ==> {
+    when not (xs is arr) { throw "sort.asc: xs must be a list, got " + type(xs); }
+    -> sorted(xs);
+};
+
+// desc(xs) — new list sorted largest first. Equal items keep their
+// original order (this is not just asc reversed, which would flip
+// ties). Throws: xs is not a list, items are not all numbers /
+// all text, or an item is nan.
+desc(xs) ==> {
+    when not (xs is arr) { throw "sort.desc: xs must be a list, got " + type(xs); }
+    -> by_key_desc(xs, (x) ==> x);
+};
+
+// sorted_copy(xs) — new list sorted smallest first; the same result
+// as asc. The name exists for call sites that want to say out loud
+// "the original stays as it is".
+// Throws: xs is not a list, items are not all numbers / all text,
+// or an item is nan.
+sorted_copy(xs) ==> {
+    when not (xs is arr) { throw "sort.sorted_copy: xs must be a list, got " + type(xs); }
+    -> sorted(xs);
+};
+
+// by_key(xs, key) — new list sorted smallest first by key(item). Keys
+// must be all numbers or all text. Equal keys keep their original
+// order. Example: by_key(players, (p) ==> p.score).
+// Throws: xs is not a list; key is not a function; a key is neither
+// a number nor text, or keys mix numbers and text; key itself throws.
+by_key(xs, key) ==> {
+    when not (xs is arr) { throw "sort.by_key: xs must be a list, got " + type(xs); }
+    when not (key is fn) { throw "sort.by_key: key must be a function, got " + type(key); }
+    _sort_decorated <- [];
+    _sort_index <- 0;
+    repeat x in xs {
+        _sort_key := key(x);
+        when not (_sort_key is num) and not (_sort_key is str) {
+            throw "sort.by_key: keys must be numbers or text, got " + type(_sort_key);
+        }
+        when _sort_key is num and _sort_key != _sort_key {
+            throw "sort.by_key: keys must not be nan — nan cannot be ordered; remove it or replace it before sorting";
+        }
+        when _sort_index > 0 and type(_sort_key) != type(_sort_decorated[0][0]) {
+            throw "sort.by_key: keys must not mix numbers and text";
+        }
+        push(_sort_decorated, [_sort_key, _sort_index, x]);
+        _sort_index <- _sort_index + 1;
+    }
+    _sort_ordered := sorted(_sort_decorated, (a, b) ==> {
+        when a[0] < b[0] { -> -1; }
+        when a[0] > b[0] { -> 1; }
+        -> a[1] - b[1];
+    });
+    _sort_out <- [];
+    repeat d in _sort_ordered { push(_sort_out, d[2]); }
+    -> _sort_out;
+};
+
+// by_key_desc(xs, key) — new list sorted largest first by key(item).
+// Keys must be all numbers or all text. Equal keys keep their
+// original order, so ties never flip. Example:
+// by_key_desc(players, (p) ==> p.score) puts the top score first.
+// Throws: xs is not a list; key is not a function; a key is neither
+// a number nor text, or keys mix numbers and text; key itself throws.
+by_key_desc(xs, key) ==> {
+    when not (xs is arr) { throw "sort.by_key_desc: xs must be a list, got " + type(xs); }
+    when not (key is fn) { throw "sort.by_key_desc: key must be a function, got " + type(key); }
+    _sort_decorated <- [];
+    _sort_index <- 0;
+    repeat x in xs {
+        _sort_key := key(x);
+        when not (_sort_key is num) and not (_sort_key is str) {
+            throw "sort.by_key_desc: keys must be numbers or text, got " + type(_sort_key);
+        }
+        when _sort_key is num and _sort_key != _sort_key {
+            throw "sort.by_key_desc: keys must not be nan — nan cannot be ordered; remove it or replace it before sorting";
+        }
+        when _sort_index > 0 and type(_sort_key) != type(_sort_decorated[0][0]) {
+            throw "sort.by_key_desc: keys must not mix numbers and text";
+        }
+        push(_sort_decorated, [_sort_key, _sort_index, x]);
+        _sort_index <- _sort_index + 1;
+    }
+    _sort_ordered := sorted(_sort_decorated, (a, b) ==> {
+        when a[0] > b[0] { -> -1; }
+        when a[0] < b[0] { -> 1; }
+        -> a[1] - b[1];
+    });
+    _sort_out <- [];
+    repeat d in _sort_ordered { push(_sort_out, d[2]); }
+    -> _sort_out;
+};

@@ -1,13 +1,92 @@
-// std/result — lightweight ok/err as maps
+// std/result — lightweight ok/err results as plain maps.
+//
+// Import (from the repo root, or adjust the path to your file):
+//     import "std/result.vel" as Result;
+//     parse_age(text) ==> {
+//         _age := try_num(text);
+//         when _age == nil { -> Result.err("age is not a number"); }
+//         -> Result.ok(_age);
+//     };
+//
+// A result is exactly one of:
+//     ok(value)     ->  %{ok: true,  value: value}
+//     err(message)  ->  %{ok: false, error: message}
+// Use results when failure is an expected answer the caller must
+// handle (bad user input), and throw when it is a bug.
+//
+// Conventions: every reader validates the shape. A map that is
+// not a result — %{}, %{ok: true} with no value, a bare number —
+// throws instead of being quietly read as ok or err, so a forged
+// or half-built result cannot slip through a pipeline.
+
+_result_need(r) ==> {
+    when not (r is map) or not (r.ok is bool) or
+         (r.ok and not has(r, "value")) or
+         (not r.ok and not has(r, "error")) or
+         (r.ok and has(r, "error")) or (not r.ok and has(r, "value")) or
+         len(keys(r)) != 2 {
+        throw "expected a result from ok()/err(), got " + str(r);
+    }
+    -> true;
+};
+
+// ok(value) — wrap a successful value. value may be anything,
+//   including nil: ok(nil) is still a success.
 ok(value) ==> %{ok: true, value: value};
+
+// err(message) — wrap a failure. message is usually a readable
+//   string saying what went wrong and how to fix it.
 err(message) ==> %{ok: false, error: message};
-is_ok(r) ==> r.ok == true;
-is_err(r) ==> r.ok == false;
+
+// is_ok(r) / is_err(r) — which kind of result r is. Exactly one
+//   of them is true for a real result; anything else throws.
+is_ok(r) ==> {
+    _result_need(r);
+    -> r.ok == true;
+};
+is_err(r) ==> {
+    _result_need(r);
+    -> r.ok == false;
+};
+
+// unwrap_or(r, fallback) — the value when ok, otherwise fallback:
+//   unwrap_or(parse_age(text), 18). Never throws for a real err.
 unwrap_or(r, fallback) ==> {
+    _result_need(r);
     when r.ok { -> r.value; }
     else { -> fallback; }
 };
+
+// unwrap(r) — the value when ok; when err, throws the error
+//   message. Use it where failure really is exceptional and the
+//   caller would rather crash loudly than continue.
+unwrap(r) ==> {
+    _result_need(r);
+    when r.ok { -> r.value; }
+    else { throw str(r.error); }
+};
+
+// map_ok(r, f) — transform a successful value with f, keeping it
+//   wrapped: map_ok(ok(5), (x) ==> x * 2) is ok(10). An err passes
+//   through untouched and f is never called.
 map_ok(r, f) ==> {
+    _result_need(r);
+    when not (f is function) { throw "map_ok expects a function, got " + str(f); }
     when r.ok { -> ok(f(r.value)); }
     else { -> r; }
+};
+
+// and_then(r, f) — chain a next step that itself returns a
+//   result: and_then(parse_age(text), check_adult), where
+//   check_adult(age) returns ok(age) or err("too young").
+//   An err short-circuits: f is never called and the original
+//   error flows on. Throws when f returns a non-result, so a
+//   step that forgets ok()/err() fails at the seam, not later.
+and_then(r, f) ==> {
+    _result_need(r);
+    when not (f is function) { throw "and_then expects a function, got " + str(f); }
+    when not r.ok { -> r; }
+    _result_next := f(r.value);
+    _result_need(_result_next);
+    -> _result_next;
 };

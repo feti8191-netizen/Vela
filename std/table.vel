@@ -1,21 +1,76 @@
-// std/table — list-of-maps helpers (simple rows)
-// column values: table_col(rows, "name") -> [row.name, ...]
+// std/table — helpers for a table held as an array of maps
+//
+// Import:  import "std/table.vel" as T;
+// Then:    T.col(rows, "age"), T.where_eq(rows, "team", "core")
+//
+// A table is an array of row maps: [%{name: "Ada", age: 36}, ...].
+// Rows may be ragged — a row missing a key is normal data here, not
+// an error — and each function below says what a missing key means
+// for it. Rows must be plain maps: records are not accepted (their
+// fields are read with dot access, not row[key]) and throw a clear
+// message instead of a confusing one. Keys are strings.
+//
+// Nothing here mutates the table or its rows. Results are new arrays,
+// but the row maps inside them are the same maps you passed in —
+// editing a row through a result edits it in the original table too.
+
+// col(rows, key) -> arr
+//   One value per row, in row order: row[key] where the key exists,
+//   nil where it does not. The result always has nrows(rows)
+//   entries, so columns from the same table line up by index.
+//   A row that stores nil explicitly and a row missing the key both
+//   give nil — col cannot tell them apart. Throws when rows is not
+//   an array, key is not a string, or a row is not a map.
 col(rows, key) ==> {
-    out <- [];
-    repeat row in rows {
-        when has(row, key) { push(out, row[key]); }
-        else { push(out, nil); }
+    when type(rows) != "arr" {
+        throw "table.col expects an array of row maps, got " + type(rows);
     }
-    -> out;
+    when type(key) != "str" {
+        throw "table.col expects a string key, got " + type(key);
+    }
+    _table_out <- [];
+    repeat _table_row in rows {
+        when type(_table_row) != "map" or has(_table_row, "__record") or has(_table_row, "__set") {
+            throw "table.col rows must be plain maps (not records or sets), got a row of type " + type(_table_row);
+        }
+        when has(_table_row, key) { push(_table_out, _table_row[key]); }
+        else { push(_table_out, nil); }
+    }
+    -> _table_out;
 };
-// filter rows where row[key] == value
+
+// where_eq(rows, key, value) -> arr of row maps
+//   The rows whose row[key] equals value, in original order.
+//   Equality is exact and typed: 1 does not match "1". A row
+//   missing key never matches — not even when value is nil; only a
+//   row that explicitly stores nil matches where_eq(rows, key, nil).
+//   No matches gives [], never nil. Throws on the same bad inputs
+//   as col().
 where_eq(rows, key, value) ==> {
-    out <- [];
-    repeat row in rows {
-        when has(row, key) {
-            when row[key] == value { push(out, row); }
+    when type(rows) != "arr" {
+        throw "table.where_eq expects an array of row maps, got " + type(rows);
+    }
+    when type(key) != "str" {
+        throw "table.where_eq expects a string key, got " + type(key);
+    }
+    _table_out <- [];
+    repeat _table_row in rows {
+        when type(_table_row) != "map" or has(_table_row, "__record") or has(_table_row, "__set") {
+            throw "table.where_eq rows must be plain maps (not records or sets), got a row of type " + type(_table_row);
+        }
+        when has(_table_row, key) {
+            when _table_row[key] == value { push(_table_out, _table_row); }
         }
     }
-    -> out;
+    -> _table_out;
 };
-nrows(rows) ==> len(rows);
+
+// nrows(rows) -> num
+//   How many rows the table has. Throws when rows is not an array
+//   (it used to happily report nrows("abc") as 3, counting letters).
+nrows(rows) ==> {
+    when type(rows) != "arr" {
+        throw "table.nrows expects an array of row maps, got " + type(rows);
+    }
+    -> len(rows);
+};

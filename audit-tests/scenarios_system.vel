@@ -1,0 +1,370 @@
+// Vela system scenarios — std/io, path, env, time, art, table,
+// queue, stack used as real small programs, not isolated calls.
+//
+// Run from the repo root:  ./vela audit-tests/scenarios_system.vel
+// (io.list() below expects the repo root as working directory, and
+// argv is expected to have no extra arguments.)
+//
+// Every exported function of the eight modules is exercised.
+// Deterministic output (platform/cwd/clock values are reported as
+// checked facts, never raw, so this output is stable):
+//
+//   processed ["resize", "thumbnail", "watermark"] left 0
+//   undo ["undo watermark", "undo thumbnail"] next undo resize
+//   layout src/main.vel | project/src | vel | assets/img/logo.png
+//   file job log
+//   resize done
+//    listed true removed true
+//   report rows 4 core ["Ada", "Alan"] scores [90, 70, nil, 85]
+//   bonus_nil_rows 1
+//   env mode scenario empty_is_set true platform_known true
+//   argv_count 0 cwd_ok true
+//   now_sec_is_seconds true slept true
+//   checker_pixels 5400 5400 0
+//   shapes_ok true
+//   colliding_globals_ok true
+//   scenarios_system_ok <N> checks
+//
+// No files are left behind: the one temp file is removed before the
+// assertions that could throw, and the art is never saved.
+
+import "../std/check.vel" as C;
+import "../std/io.vel" as IO;
+import "../std/path.vel" as P;
+import "../std/env.vel" as E;
+import "../std/time.vel" as Time;
+import "../std/art.vel" as A;
+import "../std/table.vel" as T;
+import "../std/queue.vel" as Q;
+import "../std/stack.vel" as Stack;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> {
+    try { f(); } catch e { -> true; }
+    -> false;
+};
+
+// ------------------------------------------------------------------
+// Scenario 1: an image-job pipeline. Jobs wait in a queue (first in,
+// first out); every finished job pushes its undo action on a stack
+// (last done, first undone).
+// ------------------------------------------------------------------
+jobs <- Q.empty();
+check("queue starts empty", Q.is_empty(jobs) and Q.size(jobs) == 0);
+check("front of empty queue is nil", Q.front(jobs) == nil);
+empty_take := Q.take_front(jobs);
+check("take_front of empty is [nil, same queue]",
+      empty_take[0] == nil and Q.is_empty(empty_take[1]));
+
+Q.enqueue(jobs, "resize");
+Q.enqueue(jobs, "thumbnail");
+Q.enqueue(jobs, "watermark");
+check("queue size after enqueue", Q.size(jobs) == 3);
+check("front is the oldest job", Q.front(jobs) == "resize");
+
+undo := Stack.empty();
+check("stack starts empty", Stack.is_empty(undo) and Stack.size(undo) == 0);
+check("peek/pop of empty stack are nil",
+      Stack.peek(undo) == nil and Stack.pop_s(undo) == nil);
+
+processed <- [];
+until Q.is_empty(jobs) {
+    pair := Q.take_front(jobs);
+    jobs <- pair[1];
+    push(processed, pair[0]);
+    Stack.push_s(undo, "undo " + pair[0]);
+}
+print("processed", processed, "left", Q.size(jobs));
+check("jobs ran in queue order",
+      processed == ["resize", "thumbnail", "watermark"]);
+check("undo stack holds one action per job", Stack.size(undo) == 3);
+check("peek shows the newest undo first",
+      Stack.peek(undo) == "undo watermark");
+
+undone <- [Stack.pop_s(undo), Stack.pop_s(undo)];
+print("undo", undone, "next", Stack.peek(undo));
+check("undo runs newest-first",
+      undone == ["undo watermark", "undo thumbnail"]);
+check("one undo remains", Stack.size(undo) == 1 and not Stack.is_empty(undo));
+
+// nil is a storable item in both; is_empty is how you tell it apart
+// from "nothing there".
+nil_q := Q.empty();
+Q.enqueue(nil_q, nil);
+check("queued nil still counts", Q.size(nil_q) == 1 and Q.front(nil_q) == nil);
+nil_s := Stack.empty();
+Stack.push_s(nil_s, nil);
+check("stacked nil still counts",
+      Stack.size(nil_s) == 1 and Stack.peek(nil_s) == nil
+      and Stack.pop_s(nil_s) == nil and Stack.is_empty(nil_s));
+check("queue rejects a non-array", throws(() ==> Q.size("abc")));
+check("stack rejects a non-array", throws(() ==> Stack.peek("abc")));
+
+// ------------------------------------------------------------------
+// Scenario 2: a project layout built with path joins, then a job log
+// written, appended, listed, read back, and removed with io.
+// ------------------------------------------------------------------
+src := P.join2("project", "src");
+main_file := P.join2(src + "/", "/main.vel");
+logo := P.join2(P.join2("assets", "img/"), "logo.png");
+print("layout", P.join2("src", "main.vel"), "|",
+      P.dirname(main_file), "|", P.extension(main_file), "|", logo);
+check("join2 collapses extra slashes", main_file == "project/src/main.vel");
+check("join2 empty pieces", P.join2("", "b") == "b" and P.join2("a", "") == "a");
+check("join2 root", P.join2("/", "b") == "/b" and P.join2("a", "/") == "a/");
+check("basename", P.basename(main_file) == "main.vel");
+check("basename ignores trailing slash", P.basename("a/b/") == "b");
+check("basename of root and empty", P.basename("/") == "" and P.basename("") == "");
+check("dirname", P.dirname("/home/u/file.vel") == "/home/u");
+check("dirname of root file and bare file",
+      P.dirname("/file.vel") == "/" and P.dirname("file.vel") == ".");
+check("dirname collapses repeated slashes",
+      P.dirname("a//b") == "a" and P.dirname("//a/b") == "/a");
+check("extension", P.extension("a.tar.gz") == "gz");
+check("extension of dotfile and noext",
+      P.extension(".vel") == "" and P.extension("noext") == ""
+      and P.extension("dir.name/f") == "");
+check("join2 rejects non-strings", throws(() ==> P.join2(1, "b")));
+
+log_path := "/tmp/vela_scenarios_system_log.txt";
+IO.remove(log_path);
+existed_before := IO.exists(log_path);
+IO.write(log_path, "job log\n");
+IO.append(log_path, "resize done\n");
+listed := contains(IO.list("/tmp"), "vela_scenarios_system_log.txt");
+contents := IO.read(log_path);
+removed := IO.remove(log_path);
+exists_after := IO.exists(log_path);
+print("file", contents, "listed", listed, "removed", removed);
+check("log did not exist before", not existed_before);
+check("write+append+read round-trips", contents == "job log\nresize done\n");
+check("list sees the file by name", listed);
+check("remove reports true, then the file is gone", removed and not exists_after);
+check("remove of a missing file is false, not a throw",
+      IO.remove(log_path) == false);
+check("exists sees directories too", IO.exists("std"));
+check("list() defaults to the working directory",
+      contains(IO.list(), "std") and contains(IO.list("std"), "io.vel"));
+check("read of a missing file throws", throws(() ==> IO.read(log_path)));
+check("read of a directory throws instead of returning empty",
+      throws(() ==> IO.read("std")));
+check("write with non-string content throws",
+      throws(() ==> IO.write(log_path, 42)));
+check("list of a missing directory throws",
+      throws(() ==> IO.list("/tmp/vela_scenarios_system_nope")));
+
+// ------------------------------------------------------------------
+// Scenario 3: a team report from a ragged table. One row has no
+// score key at all; one stores bonus nil explicitly.
+// ------------------------------------------------------------------
+rows := [
+    %{name: "Ada", team: "core", score: 90, bonus: 5},
+    %{name: "Grace", team: "docs", score: 70, bonus: nil},
+    %{name: "Alan", team: "core"},
+    %{name: "Edsger", team: "docs", score: 85, bonus: 3}
+];
+core_names := T.col(T.where_eq(rows, "team", "core"), "name");
+scores := T.col(rows, "score");
+print("report rows", T.nrows(rows), "core", core_names, "scores", scores);
+bonus_nil := T.where_eq(rows, "bonus", nil);
+print("bonus_nil_rows", len(bonus_nil));
+check("nrows counts rows", T.nrows(rows) == 4);
+check("where_eq keeps order, col lines up", core_names == ["Ada", "Alan"]);
+check("missing key reads as nil in col", scores == [90, 70, nil, 85]);
+check("where_eq nil matches only explicit nil, not missing",
+      len(bonus_nil) == 1 and bonus_nil[0].name == "Grace");
+check("where_eq with no matches is []",
+      T.where_eq(rows, "team", "ops") == []);
+check("where_eq equality is typed", T.where_eq(rows, "score", "90") == []);
+check("col of an unknown key is all nil",
+      T.col(rows, "nope") == [nil, nil, nil, nil]);
+check("table rejects a non-array", throws(() ==> T.nrows("abc")));
+check("table rejects non-map rows", throws(() ==> T.col([1], "x")));
+
+// ------------------------------------------------------------------
+// Scenario 4: process facts and honest time units. Values that vary
+// by machine (platform, cwd, clock) are checked by structure/bounds.
+// ------------------------------------------------------------------
+E.set("VELA_SCENARIO_SYSTEM_MODE", "scenario");
+E.set("VELA_SCENARIO_SYSTEM_EMPTY", "");
+mode := E.get("VELA_SCENARIO_SYSTEM_MODE", "unset");
+empty_is_set := E.get("VELA_SCENARIO_SYSTEM_EMPTY", "fallback") == "";
+platform_known := E.platform_name() == "linux"
+    or E.platform_name() == "macos" or E.platform_name() == "windows";
+print("env mode", mode, "empty_is_set", empty_is_set,
+      "platform_known", platform_known);
+check("set then get round-trips", mode == "scenario");
+check("empty variable is set, fallback not used", empty_is_set);
+check("unset variable gives the fallback",
+      E.get("VELA_SCENARIO_SYSTEM_UNSET_XYZ", "fallback") == "fallback");
+check("unset variable without fallback is nil",
+      E.get("VELA_SCENARIO_SYSTEM_UNSET_XYZ") == nil);
+E.set("VELA_SCENARIO_SYSTEM_NUM", 42);
+check("set stores str(value)", E.get("VELA_SCENARIO_SYSTEM_NUM") == "42");
+check("bad variable names throw",
+      throws(() ==> E.get("A=B")) and throws(() ==> E.set("", "x")));
+check("platform is a known name", platform_known);
+
+argv := E.argv();
+argv_all_str <- true;
+repeat a in argv { when type(a) != "str" { argv_all_str <- false; } }
+cwd_ok := type(E.working_dir()) == "str" and len(E.working_dir()) > 0;
+print("argv_count", len(argv), "cwd_ok", cwd_ok);
+check("argv is an array of strings", type(argv) == "arr" and argv_all_str);
+check("working_dir is a non-empty string", cwd_ok);
+
+// now_sec is true seconds: same magnitude as now()/1000 (the builtin
+// now() is milliseconds), nowhere near now() itself.
+t_sec := Time.now_sec();
+now_sec_is_seconds := t_sec > 1700000000 and t_sec < 4102444800
+    and abs(t_sec * 1000 - now()) < 5000;
+sleep_start := now();
+sleep_ret := Time.sleep_ms(30);
+Time.sleep_sec(0.02);
+slept := now() - sleep_start >= 40 and now() - sleep_start < 5000;
+print("now_sec_is_seconds", now_sec_is_seconds, "slept", slept);
+check("now_sec returns seconds, not milliseconds", now_sec_is_seconds);
+check("sleep_ms and sleep_sec actually pause", slept and sleep_ret == nil);
+check("negative sleep is a no-op returning nil", Time.sleep_ms(-100) == nil);
+check("sleep rejects non-numbers",
+      throws(() ==> Time.sleep_ms("soon"))
+      and throws(() ==> Time.sleep_sec("soon")));
+
+// ------------------------------------------------------------------
+// Scenario 5: art shapes, verified by counting pixels. A 120x90
+// canvas with 30px checker cells is exactly 4x3 squares, half of
+// each color, nothing left over.
+// ------------------------------------------------------------------
+canvas(120, 90);
+ground("#000000");
+A.checker(30, "#102030", "#405060");
+c0_count <- 0;
+c1_count <- 0;
+other_count <- 0;
+repeat y from 0 through 89 {
+    repeat x from 0 through 119 {
+        p := art_get_pixel(x, y);
+        when p == [16, 32, 48] { c0_count <- c0_count + 1; }
+        else when p == [64, 80, 96] { c1_count <- c1_count + 1; }
+        else { other_count <- other_count + 1; }
+    }
+}
+print("checker_pixels", c0_count, c1_count, other_count);
+check("checker covers the canvas exactly, half and half",
+      c0_count == 5400 and c1_count == 5400 and other_count == 0);
+check("checker top-left is c0 and alternates",
+      art_get_pixel(15, 15) == [16, 32, 48]
+      and art_get_pixel(45, 15) == [64, 80, 96]);
+check("checker rejects a zero cell instead of looping forever",
+      throws(() ==> A.checker(0, "#000000", "#ffffff")));
+
+canvas(120, 90);
+ground("#000000");
+picked := A.pick_ink(["#123456"]);
+check("pick_ink from a one-color palette is that color",
+      picked == "#123456");
+check("pick_ink from an empty palette is nil",
+      A.pick_ink([]) == nil);
+check("pick_ink rejects a non-array",
+      throws(() ==> A.pick_ink("#123456")));
+
+A.blob(30, 30, 20, "#ff0000");
+check("blob fills its center, size is diameter",
+      art_get_pixel(30, 30) == [255, 0, 0]
+      and art_get_pixel(41, 30) == [0, 0, 0]);
+A.ring(80, 30, 40, "#00ff00", 2);
+check("ring strokes the edge and leaves the center",
+      art_get_pixel(100, 30) == [0, 255, 0]
+      and art_get_pixel(80, 30) == [0, 0, 0]);
+ink("#0000ff");
+no_edge();
+A.ngon(30, 65, 15, 6);
+check("ngon fills with the current ink",
+      art_get_pixel(30, 65) == [0, 0, 255]);
+check("ngon with fewer than 3 sides is a silent nil",
+      A.ngon(30, 65, 15, 2) == nil);
+check("ngon rejects fractional sides",
+      throws(() ==> A.ngon(30, 65, 15, 3.5)));
+ink("#ffff00");
+A.star(70, 65, 18, 7, 5);
+check("star fills center and top tip",
+      art_get_pixel(70, 65) == [255, 255, 0]
+      and art_get_pixel(70, 47) == [255, 255, 0]);
+check("star rejects fewer than 2 points clearly",
+      throws(() ==> A.star(70, 65, 18, 7, 1)));
+A.bar(100, 10, 25, "#ff00ff");
+check("bar stands on the bottom edge",
+      art_get_pixel(105, 89) == [255, 0, 255]
+      and art_get_pixel(105, 65) == [255, 0, 255]
+      and art_get_pixel(105, 64) == [0, 0, 0]);
+print("shapes_ok", true);
+
+// ------------------------------------------------------------------
+// Scenario 6: colliding caller globals. A module local created with
+// <- resolves against a same-named caller global, so a caller's
+// immutable s := 99 used to break any library function with an
+// s <- local. The std modules therefore use distinctive local names
+// (_path_s, _queue_rest, _table_out, ...). Every common local name
+// below is an immutable caller global; all calls must still work
+// and leave the globals untouched.
+// ------------------------------------------------------------------
+t := 99;
+s := 99;
+i := 99;
+out := 99;
+rest := 99;
+x := 99;
+row := 99;
+col := 99;
+pts := 99;
+left := 99;
+right := 99;
+base := 99;
+v := 99;
+is_dir := 99;
+segs := 99;
+part := 99;
+absolute := 99;
+rr := 99;
+cols := 99;
+check("path survives colliding globals",
+      P.basename("a/b.vel") == "b.vel"
+      and P.dirname("a/b/c.vel") == "a/b"
+      and P.join2("a/", "/b") == "a/b"
+      and P.extension("a/b.vel") == "vel");
+check("queue/stack survive colliding globals",
+      Q.take_front(["a", "b", "c"]) == ["a", ["b", "c"]]
+      and Stack.pop_s([1, 2, 3]) == 3);
+check("table survives colliding globals",
+      T.col([%{k: 1}, %{}], "k") == [1, nil]
+      and len(T.where_eq([%{k: 1}], "k", 1)) == 1);
+check("io/env survive colliding globals",
+      len(IO.read("std/io.vel")) > 0
+      and E.get("VELA_SCENARIO_SYSTEM_MODE") == "scenario");
+canvas(60, 60);
+A.checker(20, "#102030", "#405060");
+ink("#0000ff");
+no_edge();
+A.ngon(30, 30, 15, 6);
+A.star(30, 30, 18, 7, 5);
+check("art survives colliding globals",
+      A.pick_ink(["#123456"]) == "#123456"
+      and art_get_pixel(10, 10) == [16, 32, 48]);
+check("caller globals untouched",
+      t == 99 and s == 99 and i == 99 and out == 99 and rest == 99
+      and x == 99 and row == 99 and col == 99 and pts == 99);
+print("colliding_globals_ok", true);
+
+// Hardening regressions.
+record _HardRow { name: str, age: num };
+check("hardening: sleep inf throws, table record row throws, join2 empty-a strips slashes, checker inf throws",
+      throws(() ==> Time.sleep_ms(INF)) and throws(() ==> Time.sleep_sec(INF)) and
+      throws(() ==> T.col([new _HardRow{name: "Ada", age: 36}], "name")) and
+      P.join2("", "/b") == "b" and
+      throws(() ==> A.checker(INF, "#000000", "#ffffff")));
+
+print("scenarios_system_ok", passed, "checks");

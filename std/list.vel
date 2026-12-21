@@ -1,44 +1,174 @@
-// std/list — list helpers
+// std/list — helpers for working with lists (Vela arrays)
+//
+// Import:
+//   import "std/list.vel" as L;
+//   L.head([10, 20, 30])        // 10
+//   L.take([1, 2, 3, 4], 2)     // [1, 2]
+//
+// Conventions for this module:
+//   * Nothing here changes the list you pass in. Every function that
+//     returns a list returns a NEW list (the items inside are shared,
+//     not copied — changing a nested list is visible in both).
+//   * Bad input throws with a message naming the function. Nothing
+//     silently guesses: a negative count or a non-list is an error,
+//     not a quiet [].
+//   * head/last of an empty list give nil. That is ambiguous when the
+//     list itself can hold nil, so head_or/last_or take a fallback and
+//     is_empty lets you check first.
+
+// head(xs) — first item of xs.
+// Returns: xs[0], or nil when xs is empty (see head_or).
+// Throws: xs is not a list. Does not change xs.
 head(xs) ==> {
+    when not (xs is arr) { throw "list.head: xs must be a list, got " + type(xs); }
     when len(xs) == 0 { -> nil; }
     else { -> xs[0]; }
 };
+
+// head_or(xs, fallback) — first item, or fallback when xs is empty.
+// Use this when nil is a real item in your list and head's nil would
+// be ambiguous. Throws: xs is not a list. Does not change xs.
+head_or(xs, fallback) ==> {
+    when not (xs is arr) { throw "list.head_or: xs must be a list, got " + type(xs); }
+    when len(xs) == 0 { -> fallback; }
+    else { -> xs[0]; }
+};
+
+// tail(xs) — new list with everything except the first item.
+// tail([]) is [] and tail([x]) is []. Throws: xs is not a list.
 tail(xs) ==> {
+    when not (xs is arr) { throw "list.tail: xs must be a list, got " + type(xs); }
     when len(xs) == 0 { -> []; }
     else { -> xs[1:len(xs)]; }
 };
+
+// last(xs) — final item of xs.
+// Returns: xs[len(xs) - 1], or nil when xs is empty (see last_or).
+// Throws: xs is not a list. Does not change xs.
 last(xs) ==> {
+    when not (xs is arr) { throw "list.last: xs must be a list, got " + type(xs); }
     when len(xs) == 0 { -> nil; }
     else { -> xs[len(xs) - 1]; }
 };
-sum_list(xs) ==> sum(xs);
-map_list(xs, f) ==> map(xs, f);
-filter_list(xs, f) ==> filter(xs, f);
-uniq(xs) ==> unique(xs);
-flat(xs) ==> flatten(xs);
-len_list(xs) ==> len(xs);
-is_empty(xs) ==> len(xs) == 0;
+
+// last_or(xs, fallback) — final item, or fallback when xs is empty.
+// Throws: xs is not a list. Does not change xs.
+last_or(xs, fallback) ==> {
+    when not (xs is arr) { throw "list.last_or: xs must be a list, got " + type(xs); }
+    when len(xs) == 0 { -> fallback; }
+    else { -> xs[len(xs) - 1]; }
+};
+
+// sum_list(xs) — total of a list of numbers. sum_list([]) is 0.
+// Throws: xs is not a list, or an item is not a number.
+sum_list(xs) ==> {
+    when not (xs is arr) { throw "list.sum_list: xs must be a list, got " + type(xs); }
+    -> sum(xs);
+};
+
+// map_list(xs, f) — new list with f(item) for every item, same order.
+// Throws: xs is not a list, f is not a function, or f itself throws.
+map_list(xs, f) ==> {
+    when not (xs is arr) { throw "list.map_list: xs must be a list, got " + type(xs); }
+    when not (f is fn) { throw "list.map_list: f must be a function, got " + type(f); }
+    -> map(xs, f);
+};
+
+// filter_list(xs, f) — new list keeping only items where f(item) is
+// truthy, same order. Throws: xs is not a list, f is not a function,
+// or f itself throws.
+filter_list(xs, f) ==> {
+    when not (xs is arr) { throw "list.filter_list: xs must be a list, got " + type(xs); }
+    when not (f is fn) { throw "list.filter_list: f must be a function, got " + type(f); }
+    -> filter(xs, f);
+};
+
+// uniq(xs) — new list with duplicates removed, first occurrence kept,
+// order preserved. Equality is exact: 1 and "1" are different items.
+// Throws: xs is not a list.
+uniq(xs) ==> {
+    when not (xs is arr) { throw "list.uniq: xs must be a list, got " + type(xs); }
+    -> unique(xs);
+};
+
+// flat(xs) — new list with one level of nesting removed:
+// flat([[1, 2], [3]]) is [1, 2, 3]. Items that are not lists stay as
+// they are, and deeper nesting is left alone: flat([[1, [2]]]) is
+// [1, [2]]. Throws: xs is not a list.
+flat(xs) ==> {
+    when not (xs is arr) { throw "list.flat: xs must be a list, got " + type(xs); }
+    -> flatten(xs);
+};
+
+// len_list(xs) — how many items xs holds. Throws: xs is not a list
+// (use the len builtin directly for text, maps, sets and ranges).
+len_list(xs) ==> {
+    when not (xs is arr) { throw "list.len_list: xs must be a list, got " + type(xs); }
+    -> len(xs);
+};
+
+// is_empty(xs) — true when xs holds no items.
+// Throws: xs is not a list.
+is_empty(xs) ==> {
+    when not (xs is arr) { throw "list.is_empty: xs must be a list, got " + type(xs); }
+    -> len(xs) == 0;
+};
+
+// take(xs, n) — new list with the first n items of xs.
+// n may be 0 (gives []) or larger than len(xs) (gives a copy of xs).
+// Throws: xs is not a list; n is negative or not a whole number.
 take(xs, n) ==> {
-    when n <= 0 { -> []; }
-    else when n >= len(xs) { -> xs[0:len(xs)]; }
+    when not (xs is arr) { throw "list.take: xs must be a list, got " + type(xs); }
+    when not (n is num) or n != floor(n) { throw "list.take: n must be a whole number, got " + str(n); }
+    when n < 0 { throw "list.take: n must not be negative, got " + str(n); }
+    when n >= len(xs) { -> xs[0:len(xs)]; }
     else { -> xs[0:n]; }
 };
+
+// drop(xs, n) — new list with the first n items removed.
+// n may be 0 (gives a copy of xs) or larger than len(xs) (gives []).
+// Throws: xs is not a list; n is negative or not a whole number.
 drop(xs, n) ==> {
-    when n <= 0 { -> xs[0:len(xs)]; }
-    else when n >= len(xs) { -> []; }
+    when not (xs is arr) { throw "list.drop: xs must be a list, got " + type(xs); }
+    when not (n is num) or n != floor(n) { throw "list.drop: n must be a whole number, got " + str(n); }
+    when n < 0 { throw "list.drop: n must not be negative, got " + str(n); }
+    when n >= len(xs) { -> []; }
     else { -> xs[n:len(xs)]; }
 };
-rev(xs) ==> reverse(xs);
-sorted_list(xs) ==> sorted(xs);
+
+// rev(xs) — new list with the items in reverse order.
+// Throws: xs is not a list (use the reverse builtin for text).
+rev(xs) ==> {
+    when not (xs is arr) { throw "list.rev: xs must be a list, got " + type(xs); }
+    -> reverse(xs);
+};
+
+// sorted_list(xs) — new list sorted smallest first. Items must be all
+// numbers or all text; equal items keep their original order.
+// Throws: xs is not a list, or items cannot be ordered together
+// (mixed numbers/text, booleans, lists — see std/sort by_key/by_key_desc to
+// sort records by one field).
+sorted_list(xs) ==> {
+    when not (xs is arr) { throw "list.sorted_list: xs must be a list, got " + type(xs); }
+    -> sorted(xs);
+};
+
+// chunks(xs, n) — split xs into consecutive pieces of size n; the
+// last piece may be shorter: chunks([1, 2, 3, 4, 5], 2) is
+// [[1, 2], [3, 4], [5]]. chunks([], n) is [].
+// Throws: xs is not a list; n is not a positive finite whole number.
+// (std/chunk of is the same split; slide gives overlapping windows.)
 chunks(xs, n) ==> {
-    // split a list into pieces of size n: chunks([1,2,3,4,5], 2) is [[1,2],[3,4],[5]]
-    when n <= 0 { throw "chunks size must be positive"; }
-    out <- [];
-    cur <- [];
-    repeat x in xs {
-        push(cur, x);
-        when len(cur) == n { push(out, cur); cur <- []; }
+    when not (xs is arr) { throw "list.chunks: xs must be a list, got " + type(xs); }
+    when not (n is num) or n != floor(n) or n <= 0 or n - n != 0 {
+        throw "list.chunks: n must be a positive finite whole number, got " + str(n);
     }
-    when len(cur) > 0 { push(out, cur); }
-    -> out;
+    _list_chunks <- [];
+    _list_piece <- [];
+    repeat x in xs {
+        push(_list_piece, x);
+        when len(_list_piece) == n { push(_list_chunks, _list_piece); _list_piece <- []; }
+    }
+    when len(_list_piece) > 0 { push(_list_chunks, _list_piece); }
+    -> _list_chunks;
 };

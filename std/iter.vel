@@ -1,31 +1,73 @@
-// std/iter — iteration helpers built on lists
+// std/iter — walking a list with a function: visit, transform, fold
+//
+// Import:
+//   import "std/iter.vel" as Iter;
+//   Iter.fold([1, 2, 3], 0, (total, x) ==> total + x)   // 6
+//   Iter.filter_map([1, 2, 3], (x) ==> {
+//       when x % 2 == 0 { -> x * 10; }
+//       -> nil;
+//   })                                                  // [20]
+//
+// Conventions for this module:
+//   * Nothing here changes the list you pass in. filter_map and
+//     enumerate_list return new lists; foreach is for side effects
+//     (printing, adding into a bag/map you own) and returns nil.
+//   * Functions run in list order, once per item.
+//   * Bad input throws with a message naming the function; if your
+//     function throws, that error passes through unchanged.
+
+// foreach(xs, f) — run f(item) for every item, in order, for its
+// side effect; f's return value is ignored. Returns nil.
+// Throws: xs is not a list; f is not a function; f itself throws.
 foreach(xs, f) ==> {
+    when not (xs is arr) { throw "iter.foreach: xs must be a list, got " + type(xs); }
+    when not (f is fn) { throw "iter.foreach: f must be a function, got " + type(f); }
     repeat x in xs { f(x); }
     -> nil;
 };
-// map + filter combo: keep and transform
+
+// filter_map(xs, f) — new list of f(item) for every item, dropping
+// the items where f gives nil: one pass that both selects and
+// transforms. Note nil can therefore never be a kept result; wrap
+// values (e.g. in a pair) when nil is meaningful output.
+// Throws: xs is not a list; f is not a function; f itself throws.
 filter_map(xs, f) ==> {
-    out <- [];
+    when not (xs is arr) { throw "iter.filter_map: xs must be a list, got " + type(xs); }
+    when not (f is fn) { throw "iter.filter_map: f must be a function, got " + type(f); }
+    _iter_out <- [];
     repeat x in xs {
-        v := f(x);
-        when v != nil { push(out, v); }
+        _iter_value := f(x);
+        when _iter_value != nil { push(_iter_out, _iter_value); }
     }
-    -> out;
+    -> _iter_out;
 };
-// reduce with initial
+
+// fold(xs, init, f) — combine the list into one value: start with
+// init, then the accumulator becomes f(acc, item) for each item in order.
+// fold([], init, f) is init. Totals, counts, longest/shortest and
+// building a map from a list are all folds.
+// Throws: xs is not a list; f is not a function; f itself throws.
 fold(xs, init, f) ==> {
-    acc <- init;
+    when not (xs is arr) { throw "iter.fold: xs must be a list, got " + type(xs); }
+    when not (f is fn) { throw "iter.fold: f must be a function, got " + type(f); }
+    _iter_acc <- init;
     repeat x in xs {
-        acc <- f(acc, x);
+        _iter_acc <- f(_iter_acc, x);
     }
-    -> acc;
+    -> _iter_acc;
 };
+
+// enumerate_list(xs) — new list of [index, item] pairs, index
+// counting from 0: enumerate_list(["a", "b"]) is [[0, "a"], [1, "b"]].
+// Pairs work with std/pair first/second.
+// Throws: xs is not a list.
 enumerate_list(xs) ==> {
-    out <- [];
-    i <- 0;
+    when not (xs is arr) { throw "iter.enumerate_list: xs must be a list, got " + type(xs); }
+    _iter_out <- [];
+    _iter_index <- 0;
     repeat x in xs {
-        push(out, [i, x]);
-        i <- i + 1;
+        push(_iter_out, [_iter_index, x]);
+        _iter_index <- _iter_index + 1;
     }
-    -> out;
+    -> _iter_out;
 };

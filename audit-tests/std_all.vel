@@ -1,66 +1,477 @@
-import "std/art.vel" as M0;
-print("art", len(keys(M0)));
-import "std/bag.vel" as M1;
-print("bag", len(keys(M1)));
-import "std/check.vel" as M2;
-print("check", len(keys(M2)));
-import "std/chunk.vel" as M3;
-print("chunk", len(keys(M3)));
-import "std/convert.vel" as M4;
-print("convert", len(keys(M4)));
-import "std/counter.vel" as M5;
-print("counter", len(keys(M5)));
-import "std/encode.vel" as M6;
-print("encode", len(keys(M6)));
-import "std/env.vel" as M7;
-print("env", len(keys(M7)));
-import "std/find.vel" as M8;
-print("find", len(keys(M8)));
-import "std/fmt.vel" as M9;
-print("fmt", len(keys(M9)));
-import "std/io.vel" as M10;
-print("io", len(keys(M10)));
-import "std/iter.vel" as M11;
-print("iter", len(keys(M11)));
-import "std/json.vel" as M12;
-print("json", len(keys(M12)));
-import "std/list.vel" as M13;
-print("list", len(keys(M13)));
-import "std/logic.vel" as M14;
-print("logic", len(keys(M14)));
-import "std/map.vel" as M15;
-print("map", len(keys(M15)));
-import "std/math.vel" as M16;
-print("math", len(keys(M16)));
-import "std/memo.vel" as M17;
-print("memo", len(keys(M17)));
-import "std/pair.vel" as M18;
-print("pair", len(keys(M18)));
-import "std/path.vel" as M19;
-print("path", len(keys(M19)));
-import "std/queue.vel" as M20;
-print("queue", len(keys(M20)));
-import "std/rand.vel" as M21;
-print("rand", len(keys(M21)));
-import "std/range.vel" as M22;
-print("range", len(keys(M22)));
-import "std/result.vel" as M23;
-print("result", len(keys(M23)));
-import "std/set.vel" as M24;
-print("set", len(keys(M24)));
-import "std/sort.vel" as M25;
-print("sort", len(keys(M25)));
-import "std/stack.vel" as M26;
-print("stack", len(keys(M26)));
-import "std/stats.vel" as M27;
-print("stats", len(keys(M27)));
-import "std/str.vel" as M28;
-print("str", len(keys(M28)));
-import "std/table.vel" as M29;
-print("table", len(keys(M29)));
-import "std/text.vel" as M30;
-print("text", len(keys(M30)));
-import "std/time.vel" as M31;
-print("time", len(keys(M31)));
-import "std/util.vel" as M32;
-print("util", len(keys(M32)));
+// =====================================================================
+// Vela std smoke + behaviour suite — all 33 std modules, exercised.
+//
+// WHY THIS FILE EXISTS
+// This file used to only IMPORT each module and print how many names
+// it exported. That proved the files parse, and nothing else: a
+// module could export the right names with completely wrong
+// behaviour and this suite stayed green. Now every module is used
+// the way a real program would use it — a bag counting fruit, a
+// queue serving customers, a memo computing once, a table filtering
+// rows — with exact expected results asserted.
+//
+// Deliberately NOT asserted: exact export counts. Modules may grow
+// new helpers; that must not turn this suite red. What is pinned is
+// the behaviour of the established API. Deep per-module coverage
+// lives in the scenarios_*.vel files; this is the fast "every
+// module works at all, correctly, in combination with imports of
+// all the others" pass. Importing everything into one program also
+// proves modules do not break each other (name collisions, leaked
+// globals) when combined.
+//
+// HOW TO RUN (from the repo root, so "std/..." resolves):
+//   ./vela audit-tests/std_all.vel
+// Success prints one "ok" line per module and a final check count.
+// =====================================================================
+
+passed <- 0;
+modules_done <- 0;
+check(name, cond) ==> {
+    assert cond, "FAILED: " + name;
+    passed <- passed + 1;
+};
+throws(f) ==> {
+    try { f(); } catch e { -> true; }
+    -> false;
+};
+done(name, module) ==> {
+    modules_done <- modules_done + 1;
+    print("ok", name, "(" + str(len(keys(module))) + " exports)");
+};
+
+// --- art: drawing helpers on a real canvas, pixels verified --------
+import "std/art.vel" as Art;
+canvas(24, 24);
+ground(rgb(255, 255, 255));
+Art.blob(12, 12, 10, rgb(255, 0, 0));
+check("art: blob paints its centre pixel",
+      art_get_pixel(12, 12) == [255, 0, 0]);
+check("art: pick_ink from one colour is that colour",
+      Art.pick_ink([rgb(0, 0, 255)]) == [0, 0, 255]);
+Art.ring(12, 12, 18, rgb(0, 128, 0));
+Art.bar(2, 4, 8, rgb(0, 0, 0));
+Art.ngon(12, 12, 8, 6);
+Art.star(12, 12, 10, 4);
+Art.checker(6, rgb(255, 255, 255), rgb(0, 0, 0));
+check("art: canvas keeps its size after helpers",
+      art_width() == 24 and art_height() == 24);
+done("art", Art);
+
+// --- bag: a multiset counting fruit ---------------------------------
+import "std/bag.vel" as Bag;
+fruit := Bag.empty();
+Bag.add(fruit, "apple", 2);
+Bag.add(fruit, "pear");
+check("bag: counts and total size",
+      Bag.count_of(fruit, "apple") == 2
+          and Bag.count_of(fruit, "fig") == 0
+          and Bag.size(fruit) == 3);
+check("bag: expands back to a flat list",
+      sorted(Bag.to_list(fruit)) == ["apple", "apple", "pear"]);
+done("bag", Bag);
+
+// --- check: assertions pass quietly and fail loudly -----------------
+import "std/check.vel" as Check;
+Check.assert_true(1 < 2);
+Check.assert_eq([1, 2], [1, 2]);
+Check.assert_nil(nil);
+check("check: assert_true throws on false",
+      throws(() ==> Check.assert_true(false, "boom")));
+check("check: assert_eq throws on mismatch",
+      throws(() ==> Check.assert_eq(1, 2)));
+check("check: assert_nil throws on a value",
+      throws(() ==> Check.assert_nil(0)));
+done("check", Check);
+
+// --- chunk: fixed pieces and sliding windows ------------------------
+import "std/chunk.vel" as Chunk;
+check("chunk: of splits into pieces, last may be short",
+      Chunk.of([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]);
+check("chunk: slide gives overlapping windows",
+      Chunk.slide([1, 2, 3, 4], 3) == [[1, 2, 3], [2, 3, 4]]);
+check("chunk: non-positive size throws instead of faking empty",
+      throws(() ==> Chunk.of([1, 2], 0))
+          and throws(() ==> Chunk.slide([1, 2], -1)));
+done("chunk", Chunk);
+
+// --- convert: forgiving conversions with honest nil -----------------
+import "std/convert.vel" as Convert;
+check("convert: to_num parses or returns nil",
+      Convert.to_num("42") == 42 and Convert.to_num("nope") == nil);
+check("convert: to_int truncates toward zero, nil on junk",
+      Convert.to_int("3.9") == 3 and Convert.to_int("-3.9") == -3
+          and Convert.to_int("nope") == nil);
+check("convert: to_str and to_bool parse real boolean words",
+      Convert.to_str(42) == "42"
+          and Convert.to_bool("") == false
+          and Convert.to_bool("false") == false
+          and Convert.to_bool("yes") == true
+          and throws(() ==> Convert.to_bool("maybe")));
+done("convert", Convert);
+
+// --- counter: tallying hits and misses ------------------------------
+import "std/counter.vel" as Counter;
+tally := Counter.empty();
+Counter.inc(tally, "hits", 3);
+Counter.inc(tally, "miss");
+check("counter: per-key counts, unknown key is zero",
+      Counter.get_count(tally, "hits") == 3
+          and Counter.get_count(tally, "unknown") == 0);
+check("counter: total across keys", Counter.total(tally) == 4);
+done("counter", Counter);
+
+// --- encode: hex and JSON text --------------------------------------
+import "std/encode.vel" as Encode;
+check("encode: to_hex", Encode.to_hex("AB") == "4142");
+check("encode: JSON round trip",
+      Encode.from_json(Encode.to_json(%{a: [1, 2]})) == %{a: [1, 2]});
+done("encode", Encode);
+
+// --- env: environment, platform, argv, working directory ------------
+import "std/env.vel" as Env;
+Env.set("VELA_STD_ALL_PROBE", "yes");
+check("env: set then get, fallback for missing",
+      Env.get("VELA_STD_ALL_PROBE") == "yes"
+          and Env.get("VELA_STD_ALL_MISSING_XYZ", "fallback") == "fallback");
+check("env: platform, argv, working directory are sane",
+      Env.platform_name() in ["linux", "macos", "windows"]
+          and Env.argv() is array
+          and len(Env.working_dir()) > 0);
+done("env", Env);
+
+// --- find: searching lists ------------------------------------------
+import "std/find.vel" as Find;
+check("find: index_of and includes",
+      Find.index_of(["a", "b"], "b") == 1
+          and Find.index_of(["a"], "z") == -1
+          and Find.includes([1, 2], 2)
+          and not Find.includes([1, 2], 9));
+check("find: find_first by predicate",
+      Find.find_first([1, 2, 3, 4], (x) ==> x > 2) == 3);
+done("find", Find);
+
+// --- fmt: display formatting ----------------------------------------
+import "std/fmt.vel" as Fmt;
+check("fmt: num_pad, bracket, repeat_str",
+      Fmt.num_pad(7, 3) == "007"
+          and Fmt.bracket("ok") == "[ok]"
+          and Fmt.repeat_str("ab", 3) == "ababab");
+check("fmt: map_line in sorted key order",
+      Fmt.map_line(%{b: 2, a: 1}) == "a=1, b=2");
+done("fmt", Fmt);
+
+// --- io: a real file round trip in /tmp, cleaned up -----------------
+import "std/io.vel" as Io;
+io_path := "/tmp/vela_std_all_probe.txt";
+Io.write(io_path, "hello");
+Io.append(io_path, " world");
+check("io: write, append, exists, read back",
+      Io.exists(io_path) and Io.read(io_path) == "hello world");
+check("io: list sees the file",
+      contains(Io.list("/tmp"), "vela_std_all_probe.txt"));
+Io.remove(io_path);
+check("io: remove deletes it", not Io.exists(io_path));
+done("io", Io);
+
+// --- iter: fold, filter-map, enumerate, foreach ---------------------
+import "std/iter.vel" as Iter;
+check("iter: fold sums",
+      Iter.fold([1, 2, 3], 0, (acc, x) ==> acc + x) == 6);
+check("iter: filter_map drops nil results",
+      Iter.filter_map([1, 2, 3, 4],
+                      (x) ==> x % 2 == 0 ? x * 10 : nil) == [20, 40]);
+check("iter: enumerate_list pairs indexes",
+      Iter.enumerate_list(["a", "b"]) == [[0, "a"], [1, "b"]]);
+iter_seen <- [];
+Iter.foreach([1, 2], (x) ==> push(iter_seen, x));
+check("iter: foreach visits every item", iter_seen == [1, 2]);
+done("iter", Iter);
+
+// --- json: parse and stringify --------------------------------------
+import "std/json.vel" as Json;
+check("json: stringify then parse is identity",
+      Json.parse(Json.stringify(%{a: [1, 2], b: "x"}))
+          == %{a: [1, 2], b: "x"});
+done("json", Json);
+
+// --- list: everyday list surgery ------------------------------------
+import "std/list.vel" as List;
+check("list: head, tail, last",
+      List.head([1, 2, 3]) == 1
+          and List.tail([1, 2, 3]) == [2, 3]
+          and List.last([1, 2, 3]) == 3);
+check("list: map, filter, uniq, flat",
+      List.map_list([1, 2], (x) ==> x * 2) == [2, 4]
+          and List.filter_list([1, 2, 3], (x) ==> x > 1) == [2, 3]
+          and List.uniq([1, 1, 2]) == [1, 2]
+          and List.flat([[1], [2, 3]]) == [1, 2, 3]);
+check("list: take, drop, rev, sorted, chunks, sum, size",
+      List.take([1, 2, 3], 2) == [1, 2]
+          and List.drop([1, 2, 3], 1) == [2, 3]
+          and List.rev([1, 2]) == [2, 1]
+          and List.sorted_list([2, 1]) == [1, 2]
+          and List.chunks([1, 2, 3, 4], 2) == [[1, 2], [3, 4]]
+          and List.sum_list([1, 2, 3]) == 6
+          and List.len_list([9, 9]) == 2
+          and List.is_empty([]) and not List.is_empty([1]));
+done("list", List);
+
+// --- logic: boolean combinations ------------------------------------
+import "std/logic.vel" as Logic;
+check("logic: all_true and any_true",
+      Logic.all_true([true, true]) and not Logic.all_true([true, false])
+          and Logic.any_true([false, true])
+          and not Logic.any_true([false, false]));
+check("logic: if_then picks a side",
+      Logic.if_then(true, "y", "n") == "y"
+          and Logic.if_then(false, "y", "n") == "n");
+done("logic", Logic);
+
+// --- map: reading and writing maps safely ---------------------------
+import "std/map.vel" as MapModule;
+settings := %{theme: "dark"};
+check("map: get with fallback for missing keys",
+      MapModule.get(settings, "theme") == "dark"
+          and MapModule.get(settings, "missing", "fallback") == "fallback");
+MapModule.put(settings, "font", "mono");
+check("map: put, keys, size, has_key",
+      sorted(MapModule.key_list(settings)) == ["font", "theme"]
+          and MapModule.size_map(settings) == 2
+          and MapModule.has_key(settings, "font")
+          and not MapModule.has_key(settings, "nope"));
+check("map: value_list carries every value",
+      sorted(MapModule.value_list(settings)) == ["dark", "mono"]);
+done("map", MapModule);
+
+// --- math: clamping, signs, interpolation ---------------------------
+import "std/math.vel" as MathModule;
+check("math: clamp, abs_num, sign",
+      MathModule.clamp(15, 0, 10) == 10
+          and MathModule.clamp(-5, 0, 10) == 0
+          and MathModule.abs_num(-3) == 3
+          and MathModule.sign(-2) == -1);
+check("math: minmax, lerp, in_range, even, odd",
+      MathModule.minmax(9, 4) == [4, 9]
+          and MathModule.lerp(0, 100, 0.25) == 25
+          and MathModule.in_range(5, 1, 10)
+          and MathModule.even(4) and MathModule.odd(5));
+done("math", MathModule);
+
+// --- memo: compute once, remember -----------------------------------
+import "std/memo.vel" as Memo;
+memo := Memo.empty();
+memo_calls <- 0;
+memo_first := Memo.get_or(memo, "answer", () ==> {
+    memo_calls <- memo_calls + 1;
+    -> 42;
+});
+memo_second := Memo.get_or(memo, "answer", () ==> {
+    memo_calls <- memo_calls + 1;
+    -> 99;
+});
+check("memo: get_or computes once and caches",
+      memo_first == 42 and memo_second == 42 and memo_calls == 1);
+check("memo: has_key and get with fallback",
+      Memo.has_key(memo, "answer")
+          and Memo.get(memo, "answer") == 42
+          and Memo.get(memo, "missing", "fallback") == "fallback");
+done("memo", Memo);
+
+// --- pair: two values travelling together ---------------------------
+import "std/pair.vel" as Pair;
+name_age := Pair.of("Ada", 36);
+check("pair: first, second, swap",
+      Pair.first(name_age) == "Ada"
+          and Pair.second(name_age) == 36
+          and Pair.swap(name_age) == [36, "Ada"]);
+done("pair", Pair);
+
+// --- path: path string surgery --------------------------------------
+import "std/path.vel" as PathModule;
+check("path: join2 with or without trailing slash",
+      PathModule.join2("a/b", "c.txt") == "a/b/c.txt"
+          and PathModule.join2("a/b/", "c.txt") == "a/b/c.txt");
+check("path: basename, dirname, extension",
+      PathModule.basename("a/b/c.txt") == "c.txt"
+          and PathModule.dirname("a/b/c.txt") == "a/b"
+          and PathModule.extension("a/b/c.txt") == "txt"
+          and PathModule.extension("README") == "");
+done("path", PathModule);
+
+// --- queue: first in, first out -------------------------------------
+import "std/queue.vel" as Queue;
+customers := Queue.empty();
+Queue.enqueue(customers, "first");
+Queue.enqueue(customers, "second");
+check("queue: front, size, is_empty",
+      Queue.front(customers) == "first"
+          and Queue.size(customers) == 2
+          and not Queue.is_empty(customers));
+[served, remaining] := Queue.take_front(customers);
+check("queue: take_front serves oldest, rest keeps order",
+      served == "first" and remaining == ["second"]
+          and Queue.front(remaining) == "second");
+done("queue", Queue);
+
+// --- rand: bounded randomness (bounds asserted, values not) ---------
+import "std/rand.vel" as Rand;
+check("rand: unit is in [0, 1)",
+      Rand.unit() >= 0 and Rand.unit() < 1);
+check("rand: int_between honours a single-value range",
+      Rand.int_between(5, 5) == 5);
+rand_in_bounds <- true;
+repeat 50 times {
+    roll := Rand.int_between(1, 6);
+    when roll < 1 or roll > 6 { rand_in_bounds <- false; }
+}
+check("rand: dice rolls stay in 1..6", rand_in_bounds);
+check("rand: pick from one option, nil from none",
+      Rand.pick(["only"]) == "only" and Rand.pick([]) == nil);
+done("rand", Rand);
+
+// --- range: inclusive integer lists ---------------------------------
+import "std/range.vel" as RangeModule;
+check("range: ints includes both ends",
+      RangeModule.ints(1, 4) == [1, 2, 3, 4]);
+check("range: ints_by steps, descends, zero step throws",
+      RangeModule.ints_by(0, 10, 3) == [0, 3, 6, 9]
+          and RangeModule.ints_by(5, 1, -2) == [5, 3, 1]
+          and throws(() ==> RangeModule.ints_by(1, 5, 0)));
+done("range", RangeModule);
+
+// --- result: ok/err without exceptions ------------------------------
+import "std/result.vel" as Result;
+good := Result.ok(20);
+bad := Result.err("nope");
+check("result: is_ok / is_err / unwrap_or",
+      Result.is_ok(good) and Result.is_err(bad)
+          and Result.unwrap_or(good, 0) == 20
+          and Result.unwrap_or(bad, 7) == 7);
+check("result: map_ok transforms ok, passes err through",
+      Result.unwrap_or(Result.map_ok(good, (x) ==> x + 1), 0) == 21
+          and Result.is_err(Result.map_ok(bad, (x) ==> x + 1)));
+done("result", Result);
+
+// --- set: membership and algebra ------------------------------------
+import "std/set.vel" as SetModule;
+roster := SetModule.new_set();
+SetModule.add(roster, "ada");
+SetModule.add(roster, "ada");
+SetModule.add(roster, "lin");
+check("set: add de-duplicates, has_item answers",
+      len(roster) == 2 and SetModule.has_item(roster, "ada"));
+SetModule.remove(roster, "ada");
+check("set: remove takes the member out",
+      not SetModule.has_item(roster, "ada") and len(roster) == 1);
+check("set: unite, common, without",
+      len(SetModule.unite(#{1, 2}, #{2, 3})) == 3
+          and len(SetModule.common(#{1, 2}, #{2, 3})) == 1
+          and len(SetModule.without(#{1, 2}, #{2})) == 1);
+done("set", SetModule);
+
+// --- sort: ascending, descending, copy ------------------------------
+import "std/sort.vel" as SortModule;
+check("sort: asc and desc",
+      SortModule.asc([3, 1, 2]) == [1, 2, 3]
+          and SortModule.desc([3, 1, 2]) == [3, 2, 1]);
+sort_input := [2, 1];
+check("sort: sorted_copy leaves the input alone",
+      SortModule.sorted_copy(sort_input) == [1, 2]
+          and sort_input == [2, 1]);
+done("sort", SortModule);
+
+// --- stack: last in, first out --------------------------------------
+import "std/stack.vel" as Stack;
+plates := Stack.empty();
+Stack.push_s(plates, "bottom");
+Stack.push_s(plates, "top");
+check("stack: peek and size",
+      Stack.peek(plates) == "top" and Stack.size(plates) == 2);
+check("stack: pop_s is LIFO, empty pop is nil",
+      Stack.pop_s(plates) == "top"
+          and Stack.pop_s(plates) == "bottom"
+          and Stack.pop_s(plates) == nil
+          and Stack.is_empty(plates));
+done("stack", Stack);
+
+// --- stats: summarising numbers -------------------------------------
+import "std/stats.vel" as Stats;
+check("stats: mean, min, max",
+      Stats.mean([2, 4, 6]) == 4
+          and Stats.min_of([3, 1, 2]) == 1
+          and Stats.max_of([3, 1, 2]) == 3);
+check("stats: sum of squares and count",
+      Stats.sum_sq([1, 2, 3]) == 14 and Stats.count([9, 9]) == 2);
+done("stats", Stats);
+
+// --- str: string helpers --------------------------------------------
+import "std/str.vel" as Str;
+check("str: upper/lower are Unicode-aware, strip trims",
+      Str.upper("hé") == "HÉ" and Str.lower("AB") == "ab"
+          and Str.strip("  x  ") == "x");
+check("str: pad and pad_end",
+      Str.pad(7, 3) == "007" and Str.pad_end("hi", 4, ".") == "hi..");
+check("str: contains, starts, ends, replace, join, chars, blank",
+      Str.contains_str("hello", "ell")
+          and Str.starts("hello", "he") and Str.ends("hello", "lo")
+          and Str.replace_all("a-a", "a", "b") == "b-b"
+          and Str.join_with(["a", "b"], "-") == "a-b"
+          and Str.chars_of("hé") == ["h", "é"]
+          and Str.is_blank("   ") and not Str.is_blank(" x "));
+done("str", Str);
+
+// --- table: rows as maps --------------------------------------------
+import "std/table.vel" as Table;
+people := [
+    %{name: "Ada", role: "dev"},
+    %{name: "Lin", role: "ops"},
+    %{name: "Grace", role: "dev"},
+];
+check("table: col extracts a column, nrows counts",
+      Table.col(people, "name") == ["Ada", "Lin", "Grace"]
+          and Table.nrows(people) == 3);
+check("table: where_eq filters rows",
+      Table.col(Table.where_eq(people, "role", "dev"), "name")
+          == ["Ada", "Grace"]);
+done("table", Table);
+
+// --- text: lines, words, titles, padding ----------------------------
+import "std/text.vel" as Text;
+check("text: lines and words split on any whitespace",
+      Text.lines("a\nb") == ["a", "b"]
+          and Text.words(" one  two\tthree ") == ["one", "two", "three"]);
+check("text: count_char, repeat_text, title_case",
+      Text.count_char("banana", "a") == 3
+          and Text.repeat_text("ha", 3) == "hahaha"
+          and Text.title_case("hello WORLD") == "Hello World");
+check("text: pad_left and pad_right",
+      Text.pad_left("7", 3, "0") == "007"
+          and Text.pad_right("hi", 4, ".") == "hi..");
+done("text", Text);
+
+// --- time: clock reads positive, tiny sleeps return -----------------
+import "std/time.vel" as TimeModule;
+check("time: now_sec is a positive clock reading",
+      TimeModule.now_sec() > 0);
+sleep_start := now();
+TimeModule.sleep_ms(30);
+TimeModule.sleep_sec(0);
+check("time: sleep_ms actually waits (clock advanced)",
+      now() - sleep_start >= 20);
+done("time", TimeModule);
+
+// --- util: identity, defaults, repetition ---------------------------
+import "std/util.vel" as Util;
+check("util: identity passes values through",
+      Util.identity(7) == 7 and Util.identity("x") == "x");
+check("util: default/coalesce replace nil only, not 0 or false",
+      Util.default(nil, "d") == "d" and Util.default(0, "d") == 0
+          and Util.coalesce(nil, "c") == "c"
+          and Util.coalesce(false, "c") == false);
+check("util: repeat_val builds a list",
+      Util.repeat_val("x", 3) == ["x", "x", "x"]);
+done("util", Util);
+
+// Every one of the 33 modules must have been exercised above.
+check("std_all: all 33 modules exercised", modules_done == 33);
+print("std_all:", passed, "checks passed across", modules_done, "modules");

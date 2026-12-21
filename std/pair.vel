@@ -1,5 +1,49 @@
-// std/pair — two-element helpers using arrays
+// std/pair — a pair: two values travelling together as [a, b]
+//
+// Import:
+//   import "std/pair.vel" as Pair;
+//   point := Pair.of(3, 4);
+//   Pair.first(point)    // 3
+//   Pair.second(point)   // 4
+//   Pair.swap(point)     // [4, 3]
+//
+// Conventions for this module:
+//   * A pair is a plain two-item list, so pairs print, compare and
+//     destructure like lists: [x, y] := point. iter.enumerate_list
+//     and map entries converted by hand are natural pair sources.
+//   * Nothing here changes a pair you pass in; swap returns a new
+//     pair sharing the same two values.
+//   * first/second/swap check that they really got a pair and throw
+//     with a message naming the function otherwise — a longer list,
+//     a map or text is an error, not a silent first character/item.
+
+// of(a, b) — a new pair holding a first and b second. a and b may
+// be any values, including nil and other pairs.
 of(a, b) ==> [a, b];
-first(p) ==> p[0];
-second(p) ==> p[1];
-swap(p) ==> [p[1], p[0]];
+
+// first(p) — the first value of pair p.
+// Throws: p is not a two-item list.
+first(p) ==> {
+    when not (p is arr) or len(p) != 2 {
+        throw "pair.first: p must be a pair (a two-item list), got " + str(p);
+    }
+    -> p[0];
+};
+
+// second(p) — the second value of pair p.
+// Throws: p is not a two-item list.
+second(p) ==> {
+    when not (p is arr) or len(p) != 2 {
+        throw "pair.second: p must be a pair (a two-item list), got " + str(p);
+    }
+    -> p[1];
+};
+
+// swap(p) — a new pair with p's values exchanged; p does not change.
+// Throws: p is not a two-item list.
+swap(p) ==> {
+    when not (p is arr) or len(p) != 2 {
+        throw "pair.swap: p must be a pair (a two-item list), got " + str(p);
+    }
+    -> [p[1], p[0]];
+};

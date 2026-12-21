@@ -13,14 +13,19 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   promise is not yet defined.
 - **77/77 examples pass** (01–65 language/std, 70–80 art, plus a helper
   module), including `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **33 standard-library modules** in `std/`.
+- **33 standard-library modules** in `std/` — 191 public functions,
+  each module header documenting its contract (bad input throws a
+  named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.
 - Builds on **Linux/macOS (POSIX)**; native Windows does not build yet
   (WSL is the Windows path).
-- Tests today: the examples act as smoke tests, plus a deeper audit suite
-  used during development. The audit suite is not yet part of the
-  published tree — committing it (so a fresh clone can run the real
-  regression gate) is an open near-term item below.
+- Tests today: the examples act as smoke tests, and the real
+  regression gate is committed in `audit-tests/` with documented run
+  commands (README Tests section): `audit_suite.vel` (166 checks in
+  28 sections), `std_all.vel` (80 behaviour checks over all 33 std
+  modules), and five `scenarios_*.vel` suites of whole small programs
+  with exact expected outputs (core 7 programs/46 checks, text 131,
+  collections 194, math 113, system 82).
 
 ## Working today
 
@@ -61,6 +66,11 @@ One line each; detail in SPEC §11–§12.
   present keys, exact enum arity, and agreeing duplicate bindings;
   `assert(cond, "msg")` actually asserts; range spread respects step;
   `upper`/`lower` are Unicode-aware; string building by doubling.
+- 2026-12-21 (std lock-in, Unreleased in CHANGELOG): all 33 std modules
+  rewritten to one contract — named throw on bad input, no silent
+  guesses, mutation stated per function; 22 functions added (191
+  public total); `time.now_sec` fixed to true seconds; scenario
+  suites added so std is exercised as real programs, not toy asserts.
 
 ## Plan — near, next, later
 
@@ -69,10 +79,12 @@ checkable, and the examples staying green is a condition of every item.
 
 ### Near (correctness and trust)
 
-1. **Keep all examples green, and publish the real test gate.**
-   Acceptance: 77/77 examples pass from a clean build; the audit suite is
-   committed with one documented command to run it, so a fresh clone can
-   verify the interpreter without tribal knowledge.
+1. **Keep all examples and suites green.** (The test gate itself is
+   now committed in `audit-tests/` with documented commands — see the
+   status snapshot.)
+   Acceptance: 77/77 examples and every `audit-tests/` suite pass from
+   a clean build, so a fresh clone can verify the interpreter without
+   tribal knowledge.
 2. **Errors like a real language, everywhere.**
    Acceptance: every parse/runtime error shows line + source snippet + a
    specific What happened / How to fix hint — no generic hints, no bare
@@ -84,8 +96,8 @@ checkable, and the examples staying green is a condition of every item.
 4. **Clean up stale in-repo pointers.**
    Acceptance: examples 38–41 no longer advertise the removed
    `vela build` command in their headers/names, and docs, examples, and
-   SPEC tell the same story. (Known today: those headers contradict this
-   roadmap.)
+   SPEC tell the same story. (Headers fixed 2026-12-21; the historical
+   `codegen` filenames remain — renaming them is the open part.)
 5. **SPEC accuracy vs implementation.**
    Acceptance: SPEC covers everything the interpreter does (match,
    records, enums, traits, destructuring, interpolation, modules, std
@@ -95,8 +107,12 @@ checkable, and the examples staying green is a condition of every item.
 ### Next (depth)
 
 6. **Stdlib depth.** Daily-driver text/list/map/set/math first.
-   Acceptance: every std function is exercised by the audit suite and
+   Acceptance: every std function is exercised by the suites and
    listed in the README/TUTORIAL; no undocumented module surface.
+   (Largely met by the 2026-12-21 std lock-in: scenario suites cover
+   every public function in real programs, and README/TUTORIAL/SPEC
+   list all 191. The standing part is keeping new functions to the
+   same bar.)
 7. **Import ergonomics.** A beginner's own project folder should be able
    to use `std/` without copying it or running from the repository root.
    Acceptance: a documented resolution rule (for example a search path

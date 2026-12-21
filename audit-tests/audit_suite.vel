@@ -1,5 +1,25 @@
+// =====================================================================
 // Vela audit suite — regression tests in exact Vela syntax.
-// Run from repo root: ./vela audit-tests/audit_suite.vel
+//
+// WHAT THIS FILE IS
+// Every check here protects a specific behaviour that either (a) once
+// broke in a real audit (crash, segfault, or — worst — a silently
+// wrong answer), or (b) is a SPEC promise a user will build on.
+// Checks are grouped into numbered sections; each section header
+// says what it protects and WHY, so a future failure points at the
+// promise that broke, not just a line number. Do not delete a check
+// to make the suite pass: a red check here means the language moved.
+//
+// Companion file: audit-tests/scenarios_core.vel holds whole real
+// programs (shop, pipeline, state machine...) proving features work
+// COMBINED. This file pins the individual promises; that one pins
+// their interaction. Both must pass.
+//
+// HOW TO RUN (from the repo root):
+//   ./vela audit-tests/audit_suite.vel
+// Success prints the total check count. Any failure throws
+// "FAILED: <name>" and stops the run at the first broken promise.
+// =====================================================================
 import "../std/check.vel" as C;
 
 passed <- 0;
@@ -12,6 +32,13 @@ throws(f) ==> {
     -> false;
 };
 
+// =====================================================================
+// 1. Bindings and scope — := is fixed, <- is changeable
+// The core Vela promise: a name made with := can never be
+// reassigned, inner scopes may shadow, and <- names update.
+// If immutability leaked, every program reasoning about
+// 'this never changes' would be quietly wrong.
+// =====================================================================
 // Bindings: := fixed, <- changeable
 x := 1;
 check("immutable reassign throws", throws(() ==> { x <- 2; }));
@@ -21,12 +48,24 @@ count <- 0;
 count <- count + 1;
 check("mutable update", count == 1);
 
+// =====================================================================
+// 2. Numbers that refuse to lie — division, modulo, try_num
+// SPEC: /0 and %0 throw instead of producing inf/nan that
+// poisons later arithmetic; try_num returns nil on bad
+// input instead of guessing a number.
+// =====================================================================
 // Division / modulo by zero throw (SPEC)
 check("div zero throws", throws(() ==> 1 / 0));
 check("mod zero throws", throws(() ==> 1 % 0));
 check("try_num bad is nil", try_num("nope") == nil);
 check("try_num good", try_num("42") == 42);
 
+// =====================================================================
+// 3. UTF-8 strings — characters, not bytes
+// len/index/slice/chars/substr/reverse count Unicode code
+// points. Byte-based indexing would corrupt any text with
+// accents, arrows, or emoji — the common case, not an edge.
+// =====================================================================
 // UTF-8 strings: len/index/slice/chars count characters, not bytes
 s := "héllo→";
 check("utf8 len", len(s) == 6);
@@ -37,6 +76,12 @@ check("utf8 substr", substr(s, 1, 2) == "él");
 check("utf8 reverse", reverse("hé") == "éh");
 check("index_of array", index_of([10, 20], 20) == 1);
 
+// =====================================================================
+// 4. Circular values — print/compare/encode without crashing
+// A value containing itself must print with [...], compare
+// equal to itself, and make json_stringify throw — never
+// hang, segfault, or emit invalid JSON.
+// =====================================================================
 // Circular values must not crash
 a <- [1];
 a[0] <- a;
@@ -44,6 +89,12 @@ check("circular print", str(a) == "[[...]]");
 check("circular eq self", a == a);
 check("circular json throws", throws(() ==> json_stringify(a)));
 
+// =====================================================================
+// 5. Ranges and membership — to vs through, step honesty
+// `1 to 5` excludes 5, `1 through 5` includes it, and a
+// zero step throws instead of looping forever. Off-by-one
+// here breaks every loop bound written in Vela.
+// =====================================================================
 // Ranges and membership
 check("in range", 3 in (1 to 5));
 check("in range exclusive end", not (5 in (1 to 5)));
@@ -51,6 +102,13 @@ check("in range through", 5 in (1 through 5));
 check("range step zero throws", throws(() ==> { r := 0 to 5 by 0; }));
 check("range builtin step", len(range(0, 10, 3)) == 4);
 
+// =====================================================================
+// 6. Functions — defaults, named args, pipes, closures, recursion
+// Call-shape promises: defaults fill in, named args bind by
+// name (duplicates throw), |> feeds the left value first,
+// closures capture by reference, recursion works and the
+// depth limit is a catchable error, not a crash.
+// =====================================================================
 // Functions: defaults, pipe, closures, named args
 greet(who, greeting := "Hello") ==> greeting + ", " + who;
 check("default arg", greet("Ada") == "Hello, Ada");
@@ -76,6 +134,13 @@ check("deep recursion limit is an error, not a crash",
 boom() ==> { -> nope_xyz + 1; };
 check("error in function throws", throws(() ==> boom()));
 
+// =====================================================================
+// 7. Records — declared fields, checked types
+// Construction must reject missing/extra/wrong-typed fields
+// and field assignment must keep the declared type. A record
+// that silently accepts anything is just a map with extra
+// steps, and typos would pass unnoticed.
+// =====================================================================
 // Records: declared fields, types checked (SPEC annotations)
 record Point { x: num, y: num }
 p := new Point{x: 3, y: 4};
@@ -88,6 +153,12 @@ check("record field assign type throws", throws(() ==> { p.x <- "s"; }));
 p.x <- 6;
 check("record field assign ok", p.x == 6);
 
+// =====================================================================
+// 8. Enums — fixed variants, payloads print honestly
+// Only declared variants exist; asking for an undeclared one
+// throws instead of inventing a value. Payload variants
+// carry their data and print it.
+// =====================================================================
 // Enums: fixed variants
 enum Status { Ok, Warn, Error }
 check("enum variant", Status.Ok == "Status.Ok");
@@ -95,6 +166,12 @@ check("enum unknown variant throws", throws(() ==> Status.Nope));
 enum Shape { Circle(r), Rect(w, h) }
 check("enum payload print", str(Shape.Circle(2)) == "Shape.Circle(2)");
 
+// =====================================================================
+// 9. Collections and destructuring — basics that must compose
+// Type aliases for `is`, comparator sorting, fractional
+// indexes throwing (no silent truncation), and destructuring
+// twice on one line — a parser shape real code uses.
+// =====================================================================
 // Collections
 check("is array alias", [] is array);
 check("is function alias", print is function);
@@ -109,6 +186,12 @@ n := 3;
 repeat n times { ticks <- ticks + 1; }
 check("repeat variable times", ticks == 3);
 
+// =====================================================================
+// 10. JSON, first pass — strict parse, exact round trip
+// Trailing junk and bad literals throw; \u escapes decode;
+// stringify->parse returns an equal value. Lenient parsing
+// hides corrupt data until it explodes somewhere worse.
+// =====================================================================
 // JSON: strict parse, unicode escapes, round trip
 check("json unicode escape", json_parse("\"a\\u00e9b\"") == "aéb");
 check("json trailing throws", throws(() ==> json_parse("{\"a\":1} junk")));
@@ -121,6 +204,12 @@ check("json round trip", json_parse(json_stringify(%{a: [1, true, nil]})) == %{a
 // stop/next/return outside their home throw
 check("stop outside loop throws", throws(() ==> { stop; }));
 
+// =====================================================================
+// 11. Sets — identity is typed, not textual
+// 1, "1", true, "true", nil, "nil" all PRINT alike in
+// pairs but are different members. Keying sets by str()
+// would silently merge them — data loss by formatting.
+// =====================================================================
 // Sets / unique: same print, different type = different member
 check("set num vs str", len(#{1, "1"}) == 2);
 check("set nil vs str", len(#{nil, "nil"}) == 2);
@@ -130,6 +219,13 @@ check("set contains typed", contains(#{2}, 2) and not contains(#{2}, "2"));
 check("unique typed", unique([1, "1", 1, "1"]) == [1, "1"]);
 check("set neg zero", len(#{-0, 0}) == 1);
 
+// =====================================================================
+// 12. Call and loop-count honesty — duplicates, repeat counts
+// Duplicate parameters throw at call time instead of one
+// silently shadowing the other. `repeat (expr) times` reads
+// its count exactly once and rejects negative/fractional
+// counts instead of guessing.
+// =====================================================================
 // Duplicate parameter names throw instead of silently shadowing
 dup_params(a, a) ==> a;
 check("duplicate params throw", throws(() ==> dup_params(1, 2)));
@@ -146,20 +242,43 @@ check("repeat expression read once", once_ticks == 3 and count_calls == 1);
 check("repeat expression negative throws", throws(() ==> { repeat (0 - 1) times { }; }));
 check("repeat expression fraction throws", throws(() ==> { repeat (2.5) times { }; }));
 
+// =====================================================================
+// 13. std/map helpers — merge/pick/omit/invert keep their word
+// merge lets the right side win WITHOUT mutating its inputs
+// (strengthened: the old check never actually looked at the
+// inputs); pick drops unknown keys; invert swaps honestly.
+// =====================================================================
 // std/map power helpers (2026-12-20 deep session)
 import "std/map.vel" as MP;
 check("map merge b wins", MP.merge(%{a: 1, b: 2}, %{b: 9, c: 3}) == %{a: 1, b: 9, c: 3});
-check("map merge keeps inputs", MP.merge(%{a: 1}, %{a: 2}) == %{a: 2});
+merge_left := %{a: 1, b: 1};
+merge_right := %{a: 2};
+check("map merge keeps inputs",
+      MP.merge(merge_left, merge_right) == %{a: 2, b: 1}
+          and merge_left == %{a: 1, b: 1} and merge_right == %{a: 2});
 check("map_values", MP.map_values(%{a: 1, b: 2}, (x) ==> x * 10) == %{a: 10, b: 20});
 check("map pick", MP.pick(%{a: 1, b: 2, c: 3}, ["a", "c", "zz"]) == %{a: 1, c: 3});
 check("map omit", MP.omit(%{a: 1, b: 2, c: 3}, ["b"]) == %{a: 1, c: 3});
 check("map invert", MP.invert(%{a: "x", b: "y"}) == %{"x": "a", "y": "b"});
 
+// =====================================================================
+// 14. sorted honesty — order only what has an order
+// Strings sort lexically, empty sorts fine, but mixed kinds
+// and bools throw instead of inventing an ordering. A sort
+// that guesses produces plausible-looking wrong reports.
+// =====================================================================
 check("sorted strings lexical", sorted(["banana", "apple"]) == ["apple", "banana"]);
 check("sorted mixed kinds throws", throws(() ==> sorted([3, "a", 1])));
 check("sorted bools throws", throws(() ==> sorted([true, false])));
 check("sorted empty ok", sorted([]) == []);
 
+// =====================================================================
+// 15. No silent wrong answers — JSON encoding of shaped values
+// Sets encode as arrays, records as their fields only (no
+// methods, no internal markers), user __ keys survive, and
+// functions/ranges/enums/nan/inf throw instead of becoming
+// null. Bad escapes and lone surrogates throw on parse.
+// =====================================================================
 // No silent wrong answers (2026-12-20 deep session, evening)
 // JSON: sets encode as arrays, records as field objects, internals never leak
 check("json set is array", json_stringify(#{2, 1}) == "[1,2]");
@@ -175,6 +294,14 @@ check("json enum payload throws", throws(() ==> json_stringify(JsonShape.Circle(
 check("json bad escape throws", throws(() ==> json_parse("\"\\q\"")));
 check("json lone surrogate throws", throws(() ==> json_parse("\"\\ud800\"")));
 
+// =====================================================================
+// 16. Shaped values — typos throw, plain maps stay lenient
+// Reading/writing an undeclared record or enum field throws
+// (that is how typos surface), while ?. stays nil and plain
+// maps still return nil for missing keys. Both halves of
+// the contract matter: strict where shape is declared,
+// lenient where it is not.
+// =====================================================================
 // Shaped values: typo field reads/writes throw, ?. and plain maps stay nil
 check("record typo field throws", throws(() ==> p.z));
 check("record optional typo is nil", p?.z == nil);
@@ -190,17 +317,36 @@ set1 <- #{1, 2};
 check("set field write throws", throws(() ==> { set1.foo <- 9; }));
 check("set index throws", throws(() ==> set1[0]));
 
+// =====================================================================
+// 17. String escapes — \uXXXX decodes, surrogates pair up
+// Unicode escapes produce the real character (one code
+// point, including astral-plane surrogate pairs), and an
+// unknown escape is a parse error, not a silent literal.
+// =====================================================================
 // String escapes: \uXXXX decodes (unknown escapes are a parse error,
 // covered by audit runner: print("\d+");)
 check("unicode escape", "\u00e9" == "é" and len("\u00e9") == 1);
 check("unicode surrogate pair", len("\ud83d\ude00") == 1);
 
+// =====================================================================
+// 18. Bitwise — whole numbers only
+// Fractional or nan operands throw instead of truncating.
+// Bit tricks on silently-truncated values are wrong in a
+// way no later check can catch.
+// =====================================================================
 // Bitwise: whole numbers only, no silent truncation
 check("bitwise ok", (5 & 3) == 1 and (1 << 10) == 1024 and ~5 == -6);
 check("bitwise fraction throws", throws(() ==> 5.5 & 3));
 check("shift fraction throws", throws(() ==> 8 >> 1.5));
 check("bitwise nan throws", throws(() ==> sqrt(-1) & 3));
 
+// =====================================================================
+// 19. `is` honesty — unknown type names throw
+// `1 is number` and `p is Ponit` (typo) throw instead of
+// answering false forever. A type test that cannot fail
+// loudly will hide the exact bug it was written to catch.
+// Dotted strings are not enum values; unit variants are.
+// =====================================================================
 // is: unknown type names throw instead of silently false
 check("is known types", (1 is num) and ("s" is str) and not (1 is str));
 check("is unknown type throws", throws(() ==> 1 is number));
@@ -209,10 +355,26 @@ check("is dotted string not enum", not ("hello.world" is Status));
 check("is unit variant", Status.Ok is Status);
 
 // sorted: nan has no order
+// =====================================================================
+// 20. sorted, again — nan has no order
+// nan in the input, or returned by a comparator, throws.
+// Ordering nan arbitrarily makes sort output depend on
+// input order — nondeterministic reports.
+// =====================================================================
 check("sorted nan throws", throws(() ==> sorted([3, sqrt(-1), 1])));
 check("sorted cmp nan throws", throws(() ==> sorted([3, 1, 2], (u, v) ==> sqrt(-1))));
 
 
+// =====================================================================
+// 21. Deep values, match honesty, assert form
+// 5000-deep values print and compare correctly (printing
+// once segfaulted; equality once lied past 200 levels);
+// cyclic values compare by shape; assert(cond, "msg")
+// really fails when cond is false (it once asserted an
+// always-truthy tuple); match does not invent bindings for
+// missing keys, wrong enum arity, or disagreeing duplicate
+// names, and guard mistakes surface instead of skipping.
+// =====================================================================
 // Deep values, match honesty, assert form (2026-12-21 deep session)
 // Printing/comparing deeply nested values must not crash or lie:
 // equality used to answer false past 200 levels, printing segfaulted.
@@ -230,7 +392,10 @@ check("native fn equals itself", print == print and not (print == len));
 // to parse as asserting a tuple, which is always truthy.
 assert(true, "never shown");
 assert 1 == 1, "never shown either";
-check("assert paren form passes when true", true);
+// (Strengthened: this used to be check(..., true), which could
+// never fail and therefore protected nothing.)
+check("assert paren form does not throw when true",
+      not throws(() ==> { assert(true, "never shown"); }));
 check("assert paren form fails when false", throws(() ==> { assert(false, "boom"); }));
 
 // Match: missing map keys and wrong enum arity do not match, a name
@@ -251,15 +416,33 @@ check("match guard undefined name throws",
 classify_guard(v) ==> match v { n when n < 0 => "neg", [x] => "one", _ => "other" };
 check("match guard type mismatch falls through", classify_guard([42]) == "one");
 
+// =====================================================================
+// 22. Spread — ranges spread with their step, both directions
+// [...(0 to 10 by 2)] steps by 2 and descending ranges
+// spread downwards. Ignoring the step would silently
+// materialise the wrong list.
+// =====================================================================
 // Spread respects the range step, in both directions
 check("spread range step", [...(0 to 10 by 2)] == [0, 2, 4, 6, 8]);
 check("spread range descending", [...(5 through 1 by -1)] == [5, 4, 3, 2, 1]);
 
+// =====================================================================
+// 23. Case mapping — Unicode-aware, not ASCII-only
+// Latin-1, Cyrillic, and Greek (including final sigma)
+// case-map correctly in both directions.
+// =====================================================================
 // upper/lower are Unicode-aware, not ASCII-only
 check("upper latin-1", upper("héllo") == "HÉLLO" and lower("HÉLLO") == "héllo");
 check("upper cyrillic", upper("привет") == "ПРИВЕТ" and lower("ПРИВЕТ") == "привет");
 check("upper greek", upper("αβγς") == "ΑΒΓΣ" and lower("ΑΒΓΣ") == "αβγσ");
 
+// =====================================================================
+// 24. Non-trailing defaults — clean error, never a segfault
+// f(a := 1, b) is invalid (defaults must come last) and
+// EVERY call shape must throw a readable error. This once
+// segfaulted. Trailing defaults referencing earlier params
+// must keep working.
+// =====================================================================
 // Non-trailing defaults: f(a := 1, b) used to segfault when a call
 // omitted arguments. Every call shape must now throw a clean error.
 nd_bad(a := 1, b) ==> [a, b];
@@ -272,6 +455,13 @@ check("non-trailing default lambda throws", throws(() ==> nd_lambda(5)));
 nd_ok(a, b := a * 2) ==> [a, b];
 check("trailing default still works", nd_ok(3) == [3, 6] and nd_ok(3, 10) == [3, 10]);
 
+// =====================================================================
+// 25. Set iteration — members, typed, from a snapshot
+// Iterating a set yields the members themselves in sorted
+// order (not internal [key, value] pairs), keeps 1/"1"/true
+// distinct, destructures pair members, and uses a snapshot
+// so adding during iteration cannot extend the loop.
+// =====================================================================
 // Set iteration yields the members themselves, not internal
 // [typedKey, value] pairs. Order is the set's internal key order.
 si_seen <- [];
@@ -291,6 +481,14 @@ si_count <- 0;
 repeat x in si_set { set_add(si_set, 99); si_count <- si_count + 1; }
 check("set iteration uses a snapshot", si_count == 2 and len(si_set) == 3);
 
+// =====================================================================
+// 26. `is any` and traits — checked impls only
+// `x is any` is always true. `x is Trait` is true only for
+// instances created after a checked impl that actually
+// carry the trait methods — not before the impl, not for
+// records that merely have a same-named method, and never
+// for non-records.
+// =====================================================================
 // `x is any` is always true, like an `x: any` annotation.
 check("is any num", 1 is any);
 check("is any nil", nil is any);
@@ -310,5 +508,130 @@ check("is trait false for pre-impl instance", not (audit_before is AuditShow));
 check("is trait false without impl", not (new AuditOther{x: 1} is AuditShow));
 check("is trait false for non-record", not (1 is AuditShow) and not (nil is AuditShow));
 check("is any record", audit_point is any);
+
+// =====================================================================
+// 27. Core control and combination checks
+// Everyday control flow the sections above only touched in
+// passing: defer order on success AND throw, unless/until,
+// skip/bail, compound assignment, interpolation, ternary,
+// slices, sorted map iteration with destructuring, per-iteration
+// closure capture, match rest/map patterns, record methods that
+// mutate self, payload-enum match, catch binding the thrown
+// value, string iteration, repeat bounds, ?. with ??, `in`
+// across map/array/string, and/or short-circuiting, and array
+// spread. Whole-program combinations live in scenarios_core.vel;
+// these pin the individual gears those programs mesh together.
+// =====================================================================
+
+core_trail <- [];
+core_work(fail) ==> {
+    defer push(core_trail, "first-registered");
+    defer push(core_trail, "second-registered");
+    when fail { throw "core boom"; }
+    -> "done";
+};
+check("core: defer runs LIFO on success",
+      core_work(false) == "done"
+          and core_trail == ["second-registered", "first-registered"]);
+core_caught <- nil;
+try { core_work(true); } catch e { core_caught <- e; }
+check("core: defer runs LIFO on throw, catch binds the value",
+      core_caught == "core boom"
+          and core_trail == ["second-registered", "first-registered",
+                             "second-registered", "first-registered"]);
+
+core_n <- 0;
+until core_n >= 3 { core_n <- core_n + 1; }
+core_ready <- false;
+unless core_ready { core_ready <- true; }
+check("core: until and unless", core_n == 3 and core_ready);
+
+core_odds <- [];
+repeat i from 0 through 9 {
+    when i % 2 == 0 { skip; }
+    when i > 7 { bail; }
+    push(core_odds, i);
+}
+check("core: skip and bail in repeat", core_odds == [1, 3, 5, 7]);
+
+core_score <- 10;
+core_score += 5;
+core_score -= 3;
+core_score *= 2;
+check("core: compound assignment", core_score == 24);
+
+core_who := "Ada";
+check("core: string interpolation", "hi ${core_who} ${1 + 2}" == "hi Ada 3");
+check("core: ternary both ways",
+      (true ? "y" : "n") == "y" and (false ? "y" : "n") == "n");
+
+core_xs := [0, 1, 2, 3, 4, 5];
+check("core: slices (range, negative, open, stepped)",
+      core_xs[1:4] == [1, 2, 3] and core_xs[-2:] == [4, 5]
+          and core_xs[:2] == [0, 1] and core_xs[::2] == [0, 2, 4]);
+check("core: array spread", [0, ...[1, 2], 3] == [0, 1, 2, 3]);
+
+core_pairs <- [];
+repeat [k, v] in %{b: 2, a: 1} { push(core_pairs, [k, v]); }
+check("core: map iteration is sorted and destructures",
+      core_pairs == [["a", 1], ["b", 2]]);
+
+core_fns <- [];
+repeat i from 0 through 2 { push(core_fns, () ==> i); }
+check("core: loop closures capture per-iteration values",
+      map(core_fns, (g) ==> g()) == [0, 1, 2]);
+
+check("core: match rest pattern",
+      (match [1, 2, 3] { [h, ...t] => [h, len(t)], _ => [] }) == [1, 2]);
+check("core: match map pattern with literal",
+      (match %{kind: "user", name: "Ada"}
+          { %{kind: "user", name: n} => n, _ => "?" }) == "Ada");
+
+record CoreCounter {
+    n: num,
+    inc() ==> { self.n <- self.n + 1; -> self.n; },
+}
+core_counter := new CoreCounter{n: 41};
+check("core: record method mutates self",
+      core_counter.inc() == 42 and core_counter.n == 42);
+
+enum CoreResult { Ok(v), Err(m) }
+check("core: payload enum match",
+      (match CoreResult.Err("bad")
+          { CoreResult.Ok(v) => v, CoreResult.Err(m) => "err:" + m,
+            _ => "?" }) == "err:bad");
+
+core_letters <- [];
+repeat ch in "hé" { push(core_letters, ch); }
+check("core: string iteration yields characters",
+      core_letters == ["h", "é"]);
+
+core_total <- 0;
+repeat i from 1 through 4 { core_total <- core_total + i; }
+core_down <- 0;
+repeat i from 10 to 0 by -3 { core_down <- core_down + i; }
+check("core: repeat through / descending by step",
+      core_total == 10 and core_down == 22);
+
+core_cfg := %{a: %{b: 7}};
+check("core: optional chaining and nil-coalescing",
+      core_cfg.a?.b == 7 and core_cfg.missing?.b == nil
+          and (core_cfg.missing ?? "dflt") == "dflt");
+check("core: in across map, array, string",
+      ("a" in %{a: 1}) and (2 in [1, 2]) and ("ell" in "hello"));
+
+core_calls <- 0;
+core_side() ==> { core_calls <- core_calls + 1; -> true; };
+core_short := (false and core_side()) == false
+    and (true or core_side()) == true;
+check("core: and/or short-circuit", core_short and core_calls == 0);
+
+// Section 28: strict JSON numbers/strings (no prefix parsing).
+check("json: strict numbers reject 1-2/+1/01/1..2, accept exponents",
+      throws(() ==> json_parse("1-2")) and throws(() ==> json_parse("+1")) and
+      throws(() ==> json_parse("01")) and throws(() ==> json_parse("1..2")) and
+      json_parse("-0.5e+2") == -50 and json_parse("0") == 0);
+check("json: raw control character in string rejected",
+      throws(() ==> json_parse("\"a\nb\"")));
 
 print("audit suite:", passed, "checks passed");

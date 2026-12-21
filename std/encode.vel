@@ -1,5 +1,175 @@
-// std/encode — encoding helpers
-to_hex(s) ==> hex_encode(str(s));
-// JSON as text encoding convenience
-to_json(v) ==> json_stringify(v);
-from_json(s) ==> json_parse(s);
+// std/encode — text encodings: hexadecimal and JSON, both directions.
+//
+// Import (from the repository root, or adjust the path to your file):
+//     import "std/encode.vel" as Enc;
+//     print(Enc.to_hex("Hi"));            // "4869"
+//     print(Enc.from_hex("4869"));        // "Hi"
+//     print(Enc.to_json(%{a: 1}));        // "{\"a\":1}"
+//     print(Enc.from_json("{\"a\":1}"));  // %{"a": 1}
+//
+// Contract:
+//   - Encoders take exactly what they say: to_hex takes a string (a number
+//     or nil throws instead of quietly encoding the text "42"/"nil").
+//   - Decoders validate their input and throw a message naming the
+//     function and the problem; they never return half-decoded text.
+//   - The JSON pair here is the same data format as std/json parse/
+//     stringify; use whichever module name reads better in your code.
+//     std/json additionally has stringify_pretty for readable files.
+// This module is self-contained: it imports nothing. Local names carry
+// an _encode_ prefix so they can never collide with, or overwrite, a
+// same-named global in your program.
+
+// to_hex(s) — text as lowercase hexadecimal, two digits per UTF-8 byte.
+//   s:       string. to_hex("Hi") is "4869", to_hex("") is "", and
+//            to_hex("é") is "c3a9" because é is two bytes in UTF-8.
+//   returns: a string of [0-9a-f], twice as long as s is in bytes.
+//            from_hex(to_hex(s)) is s again, for every string s.
+//   throws:  when s is not a string.
+to_hex(s) ==> {
+    when type(s) != "str" {
+        throw "to_hex(s): s must be a string, got " + type(s) +
+              " — convert it first, e.g. to_hex(str(value))";
+    }
+    -> hex_encode(s);
+};
+
+// from_hex(s) — hexadecimal text back to the string it encodes.
+//   s:       string of hex digits, two per byte; upper- and lowercase
+//            digits are both accepted ("4869" and "C3A9" decode fine).
+//            No spaces or "0x" prefix — strip those first if you have
+//            them. from_hex("") is "".
+//   returns: the decoded string. The bytes must be valid UTF-8 text,
+//            which is always true for anything to_hex produced.
+//   throws:  when s is not a string, has an odd number of digits, holds
+//            a non-hex character (the message gives its position), or
+//            decodes to bytes that are not valid UTF-8 text.
+from_hex(s) ==> {
+    when type(s) != "str" {
+        throw "from_hex(s): s must be a string, got " + type(s) +
+              " — pass hexadecimal text such as \"4869\"";
+    }
+    _encode_digits := chars(s);
+    when len(_encode_digits) % 2 != 0 {
+        throw "from_hex(s): hex text must have an even number of digits, got " +
+              str(len(_encode_digits)) + " — each byte is exactly two digits";
+    }
+    // One byte per pair of digits.
+    _encode_bytes <- [];
+    _encode_i <- 0;
+    until _encode_i >= len(_encode_digits) {
+        _encode_hi := index_of("0123456789abcdef", to_lower(_encode_digits[_encode_i]));
+        _encode_lo := index_of("0123456789abcdef", to_lower(_encode_digits[_encode_i + 1]));
+        when _encode_hi < 0 {
+            throw "from_hex(s): \"" + _encode_digits[_encode_i] + "\" at position " + str(_encode_i) +
+                  " is not a hex digit — use only 0-9 and a-f";
+        }
+        when _encode_lo < 0 {
+            throw "from_hex(s): \"" + _encode_digits[_encode_i + 1] + "\" at position " +
+                  str(_encode_i + 1) + " is not a hex digit — use only 0-9 and a-f";
+        }
+        push(_encode_bytes, _encode_hi * 16 + _encode_lo);
+        _encode_i <- _encode_i + 2;
+    }
+    // Turn a Unicode code point into its character. Vela has no chr()
+    // builtin, so go through JSON's \u escape, which the parser decodes
+    // (with a surrogate pair above U+FFFF).
+    _encode_hex4(v) ==> {
+        _encode_out <- "";
+        _encode_place <- 4096;
+        until _encode_place == 0 {
+            _encode_out <- _encode_out + substr("0123456789abcdef", floor(v / _encode_place) % 16, 1);
+            _encode_place <- floor(_encode_place / 16);
+        }
+        -> _encode_out;
+    };
+    _encode_char_of(_encode_cp) ==> {
+        when _encode_cp <= 65535 {
+            -> json_parse("\"\\u" + _encode_hex4(_encode_cp) + "\"");
+        }
+        _encode_rest := _encode_cp - 65536;
+        _encode_hi := 55296 + floor(_encode_rest / 1024);    // 0xD800 + high 10 bits
+        _encode_lo := 56320 + (_encode_rest % 1024);         // 0xDC00 + low 10 bits
+        -> json_parse("\"\\u" + _encode_hex4(_encode_hi) + "\\u" + _encode_hex4(_encode_lo) + "\"");
+    };
+    // Decode the bytes as UTF-8, rejecting anything malformed instead of
+    // producing replacement characters or half a character.
+    _encode_out <- "";
+    _encode_i <- 0;
+    until _encode_i >= len(_encode_bytes) {
+        _encode_byte := _encode_bytes[_encode_i];
+        _encode_need <- 1;
+        _encode_cp <- _encode_byte;
+        when _encode_byte >= 194 and _encode_byte <= 223 { _encode_need <- 2; _encode_cp <- _encode_byte - 192; }
+        else when _encode_byte >= 224 and _encode_byte <= 239 { _encode_need <- 3; _encode_cp <- _encode_byte - 224; }
+        else when _encode_byte >= 240 and _encode_byte <= 244 { _encode_need <- 4; _encode_cp <- _encode_byte - 240; }
+        else when _encode_byte >= 128 {
+            throw "from_hex(s): byte " + str(_encode_i) + " does not start a UTF-8" +
+                  " character — this hex is not encoded text";
+        }
+        when _encode_i + _encode_need > len(_encode_bytes) {
+            throw "from_hex(s): the last character is cut off at byte " +
+                  str(_encode_i) + " — the hex text is incomplete";
+        }
+        _encode_j <- 1;
+        until _encode_j >= _encode_need {
+            _encode_cont := _encode_bytes[_encode_i + _encode_j];
+            when _encode_cont < 128 or _encode_cont > 191 {
+                throw "from_hex(s): byte " + str(_encode_i + _encode_j) + " is not a UTF-8" +
+                      " continuation byte — this hex is not encoded text";
+            }
+            _encode_cp <- _encode_cp * 64 + (_encode_cont - 128);
+            _encode_j <- _encode_j + 1;
+        }
+        // Reject overlong forms and UTF-16 surrogate code points.
+        when (_encode_need == 2 and _encode_cp < 128) or (_encode_need == 3 and _encode_cp < 2048) or
+             (_encode_need == 4 and (_encode_cp < 65536 or _encode_cp > 1114111)) or
+             (_encode_cp >= 55296 and _encode_cp <= 57343) {
+            throw "from_hex(s): bytes at " + str(_encode_i) + " are not a valid" +
+                  " UTF-8 character — this hex is not encoded text";
+        }
+        _encode_out <- _encode_out + _encode_char_of(_encode_cp);
+        _encode_i <- _encode_i + _encode_need;
+    }
+    -> _encode_out;
+};
+
+// to_json(v) — a value as JSON text: to_json(%{a: 1}) is "{\"a\":1}".
+//   v:       data: nil, bool, finite number, string, list, map (a set
+//            becomes a JSON array, a record an object of its fields).
+//            Map keys are written in alphabetical order.
+//   returns: compact JSON text with no extra spaces; from_json of it
+//            gives the same data back (sets/records come back as plain
+//            lists/maps, because JSON has no such types), except that
+//            numbers are written with 15 significant digits, so a
+//            number needing more precision comes back rounded.
+//   throws:  when v holds something JSON cannot represent — a function,
+//            a range, an enum value, nan, inf, or a cycle — with a
+//            message naming to_json and the builtin's reason.
+to_json(v) ==> {
+    try {
+        -> json_stringify(v);
+    } catch e {
+        throw "to_json(v): " + str(e);
+    }
+};
+
+// from_json(s) — JSON text back to a value: from_json("{\"a\":1}") is %{"a": 1}.
+//   s:       string holding one JSON value; surrounding whitespace is
+//            fine, but trailing junk after the value is an error.
+//            Objects become maps, arrays lists, null becomes nil, and a
+//            repeated object key keeps its last value.
+//   returns: the decoded value.
+//   throws:  when s is not a string, or the text is not valid JSON
+//            (including bad escapes and lone surrogates), with a message
+//            naming from_json and the parser's reason.
+from_json(s) ==> {
+    when type(s) != "str" {
+        throw "from_json(s): s must be a string of JSON text, got " + type(s) +
+              " — pass text such as \"{\\\"a\\\":1}\"";
+    }
+    try {
+        -> json_parse(s);
+    } catch e {
+        throw "from_json(s): invalid JSON — " + str(e);
+    }
+};

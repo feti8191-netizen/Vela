@@ -1,19 +1,81 @@
-// std/counter — counting map helpers (key -> number)
-// note: 'by' is a keyword — use amount
+// std/counter — counting map helpers: key (text) -> number.
+//
+// Import (from the repo root, or adjust the path to your file):
+//     import "std/counter.vel" as Counter;
+//     votes := Counter.empty();
+//     Counter.inc(votes, "yes");
+//     Counter.get_count(votes, "yes")   // 1
+//     Counter.get_count(votes, "no")    // 0, never an error
+//
+// Conventions: a counter is a plain map and inc MUTATES it in
+// place (returning it too, for chaining). Counts are numbers:
+// a non-number amount, or a hand-built map holding non-number
+// values, throws instead of storing text that later maths would
+// choke on. Amounts may be fractional or negative (inc(c, k, -1)
+// counts down); nothing here forces whole or positive counts.
+
+_counter_need_num(name, x) ==> {
+    when not (x is num) or x != x {
+        throw name + " expects a number, got " + str(x);
+    }
+    -> true;
+};
+
+// empty() — a fresh counter with no keys. Each call makes a new
+//   map, so two counters never share state.
 empty() ==> %{};
+
+// inc(c, key, amount) — add amount (default 1) to key's count,
+//   starting from 0 for a new key. Mutates and returns c.
+//   (The parameter is amount, not by: by is a keyword.)
 inc(c, key, amount := 1) ==> {
-    when has(c, key) { c[key] <- c[key] + amount; }
+    _counter_need_num("inc amount", amount);
+    when has(c, key) {
+        _counter_need_num("inc existing count for " + str(key), c[key]);
+        c[key] <- c[key] + amount;
+    }
     else { c[key] <- amount; }
     -> c;
 };
+
+// get_count(c, key) — key's count, or 0 when the key was never
+//   counted. Throws when a present value is not a number.
 get_count(c, key) ==> {
-    when has(c, key) { -> c[key]; }
+    when has(c, key) {
+        _counter_need_num("get_count value for " + str(key), c[key]);
+        -> c[key];
+    }
     else { -> 0; }
 };
+
+// total(c) — the sum of every count: total of an empty counter
+//   is 0. Throws when any stored value is not a number.
 total(c) ==> {
-    t <- 0;
-    repeat k in keys(c) {
-        t <- t + c[k];
+    _counter_total <- 0;
+    repeat _counter_key in keys(c) {
+        _counter_need_num("total value for " + str(_counter_key),
+                          c[_counter_key]);
+        _counter_total <- _counter_total + c[_counter_key];
     }
-    -> t;
+    -> _counter_total;
+};
+
+// most_common(c) — [key, count] for the highest count, e.g.
+//   ["yes", 3]. An empty counter gives nil. Ties are broken by
+//   key order (keys() is sorted), so the answer is the same on
+//   every run: among equal counts the alphabetically first key
+//   wins. Throws when any stored value is not a number.
+most_common(c) ==> {
+    _counter_best_key <- nil;
+    _counter_best <- nil;
+    repeat _counter_key in keys(c) {
+        _counter_need_num("most_common value for " + str(_counter_key),
+                          c[_counter_key]);
+        when _counter_best == nil or c[_counter_key] > _counter_best {
+            _counter_best_key <- _counter_key;
+            _counter_best <- c[_counter_key];
+        }
+    }
+    when _counter_best_key == nil { -> nil; }
+    else { -> [_counter_best_key, _counter_best]; }
 };

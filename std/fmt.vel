@@ -1,24 +1,166 @@
-// std/fmt — small formatting helpers
-// pad number as string to width
-num_pad(n, width, fill := "0") ==> pad_left(str(n), width, fill);
-// join key=value pairs from map (stable enough for display)
-map_line(m, sep := ", ") ==> {
-    parts <- [];
-    repeat k in keys(m) {
-        push(parts, str(k) + "=" + str(m[k]));
+// std/fmt — small formatting helpers: padded numbers, map lines, brackets.
+//
+// Import (from the repository root, or adjust the path to your file):
+//     import "std/fmt.vel" as F;
+//     print(F.num_pad(7, 3));                 // "007"
+//     print(F.map_line(%{name: "Ada", age: 36}));   // "age=36, name=Ada"
+//     print(F.bracket("x"));                  // "[x]"
+//
+// Contract shared by every function in this module:
+//   - Arguments are checked and throw a message naming the function when
+//     they are the wrong kind; nothing is silently guessed at.
+//   - Widths and counts must be whole numbers that are not negative, and
+//     a fill must be a non-empty string (see num_pad for the exact-width
+//     pattern rule, shared with std/text and std/str padding).
+// This module is self-contained: it imports nothing. (num_pad used to call
+// the builtin pad_left without saying so, which quietly gave it different
+// fill rules from std/text; the padding is now implemented here.)
+// Local names carry a _fmt_ prefix so they can never collide with, or
+// overwrite, a same-named global in your program.
+
+// num_pad(n, width, fill := "0") — a number as text padded to a width.
+//   n:     number. num_pad(7, 3) is "007", num_pad(3.14, 6) is "003.14".
+//          A number already at least `width` characters long is returned
+//          as its plain text, never truncated.
+//   width: finite whole number from 0 to 10000000, counted in
+//          characters (the sign counts; inf/nan throw).
+//   fill:  non-empty string, "0" by default. A longer fill repeats as a
+//          pattern and is cut to exactly the missing width, so the result
+//          is always exactly `width` characters when padding was needed:
+//          num_pad(7, 5, "ab") is "abab7".
+//   Negative numbers with the default "0" fill keep the sign in front:
+//   num_pad(-7, 5) is "-0007" (it used to be "000-7"). With any other
+//   fill the sign is padded like ordinary text: num_pad(-7, 5, " ")
+//   is "   -7".
+//   returns: the padded string.
+//   throws:  when n is not a number (num_pad("7", 3) used to work by
+//            quietly treating text as a number — convert with a number
+//            first), width is negative/fractional/not a number, or fill
+//            is empty/not a string.
+num_pad(n, width, fill := "0") ==> {
+    when type(n) != "num" {
+        throw "num_pad(n, width, fill): n must be a number, got " + type(n) +
+              " — convert it first, e.g. with try_num(text) and a nil check";
     }
-    -> join(parts, sep);
+    when type(width) != "num" or width < 0 or width != floor(width) or
+         width - width != 0 or width > 10000000 {
+        throw "num_pad(n, width, fill): width must be a finite whole " +
+              "number between 0 and 10000000, got " + str(width) +
+              " — pass a character width such as 8";
+    }
+    when type(fill) != "str" or fill == "" {
+        throw "num_pad(n, width, fill): fill must be a non-empty string, got " +
+              str(fill) + " — pass a fill such as \"0\" or \" \"";
+    }
+    _fmt_text := str(n);
+    _fmt_missing := width - len(chars(_fmt_text));
+    when _fmt_missing <= 0 { -> _fmt_text; }
+    // Repeat the fill pattern enough times (by doubling), cut to width.
+    _fmt_reps := floor((_fmt_missing + len(chars(fill)) - 1) / len(chars(fill)));
+    _fmt_chunk <- fill;
+    _fmt_pattern <- "";
+    _fmt_left <- _fmt_reps;
+    until _fmt_left == 0 {
+        when _fmt_left % 2 == 1 { _fmt_pattern <- _fmt_pattern + _fmt_chunk; }
+        _fmt_left <- floor(_fmt_left / 2);
+        when _fmt_left > 0 { _fmt_chunk <- _fmt_chunk + _fmt_chunk; }
+    }
+    _fmt_pattern <- substr(_fmt_pattern, 0, _fmt_missing);
+    // Zero-padding a negative number: sign first, then the zeros.
+    when fill == "0" and starts_with(_fmt_text, "-") {
+        -> "-" + _fmt_pattern + substr(_fmt_text, 1, len(chars(_fmt_text)) - 1);
+    }
+    -> _fmt_pattern + _fmt_text;
 };
-// bracket a string
-bracket(s, left := "[", right := "]") ==> left + str(s) + right;
-// repeat a string n times
-repeat_str(s, n) ==> {
-    out <- "";
-    i <- 0;
-    loop {
-        when i >= n { stop; }
-        out <- out + str(s);
-        i <- i + 1;
+
+// map_line(m, sep := ", ") — a map as one "key=value" line, for display.
+//   m:   map. Pairs are printed in alphabetical key order (the order
+//        keys(m) returns), so the same map always prints the same line:
+//        map_line(%{name: "Ada", age: 36}) is "age=36, name=Ada".
+//        Values are turned into text with str(), so a nil value prints
+//        as "nil" and a list value as "[1, 2]". An empty map gives "".
+//   sep: string placed between pairs, ", " by default.
+//   returns: the line. This is for humans, not for parsing back — use
+//            std/json stringify when another program must read the data.
+//   throws:  when m is not a map (a set or record is not a map here;
+//            map_line on a set used to print its internal marker keys)
+//            or sep is not a string.
+map_line(m, sep := ", ") ==> {
+    when type(m) != "map" {
+        throw "map_line(m, sep): m must be a map, got " + type(m) +
+              " — pass a map such as %{name: \"Ada\"}";
     }
-    -> out;
+    when type(sep) != "str" {
+        throw "map_line(m, sep): sep must be a string, got " + type(sep) +
+              " — pass a separator such as \", \"";
+    }
+    _fmt_parts <- [];
+    repeat _fmt_key in keys(m) {
+        push(_fmt_parts, str(_fmt_key) + "=" + str(m[_fmt_key]));
+    }
+    -> join(_fmt_parts, sep);
+};
+
+// bracket(s, left := "[", right := "]") — wrap a value in brackets.
+//   s:           any value, turned into text with str(): bracket(42) is
+//                "[42]" and bracket(nil) is "[nil]". This is a display
+//                helper, so showing the value is the whole point.
+//   left, right: strings placed before and after s; bracket("x", "<", ">")
+//                is "<x>", and "" on a side adds nothing there.
+//   returns: left + str(s) + right.
+//   throws:  when left or right is not a string (a nil side used to fail
+//            with a bare operator error that named no function).
+bracket(s, left := "[", right := "]") ==> {
+    when type(left) != "str" or type(right) != "str" {
+        throw "bracket(s, left, right): left and right must be strings, got " +
+              type(left) + " and " + type(right) +
+              " — pass brackets such as \"[\" and \"]\"";
+    }
+    -> left + str(s) + right;
+};
+
+// repeat_str(s, n) — text repeated n times: repeat_str("ab", 3) is "ababab".
+//   Same contract as std/text repeat_text, kept here for formatting code
+//   that already imports std/fmt: s must be a string, n a whole number
+//   >= 0 (0 gives ""), and the result is built by doubling so large
+//   counts stay fast.
+//   throws: when s is not a string, or n is negative, fractional, not
+//           a number, not finite (inf/nan), or so large the result
+//           would exceed about 10000000 characters. (This used to
+//           silently return "" for a negative n
+//           and round 2.5 up to 3 copies, one slow append at a time.)
+repeat_str(s, n) ==> {
+    when type(s) != "str" {
+        throw "repeat_str(s, n): s must be a string, got " + type(s) +
+              " — convert it first, e.g. repeat_str(str(value), n)";
+    }
+    when type(n) != "num" {
+        throw "repeat_str(s, n): n must be a whole number, got " + type(n) +
+              " — pass a count such as 3";
+    }
+    when n < 0 {
+        throw "repeat_str(s, n): n must not be negative, got " + str(n) +
+              " — pass 0 or a positive whole number";
+    }
+    when n != floor(n) {
+        throw "repeat_str(s, n): n must be a whole number, got " + str(n) +
+              " — round it yourself first if that is what you mean";
+    }
+    when n - n != 0 {
+        throw "repeat_str(s, n): n must be finite, got " + str(n) +
+              " — an infinite count would never finish";
+    }
+    when s != "" and n > 10000000 / len(chars(s)) + 1 {
+        throw "repeat_str(s, n): the result would exceed about " +
+              "10000000 characters — repeat in smaller pieces instead";
+    }
+    _fmt_out <- "";
+    _fmt_chunk <- s;
+    _fmt_left <- n;
+    until _fmt_left == 0 {
+        when _fmt_left % 2 == 1 { _fmt_out <- _fmt_out + _fmt_chunk; }
+        _fmt_left <- floor(_fmt_left / 2);
+        when _fmt_left > 0 { _fmt_chunk <- _fmt_chunk + _fmt_chunk; }
+    }
+    -> _fmt_out;
 };

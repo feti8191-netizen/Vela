@@ -312,48 +312,58 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 33 modules in `std/`, written in Vela (table below) |
+| Standard library | 33 modules in `std/`, written in Vela — 191 public functions (table below) |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
 ### Standard library — all 33 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively.
+import single functions selectively. 191 public functions in total;
+each module file opens with a header that is the detailed contract
+for its functions. The shared rule: **bad input throws a message
+naming the function** — wrong types, negative/fractional counts, and
+reversed bounds are never silently rounded, clamped, or swapped into
+a plausible-looking answer. Deliberate `nil` answers (a conversion
+with no numeric meaning, a lookup that found nothing) are documented
+per function, with `_or`/fallback forms where `nil` could be a real
+stored value. Most functions return new values; the mutating ones
+(`bag.add`, `counter.inc`, `map.put`, `memo.set`, `queue.enqueue`,
+`set.add`/`remove`, `stack.push_s`/`pop_s`) say so in their headers.
 
 | Module | Purpose |
 |--------|---------|
-| `art` | Drawing helpers: `pick_ink`, `blob`, `ring`, `ngon`, `star`, `checker`, `bar` |
-| `bag` | Multiset counts on maps |
-| `check` | Test assertions: `assert_true`, `assert_eq`, `assert_nil` |
-| `chunk` | Split lists into fixed-size / sliding pieces |
-| `convert` | Safe conversions: `to_num`, `to_str`, `to_bool`, `to_int` |
-| `counter` | Counting maps |
-| `encode` | Hex and JSON-as-text helpers |
+| `art` | Drawing helpers: `pick_ink`, `blob`, `ring`, `ngon`, `star`, `checker`, `bar` (`checker` cell must be positive) |
+| `bag` | Multiset counts; typed keys — `1` and `"1"` are different items |
+| `check` | Test assertions: `assert_true`, `assert_false`, `assert_eq`, `assert_nil`, `assert_near` |
+| `chunk` | Split lists into fixed-size pieces (`of`) / sliding windows (`slide`); bad size throws |
+| `convert` | Safe conversions: `to_num`, `to_str`, `to_bool`, `to_int` (`to_bool` throws on unrecognized words) |
+| `counter` | Counting maps, including `most_common` |
+| `encode` | Hex both ways (`to_hex`/`from_hex`) and JSON-as-text helpers, with validation |
 | `env` | Environment, platform, argv, working directory |
-| `find` | Search lists: `index_of`, `includes`, `find_first` |
-| `fmt` | Small formatting helpers (padding, brackets, repeats) |
-| `io` | File read/write/append/exists/remove/list |
-| `iter` | `foreach`, `filter_map`, `fold`, enumerate |
-| `json` | `parse` / `stringify` wrappers |
-| `list` | List helpers: head/tail, take/drop, uniq, flatten, chunks, … |
-| `logic` | Boolean helpers over lists |
-| `map` | Map get/put/merge/pick/omit/invert, … |
-| `math` | `clamp`, `lerp`, `in_range`, `even`, `odd`, … |
-| `memo` | Tiny key/value memo maps |
+| `find` | Search lists: `index_of`, `includes`, `find_first`, `find_first_or` |
+| `fmt` | Formatting: sign-aware `num_pad` (`-7` → `"-0007"`), `map_line`, `bracket`, `repeat_str` |
+| `io` | File read/write/append/exists/remove/list (`read` on a directory throws) |
+| `iter` | `foreach`, `filter_map`, `fold`, `enumerate_list` |
+| `json` | `parse` / `stringify` / `stringify_pretty` (indented, for files humans read) |
+| `list` | List helpers: `head`/`head_or`, `last`/`last_or`, take/drop, uniq, flatten, chunks, … |
+| `logic` | Boolean helpers over lists: `all_true`, `any_true`, `none_true`, `if_then` |
+| `map` | Map get/put/merge/pick/omit/`invert` (invert throws on duplicate values), … |
+| `math` | `clamp`, `lerp`, `in_range`, `even`, `odd`, `round_to`, … (reversed bounds throw) |
+| `memo` | Tiny key/value memo maps, with `size` |
 | `pair` | Two-element pairs |
-| `path` | Path-string helpers: `join2`, `basename`, `dirname`, `extension` |
-| `queue` | FIFO queue |
-| `rand` | Random unit value, integer in range, pick from list |
-| `range` | Integer range lists |
-| `result` | Lightweight ok/err values |
-| `set` | Set helpers |
-| `sort` | Ascending/descending sorts |
+| `path` | Path-string helpers: `join2`, `basename`, `dirname`, `extension` (repeated slashes collapse) |
+| `queue` | FIFO queue (`enqueue` mutates; `take_front` returns `[value, new_queue]`) |
+| `rand` | `unit`, `int_between` (inclusive; reversed/fractional bounds throw), `pick`, `chance`, `shuffle` |
+| `range` | Inclusive integer range lists (`ints_by` step 0 throws) |
+| `result` | Lightweight ok/err values: `unwrap`, `unwrap_or`, `map_ok`, `and_then`; forged shapes throw |
+| `set` | Set helpers: `from_list`/`to_list`, add/remove, unite/common/without |
+| `sort` | Stable ascending/descending sorts, plus `by_key`/`by_key_desc` for records and maps |
 | `stack` | LIFO stack |
-| `stats` | Mean, min, max, sum of squares |
+| `stats` | `mean`, `median`, population `variance`, `stdev`, min, max, sum of squares |
 | `str` | String helpers: upper/lower, pad, strip, replace, join, … |
 | `table` | List-of-maps rows: column extraction, filtering |
-| `text` | Lines, words, title case, text padding/repeats |
-| `time` | Current time and sleep helpers |
+| `text` | Lines (CRLF-safe), words, title case, exact-width text padding/repeats |
+| `time` | `now_sec` (true seconds since the epoch), `sleep_ms`, `sleep_sec` |
 | `util` | Identity, defaults, coalesce, repeat values |
 
 ## Examples
@@ -376,6 +386,31 @@ All 77 currently pass. The broad self-check is:
 ```bash
 ./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
 ```
+
+### Tests
+
+The regression suites live in `audit-tests/`; run them from the repo
+root so `std/...` imports resolve:
+
+```bash
+./vela audit-tests/audit_suite.vel            # 166 checks in 28 sections
+./vela audit-tests/std_all.vel                # 80 behaviour checks, all 33 std modules
+./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
+./vela audit-tests/scenarios_text.vel         # 131 checks
+./vela audit-tests/scenarios_collections.vel  # 194 checks
+./vela audit-tests/scenarios_math.vel         # 113 checks
+./vela audit-tests/scenarios_system.vel       # 82 checks
+```
+
+`audit_suite.vel` pins individual promises that once broke (crashes,
+silent wrong answers). `std_all.vel` exercises every std module the
+way a real program would. The `scenarios_*.vel` suites are whole
+small programs — a shop, a receipt formatter, a grade report, a file
+job — with exact expected outputs asserted throughout, not toy
+one-call asserts: they prove features work combined. A failure throws
+`FAILED: <name>` and stops at the first broken promise; success
+prints the check count. (`scenarios_system.vel` expects the repo root
+as working directory and no extra command-line arguments.)
 
 ## Documentation map
 
@@ -423,7 +458,8 @@ match what you just read.
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
 | `examples/` | 77 example programs (01–65 language/std, 70–80 art, plus a helper module) |
-| `std/` | 33 standard-library modules written in Vela |
+| `std/` | 33 standard-library modules written in Vela (191 public functions) |
+| `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |
 

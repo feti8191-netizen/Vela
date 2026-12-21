@@ -1,20 +1,61 @@
-// std/memo — tiny key/value memo map helpers
+// std/memo — a tiny key/value memo map: remember answers so an
+// expensive computation runs once per key, not once per ask.
+//
+// Import (from the repo root, or adjust the path to your file):
+//     import "std/memo.vel" as Memo;
+//     cache := Memo.empty();
+//     Memo.get_or(cache, "answer", () ==> expensive());
+//
+// Conventions: a memo is a plain map with text keys, and set /
+// get_or MUTATE it in place (returning the map / value). Values
+// may be anything, including nil: a stored nil still counts as
+// present for has_key and get_or, so the computation is not
+// rerun. There is no size limit or eviction — it grows until
+// you drop it, which suits small, bounded key sets.
+
+// empty() — a fresh memo with no keys. Each call makes a new
+//   map, so two memos never share state.
 empty() ==> %{};
+
+// has_key(m, k) — true when k has been stored, even if the
+//   stored value is nil.
 has_key(m, k) ==> has(m, k);
+
+// get(m, k, fallback) — the stored value, or fallback (default
+//   nil) when k was never stored. Note get alone cannot tell
+//   "stored nil" from "missing"; has_key can.
 get(m, k, fallback := nil) ==> {
     when has(m, k) { -> m[k]; }
     else { -> fallback; }
 };
+
+// set(m, k, v) — store v under k, replacing any old value.
+//   Mutates and returns m, for chaining.
 set(m, k, v) ==> {
     m[k] <- v;
     -> m;
 };
-// get or compute: if missing, call f(), store, return
+
+// get_or(m, k, f) — the memoised read: when k is stored, return
+//   it without calling f; otherwise call f() once, store its
+//   result under k, and return it. If f throws, nothing is
+//   stored, so a later call retries instead of caching a failure.
+//   Throws when f is not a function.
 get_or(m, k, f) ==> {
-    when has(m, k) { -> m[k]; }
-    else {
-        v := f();
-        m[k] <- v;
-        -> v;
+    when not (f is function) {
+        throw "get_or expects a function to compute the value, got " +
+              str(f);
     }
+    when has(m, k) { -> m[k]; }
+    _memo_value := f();
+    m[k] <- _memo_value;
+    -> _memo_value;
+};
+
+// size(m) — how many keys are stored: size of an empty memo is 0.
+size(m) ==> {
+    when not (m is map) or has(m, "__set") or has(m, "__record") {
+        throw "memo.size expects a memo map from empty(), got " + str(m);
+    }
+    -> len(keys(m));
 };

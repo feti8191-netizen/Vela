@@ -946,6 +946,11 @@ struct RecordType {
 };
 
 struct Interpreter {
+    // Builtins live in their own env. The main program's globals and each
+    // imported module's env are children of `builtins` — never of each
+    // other — so a module function's `<-` locals can never collide with
+    // (or overwrite) the caller's globals, and vice versa.
+    EnvPtr builtins;
     EnvPtr global;
     int depth = 0;
     int maxDepth = 2000;
@@ -3175,13 +3180,14 @@ static bool savePPM(const std::string& path) {
 } // namespace vela_art
 
 Interpreter::Interpreter() : rng(std::random_device{}()) {
-    global = std::make_shared<Env>();
+    builtins = std::make_shared<Env>();
+    global = std::make_shared<Env>(builtins);
 
     auto def = [&](const std::string& name,
                    std::function<Value(std::vector<Value>&)> f) {
         auto nf = std::make_shared<NativeFunction>();
         nf->fn = std::move(f);
-        global->define(name, Value::Native(nf), true);
+        builtins->define(name, Value::Native(nf), true);
     };
 
     def("print", [](std::vector<Value>& args) -> Value {
@@ -4076,7 +4082,30 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                         }
                         else throw RuntimeError(0, std::string("json: invalid escape '\\") + e + "' in string");
                         i++;
-                    } else out += s[i++];
+                    } else if (static_cast<unsigned char>(s[i]) < 0x20) {
+                        throw RuntimeError(0, "json: unescaped control character in string");
+                    } else if (static_cast<unsigned char>(s[i]) < 0x80) {
+                        out += s[i++];
+                    } else {
+                        // Validate one raw UTF-8 sequence (no overlong
+                        // forms, no surrogates, nothing past U+10FFFF).
+                        unsigned char c0 = static_cast<unsigned char>(s[i]);
+                        int len = (c0 >= 0xF0) ? 4 : (c0 >= 0xE0) ? 3 : (c0 >= 0xC2) ? 2 : 0;
+                        if (len == 0 || i + static_cast<size_t>(len) > s.size())
+                            throw RuntimeError(0, "json: invalid UTF-8 in string");
+                        unsigned cp = c0 & (len == 2 ? 0x1F : len == 3 ? 0x0F : 0x07);
+                        for (int k = 1; k < len; k++) {
+                            unsigned char cc = static_cast<unsigned char>(s[i + k]);
+                            if ((cc & 0xC0) != 0x80)
+                                throw RuntimeError(0, "json: invalid UTF-8 in string");
+                            cp = (cp << 6) | (cc & 0x3F);
+                        }
+                        unsigned minCp = len == 2 ? 0x80 : len == 3 ? 0x800 : 0x10000;
+                        if (cp < minCp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+                            throw RuntimeError(0, "json: invalid UTF-8 in string");
+                        out.append(s, i, static_cast<size_t>(len));
+                        i += static_cast<size_t>(len);
+                    }
                 }
                 if (i >= s.size()) throw RuntimeError(0, "json: unterminated string");
                 i++;
@@ -4120,10 +4149,27 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 i++;
                 return Value::Map(m);
             }
-            // number
+            // number — strict JSON grammar:
+            // -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
             size_t start = i;
             if (s[i] == '-') i++;
-            while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || s[i] == '.' || s[i] == 'e' || s[i] == 'E' || s[i] == '+' || s[i] == '-')) i++;
+            if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i])))
+                throw RuntimeError(0, "json: invalid number");
+            if (s[i] == '0') i++;
+            else while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) i++;
+            if (i < s.size() && s[i] == '.') {
+                i++;
+                if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i])))
+                    throw RuntimeError(0, "json: invalid number — digits required after '.'");
+                while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) i++;
+            }
+            if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+                i++;
+                if (i < s.size() && (s[i] == '+' || s[i] == '-')) i++;
+                if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i])))
+                    throw RuntimeError(0, "json: invalid number — digits required in exponent");
+                while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) i++;
+            }
             try { return Value::Num(std::stod(s.substr(start, i - start))); }
             catch (...) { throw RuntimeError(0, "json: invalid number"); }
         };
@@ -4756,10 +4802,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         }
     });
 
-    global->define("PI",  Value::Num(3.14159265358979323846), true);
-    global->define("E",   Value::Num(2.71828182845904523536), true);
-    global->define("TAU", Value::Num(6.28318530717958647692), true);
-    global->define("INF", Value::Num(std::numeric_limits<double>::infinity()), true);
+    builtins->define("PI",  Value::Num(3.14159265358979323846), true);
+    builtins->define("E",   Value::Num(2.71828182845904523536), true);
+    builtins->define("TAU", Value::Num(6.28318530717958647692), true);
+    builtins->define("INF", Value::Num(std::numeric_limits<double>::infinity()), true);
 }
 
 // ---------------------------------------------------------------------------
@@ -6122,7 +6168,7 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
     }
     if (loadingModules.count(full))
         throw RuntimeError(line, "circular import of module '" + path + "'");
-    EnvPtr modEnv = std::make_shared<Env>(global);
+    EnvPtr modEnv = std::make_shared<Env>(builtins);
     dirStack.push_back(dir);
     loadingModules.insert(full);
     try {

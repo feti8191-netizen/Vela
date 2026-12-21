@@ -1,48 +1,150 @@
-// std/map — map helpers
+// std/map — helpers for working with maps (%{key: value})
+//
+// Import:
+//   import "std/map.vel" as Map;
+//   user := %{name: "Ada", age: 36};
+//   Map.get(user, "name")            // "Ada"
+//   Map.get(user, "city", "unknown") // "unknown"
+//
+// Conventions for this module:
+//   * Map keys are always text in Vela; a non-text key throws.
+//   * put CHANGES the map you pass in (and returns it, so calls can
+//     chain). Every other function here leaves its inputs untouched
+//     and returns a new map or value. Values inside are shared, not
+//     copied — changing a nested list/map is visible in both.
+//   * Bad input throws with a message naming the function.
+//   * key_list/value_list come back in sorted key order, and the two
+//     lists line up: value_list(m)[i] is m[key_list(m)[i]].
+
+// get(m, key, fallback := nil) — m[key] when key exists, else
+// fallback. A stored nil is returned as nil, so get alone cannot tell
+// "missing" from "stored nil" — pass a fallback you recognise, or
+// check has_key first. Throws: m is not a map, key is not text.
 get(m, key, fallback := nil) ==> {
+    when not (m is map) { throw "map.get: m must be a map, got " + type(m); }
+    when not (key is str) { throw "map.get: key must be text, got " + type(key); }
     when has(m, key) { -> m[key]; }
     else { -> fallback; }
 };
+
+// put(m, key, val) — set m[key] to val IN PLACE and return m itself.
+// This is the one mutating function in this module: every other name
+// holding the same map sees the change. Use merge(m, %{key: val})
+// when you need a changed copy and an untouched original.
+// Throws: m is not a map, key is not text.
 put(m, key, val) ==> {
+    when not (m is map) { throw "map.put: m must be a map, got " + type(m); }
+    when not (key is str) { throw "map.put: key must be text, got " + type(key); }
     m[key] <- val;
     -> m;
 };
-key_list(m) ==> keys(m);
-value_list(m) ==> values(m);
-size_map(m) ==> len(m);
-has_key(m, key) ==> has(m, key);
+
+// key_list(m) — new list of m's keys, in sorted order.
+// Throws: m is not a map.
+key_list(m) ==> {
+    when not (m is map) { throw "map.key_list: m must be a map, got " + type(m); }
+    -> keys(m);
+};
+
+// value_list(m) — new list of m's values, in sorted key order (the
+// same order key_list gives). Throws: m is not a map.
+value_list(m) ==> {
+    when not (m is map) { throw "map.value_list: m must be a map, got " + type(m); }
+    -> values(m);
+};
+
+// size_map(m) — how many keys m holds. Throws: m is not a map.
+size_map(m) ==> {
+    when not (m is map) { throw "map.size_map: m must be a map, got " + type(m); }
+    -> len(m);
+};
+
+// has_key(m, key) — true when key exists in m, even if its value is
+// nil. Throws: m is not a map, key is not text.
+has_key(m, key) ==> {
+    when not (m is map) { throw "map.has_key: m must be a map, got " + type(m); }
+    when not (key is str) { throw "map.has_key: key must be text, got " + type(key); }
+    -> has(m, key);
+};
+
+// merge(a, b) — NEW map holding all of a, then all of b; on a shared
+// key b's value wins. Neither input changes. merge(m, %{}) is a
+// shallow copy of m. Throws: a or b is not a map.
 merge(a, b) ==> {
-    // new map: all of a, then b wins on shared keys; inputs unchanged
-    out <- %{};
-    repeat k in keys(a) { out[k] <- a[k]; }
-    repeat k in keys(b) { out[k] <- b[k]; }
-    -> out;
+    when not (a is map) { throw "map.merge: a must be a map, got " + type(a); }
+    when not (b is map) { throw "map.merge: b must be a map, got " + type(b); }
+    _map_out <- %{};
+    repeat k in keys(a) { _map_out[k] <- a[k]; }
+    repeat k in keys(b) { _map_out[k] <- b[k]; }
+    -> _map_out;
 };
+
+// map_values(m, f) — NEW map with the same keys and f(value) for
+// every value. m does not change.
+// Throws: m is not a map, f is not a function, or f itself throws.
 map_values(m, f) ==> {
-    // new map with f applied to every value; keys unchanged
-    out <- %{};
-    repeat k in keys(m) { out[k] <- f(m[k]); }
-    -> out;
+    when not (m is map) { throw "map.map_values: m must be a map, got " + type(m); }
+    when not (f is fn) { throw "map.map_values: f must be a function, got " + type(f); }
+    _map_out <- %{};
+    repeat k in keys(m) { _map_out[k] <- f(m[k]); }
+    -> _map_out;
 };
+
+// pick(m, wanted) — NEW map keeping only the keys named in the list
+// wanted that actually exist in m; wanted keys m does not have are
+// skipped, duplicates in wanted are harmless. m does not change.
+// Throws: m is not a map; wanted is not a list of text keys.
 pick(m, wanted) ==> {
-    // new map keeping only the wanted keys that exist
-    out <- %{};
+    when not (m is map) { throw "map.pick: m must be a map, got " + type(m); }
+    when not (wanted is arr) { throw "map.pick: wanted must be a list of keys, got " + type(wanted); }
+    _map_out <- %{};
     repeat k in wanted {
-        when has(m, k) { out[k] <- m[k]; }
+        when not (k is str) { throw "map.pick: wanted keys must be text, got " + type(k); }
+        when has(m, k) { _map_out[k] <- m[k]; }
     }
-    -> out;
+    -> _map_out;
 };
+
+// omit(m, unwanted) — NEW map with every key of m except those named
+// in the list unwanted; naming a key m does not have is harmless.
+// m does not change. Runs in time proportional to the two sizes (the
+// unwanted list is indexed once, not rescanned per key).
+// Throws: m is not a map; unwanted is not a list of text keys.
 omit(m, unwanted) ==> {
-    // new map without the unwanted keys
-    out <- %{};
-    repeat k in keys(m) {
-        when not (k in unwanted) { out[k] <- m[k]; }
+    when not (m is map) { throw "map.omit: m must be a map, got " + type(m); }
+    when not (unwanted is arr) { throw "map.omit: unwanted must be a list of keys, got " + type(unwanted); }
+    _map_drop_keys <- %{};
+    repeat k in unwanted {
+        when not (k is str) { throw "map.omit: unwanted keys must be text, got " + type(k); }
+        _map_drop_keys[k] <- true;
     }
-    -> out;
+    _map_out <- %{};
+    repeat k in keys(m) {
+        when not has(_map_drop_keys, k) { _map_out[k] <- m[k]; }
+    }
+    -> _map_out;
 };
+
+// invert(m) — NEW map with keys and values swapped, for lookups the
+// other way: invert(%{ada: "admin"}) is %{admin: "ada"}. Values
+// become text keys, so only text, number and boolean values can be
+// inverted (1 becomes "1", true becomes "true").
+// Throws: m is not a map; a value is nil, a list, a map, a set or a
+// function; or two values would land on the same key (including 1
+// and "1") — inverting must never silently drop an entry.
 invert(m) ==> {
-    // swap keys and values; values become text keys via str()
-    out <- %{};
-    repeat k in keys(m) { out[str(m[k])] <- k; }
-    -> out;
+    when not (m is map) { throw "map.invert: m must be a map, got " + type(m); }
+    _map_out <- %{};
+    repeat k in keys(m) {
+        _map_value := m[k];
+        when not (_map_value is str) and not (_map_value is num) and not (_map_value is bool) {
+            throw "map.invert: value at key \"" + k + "\" must be text, a number or a boolean to become a key, got " + type(_map_value);
+        }
+        _map_new_key := str(_map_value);
+        when has(_map_out, _map_new_key) {
+            throw "map.invert: keys \"" + _map_out[_map_new_key] + "\" and \"" + k + "\" both have value " + str(_map_value) + ", so inverting would lose one of them";
+        }
+        _map_out[_map_new_key] <- k;
+    }
+    -> _map_out;
 };

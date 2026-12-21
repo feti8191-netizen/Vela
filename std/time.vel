@@ -1,4 +1,52 @@
-// std/time — time helpers (now is seconds since epoch as number)
-now_sec() ==> now();
-sleep_ms(ms) ==> sleep(ms / 1000);
-sleep_sec(s) ==> sleep(s);
+// std/time — clock and sleeping, in honest units
+//
+// Import:  import "std/time.vel" as Time;
+// Then:    Time.now_sec(), Time.sleep_ms(250)
+//
+// UNIT FIX (deliberate, documented): now_sec() used to return
+// MILLIseconds. The builtin now() is milliseconds since the epoch
+// (SPEC §13.1), and the old now_sec passed it through unchanged, so
+// the name lied by a factor of 1000. now_sec now divides by 1000 and
+// returns true seconds. The only in-repo caller (example 49) checked
+// type and positivity, so nothing here depended on the wrong unit.
+// Code outside this repo that treated now_sec() as milliseconds must
+// switch to now() — that builtin is unchanged and still milliseconds.
+
+// now_sec() -> num
+//   Seconds since the epoch (1970-01-01 UTC) as a fractional number,
+//   e.g. 1797871266.019 — the fraction is the millisecond part, so
+//   differences between two calls measure elapsed seconds. This is
+//   the wall clock: it can jump if the system clock is adjusted, so
+//   prefer it for timestamps and rough timing, not precision work.
+now_sec() ==> now() / 1000;
+
+// sleep_ms(ms) -> nil
+//   Pauses the program for ms milliseconds (fractions allowed, so
+//   sleep_ms(0.5) is half a millisecond). The pause is at least the
+//   requested time in practice; the operating system may wake the
+//   program later, never meaningfully earlier. A negative value is
+//   a no-op that returns at once. Throws when ms is not a number.
+sleep_ms(ms) ==> {
+    when type(ms) != "num" {
+        throw "time.sleep_ms expects a number of milliseconds, got " + type(ms);
+    }
+    when ms != ms or ms > 86400000 {
+        throw "time.sleep_ms expects a finite pause of at most one day (86400000 ms)";
+    }
+    -> sleep(ms / 1000);
+};
+
+// sleep_sec(s) -> nil
+//   Pauses the program for s seconds (fractions allowed, so
+//   sleep_sec(0.25) is a quarter second). Same guarantees as
+//   sleep_ms: may overshoot slightly, negative is a no-op, and a
+//   non-number throws.
+sleep_sec(s) ==> {
+    when type(s) != "num" {
+        throw "time.sleep_sec expects a number of seconds, got " + type(s);
+    }
+    when s != s or s > 86400 {
+        throw "time.sleep_sec expects a finite pause of at most one day (86400 s)";
+    }
+    -> sleep(s);
+};

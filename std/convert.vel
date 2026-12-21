@@ -1,21 +1,107 @@
-// std/convert — safe conversions
-to_num(x) ==> try_num(str(x));
+// std/convert — safe conversions between numbers, text, and booleans.
+//
+// Import (from the repository root, or adjust the path to your file):
+//     import "std/convert.vel" as Conv;
+//     print(Conv.to_num("3.5"));     // 3.5
+//     print(Conv.to_num("nope"));    // nil  (check for nil before math)
+//     print(Conv.to_bool("false"));  // false
+//
+// The contract, so nothing here is a silent trap:
+//   - to_num / to_int answer nil when a value has no numeric meaning.
+//     They never throw and never invent a number; checking for nil is
+//     the caller's job, exactly as with the builtin try_num.
+//   - to_bool understands the usual written forms of true/false and
+//     throws on anything it does not recognize, instead of calling every
+//     non-empty string true (to_bool("false") used to be true).
+//   - to_str shows any value as text; it is the one deliberate "show me
+//     anything" conversion.
+// This module is self-contained: it imports nothing. Local names carry
+// a _convert_ prefix so they can never collide with, or overwrite, a
+// same-named global in your program.
+
+// to_num(x) — the numeric meaning of a value, or nil when it has none.
+//   number:  returned as-is, including inf/nan if that is what x already is.
+//   bool:    true is 1, false is 0 (the same as the builtin num/try_num;
+//            this used to answer nil because the value was first turned
+//            into the text "true").
+//   string:  parsed like the builtin try_num. "3.5", " 12 " (surrounding
+//            spaces are fine), "+5", ".5", "1e3" and even "0x10" (16)
+//            parse; "12abc", "1_000", "" and "nope" give nil. Note that
+//            "inf" and "nan" also parse, to inf and nan — if those must
+//            not reach your math, check the result, or use to_int, which
+//            answers nil for them.
+//   nil, list, map, …: nil. A missing value has no numeric meaning, and
+//            neither does a collection.
+//   returns: a number or nil. Never throws.
+to_num(x) ==> {
+    when type(x) == "num" { -> x; }
+    when type(x) == "bool" { when x { -> 1; } else { -> 0; } }
+    when type(x) == "str" { -> try_num(x); }
+    -> nil;
+};
+
+// to_str(x) — any value as display text, exactly like the builtin str().
+//   to_str(12) is "12", to_str(true) is "true", to_str(nil) is "nil",
+//   to_str([1, "a"]) is "[1, \"a\"]", to_str(%{a: 1}) is "%{\"a\": 1}".
+//   returns: a string. Never throws. For data another program must read
+//            back, use std/json stringify instead of this display form.
 to_str(x) ==> str(x);
+
+// to_bool(x) — the true/false meaning of a value.
+//   bool:   returned as-is.        nil: false (a missing value is false).
+//   number: 0 is false, every other finite or infinite number is true.
+//           nan throws: it is neither zero nor a usable truth value.
+//   string: surrounding whitespace and letter case do not matter.
+//           "true", "1", "yes", "on" are true;
+//           "false", "0", "no", "off", "" are false.
+//           Any other string throws instead of guessing — "maybe",
+//           "2" and "truthy" are errors, not true. (Every non-empty
+//           string used to be true, including "false" and "0".)
+//   returns: true or false.
+//   throws:  for an unrecognized string, nan, or a list/map/other value
+//            (an empty list used to be true; check len(xs) == 0 yourself
+//            if emptiness is what you mean).
 to_bool(x) ==> {
     when x == nil { -> false; }
-    else when x == false { -> false; }
-    else when x == 0 { -> false; }
-    else when x == "" { -> false; }
-    else { -> true; }
-};
-// parse int-like: try_num then truncate toward zero for non-negative
-to_int(x) ==> {
-    n := try_num(str(x));
-    when n == nil { -> nil; }
-    else when n >= 0 { -> n - (n % 1); }
-    else {
-        // toward zero for negatives
-        a := -n;
-        -> -(a - (a % 1));
+    when type(x) == "bool" { -> x; }
+    when type(x) == "num" {
+        when x != x {
+            throw "to_bool(x): nan has no true/false meaning" +
+                  " — check how the nan was produced before converting";
+        }
+        -> x != 0;
     }
+    when type(x) == "str" {
+        _convert_word := to_lower(trim(x));
+        when _convert_word == "true" or _convert_word == "1" or _convert_word == "yes" or _convert_word == "on" {
+            -> true;
+        }
+        when _convert_word == "false" or _convert_word == "0" or _convert_word == "no" or
+             _convert_word == "off" or _convert_word == "" {
+            -> false;
+        }
+        throw "to_bool(x): cannot tell whether \"" + x + "\" means true or false" +
+              " — use true/false, 1/0, yes/no, or on/off";
+    }
+    throw "to_bool(x): a " + type(x) + " has no true/false meaning" +
+          " — pass a bool, a number, nil, or a string such as \"true\"";
+};
+
+// to_int(x) — the whole-number meaning of a value, or nil when it has none.
+//   Accepts everything to_num accepts, then truncates toward zero:
+//   to_int("7.9") is 7 and to_int(-2.9) is -2 (not -3; this is truncation,
+//   not rounding and not floor). to_int(true) is 1.
+//   returns: a whole number, or nil when to_num(x) is nil — including
+//            to_int(nil), to_int("nope") — and also nil for inf/nan,
+//            which have no whole-number form. (to_int("inf") used to
+//            answer nan, which then poisoned every later calculation.)
+//            Never throws.
+to_int(x) ==> {
+    _convert_n := to_num(x);
+    when _convert_n == nil { -> nil; }
+    // inf - inf and nan - nan are nan, never 0; finite n - n is 0.
+    when _convert_n - _convert_n != 0 { -> nil; }
+    when _convert_n >= 0 { -> _convert_n - (_convert_n % 1); }
+    _convert_a := -_convert_n;
+    -> -(_convert_a - (_convert_a % 1));
 };

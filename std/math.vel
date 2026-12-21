@@ -1,23 +1,108 @@
-// std/math — small numeric helpers on top of builtins
+// std/math — small numeric helpers on top of the builtins.
+//
+// Import (from the repo root, or adjust the path to your file):
+//     import "std/math.vel" as Math;
+//     Math.clamp(15, 0, 10)        // 10
+//     Math.even(4)                 // true
+//
+// Conventions: bad input throws a readable message instead of quietly
+// returning a wrong answer. In particular, reversed bounds
+// (lo > hi) and non-whole numbers given to even/odd are errors.
+// clamp/minmax/in_range also work on text (any two comparable values
+// of the same kind); the rest are numbers only, and the builtins
+// throw their own clear error for the wrong kind of value.
+
+// clamp(x, lo, hi) — keep x inside the range lo..hi.
+//   Returns lo when x < lo, hi when x > hi, otherwise x itself.
+//   Throws when lo > hi: an empty, backwards range has no honest
+//   answer, so it is never silently "fixed" by swapping.
 clamp(x, lo, hi) ==> {
+    when x != x or lo != lo or hi != hi {
+        throw "clamp expects real numbers, not nan";
+    }
+    when lo > hi {
+        throw "clamp bounds are backwards: lo (" + str(lo) +
+              ") is greater than hi (" + str(hi) + ")";
+    }
     when x < lo { -> lo; }
     else when x > hi { -> hi; }
     else { -> x; }
 };
+
+// abs_num(x) — absolute value: abs_num(-3) is 3, abs_num(3) is 3.
+//   (Named abs_num because abs is already a builtin.)
 abs_num(x) ==> {
     when x < 0 { -> -x; }
     else { -> x; }
 };
+
+// sign(x) — 1 when x is positive, -1 when negative, 0 when x is 0.
+//   Note: this shadows the builtin sign inside this module only;
+//   callers reach it as Math.sign(x).
 sign(x) ==> {
+    when x != x { throw "sign expects a real number, not nan"; }
     when x > 0 { -> 1; }
     else when x < 0 { -> -1; }
     else { -> 0; }
 };
+
+// minmax(a, b) — the pair [smaller, larger], in that order.
+//   minmax(7, 2) is [2, 7]; equal values give [a, b] unchanged.
 minmax(a, b) ==> {
+    when a != a or b != b { throw "minmax expects real numbers, not nan"; }
     when a < b { -> [a, b]; }
     else { -> [b, a]; }
 };
+
+// lerp(a, b, t) — linear interpolation: the value t of the way
+//   from a to b. lerp(0, 100, 0.25) is 25. t = 0 gives a, t = 1
+//   gives b, and t outside 0..1 deliberately extrapolates past
+//   the ends (lerp(0, 100, 1.5) is 150) — that is real maths,
+//   not an error, so it is documented rather than clamped.
 lerp(a, b, t) ==> a + (b - a) * t;
-in_range(x, lo, hi) ==> x >= lo and x <= hi;
-even(n) ==> n % 2 == 0;
-odd(n) ==> n % 2 != 0;
+
+// in_range(x, lo, hi) — true when lo <= x <= hi (both ends count).
+//   Throws when lo > hi, for the same reason clamp does: answering
+//   "false" for a backwards range would hide a caller bug.
+in_range(x, lo, hi) ==> {
+    when x != x or lo != lo or hi != hi {
+        throw "in_range expects real numbers, not nan";
+    }
+    when lo > hi {
+        throw "in_range bounds are backwards: lo (" + str(lo) +
+              ") is greater than hi (" + str(hi) + ")";
+    }
+    -> x >= lo and x <= hi;
+};
+
+// even(n) / odd(n) — true when the whole number n is even / odd.
+//   Negative whole numbers work: even(-4) and odd(-3) are true.
+//   A fractional number is neither even nor odd, so even(2.5)
+//   throws instead of answering false (and odd(2.5) true).
+even(n) ==> {
+    when not (n is num) or n != floor(n) or n > 9007199254740992 or n < -9007199254740992 {
+        throw "even expects a whole number, got " + str(n);
+    }
+    -> n % 2 == 0;
+};
+odd(n) ==> {
+    when not (n is num) or n != floor(n) or n > 9007199254740992 or n < -9007199254740992 {
+        throw "odd expects a whole number, got " + str(n);
+    }
+    -> n % 2 != 0;
+};
+
+// round_to(x, places) — round x to `places` decimal places
+//   (default 0, i.e. a whole number), halves away from zero:
+//   round_to(123.456, 2) is 123.46, round_to(2.5) is 3,
+//   round_to(-2.5) is -3. This is the money/grades rounding the
+//   builtin round (whole numbers only) cannot do.
+//   Throws when places is negative or not a whole number.
+round_to(x, places := 0) ==> {
+    when not (places is num) or places < 0 or places > 300 or places != floor(places) {
+        throw "round_to places must be a whole number >= 0, got " +
+              str(places);
+    }
+    _math_scale := 10 ** places;
+    -> round(x * _math_scale) / _math_scale;
+};

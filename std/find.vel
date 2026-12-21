@@ -1,16 +1,64 @@
-// std/find — search helpers for lists
+// std/find — searching a list for a value or a match
+//
+// Import:
+//   import "std/find.vel" as Find;
+//   Find.index_of(["ada", "bo"], "bo")        // 1
+//   Find.find_first([3, 8, 5], (x) ==> x > 6) // 8
+//
+// Conventions for this module:
+//   * Searching never changes the list.
+//   * index_of/includes compare with exact equality: 1 does not
+//     match "1", and lists/maps match by their contents. nan never
+//     matches, not even itself (nan == nan is false), so
+//     index_of([nan], nan) is -1 and includes([nan], nan) is false;
+//     to find a nan, use find_first(xs, (x) ==> x != x).
+//   * find_first gives nil when nothing matches. That is ambiguous
+//     when nil itself can match, so find_first_or takes a fallback.
+//   * Bad input throws with a message naming the function.
+
+// index_of(xs, value) — position of the first item equal to value,
+// counting from 0, or -1 when value is not in xs. A nan value (or
+// nan items) never matches; see the module header.
+// Throws: xs is not a list.
 index_of(xs, value) ==> {
-    i <- 0;
+    when not (xs is arr) { throw "find.index_of: xs must be a list, got " + type(xs); }
+    _find_index <- 0;
     repeat x in xs {
-        when x == value { -> i; }
-        i <- i + 1;
+        when x == value { -> _find_index; }
+        _find_index <- _find_index + 1;
     }
     -> -1;
 };
-includes(xs, value) ==> index_of(xs, value) >= 0;
+
+// includes(xs, value) — true when some item of xs equals value.
+// Throws: xs is not a list.
+includes(xs, value) ==> {
+    when not (xs is arr) { throw "find.includes: xs must be a list, got " + type(xs); }
+    -> index_of(xs, value) >= 0;
+};
+
+// find_first(xs, pred) — first item where pred(item) is truthy, or
+// nil when no item matches (see find_first_or when nil could be a
+// real match). pred runs only until the first match.
+// Throws: xs is not a list; pred is not a function; pred throws.
 find_first(xs, pred) ==> {
+    when not (xs is arr) { throw "find.find_first: xs must be a list, got " + type(xs); }
+    when not (pred is fn) { throw "find.find_first: pred must be a function, got " + type(pred); }
     repeat x in xs {
         when pred(x) { -> x; }
     }
     -> nil;
+};
+
+// find_first_or(xs, pred, fallback) — first item where pred(item)
+// is truthy, or fallback when no item matches. Use this when nil is
+// a possible match and find_first's nil would be ambiguous.
+// Throws: xs is not a list; pred is not a function; pred throws.
+find_first_or(xs, pred, fallback) ==> {
+    when not (xs is arr) { throw "find.find_first_or: xs must be a list, got " + type(xs); }
+    when not (pred is fn) { throw "find.find_first_or: pred must be a function, got " + type(pred); }
+    repeat x in xs {
+        when pred(x) { -> x; }
+    }
+    -> fallback;
 };

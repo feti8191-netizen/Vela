@@ -1,7 +1,65 @@
-// std/io — file helpers (thin wrappers around builtins)
-read(path) ==> read_file(path);
+// std/io — whole-file and directory helpers
+//
+// Import:  import "std/io.vel" as IO;
+// Then:    IO.read(path), IO.write(path, text), IO.list()
+//
+// These are thin, honest wrappers around the file builtins. Paths are
+// strings and use "/" separators. Relative paths are resolved against
+// the process working directory (see std/env working_dir), not against
+// the importing file. Parent directories are never created for you.
+//
+// Error rule: a failed read/write/append/list throws a message naming
+// the path. Only exists() and remove() report failure as a value
+// (false), because "is it there?" and "delete it if it is there" are
+// questions, not errors.
+
+// read(path) -> str
+//   The whole file as one string (binary-safe bytes, no newline
+//   translation). Throws when the file is missing or unreadable, and
+//   when path is a directory — the raw builtin silently returned ""
+//   for a directory, which looked exactly like an empty file.
+//   A truly empty file returns "".
+read(path) ==> {
+    _io_is_dir <- false;
+    try { list_dir(path); _io_is_dir <- true; } catch _io_err { _io_is_dir <- false; }
+    when _io_is_dir {
+        throw "io.read: '" + str(path) + "' is a directory, not a file — use io.list to see its entries";
+    }
+    -> read_file(path);
+};
+
+// write(path, content) -> nil
+//   Creates the file, or replaces its whole contents if it exists
+//   (truncates first — old longer content does not survive).
+//   content must be a string; numbers are not converted for you.
+//   Throws when the parent directory is missing, path is a directory,
+//   or the file cannot be opened for writing.
 write(path, content) ==> write_file(path, content);
+
+// append(path, content) -> nil
+//   Adds content to the end of the file, creating the file if it does
+//   not exist yet. Nothing (no newline) is inserted between the old
+//   contents and content. Throws like write() when it cannot open
+//   the file; the parent directory must already exist.
 append(path, content) ==> append_file(path, content);
+
+// exists(path) -> bool
+//   true when something readable is at path — a file OR a directory.
+//   false when nothing is there (including a broken symlink).
+//   Never throws for a missing path; a non-string path throws.
 exists(path) ==> file_exists(path);
+
+// remove(path) -> bool
+//   Deletes the file at path and returns true. Returns false — does
+//   not throw — when there is nothing to delete or deletion fails.
+//   An empty directory is also removed (true); a non-empty directory
+//   is left alone (false). There is no undo and no trash bin.
 remove(path) ==> remove_file(path);
+
+// list(path := ".") -> arr of str
+//   Entry names inside the directory at path (default: the working
+//   directory). Names only, not full paths — join them yourself with
+//   std/path join2. "." and ".." are excluded. The order is whatever
+//   the operating system returns: unspecified, so sort it yourself
+//   when order matters. Throws when path is missing or is a file.
 list(path := ".") ==> list_dir(path);

@@ -1,21 +1,84 @@
-// std/stack — stack as array (top = last element)
-// note: 'new' is a keyword — use empty()
+// std/stack — a last-in, first-out stack held as a plain array
+//
+// Import:  import "std/stack.vel" as Stack;
+// Then:    s := Stack.empty(); Stack.push_s(s, x); Stack.pop_s(s);
+//
+// The top of the stack is the last element. A stack IS an array, so
+// [1, 2, 3] is already a stack with 3 on top, and printing a stack
+// shows it bottom-first. (The _s suffixes exist because push/pop are
+// builtins; empty() is the constructor because new is a keyword.)
+//
+// Mutation, precisely: push_s() and pop_s() both change the array
+// you pass in — there is no returned copy to keep, unlike
+// std/queue take_front. peek/size/is_empty never change anything.
+//
+// Every function throws a clear message when handed a non-array
+// instead of quietly treating a string's letters as stack items.
+
+// empty() -> arr
+//   A new empty stack. Each call makes a fresh array.
 empty() ==> [];
+
+// push_s(st, x) -> the same stack st
+//   Puts x on top of st, mutating st in place, and returns st
+//   itself (the same array, not a copy) so calls can chain or be
+//   ignored — Stack.push_s(s, x); alone is enough. Any value can
+//   be pushed, including nil. Throws when st is not an array.
 push_s(st, x) ==> {
+    when type(st) != "arr" {
+        throw "stack.push_s expects a stack (array), got " + type(st);
+    }
     push(st, x);
     -> st;
 };
+
+// pop_s(st) -> value or nil
+//   Removes the top item from st (mutating it) and returns it.
+//   On an empty stack it returns nil and changes nothing — it does
+//   not throw, unlike the builtin pop. Ambiguity to know: a stored
+//   nil also pops as nil. Tell "empty" from "stored nil" with
+//   is_empty(st) before popping. Throws when st is not an array.
 pop_s(st) ==> {
+    when type(st) != "arr" {
+        throw "stack.pop_s expects a stack (array), got " + type(st);
+    }
     when len(st) == 0 { -> nil; }
     else {
-        x := st[len(st) - 1];
+        _stack_x := st[len(st) - 1];
         pop(st);
-        -> x;
+        -> _stack_x;
     }
 };
+
+// peek(st) -> value or nil
+//   The top item without removing it; st is unchanged. nil when
+//   the stack is empty — and also when the top item IS nil, so
+//   pair it with is_empty(st) when nil is a real stacked value.
+//   Throws when st is not an array.
 peek(st) ==> {
+    when type(st) != "arr" {
+        throw "stack.peek expects a stack (array), got " + type(st);
+    }
     when len(st) == 0 { -> nil; }
     else { -> st[len(st) - 1]; }
 };
-size(st) ==> len(st);
-is_empty(st) ==> len(st) == 0;
+
+// size(st) -> num
+//   How many items are stacked. Throws when st is not an array.
+size(st) ==> {
+    when type(st) != "arr" {
+        throw "stack.size expects a stack (array), got " + type(st);
+    }
+    -> len(st);
+};
+
+// is_empty(st) -> bool
+//   true when nothing is stacked. This is the reliable emptiness
+//   test — peek()/pop_s() returning nil is not, since nil can be a
+//   stored item. Throws when st is not an array.
+is_empty(st) ==> {
+    when type(st) != "arr" {
+        throw "stack.is_empty expects a stack (array), got " + type(st);
+    }
+    -> len(st) == 0;
+};

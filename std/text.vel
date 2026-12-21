@@ -1,64 +1,231 @@
-// std/text — extra text helpers on top of builtins
-lines(s) ==> split(s, "\n");
-words(s) ==> {
-    // split on any whitespace (space, tab, newline, carriage return)
-    out <- [];
-    cur <- "";
-    repeat c in chars(str(s)) {
-        when c == " " or c == "\t" or c == "\n" or c == "\r" {
-            when cur != "" { push(out, cur); cur <- ""; }
+// std/text — text helpers: lines, words, counting, repeating, casing, padding.
+//
+// Import (from the repository root, or adjust the path to your file):
+//     import "std/text.vel" as T;
+//     print(T.words("  hello   vela  "));   // ["hello", "vela"]
+//     print(T.pad_left("7", 3, "0"));       // "007"
+//
+// Contract shared by every function in this module:
+//   - Text arguments must be strings. A number, nil, list, … is never
+//     silently turned into text such as "42" or "nil"; it throws, and the
+//     message names the function, what it got, and how to fix the call.
+//     Convert on purpose first, e.g. T.words(str(123)).
+//   - Widths and counts must be whole numbers that are not negative.
+//   - Lengths count characters, not bytes: "hé" is 2 characters.
+// This module is self-contained: it imports nothing and relies on no other
+// std module. (Its pad_left/pad_right shadow the builtins of the same name
+// inside this module only; the difference is documented under pad_left.)
+// Local names carry a _text_ prefix so they can never collide with, or
+// overwrite, a same-named global in your program.
+
+// lines(s) — split text into lines.
+//   s:       string. Lines are separated by "\n"; a "\r" immediately before
+//            a "\n" (Windows CRLF files) is removed, so "a\r\nb" gives
+//            ["a", "b"], never ["a\r", "b"]. A lone "\r" in the middle of
+//            a line is kept as ordinary text.
+//   returns: list of strings, one per line. A trailing newline makes a
+//            final empty line: lines("a\n") is ["a", ""], and lines("")
+//            is [""] (one empty line), matching split(s, "\n").
+//   throws:  when s is not a string.
+lines(s) ==> {
+    when type(s) != "str" {
+        throw "lines(s): s must be a string, got " + type(s) +
+              " — convert it first, e.g. lines(str(value))";
+    }
+    _text_out <- [];
+    repeat _text_piece in split(s, "\n") {
+        // Drop the carriage return of a CRLF ending (or a lone trailing \r).
+        when ends_with(_text_piece, "\r") {
+            push(_text_out, substr(_text_piece, 0, len(chars(_text_piece)) - 1));
+        } else {
+            push(_text_out, _text_piece);
         }
-        else { cur <- cur + c; }
     }
-    when cur != "" { push(out, cur); }
-    -> out;
+    -> _text_out;
 };
+
+// words(s) — split text into words on runs of whitespace.
+//   s:       string. Whitespace is space, tab, newline, carriage return.
+//   returns: list of the non-empty words, in order:
+//            words("  hello\t vela\n") is ["hello", "vela"].
+//            Empty or all-whitespace text gives [].
+//   throws:  when s is not a string (words(nil) used to give ["nil"]).
+words(s) ==> {
+    when type(s) != "str" {
+        throw "words(s): s must be a string, got " + type(s) +
+              " — convert it first, e.g. words(str(value))";
+    }
+    _text_out <- [];
+    _text_cur <- "";
+    repeat _text_c in chars(s) {
+        when _text_c == " " or _text_c == "\t" or _text_c == "\n" or _text_c == "\r" {
+            when _text_cur != "" { push(_text_out, _text_cur); _text_cur <- ""; }
+        } else {
+            _text_cur <- _text_cur + _text_c;
+        }
+    }
+    when _text_cur != "" { push(_text_out, _text_cur); }
+    -> _text_out;
+};
+
+// count_char(s, ch) — how many times one character occurs in text.
+//   s:       string to search.   ch: exactly one character, e.g. "a".
+//   returns: whole number >= 0: count_char("banana", "a") is 3.
+//   throws:  when s is not a string, or ch is not exactly one character.
+//            A longer ch such as "an" used to silently return 0; use the
+//            builtins contains/index_of to search for longer text.
 count_char(s, ch) ==> {
-    n <- 0;
-    cs := chars(str(s));
-    repeat c in cs {
-        when c == ch { n <- n + 1; }
+    when type(s) != "str" {
+        throw "count_char(s, ch): s must be a string, got " + type(s) +
+              " — convert it first, e.g. count_char(str(value), ch)";
     }
-    -> n;
+    when type(ch) != "str" or len(chars(ch)) != 1 {
+        throw "count_char(s, ch): ch must be exactly one character, got " +
+              str(ch) + " — pass a single character such as \"a\"";
+    }
+    _text_count <- 0;
+    repeat _text_c in chars(s) {
+        when _text_c == ch { _text_count <- _text_count + 1; }
+    }
+    -> _text_count;
 };
+
+// repeat_text(s, n) — text repeated n times: repeat_text("ha", 3) is "hahaha".
+//   s:       string ("" repeated any number of times is "").
+//   n:       whole number >= 0; n == 0 gives "".
+//   returns: the repeated string. Built by doubling the chunk, so the work
+//            stays proportional to the result size even for huge n.
+//   throws:  when s is not a string, or n is negative, fractional, not
+//            a number (repeat_text("ha", 2.5) never silently rounds),
+//            not finite (inf/nan would never finish), or so large the
+//            result would exceed about 10,000,000 characters.
 repeat_text(s, n) ==> {
-    // repeat a text n times: repeat_text("ha", 3) is "hahaha"
-    when n < 0 { throw "repeat_text count must not be negative"; }
-    when n != floor(n) { throw "repeat_text count must be a whole number, got " + str(n); }
-    // Build by doubling: appending one copy at a time copies the whole
-    // text every step, so 100000 repeats took seconds. Doubling the
-    // chunk keeps the total copying proportional to the result size.
-    out <- "";
-    chunk <- str(s);
-    left <- n;
-    until left == 0 {
-        when left % 2 == 1 { out <- out + chunk; }
-        left <- floor(left / 2);
-        when left > 0 { chunk <- chunk + chunk; }
+    when type(s) != "str" {
+        throw "repeat_text(s, n): s must be a string, got " + type(s) +
+              " — convert it first, e.g. repeat_text(str(value), n)";
     }
-    -> out;
+    when type(n) != "num" {
+        throw "repeat_text(s, n): n must be a whole number, got " + type(n) +
+              " — pass a count such as 3";
+    }
+    when n < 0 {
+        throw "repeat_text(s, n): n must not be negative, got " + str(n) +
+              " — pass 0 or a positive whole number";
+    }
+    when n != floor(n) {
+        throw "repeat_text(s, n): n must be a whole number, got " + str(n) +
+              " — round it yourself first if that is what you mean";
+    }
+    when n - n != 0 {
+        throw "repeat_text(s, n): n must be finite, got " + str(n) +
+              " — an infinite count would never finish";
+    }
+    when s != "" and n > 10000000 / len(chars(s)) + 1 {
+        throw "repeat_text(s, n): the result would exceed about " +
+              "10000000 characters — repeat in smaller pieces instead";
+    }
+    _text_out <- "";
+    _text_chunk <- s;
+    _text_left <- n;
+    until _text_left == 0 {
+        when _text_left % 2 == 1 { _text_out <- _text_out + _text_chunk; }
+        _text_left <- floor(_text_left / 2);
+        when _text_left > 0 { _text_chunk <- _text_chunk + _text_chunk; }
+    }
+    -> _text_out;
 };
+
+// title_case(s) — Capitalize Each Word, lowercasing the rest.
+//   s:       string.
+//   returns: s with the first letter of every word uppercased and every
+//            other letter lowercased: title_case("hELLO world") is
+//            "Hello World". A word starts after whitespace (space, tab,
+//            newline, carriage return) or a hyphen, so "mary-jane watson"
+//            becomes "Mary-Jane Watson" and "a\tb" becomes "A\tB".
+//            Apostrophes and underscores stay inside a word on purpose:
+//            "don't" becomes "Don't" (not "Don'T") and "o'brien" becomes
+//            "O'brien". A letter after a digit is not capitalized:
+//            "2fast" stays "2fast". Case mapping is the builtin one
+//            (accented letters work; "ß" has no single-character uppercase
+//            and is left as-is).
+//   throws:  when s is not a string.
 title_case(s) ==> {
-    // "hello world" -> "Hello World"
-    out <- "";
-    up_next <- true;
-    repeat ch in chars(s) {
-        when up_next { out <- out + upper(ch); } else { out <- out + lower(ch); }
-        up_next <- ch == " ";
+    when type(s) != "str" {
+        throw "title_case(s): s must be a string, got " + type(s) +
+              " — convert it first, e.g. title_case(str(value))";
     }
-    -> out;
+    _text_out <- "";
+    _text_up_next <- true;
+    repeat _text_ch in chars(s) {
+        when _text_up_next { _text_out <- _text_out + to_upper(_text_ch); }
+        else { _text_out <- _text_out + to_lower(_text_ch); }
+        _text_up_next <- _text_ch == " " or _text_ch == "\t" or _text_ch == "\n" or _text_ch == "\r" or _text_ch == "-";
+    }
+    -> _text_out;
 };
+
+// pad_left(s, width, fill := " ") — pad text on the left to a character width.
+//   s:       string. Text already at least `width` characters long is
+//            returned unchanged (never truncated).
+//   width:   finite whole number from 0 to 10000000, counted in
+//            characters (inf/nan and larger widths throw).
+//   fill:    non-empty string used as the padding pattern. One character
+//            is the common case: pad_left("7", 3, "0") is "007". A longer
+//            fill repeats and is cut to exactly the missing width, so the
+//            result is always exactly `width` characters when padding was
+//            needed: pad_left("7", 5, "ab") is "abab7". (It used to
+//            overshoot to "abababab7"; the builtin pad_left instead keeps
+//            only the fill's first character. This exact-width pattern
+//            rule is the same one std/str pad and std/fmt num_pad follow.)
+//   returns: the padded string.
+//   throws:  when s or fill is not a string, fill is "", or width is
+//            negative, fractional, or not a number. An empty fill used to
+//            silently return s unpadded; a nil fill padded with "nil".
 pad_left(s, width, fill := " ") ==> {
-    // pad_left("7", 3, "0") is "007"; text already wide enough is unchanged
-    text := str(s);
-    missing := width - len(chars(text));
-    when missing <= 0 { -> text; }
-    -> repeat_text(fill, missing) + text;
+    when type(s) != "str" {
+        throw "pad_left(s, width, fill): s must be a string, got " + type(s) +
+              " — convert it first, e.g. pad_left(str(value), width)";
+    }
+    when type(width) != "num" or width < 0 or width != floor(width) or
+         width - width != 0 or width > 10000000 {
+        throw "pad_left(s, width, fill): width must be a finite whole number " +
+              "between 0 and 10000000, got " + str(width) +
+              " — pass a character width such as 8";
+    }
+    when type(fill) != "str" or fill == "" {
+        throw "pad_left(s, width, fill): fill must be a non-empty string, got " +
+              str(fill) + " — pass a fill such as \" \" or \"0\"";
+    }
+    _text_missing := width - len(chars(s));
+    when _text_missing <= 0 { -> s; }
+    // Repeat the fill pattern enough times, then cut to the exact width.
+    _text_reps := floor((_text_missing + len(chars(fill)) - 1) / len(chars(fill)));
+    _text_pattern := substr(repeat_text(fill, _text_reps), 0, _text_missing);
+    -> _text_pattern + s;
 };
+
+// pad_right(s, width, fill := " ") — pad text on the right to a character width.
+//   Same contract as pad_left, mirrored: pad_right("hi", 5, ".") is "hi...",
+//   pad_right("7", 5, "ab") is "7abab", text already wide enough is
+//   unchanged, and invalid s/width/fill throw instead of being guessed at.
 pad_right(s, width, fill := " ") ==> {
-    // pad_right("hi", 5, ".") is "hi..."
-    text := str(s);
-    missing := width - len(chars(text));
-    when missing <= 0 { -> text; }
-    -> text + repeat_text(fill, missing);
+    when type(s) != "str" {
+        throw "pad_right(s, width, fill): s must be a string, got " + type(s) +
+              " — convert it first, e.g. pad_right(str(value), width)";
+    }
+    when type(width) != "num" or width < 0 or width != floor(width) or
+         width - width != 0 or width > 10000000 {
+        throw "pad_right(s, width, fill): width must be a finite whole number " +
+              "between 0 and 10000000, got " + str(width) +
+              " — pass a character width such as 8";
+    }
+    when type(fill) != "str" or fill == "" {
+        throw "pad_right(s, width, fill): fill must be a non-empty string, got " +
+              str(fill) + " — pass a fill such as \" \" or \".\"";
+    }
+    _text_missing := width - len(chars(s));
+    when _text_missing <= 0 { -> s; }
+    _text_reps := floor((_text_missing + len(chars(fill)) - 1) / len(chars(fill)));
+    _text_pattern := substr(repeat_text(fill, _text_reps), 0, _text_missing);
+    -> s + _text_pattern;
 };

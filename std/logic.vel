@@ -1,17 +1,59 @@
-// std/logic — boolean helpers
-all_true(xs) ==> {
-    repeat x in xs {
-        when not x { -> false; }
+// std/logic — boolean helpers over a list of conditions.
+//
+// Import (from the repo root, or adjust the path to your file):
+//     import "std/logic.vel" as Logic;
+//     Logic.all_true([age_ok, score_ok])   // both must hold
+//
+// Conventions: elements are judged by Vela truthiness, so 1 and
+// "yes" count as true while false, nil, 0, "" and [] count as
+// false. xs must be an array — all_true("ab") throws instead of
+// walking the characters. Empty-list answers follow logic:
+// "all of nothing" is true, "any/none of nothing" is false/true.
+
+_logic_need_list(name, xs) ==> {
+    when not (xs is array) {
+        throw name + " expects an array, got " + str(xs);
     }
     -> true;
 };
+
+// all_true(xs) — true when every element is truthy.
+//   Stops at the first falsy element. all_true([]) is true.
+all_true(xs) ==> {
+    _logic_need_list("all_true", xs);
+    repeat _logic_x in xs {
+        when not _logic_x { -> false; }
+    }
+    -> true;
+};
+
+// any_true(xs) — true when at least one element is truthy.
+//   Stops at the first truthy element. any_true([]) is false.
 any_true(xs) ==> {
-    repeat x in xs {
-        when x { -> true; }
+    _logic_need_list("any_true", xs);
+    repeat _logic_x in xs {
+        when _logic_x { -> true; }
     }
     -> false;
 };
-// if_then: when cond is true return a else b
+
+// none_true(xs) — true when no element is truthy; the exact
+//   opposite of any_true. none_true([]) is true. Handy for
+//   "no errors in this list" checks.
+none_true(xs) ==> {
+    _logic_need_list("none_true", xs);
+    repeat _logic_x in xs {
+        when _logic_x { -> false; }
+    }
+    -> true;
+};
+
+// if_then(cond, a, b) — a when cond is truthy, otherwise b:
+//   if_then(score >= 50, "pass", "fail").
+//   Warning: this is a function, not a conditional — a and b are
+//   both evaluated before the call, so never put a side effect or
+//   a possibly-throwing expression in the branch you expect to
+//   skip. Use when/else for that.
 if_then(cond, a, b) ==> {
     when cond { -> a; }
     else { -> b; }

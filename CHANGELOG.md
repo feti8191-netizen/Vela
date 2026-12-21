@@ -1,8 +1,95 @@
 # Changelog
 
 Notable changes to Vela, newest first. Dates are when the change was made
-and checked (all examples, the audit suite, and the std smoke test pass
-before a change is recorded here).
+and checked (all examples, the audit suite, the std behaviour suite, and
+the scenario suites pass before a change is recorded here).
+
+## Unreleased
+
+Standard-library lock-in: every `std/` module was rewritten against a
+shared contract — bad input throws a message naming the function,
+what it got, and how to fix the call; nothing silently guesses. Each
+module header now documents arguments, returns, throws, and mutation.
+191 public functions across the 33 modules (plus 6 internal
+`_`-prefixed helpers that module exports make reachable but that are
+not public API). SPEC §14, TUTORIAL Part E, and the README table now
+list the full surface.
+
+### Added
+
+- `encode.from_hex` (validated inverse of `to_hex`: odd length,
+  non-hex digits, and invalid UTF-8 throw with the position named)
+  and `json.stringify_pretty` (indented JSON for files humans read).
+- `list.head_or` / `list.last_or`, `find.find_first_or` — fallback
+  forms for when `nil` is a real item and `head`/`last`/`find_first`
+  answering `nil` would be ambiguous.
+- `set.from_list` / `set.to_list`; `sort.by_key` / `sort.by_key_desc`
+  for sorting maps/records/pairs by a key function.
+- `math.round_to` (halves away from zero), `stats.median`,
+  `stats.variance` (population, divide by n), `stats.stdev`,
+  `rand.chance`, `rand.shuffle` (new array, input unchanged),
+  `logic.none_true`, `check.assert_false`, `check.assert_near`,
+  `result.unwrap`, `result.and_then`, `counter.most_common`,
+  `memo.size`.
+- Scenario test suites in `audit-tests/`: `scenarios_core.vel`
+  (7 real programs, 46 checks), `scenarios_text.vel` (131 checks),
+  `scenarios_collections.vel` (194), `scenarios_math.vel` (113), and
+  `scenarios_system.vel` (81) — whole small programs with exact
+  expected outputs, proving features work combined. The audit suite
+  is now 166 checks in 28 sections, and `std_all.vel` is 80 behaviour
+  checks over all 33 modules (it used to only import each module and
+  count its exports). Run commands are in the README Tests section.
+
+### Fixed
+
+- **`time.now_sec` returns true seconds.** It used to return
+  milliseconds by passing the built-in `now()` through unchanged, so
+  the name lied by a factor of 1000. The built-in `now()` is
+  unchanged and still milliseconds; code that treated `now_sec()` as
+  milliseconds must switch to `now()`.
+- `art.checker` drew a whole extra row and column off-canvas
+  (off-by-one); it now draws exactly the squares that cover the
+  canvas, and `cell` 0 throws instead of looping forever.
+- `io.read` on a directory throws instead of silently returning `""`
+  like an empty file. `path.join2`/`dirname` collapse repeated
+  slashes (`join2("a//", "/b")` is `"a/b"`).
+- Padding is exact-width everywhere (`text.pad_left`/`pad_right`,
+  `str.pad`/`pad_end`, `fmt.num_pad`): a multi-character fill repeats
+  as a pattern cut to the missing width (`pad_left("7", 5, "ab")` is
+  `"abab7"`, never an overshoot), and an empty/`nil` fill or a
+  negative/fractional width throws. `fmt.num_pad` is sign-aware:
+  `num_pad(-7, 5)` is `"-0007"`, not `"000-7"`.
+- `text.lines` strips the `\r` of CRLF endings; `text.title_case`
+  starts a word after a hyphen too (`"mary-jane"` → `"Mary-Jane"`);
+  `fmt.repeat_str` throws on negative/fractional counts instead of
+  returning `""` or rounding up.
+- `convert.to_bool` understands only recognized words
+  (`"true"/"1"/"yes"/"on"`, `"false"/"0"/"no"/"off"/""`) and throws
+  on anything else — `"false"` and `"0"` used to be true.
+  `convert.to_num(true)` is `1` (was `nil`); `convert.to_int` answers
+  `nil` for inf/nan (was `nan`, which poisoned later maths).
+  `json`/`encode` validation failures throw messages naming the
+  function.
+- `chunk.of`/`slide`, `range.ints_by` step 0, and negative/fractional
+  `list.take`/`drop` counts throw instead of quietly giving `[]` or
+  a wrong-length list. `bag` keys are typed — `1` and `"1"` are
+  different items, and `to_list` returns the original kind.
+  `map.invert` throws on duplicate values (including `1` vs `"1"`)
+  instead of silently dropping an entry. `sort.desc`/`by_key_desc`
+  are stable: ties keep their original order instead of flipping.
+- `math.clamp`/`in_range` throw on reversed bounds, `math.even`/`odd`
+  throw on fractional numbers, and `rand.int_between` throws on
+  reversed or fractional bounds — no silent swapping or fractional
+  "integers". `result` readers validate the shape, so a forged or
+  half-built result throws instead of being read as ok/err.
+  `table`/`queue`/`stack`/`env` validate their inputs and throw
+  named errors instead of treating strings as rows/items or letting
+  the OS silently refuse a bad variable name.
+- Mutation contracts are now stated in every header: most functions
+  return new values; `bag.add`, `counter.inc`, `map.put`,
+  `memo.set`/`get_or`, `queue.enqueue`, `set.add`/`remove`, and
+  `stack.push_s`/`pop_s` mutate and return the same value, while
+  `queue.take_front` returns `[value, new_queue]` without mutating.
 
 ## v1.1.0 — 2026-12-21
 

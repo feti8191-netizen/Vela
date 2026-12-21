@@ -1,19 +1,84 @@
-// std/check — small test/assert helpers
+// std/check — small test/assert helpers.
+//
+// Import (from the repo root, or adjust the path to your file):
+//     import "std/check.vel" as Check;
+//     Check.assert_eq(total, 12600, "loan total");
+//
+// Conventions: every assert returns true when it passes and
+// THROWS its message (a string) when it fails, so a failing check
+// stops the program loudly and can be caught with try/catch.
+// The optional msg argument says what was being checked; failure
+// messages add the actual values where that helps.
+
+_check_need_num(name, x) ==> {
+    when not (x is num) {
+        throw name + " expects numbers, got " + str(x);
+    }
+    -> true;
+};
+
+// assert_true(cond, msg) — pass when cond is truthy (Vela
+//   truthiness: false, nil, 0, "" and [] all fail).
 assert_true(cond, msg := "assert_true failed") ==> {
     when not cond {
         throw msg;
     }
     -> true;
 };
+
+// assert_false(cond, msg) — pass when cond is falsy; the mirror
+//   of assert_true, so tests read as they mean.
+assert_false(cond, msg := "assert_false failed") ==> {
+    when cond {
+        throw msg;
+    }
+    -> true;
+};
+
+// assert_eq(a, b, msg) — pass when a == b, using Vela equality
+//   (arrays and maps compare by content). On failure the message
+//   shows both values: "msg (got X, expected Y)".
+//   For decimal results that may differ in the last bit, use
+//   assert_near instead of demanding exact equality.
 assert_eq(a, b, msg := "assert_eq failed") ==> {
     when a != b {
         throw msg + " (got " + str(a) + ", expected " + str(b) + ")";
     }
     -> true;
 };
+
+// assert_nil(x, msg) — pass only when x is nil, e.g. the empty
+//   case of Stats.mean([]) or Rand.pick([]).
 assert_nil(x, msg := "assert_nil failed") ==> {
     when x != nil {
-        throw msg;
+        throw msg + " (got " + str(x) + ", expected nil)";
+    }
+    -> true;
+};
+
+// assert_near(a, b, tolerance, msg) — pass when a and b are
+//   numbers within tolerance of each other:
+//   assert_near(stdev, 11.18, 0.01). This is the honest way to
+//   check computed decimals. Throws when either value is not a
+//   number or tolerance is negative (a negative tolerance could
+//   never pass and would hide a caller bug).
+assert_near(a, b, tolerance := 0.000001, msg := "assert_near failed") ==> {
+    _check_need_num("assert_near", a);
+    _check_need_num("assert_near", b);
+    _check_need_num("assert_near tolerance", tolerance);
+    when tolerance != tolerance or a != a or b != b {
+        throw "assert_near expects real numbers, not nan";
+    }
+    when tolerance < 0 {
+        throw "assert_near tolerance must not be negative, got " +
+              str(tolerance);
+    }
+    _check_diff <- a - b;
+    when _check_diff < 0 { _check_diff <- -_check_diff; }
+    when a == b { -> true; }
+    when _check_diff > tolerance or _check_diff != _check_diff {
+        throw msg + " (got " + str(a) + ", expected " + str(b) +
+              " within " + str(tolerance) + ")";
     }
     -> true;
 };

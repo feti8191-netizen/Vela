@@ -1,33 +1,119 @@
-// std/stats — simple list statistics
+// std/stats — simple statistics over a list of numbers.
+//
+// Import (from the repo root, or adjust the path to your file):
+//     import "std/stats.vel" as Stats;
+//     Stats.mean([2, 4, 6, 8])     // 5
+//     Stats.median([2, 4, 6, 8])   // 5
+//
+// Conventions: xs must be an array — anything else throws instead
+// of, say, counting the characters of a string. On an empty list,
+// mean/min_of/max_of/median/variance/stdev return nil (there is no
+// honest number for "the average of nothing"), while sum_sq and
+// count return 0. Non-number elements throw: mean/sum_sq/variance
+// via the arithmetic itself, median by an explicit check.
+// min_of/max_of also work on a list of strings (any comparable
+// values); mixing kinds throws from the comparison.
+
+_stats_need_list(name, xs) ==> {
+    when not (xs is array) {
+        throw name + " expects an array, got " + str(xs);
+    }
+    -> true;
+};
+
+// mean(xs) — arithmetic average: sum divided by how many.
+//   mean([2, 4, 6, 8]) is 5. Empty list gives nil.
 mean(xs) ==> {
+    _stats_need_list("mean", xs);
     when len(xs) == 0 { -> nil; }
     else { -> sum(xs) / len(xs); }
 };
+
+// min_of(xs) / max_of(xs) — smallest / largest element.
+//   Empty list gives nil. The input list is not changed.
 min_of(xs) ==> {
+    _stats_need_list("min_of", xs);
     when len(xs) == 0 { -> nil; }
-    else {
-        m <- xs[0];
-        repeat x in xs {
-            when x < m { m <- x; }
-        }
-        -> m;
+    _stats_best <- xs[0];
+    repeat _stats_x in xs {
+        when _stats_x != _stats_x { throw "min_of expects real numbers, not nan"; }
+        when _stats_x < _stats_best { _stats_best <- _stats_x; }
     }
+    -> _stats_best;
 };
 max_of(xs) ==> {
+    _stats_need_list("max_of", xs);
     when len(xs) == 0 { -> nil; }
-    else {
-        m <- xs[0];
-        repeat x in xs {
-            when x > m { m <- x; }
-        }
-        -> m;
+    _stats_best <- xs[0];
+    repeat _stats_x in xs {
+        when _stats_x != _stats_x { throw "max_of expects real numbers, not nan"; }
+        when _stats_x > _stats_best { _stats_best <- _stats_x; }
     }
+    -> _stats_best;
 };
+
+// sum_sq(xs) — sum of squares: sum_sq([3, 4]) is 9 + 16 = 25.
+//   Empty list gives 0 (adding nothing).
 sum_sq(xs) ==> {
-    t <- 0;
-    repeat x in xs {
-        t <- t + x * x;
+    _stats_need_list("sum_sq", xs);
+    _stats_total <- 0;
+    repeat _stats_x in xs {
+        _stats_total <- _stats_total + _stats_x * _stats_x;
     }
-    -> t;
+    -> _stats_total;
 };
-count(xs) ==> len(xs);
+
+// count(xs) — how many elements: count([2, 4, 6, 8]) is 4.
+//   Throws for non-arrays, so count("abc") is an error, not 3.
+count(xs) ==> {
+    _stats_need_list("count", xs);
+    -> len(xs);
+};
+
+// median(xs) — the middle value once sorted; for an even count,
+//   the average of the two middle values. median([8, 2, 6, 4])
+//   is 5. Unlike mean it ignores extreme outliers. Empty list
+//   gives nil; the input list keeps its original order.
+median(xs) ==> {
+    _stats_need_list("median", xs);
+    when len(xs) == 0 { -> nil; }
+    repeat _stats_x in xs {
+        when not (_stats_x is num) {
+            throw "median expects numbers, got " + str(_stats_x);
+        }
+    }
+    _stats_sorted := sorted(xs);
+    _stats_mid := floor(len(xs) / 2);
+    when len(xs) % 2 == 1 { -> _stats_sorted[_stats_mid]; }
+    else {
+        -> (_stats_sorted[_stats_mid - 1] + _stats_sorted[_stats_mid]) / 2;
+    }
+};
+
+// variance(xs) — population variance: the average squared distance
+//   from the mean. variance([70, 80, 90, 100]) is 125. This is the
+//   "whole class" form (divide by n), not the sample form
+//   (divide by n - 1). Empty list gives nil; one value gives 0.
+variance(xs) ==> {
+    _stats_need_list("variance", xs);
+    when len(xs) == 0 { -> nil; }
+    _stats_mean := mean(xs);
+    _stats_total <- 0;
+    repeat _stats_x in xs {
+        when not (_stats_x is num) or _stats_x != _stats_x or _stats_x > 1e308 or _stats_x < -1e308 {
+            throw "variance expects finite numbers, got " + str(_stats_x);
+        }
+        _stats_diff := _stats_x - _stats_mean;
+        _stats_total <- _stats_total + _stats_diff * _stats_diff;
+    }
+    -> _stats_total / len(xs);
+};
+
+// stdev(xs) — standard deviation, the square root of variance,
+//   back in the original units: stdev([70, 80, 90, 100]) is about
+//   11.18. Empty list gives nil.
+stdev(xs) ==> {
+    _stats_var := variance(xs);
+    when _stats_var == nil { -> nil; }
+    else { -> sqrt(_stats_var); }
+};

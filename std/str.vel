@@ -1,17 +1,236 @@
-// std/str — string helpers (thin wrappers + small combinators)
-upper(s) ==> to_upper(s);
-lower(s) ==> to_lower(s);
-pad(s, w, fill := "0") ==> pad_left(str(s), w, fill);
-pad_end(s, w, fill := " ") ==> pad_right(str(s), w, fill);
-contains_str(s, sub) ==> contains(s, sub);
-starts(s, pre) ==> starts_with(s, pre);
-ends(s, suf) ==> ends_with(s, suf);
-strip(s) ==> trim(s);
-chars_of(s) ==> chars(s);
-// note: 'from' and 'to' are keywords — use src/dst
-replace_all(s, src, dst) ==> replace(s, src, dst);
+// std/str — everyday string helpers: case, padding, searching, joining.
+//
+// Import (from the repository root, or adjust the path to your file):
+//     import "std/str.vel" as S;
+//     print(S.upper("vela"));        // "VELA"
+//     print(S.pad(42, 5));           // "00042"
+//     print(S.join_with(["a", "b"], "-"));   // "a-b"
+//
+// Contract shared by every function in this module:
+//   - Text arguments must be strings and throw a message naming the
+//     function when they are not; nothing is silently turned into text
+//     such as "nil". The two padding functions are the one deliberate
+//     exception: pad/pad_end also accept a number, because padding a
+//     number is their main job (pad(42, 5) is "00042").
+//   - Widths must be whole numbers that are not negative, and a fill must
+//     be a non-empty string (see pad for the exact-width pattern rule,
+//     shared with std/text pad_left/pad_right and std/fmt num_pad).
+// This module is self-contained: it imports nothing. (pad/pad_end used to
+// call the builtin pad_left/pad_right without saying so, which quietly
+// gave them different fill rules from std/text; the padding is now
+// implemented here so every pad in the standard library behaves alike.)
+// Local names carry a _str_ prefix so they can never collide with, or
+// overwrite, a same-named global in your program.
+
+// upper(s) — uppercase text: upper("vela") is "VELA".
+//   s: string. Case mapping is the builtin one: accented letters work
+//      ("héllo" -> "HÉLLO"); "ß" has no single-character uppercase and is
+//      left as-is.
+//   returns: the uppercased string.   throws: when s is not a string.
+upper(s) ==> {
+    when type(s) != "str" {
+        throw "upper(s): s must be a string, got " + type(s) +
+              " — convert it first, e.g. upper(str(value))";
+    }
+    -> to_upper(s);
+};
+
+// lower(s) — lowercase text: lower("VELA") is "vela".
+//   Same contract as upper, mirrored.
+lower(s) ==> {
+    when type(s) != "str" {
+        throw "lower(s): s must be a string, got " + type(s) +
+              " — convert it first, e.g. lower(str(value))";
+    }
+    -> to_lower(s);
+};
+
+// pad(s, w, fill := "0") — pad on the left to a character width w.
+//   s:     string, or a number (converted with str() first, so pad(42, 5)
+//          is "00042"). Text already at least w characters long is
+//          returned unchanged, never truncated.
+//   w:     finite whole number from 0 to 10000000, counted in
+//          characters (inf/nan and larger widths throw).
+//   fill:  non-empty string, "0" by default. A longer fill repeats as a
+//          pattern and is cut to exactly the missing width:
+//          pad("7", 5, "ab") is "abab7", always exactly w characters when
+//          padding was needed. (Through the old builtin call this used to
+//          keep only the fill's first character, "aaaa7", and an empty
+//          fill silently became spaces.)
+//   returns: the padded string.
+//   throws:  when s is neither string nor number, w is negative,
+//            fractional, or not a number, or fill is empty/not a string.
+pad(s, w, fill := "0") ==> {
+    when type(s) != "str" and type(s) != "num" {
+        throw "pad(s, w, fill): s must be a string or a number, got " + type(s) +
+              " — convert it first, e.g. pad(str(value), w)";
+    }
+    when type(w) != "num" or w < 0 or w != floor(w) or w - w != 0 or
+         w > 10000000 {
+        throw "pad(s, w, fill): w must be a finite whole number between " +
+              "0 and 10000000, got " + str(w) +
+              " — pass a character width such as 8";
+    }
+    when type(fill) != "str" or fill == "" {
+        throw "pad(s, w, fill): fill must be a non-empty string, got " + str(fill) +
+              " — pass a fill such as \"0\" or \" \"";
+    }
+    _str_text := str(s);
+    _str_missing := w - len(chars(_str_text));
+    when _str_missing <= 0 { -> _str_text; }
+    // Repeat the fill pattern enough times (by doubling), cut to width.
+    _str_reps := floor((_str_missing + len(chars(fill)) - 1) / len(chars(fill)));
+    _str_chunk <- fill;
+    _str_pattern <- "";
+    _str_left <- _str_reps;
+    until _str_left == 0 {
+        when _str_left % 2 == 1 { _str_pattern <- _str_pattern + _str_chunk; }
+        _str_left <- floor(_str_left / 2);
+        when _str_left > 0 { _str_chunk <- _str_chunk + _str_chunk; }
+    }
+    -> substr(_str_pattern, 0, _str_missing) + _str_text;
+};
+
+// pad_end(s, w, fill := " ") — pad on the right to a character width w.
+//   Same contract as pad, mirrored, with a space fill by default:
+//   pad_end("hi", 5, ".") is "hi...", pad_end("7", 5, "ab") is "7abab".
+pad_end(s, w, fill := " ") ==> {
+    when type(s) != "str" and type(s) != "num" {
+        throw "pad_end(s, w, fill): s must be a string or a number, got " + type(s) +
+              " — convert it first, e.g. pad_end(str(value), w)";
+    }
+    when type(w) != "num" or w < 0 or w != floor(w) or w - w != 0 or
+         w > 10000000 {
+        throw "pad_end(s, w, fill): w must be a finite whole number between " +
+              "0 and 10000000, got " + str(w) +
+              " — pass a character width such as 8";
+    }
+    when type(fill) != "str" or fill == "" {
+        throw "pad_end(s, w, fill): fill must be a non-empty string, got " + str(fill) +
+              " — pass a fill such as \" \" or \".\"";
+    }
+    _str_text := str(s);
+    _str_missing := w - len(chars(_str_text));
+    when _str_missing <= 0 { -> _str_text; }
+    _str_reps := floor((_str_missing + len(chars(fill)) - 1) / len(chars(fill)));
+    _str_chunk <- fill;
+    _str_pattern <- "";
+    _str_left <- _str_reps;
+    until _str_left == 0 {
+        when _str_left % 2 == 1 { _str_pattern <- _str_pattern + _str_chunk; }
+        _str_left <- floor(_str_left / 2);
+        when _str_left > 0 { _str_chunk <- _str_chunk + _str_chunk; }
+    }
+    -> _str_text + substr(_str_pattern, 0, _str_missing);
+};
+
+// contains_str(s, sub) — does text contain a piece of text?
+//   s, sub: strings. An empty sub is contained in every string, so
+//           contains_str("abc", "") is true.
+//   returns: true or false.   throws: when either argument is not a string.
+contains_str(s, sub) ==> {
+    when type(s) != "str" or type(sub) != "str" {
+        throw "contains_str(s, sub): both arguments must be strings, got " +
+              type(s) + " and " + type(sub) + " — convert them with str() first";
+    }
+    -> contains(s, sub);
+};
+
+// starts(s, pre) — does text start with a prefix?
+//   s, pre: strings. An empty prefix always matches: starts("abc", "")
+//           is true; a prefix longer than s never matches.
+//   returns: true or false.   throws: when either argument is not a string.
+starts(s, pre) ==> {
+    when type(s) != "str" or type(pre) != "str" {
+        throw "starts(s, pre): both arguments must be strings, got " +
+              type(s) + " and " + type(pre) + " — convert them with str() first";
+    }
+    -> starts_with(s, pre);
+};
+
+// ends(s, suf) — does text end with a suffix?
+//   Same contract as starts, mirrored: ends("abc", "") is true.
+ends(s, suf) ==> {
+    when type(s) != "str" or type(suf) != "str" {
+        throw "ends(s, suf): both arguments must be strings, got " +
+              type(s) + " and " + type(suf) + " — convert them with str() first";
+    }
+    -> ends_with(s, suf);
+};
+
+// strip(s) — remove surrounding whitespace: strip("  hi \t") is "hi".
+//   s: string. Whitespace means space, tab, newline, carriage return;
+//      whitespace inside the text is kept.
+//   returns: the trimmed string.   throws: when s is not a string.
+strip(s) ==> {
+    when type(s) != "str" {
+        throw "strip(s): s must be a string, got " + type(s) +
+              " — convert it first, e.g. strip(str(value))";
+    }
+    -> trim(s);
+};
+
+// chars_of(s) — the characters of text as a list: chars_of("hé") is ["h", "é"].
+//   s: string. Characters are whole UTF-8 characters, not bytes.
+//   returns: list of one-character strings; chars_of("") is [].
+//   throws: when s is not a string.
+chars_of(s) ==> {
+    when type(s) != "str" {
+        throw "chars_of(s): s must be a string, got " + type(s) +
+              " — convert it first, e.g. chars_of(str(value))";
+    }
+    -> chars(s);
+};
+
+// replace_all(s, src, dst) — replace every occurrence of src with dst.
+//   s, src, dst: strings. (The names are src/dst because `from` and `to`
+//      are Vela keywords.) replace_all("a-a-a", "-", "+") is "a+a+a".
+//      An empty src changes nothing and returns s unchanged — it does not
+//      insert dst between every character.
+//   returns: the new string; s itself is not modified.
+//   throws: when any argument is not a string.
+replace_all(s, src, dst) ==> {
+    when type(s) != "str" or type(src) != "str" or type(dst) != "str" {
+        throw "replace_all(s, src, dst): all three arguments must be strings, got " +
+              type(s) + ", " + type(src) + " and " + type(dst) +
+              " — convert them with str() first";
+    }
+    -> replace(s, src, dst);
+};
+
+// is_blank(s) — is there no visible text?
+//   s:     string, or nil. nil counts as blank on purpose — a missing
+//          form field is blank — so is_blank(nil) is true, is_blank("")
+//          and is_blank("  \t") are true, is_blank(" x ") is false.
+//   returns: true or false.
+//   throws:  for anything else. is_blank(0) and is_blank(false) used to
+//            quietly answer false by turning them into "0"/"false" text;
+//            check the type yourself if that is really what you mean.
 is_blank(s) ==> {
     when s == nil { -> true; }
-    else { -> trim(str(s)) == ""; }
+    when type(s) != "str" {
+        throw "is_blank(s): s must be a string or nil, got " + type(s) +
+              " — pass text, or check for nil/0/false directly";
+    }
+    -> trim(s) == "";
 };
-join_with(parts, sep := ",") ==> join(parts, sep);
+
+// join_with(parts, sep := ",") — join a list into one string with a separator.
+//   parts: list. Each element is turned into text with str(), so
+//          join_with([1, 2, 3], "-") is "1-2-3" and a nil element becomes
+//          "nil". An empty list gives "".
+//   sep:   string placed between elements, "," by default; "" joins with
+//          nothing between.
+//   returns: the joined string.
+//   throws:  when parts is not a list or sep is not a string.
+join_with(parts, sep := ",") ==> {
+    when type(parts) != "arr" {
+        throw "join_with(parts, sep): parts must be a list, got " + type(parts) +
+              " — pass a list such as [\"a\", \"b\"]";
+    }
+    when type(sep) != "str" {
+        throw "join_with(parts, sep): sep must be a string, got " + type(sep) +
+              " — pass a separator such as \", \"";
+    }
+    -> join(parts, sep);
+};
