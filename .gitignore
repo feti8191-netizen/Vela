@@ -66,3 +66,8 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# build + generated art
+/vela
+*.bmp
+*.ppm

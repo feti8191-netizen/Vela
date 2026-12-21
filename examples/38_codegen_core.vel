@@ -1,4 +1,4 @@
-// Core subset — suitable for: vela build examples/38_codegen_core.vel -o core_app
+// Core language basics — bindings, repeat, when. Run: ./vela examples/38_codegen_core.vel
 name := "Vela";
 n <- 0;
 repeat i from 1 through 5 {

@@ -952,6 +952,8 @@ struct Interpreter {
     std::mt19937_64 rng;
     std::unordered_map<std::string, std::shared_ptr<RecordType>> recordTypes;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
+    // trait name -> record type names with a checked `impl Trait for Type`
+    std::unordered_map<std::string, std::unordered_set<std::string>> traitImpls;
     std::unordered_map<std::string, EnvPtr> moduleCache;
     std::vector<std::string> dirStack;
     std::vector<std::pair<EnvPtr, StmtPtr>> defers;
@@ -1921,6 +1923,31 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
         return Value::Bool(!emp);
     }
 
+    // `any` accepts every value, matching `x: any := v` annotations.
+    if (this->typeName == "any") return Value::Bool(true);
+
+    // `x is Trait`: true only for a record instance whose type has a
+    // checked `impl Trait for Type` AND which actually carries the trait
+    // methods (an instance built before the impl does not gain them).
+    auto traitIt = I.traits.find(this->typeName);
+    if (traitIt != I.traits.end()) {
+        if (v.kind != Value::Kind::Map) return Value::Bool(false);
+        auto rit = v.map->find("__record");
+        if (rit == v.map->end() || rit->second.kind != Value::Kind::Str)
+            return Value::Bool(false);
+        auto implIt = I.traitImpls.find(this->typeName);
+        if (implIt == I.traitImpls.end() || !implIt->second.count(rit->second.s))
+            return Value::Bool(false);
+        for (const auto& sig : traitIt->second) {
+            auto mit = v.map->find(sig.name);
+            if (mit == v.map->end() ||
+                (mit->second.kind != Value::Kind::Func &&
+                 mit->second.kind != Value::Kind::Native))
+                return Value::Bool(false);
+        }
+        return Value::Bool(true);
+    }
+
     std::string actual = ::typeName(v);
     if (actual == this->typeName) return Value::Bool(true);
     if (this->typeName == "array" && actual == "arr") return Value::Bool(true);
@@ -2454,6 +2481,41 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
         return Value::Nil();
     }
 
+    // Set iteration: repeat x in #{...} { } yields the member values
+    // themselves (snapshot first, like arrays). Sets are stored as maps
+    // with typed internal keys, so this branch must come before the map
+    // branch or members leak out as [internalKey, value] pairs.
+    if (it.kind == Value::Kind::Map && it.map->count("__set")) {
+        std::vector<Value> snapshot;
+        for (const auto& kv : *it.map) {
+            if (kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_') continue;
+            snapshot.push_back(kv.second);
+        }
+        for (const auto& v : snapshot) {
+            EnvPtr iter = std::make_shared<Env>(env);
+            if (!destructure.empty()) {
+                if (v.kind == Value::Kind::Arr) {
+                    for (size_t i = 0; i < destructure.size(); i++) {
+                        Value el = (i < v.arr->size()) ? (*v.arr)[i] : Value::Nil();
+                        iter->define(destructure[i], el, false);
+                    }
+                } else if (v.kind == Value::Kind::Map) {
+                    for (size_t i = 0; i < destructure.size(); i++) {
+                        auto kit = v.map->find(std::to_string(i));
+                        Value el = (kit != v.map->end()) ? kit->second : Value::Nil();
+                        iter->define(destructure[i], el, false);
+                    }
+                } else {
+                    throw RuntimeError(line, "cannot destructure value in repeat (need array or pair)");
+                }
+            } else {
+                iter->define(var, v, false);
+            }
+            if (!runBody(iter)) break;
+        }
+        return Value::Nil();
+    }
+
     // Map iteration: repeat [k, v] in map { }  or  repeat e in map { } with e = [k,v]
     if (it.kind == Value::Kind::Map) {
         std::vector<std::pair<std::string, Value>> snapshot;
@@ -2607,6 +2669,9 @@ Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     rt->fields = fields;
     for (auto& fn : methods) rt->methods.push_back({fn->name, fn});
     I.recordTypes[name] = rt;
+    // Redeclaring a record replaces the type, so earlier trait impls for
+    // the old shape no longer count for `x is Trait`.
+    for (auto& kv : I.traitImpls) kv.second.erase(name);
     env->define(name, Value::Str(name), true);
     return Value::Nil();
 }
@@ -2645,6 +2710,7 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
 
 Value TraitDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     I.traits[name] = methods;
+    I.traitImpls.erase(name); // redeclared trait: old impls were checked against the old shape
     env->define(name, Value::Str(name), true);
     return Value::Nil();
 }
@@ -2677,6 +2743,7 @@ Value ImplStmt::exec(const EnvPtr& env, Interpreter& I) {
         }
         it->second->methods.push_back({fn->name, fn});
     }
+    if (!traitName.empty()) I.traitImpls[traitName].insert(typeName);
     return Value::Nil();
 }
 
@@ -2773,6 +2840,21 @@ Value Interpreter::call(const Value& callee, std::vector<Value>& args, int line)
             if (fn->params[i].name == fn->params[j].name)
                 throw RuntimeError(line, "function '" + fn->name + "' uses parameter name '" +
                                              fn->params[i].name + "' more than once — give each parameter its own name");
+    // Defaults must be trailing: f(a := 1, b) used to segfault when a call
+    // omitted arguments, because the missing-argument fill dereferenced
+    // b's (absent) default. Reject the shape cleanly at call time, the
+    // same place duplicate parameter names are rejected.
+    {
+        bool seenDefault = false;
+        for (const auto& p : fn->params) {
+            if (p.defaultValue) seenDefault = true;
+            else if (seenDefault)
+                throw RuntimeError(line, "function '" +
+                    (fn->name.empty() ? std::string("<lambda>") : fn->name) +
+                    "' has parameter '" + p.name + "' without a default after a parameter " +
+                    "with a default — defaults must come last");
+        }
+    }
     // Count required (no default) params
     size_t required = 0;
     for (const auto& p : fn->params) {
@@ -2791,8 +2873,10 @@ Value Interpreter::call(const Value& callee, std::vector<Value>& args, int line)
         Value argVal;
         if (i < args.size()) {
             argVal = args[i];
-        } else {
+        } else if (fn->params[i].defaultValue) {
             argVal = fn->params[i].defaultValue->eval(callEnv, *this);
+        } else {
+            throw RuntimeError(line, "missing argument '" + fn->params[i].name + "'");
         }
         checkType(argVal, fn->params[i].type, line);
         callEnv->define(fn->params[i].name, argVal, false);
@@ -6127,6 +6211,8 @@ static std::string hintFor(const std::string& msg) {
         return ":= creates a name only once. To change an existing value use  name <- new_value;";
     if (has("expects") && has("arguments, got"))
         return "Count the values inside the ( ) and compare with the function's parameters; defaults (name := value) may be skipped.";
+    if (has("defaults must come last"))
+        return "Put parameters with defaults at the end, e.g.  f(b, a := 1) ==> ...;  or give the later parameter a default too.";
     if (has("missing argument"))
         return "This parameter has no default, so every call must pass it.";
     if (has("unknown argument name"))

@@ -1,4 +1,4 @@
-// Build with: vela build examples/39_codegen_funcs.vel -o fns
+// Functions and the pipe operator. Run: ./vela examples/39_codegen_funcs.vel
 add(a, b) ==> a + b;
 double(n) ==> n * 2;
 print(add(10, 5));

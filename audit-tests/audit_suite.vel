@@ -260,4 +260,55 @@ check("upper latin-1", upper("héllo") == "HÉLLO" and lower("HÉLLO") == "héll
 check("upper cyrillic", upper("привет") == "ПРИВЕТ" and lower("ПРИВЕТ") == "привет");
 check("upper greek", upper("αβγς") == "ΑΒΓΣ" and lower("ΑΒΓΣ") == "αβγσ");
 
+// Non-trailing defaults: f(a := 1, b) used to segfault when a call
+// omitted arguments. Every call shape must now throw a clean error.
+nd_bad(a := 1, b) ==> [a, b];
+check("non-trailing default throws (no args)", throws(() ==> nd_bad()));
+check("non-trailing default throws (one arg)", throws(() ==> nd_bad(5)));
+check("non-trailing default throws (full args)", throws(() ==> nd_bad(5, 6)));
+check("non-trailing default throws (named)", throws(() ==> nd_bad(b := 2)));
+nd_lambda := (a := 1, b) ==> a + b;
+check("non-trailing default lambda throws", throws(() ==> nd_lambda(5)));
+nd_ok(a, b := a * 2) ==> [a, b];
+check("trailing default still works", nd_ok(3) == [3, 6] and nd_ok(3, 10) == [3, 10]);
+
+// Set iteration yields the members themselves, not internal
+// [typedKey, value] pairs. Order is the set's internal key order.
+si_seen <- [];
+repeat x in #{3, 1, 2} { push(si_seen, x); }
+check("set iteration yields members", si_seen == [1, 2, 3]);
+si_typed <- [];
+repeat x in #{"1", 1, true} { push(si_typed, x); }
+check("set iteration keeps types distinct", si_typed == [true, 1, "1"]);
+si_empty <- 0;
+repeat x in #{} { si_empty <- si_empty + 1; }
+check("empty set iteration runs zero times", si_empty == 0);
+si_pairs <- 0;
+repeat [a, b] in #{[1, 2], [3, 4]} { si_pairs <- si_pairs + a + b; }
+check("set iteration destructures pair members", si_pairs == 10);
+si_set <- #{1, 2};
+si_count <- 0;
+repeat x in si_set { set_add(si_set, 99); si_count <- si_count + 1; }
+check("set iteration uses a snapshot", si_count == 2 and len(si_set) == 3);
+
+// `x is any` is always true, like an `x: any` annotation.
+check("is any num", 1 is any);
+check("is any nil", nil is any);
+check("is any str/arr/fn", "s" is any and [] is any and print is any);
+
+// `x is Trait` is true only after a checked impl, for instances that
+// actually carry the trait methods.
+trait AuditShow { show() }
+record AuditPoint { x: num, y: num }
+record AuditOther { x: num, show() ==> "other" }
+audit_before := new AuditPoint{x: 1, y: 2};
+check("is trait false before impl", not (audit_before is AuditShow));
+impl AuditShow for AuditPoint { show() ==> "P" }
+audit_point := new AuditPoint{x: 3, y: 4};
+check("is trait true after impl", audit_point is AuditShow);
+check("is trait false for pre-impl instance", not (audit_before is AuditShow));
+check("is trait false without impl", not (new AuditOther{x: 1} is AuditShow));
+check("is trait false for non-record", not (1 is AuditShow) and not (nil is AuditShow));
+check("is any record", audit_point is any);
+
 print("audit suite:", passed, "checks passed");

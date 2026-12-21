@@ -1,63 +1,166 @@
 # Vela roadmap — honest status
 
-Vela is an **interpreted** language with a C++17 tree-walking implementation, REPL, examples, and a growing standard library.
+Vela is an **interpreted** language: a single-file C++17 tree-walking
+interpreter with a REPL, examples, and a standard library written in Vela
+itself. The goal is a serious, powerful language — not a toy. This file is
+the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
+
+## Status snapshot (2026-12-21)
+
+- Version **1.0.0** (`./vela --version`). "1.0" means the language in the
+  README is implemented and exercised; it does not mean a frozen spec, a
+  stable std surface, or a package ecosystem. What a future 1.1 / 2.0
+  would promise is not yet defined.
+- **77/77 examples pass** (01–65 language/std, 70–80 art, plus a helper
+  module), including `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
+- **33 standard-library modules** in `std/`.
+- SPEC.md is a **working draft**, not a complete formal specification.
+- Builds on **Linux/macOS (POSIX)**; native Windows does not build yet
+  (WSL is the Windows path).
+- Tests today: the examples act as smoke tests, plus a deeper audit suite
+  used during development. The audit suite is not yet part of the
+  published tree — committing it (so a fresh clone can run the real
+  regression gate) is an open near-term item below.
 
 ## Working today
 
-- **Visual art:** `canvas`, shapes, `save_art` → BMP/PPM
+- **Interpreter + REPL** — `./vela file.vel [args...]`, `./vela` for the
+  REPL (`.help`, `.vars`, `.type`, `.load`, `.clear`), `--tokens`,
+  `--version`/`-V`, `--help`/`-h`, `--` argument separator, exit code
+  0/1.
+- **Distinct syntax** — `:=` fixed / `<-` changeable bindings,
+  `name(params) ==> body` functions, `when`/`unless`/`until`/`loop`/
+  `repeat`, pipe `|>`, maps `%{}`, sets `#{}`, string interpolation
+  `${…}`, readable aliases (`and`/`or`/`not`, `stop`/`next`,
+  `ask`/`say`, `is empty`, `in`).
+- **Functions** — defaults, named arguments, runtime-checked type
+  annotations, lambdas, closures, multi-return tuples.
+- **Structured data** — records with checked fields and methods, enums
+  with payloads, `match` with patterns/guards/subjectless form,
+  traits/`impl`, destructuring.
+- **Errors** — `try`/`catch`/`throw`, `defer`, `assert`, `try_num`;
+  errors carry line + source snippet + What happened / How to fix.
+- **Modules** — `import "path" as Name`, selective
+  `import { f } from "path"`, bare import, caching, circular-import
+  detection. Resolution is relative to the importing file, then the
+  working directory; there is no search path yet.
+- **Builtins** — collections, strings (UTF-8 aware), math, JSON, regex,
+  hex/base64, files, environment, and process execution (`run(...)`).
+- **Standard library** — 33 modules in `std/` (list/map/set/str/text/
+  math/stats/json/io/path/time/art and more).
+- **Visual art** — `draw W by H { … }` / `canvas`, shapes, gradients,
+  deterministic `noise`, `save_art` → BMP/PPM.
 
-- Distinct syntax and full interpreter (`./vela`, `./vela file.vel`)
-- Bindings (`:=` / `<-`), control flow, functions, data structures
-- Match, records, enums, modules, readable aliases (`and`/`or`/`stop`/`next`/…)
-- File and process builtins, many collection helpers
-- Examples including `45_full_language_audit.vel`
+## Recently done
 
-## Explicitly out of scope (for now)
+One line each; detail in SPEC §11–§12.
+
+- 2026-12-20: silent-wrong-answer sweep — internal leaks, record typo
+  fields, unknown `is` types, and truncations now clean-error with hints.
+- 2026-12-21: deep values print and compare correctly; `match` requires
+  present keys, exact enum arity, and agreeing duplicate bindings;
+  `assert(cond, "msg")` actually asserts; range spread respects step;
+  `upper`/`lower` are Unicode-aware; string building by doubling.
+
+## Plan — near, next, later
+
+One ordered list. Each item states what "done" means so progress is
+checkable, and the examples staying green is a condition of every item.
+
+### Near (correctness and trust)
+
+1. **Keep all examples green, and publish the real test gate.**
+   Acceptance: 77/77 examples pass from a clean build; the audit suite is
+   committed with one documented command to run it, so a fresh clone can
+   verify the interpreter without tribal knowledge.
+2. **Errors like a real language, everywhere.**
+   Acceptance: every parse/runtime error shows line + source snippet + a
+   specific What happened / How to fix hint — no generic hints, no bare
+   messages. Covered by audit-suite cases for each construct.
+3. **Robustness: malformed programs always clean-error.**
+   Acceptance: fuzz-style malformed inputs (deep nesting, huge values,
+   bad escapes, wrong arities) exit 1 with a readable error — never a
+   segfault, hang, or silent wrong answer.
+4. **Clean up stale in-repo pointers.**
+   Acceptance: examples 38–41 no longer advertise the removed
+   `vela build` command in their headers/names, and docs, examples, and
+   SPEC tell the same story. (Known today: those headers contradict this
+   roadmap.)
+5. **SPEC accuracy vs implementation.**
+   Acceptance: SPEC covers everything the interpreter does (match,
+   records, enums, traits, destructuring, interpolation, modules, std
+   surface); any SPEC/implementation disagreement is treated as a bug in
+   one of them and fixed, not documented around.
+
+### Next (depth)
+
+6. **Stdlib depth.** Daily-driver text/list/map/set/math first.
+   Acceptance: every std function is exercised by the audit suite and
+   listed in the README/TUTORIAL; no undocumented module surface.
+7. **Import ergonomics.** A beginner's own project folder should be able
+   to use `std/` without copying it or running from the repository root.
+   Acceptance: a documented resolution rule (for example a search path
+   relative to the interpreter or an environment variable) that the
+   README can state in one sentence, with the old relative behavior
+   preserved for existing programs.
+8. **Performance, measured.** Profile dispatch/collections/strings and
+   benchmark real programs (fib, sort, string building, map-heavy)
+   before/after every change; benchmark programs are committed so numbers
+   are reproducible. Acceptance: no performance claim in docs without a
+   committed benchmark that reproduces it.
+
+### Later (reach)
+
+9. **Bytecode VM.** Tree-walking is the performance ceiling; a bytecode
+   VM is the milestone that lifts it. Acceptance: same language, same
+   examples green, measured speedup on the committed benchmarks. This is
+   still interpretation — it does not reopen native compilation.
+10. **Tooling.** Formatter, `vela check` (parse + static checks without
+    running), and editor/LSP support. Acceptance: each tool runs on the
+    full examples tree and reports cleanly.
+11. **Windows-native build.** Remove or shim the POSIX-only APIs.
+    Acceptance: builds and passes the examples on native Windows, not
+    only WSL.
+12. **Versioning policy.** Define what 1.1 / 2.0 promise (language
+    stability, std stability, deprecation). Acceptance: the policy is
+    written here before the next version bump.
+
+## Decided against (for now)
+
+| Item | Decision |
+|------|----------|
+| `vela build` / native compile step | **Removed** — Vela is interpreted by design. `./vela build …` is an error, not a hidden feature. |
+| GPU programming | Out of scope |
+
+## Not yet (undecided — trigger in parentheses)
 
 | Item | Status |
 |------|--------|
-| `vela build` / native compile step | **Removed** — language is interpreted by design |
-| GPU programming | Out of scope |
-| Package manager | Open |
-| Full formal SPEC for every edge | Draft (`SPEC.md`) |
-| Debugger / profiler | Open |
-| Heavy concurrency (async/channels) | Open |
+| Package manager | Not yet (revisit when the std surface stabilizes; until then `std/` plus relative imports is the whole story) |
+| Debugger / profiler | Not yet (revisit after the bytecode VM, which gives better hooks) |
+| Concurrency — async, channels, threads | Not yet (single-threaded today; revisit only with a design that keeps the readable syntax) |
+| Networking / HTTP | Not yet (no socket surface exists today) |
+| FFI to native libraries | Not yet |
+| Full formal SPEC for every edge | In progress as a draft (`SPEC.md`); see Near item 5 |
 
-## Near-term priority
+## Honest limits (today)
 
-1. Keep all `examples/` green on the interpreter  
-2. Clearer errors across more constructs  
-3. Grow `std/` modules  
-4. Widen automated tests when present  
-5. SPEC accuracy vs implementation  
+- Interpreted tree-walking: no compile-to-binary step, and performance is
+  bounded accordingly until the bytecode VM lands.
+- Single-threaded; no async/channels/threads.
+- No package manager, networking, FFI, debugger, profiler, formatter, or
+  LSP yet.
+- Numbers are doubles (large integers lose precision); recursion is
+  capped at call depth 2000 with a clean error.
+- POSIX build only (Linux/macOS/WSL); no native Windows build.
+- Imports resolve relative to the importing file, then the working
+  directory — no search path, std not embedded.
 
 ## Design boundary
 
-Vela runs by interpreting source. OS access is through **explicit builtins** (files, env, processes). That is intentional for a readable scripting-oriented language.
-
-## Toward a powerful language (2026-12-20)
-
-Goal: a serious, powerful language — not a toy. Milestones, in order:
-
-1. **Errors like a real language** — line + source snippet + specific hints on
-   every parse/runtime error. (In progress: runtime errors no longer carry the
-   generic parse hint; `+` errors name both operand types.)
-2. **SPEC completion** — SPEC.md must cover everything the interpreter does
-   (match, records, enums, traits, destructuring, interpolation, modules,
-   std surface). Implementation/SPEC disagreement is a bug in one of them.
-3. **Performance** — profile dispatch/collections/strings, benchmark real
-   programs (fib, sort, string building, map-heavy) before/after every change.
-   Tree-walking is the ceiling; a **bytecode VM** is the milestone that lifts it.
-4. **Stdlib depth** — daily-driver text/list/map/set/math, every function
-   tested in the audit suite and documented.
-5. **Tooling** — formatter, `vela check`, editor/LSP support, package manager.
-6. **Robustness** — malformed programs always clean-error; never segfault/hang.
-   (2026-12-20 evening: silent-wrong-answer sweep — JSON internal-key leaks,
-   record typo fields, unknown `is` types, string/bitwise/sorted truncation
-   all now clean errors with hints; see SPEC §11.)
-   (2026-12-21: deep values no longer crash printing or lie in `==`;
-   match patterns require present keys/exact enum arity/agreeing
-   duplicate bindings and guard mistakes surface; `assert(cond, "msg")`
-   actually asserts; range spread respects step; upper/lower are
-   Unicode-aware; string building ~5x faster, repeat_text by doubling.
-   See SPEC §12.)
+Vela runs by interpreting source. OS access is through **explicit
+builtins** (files, env, processes) — intentional for a readable,
+scripting-oriented language. The sharp edge of that choice: `run(...)`
+executes shell commands, so a `.vel` program is exactly as trusted as a
+shell script. Only run Vela programs you trust, and expect the same of
+anyone you share them with.

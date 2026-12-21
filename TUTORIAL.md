@@ -1,16 +1,20 @@
 # Vela — Complete Language Tutorial
 
-This tutorial teaches **the whole language**.  
-In every section you get:
+This tutorial teaches the whole language, part by part: names, decisions,
+loops, functions (including lambdas, closures, and recursion), collections,
+modules, errors, records, enums, pattern matching, traits, and drawing.
+In each part you get what a feature is for, how it works, what commonly
+goes wrong, short examples you can run, and exercises with solutions.
 
-1. **What it is for** (why the feature exists)  
-2. **How it works** (the real rules)  
-3. **What goes wrong** (common mistakes)  
-4. **A short example** you can run  
+You do not need to finish everything in one day. Follow the parts in order
+if you are new: **A → B → C → D**, then **E → F → G**. Jump to **H** when
+you want to draw (it only needs Parts A–D, plus the import idea from E1
+for its last helper section).
 
-You do not need to finish everything in one day. Follow the parts in order if you are new: **A → B → C → D**, then jump to **H** when you want to draw.
+Vela is **interpreted**: you write text in a `.vel` file (or the REPL), and
+`./vela` runs it immediately. There is no separate compile step.
 
-Vela is **interpreted**: you write text in a `.vel` file (or the REPL), and `./vela` runs it immediately. There is no separate compile step.
+You need a C++17 compiler and `make` to build Vela once, from the repo root:
 
 ```bash
 make
@@ -18,7 +22,22 @@ make
 ./vela my_program.vel   # run a file
 ```
 
-**Tip:** Keep a terminal open. After each example, paste it into a file (or the REPL) and run it so the idea sticks.
+The build can take a minute or two and prints little while it works; that
+is normal. `./vela --version` should print `Vela 1.0.0`.
+
+**How to read the examples.** Every `vela` block is a complete program.
+After it, an **Output:** block shows exactly what it prints, so you can
+check your run. Save the block in a file (for example `try.vel`) in the
+repo root and run `./vela try.vel`, or paste it into the REPL.
+
+> **Important — where you run from.** Imports like `import "std/math.vel"`
+> are resolved relative to the file doing the import, and then relative to
+> your current working directory. There is no global `std/` search path.
+> So **run your programs from the repo root** (the folder containing
+> `std/`), or keep a copy of `std/` next to your file. If your file lives
+> somewhere else you will get `cannot open module 'std/math.vel'` — that
+> error almost always means "wrong folder", not "broken code". Part E
+> explains this in full.
 
 ---
 
@@ -30,8 +49,8 @@ Vela is a **general-purpose scripting language** with:
 
 - **Dynamic types** — a name can hold a number, string, array, etc.; the kind is known at runtime.
 - **Explicit binding** — creating a name and changing a name use different operators (`:=` vs `<-`).
-- **Lexical functions** — functions close over the environment where they were defined.
-- **Its own syntax** — keywords and shapes are not copied from Python or JavaScript.
+- **Functions as values** — a function remembers the names around where it was defined (a *closure*, taught in C5), and can be passed to other functions.
+- **Its own syntax** — keywords and shapes are not copied from Python or JavaScript. There is no `for` loop; `repeat` does that job (Part B).
 
 A program is a list of **statements** executed from top to bottom. Statements may contain **expressions** (things that produce a value).
 
@@ -44,7 +63,13 @@ A program is a list of **statements** executed from top to bottom. Statements ma
 print("still runs");
 ```
 
-- Statements normally end with **`;`**.
+**Output:**
+
+```text
+still runs
+```
+
+- In a file, statements **must** end with **`;`** — leaving it out is a syntax error (`expected ';' after expression`). Only the REPL lets you omit it.
 - Blocks use **`{` … `}`**.
 - Whitespace is mostly free; indentation is for humans, not enforced by the language.
 
@@ -52,7 +77,7 @@ print("still runs");
 
 ## A3. Tokens — what the language actually reads
 
-When Vela opens your file, the **lexer** cuts the text into **tokens**. If you understand tokens, parse errors become easier to read.
+When Vela opens your file, the **lexer** cuts the text into **tokens** (keywords, names, numbers, operators). You do not need to memorize this section now — skim it, and come back when a parse error mentions a word you used as a name.
 
 ### Keywords (reserved)
 
@@ -62,7 +87,7 @@ These words always mean syntax, never a normal variable name:
 |----------|---------|
 | `when` `else` `unless` | Conditions |
 | `loop` `repeat` `until` | Loops |
-| `from` `to` `through` `by` `in` `times` | Pieces of `repeat` / membership |
+| `from` `to` `through` `by` `in` | Pieces of `repeat` / membership |
 | `stop` `bail` `next` `skip` | Loop control |
 | `and` `or` `not` | Logic (same as `&&` `\|\|` `!`) |
 | `is` | Type / state tests |
@@ -71,14 +96,23 @@ These words always mean syntax, never a normal variable name:
 | `match` | Pattern matching |
 | `record` `new` `enum` `trait` `impl` | Structured types |
 | `import` `as` | Modules |
+| `draw` | Drawing block (Part H) |
+| `for` | Reserved for `impl Trait for Type` (G3) — **not** a loop |
 | `true` `false` `nil` | Literal values |
 
-**Important:** because `from`, `to`, `by`, `new`, `in`, … are keywords, you **cannot** use them as parameter names:
+Two traps worth knowing on day one:
 
-```vela
-// BAD:  replace_all(s, from, to) ==> ...
-// GOOD: replace_all(s, src, dst) ==> ...
+- **`for` is not a loop.** `for i in xs { ... }` is a syntax error. Use `repeat i in xs { ... }` (B4).
+- `times` is **not** reserved — it only has its special meaning in `repeat 3 times`. `times := 1;` is legal, though confusing; pick another name.
+
+**Important:** because `from`, `to`, `by`, `new`, `in`, … are keywords, you **cannot** use them as parameter or variable names. This is wrong (shown as plain text because it does not run):
+
+```text
+replace_all(s, from, to) ==> ...   // BAD: from/to are keywords
+replace_all(s, src, dst) ==> ...   // GOOD
 ```
+
+Built-in function names also cannot be reused as your own names: `print := 1;` fails with `cannot use := on 'print' again`, because `print` already exists. The same applies to `map`, `set`, `range`, `type`, and every name in Part I.
 
 ### Operators and punctuation
 
@@ -88,26 +122,35 @@ These words always mean syntax, never a normal variable name:
 | `<-` | Bind or update a **changeable** name |
 | `==>` | Start a function body |
 | `->` | Return a value from a function |
-| `\|>` | Pipe: send left value into a call |
+| `\|>` | Pipe: send left value into a call (C4) |
+| `=>` | A `match` arm (G2) |
+| `...` | Spread / rest (D5) |
+| `?.` | Optional field access — `nil` instead of an error (D2) |
+| `??` | Fallback when the left side is `nil` (D2) |
+| `? :` | Ternary choice: `cond ? a : b` (A7) |
+| `:` | Slice bounds `xs[1:3]` (D5), map entries, type notes |
 | `+ - * / % **` | Arithmetic (`**` is power) |
 | `== != < <= > >=` | Comparison |
-| `&& \|\| !` | Logic |
+| `&& \|\| !` | Logic (also `and` `or` `not`) |
+| `& \| ^ << >> ~` | Bitwise, whole numbers only (A7) |
 | `.` | Field or method access |
 | `[]` | Indexing or array literal |
 | `%{ }` | Map literal |
 | `#{ }` | Set literal |
-| `()` | Grouping and function calls |
+| `()` | Grouping, function calls, tuples `(a, b)` (D5) |
 | `,` `;` | List separator / end of statement |
 
 ### Literals (raw values in source)
 
-- Numbers: `42`, `3.14`
-- Strings: `"hello"` (supports `${expr}` interpolation)
+- Numbers: `42`, `3.14` (one kind, `num` — see A7 for how they print)
+- Strings: `"hello"` (supports `${expr}` interpolation, taught in A6)
 - Booleans: `true`, `false`
 - Nothing: `nil`
 - Array: `[1, 2, 3]`
 - Map: `%{key: value}`
 - Set: `#{1, 2}`
+
+Notice how each kind **prints** — maps print with `%{...}` and quoted keys, sets with `#{...}`:
 
 ```vela
 print(42);
@@ -115,6 +158,16 @@ print("hi");
 print([1, 2]);
 print(%{a: 1});
 print(#{1, 2});
+```
+
+**Output:**
+
+```text
+42
+hi
+[1, 2]
+%{"a": 1}
+#{1, 2}
 ```
 
 ---
@@ -135,57 +188,158 @@ count <- count + 1;
 print(title, count);
 ```
 
+**Output:**
+
+```text
+Vela 1
+```
+
 Why this exists:
 
 - Bugs from accidental reassignment are harder when constants are truly fixed.
-- Readers can see intent: `:=` means “this should not change.”
+- Readers can see intent: `:=` means "this should not change."
 
 **In plain words:**
 
-- `:=` is “make a name and lock it.”  
-- `<-` is “make a name I can update” or “update that name.”
+- `:=` is "make a name and lock it."
+- `<-` is "make a name I can update" or "update that name."
 
 Rules to memorize:
 
-1. Prefer `:=` for values that should stay the same (names, titles, fixed config).  
-2. Use `<-` for counters, accumulators, flags, loop state.  
-3. Do not mix: `x := 1` then `x <- 2` is an error.  
-4. Do not re-`:=` the same name in the same scope.
+1. Prefer `:=` for values that should stay the same (names, titles, fixed config).
+2. Use `<-` for counters, accumulators, flags, loop state.
+3. Do not mix: `x := 1` then `x <- 2` is an error (`cannot change 'x' — it was created with :=`).
+4. Do not re-`:=` the same name in the same scope (`cannot use := on 'x' again`).
 
 If the language says *cannot change 'x' — it was created with :=*, you chose the wrong operator when `x` was first created. Create it with `<-` if it must change later.
+
+**Scope and shadowing.** A name created inside a `{ ... }` block lives only there. Creating the same name inside a block *shadows* the outer one inside that block; the outer name is untouched:
+
+```vela
+x := 1;
+when true {
+    x := 2;
+    print(x);
+}
+print(x);
+```
+
+**Output:**
+
+```text
+2
+1
+```
+
+One more warning, explained fully in D6: a fixed name can still point at changeable *contents*. `xs := [1]; push(xs, 2);` is legal — the name `xs` never changes, but the array it points at grows.
 
 ---
 
 ## A5. Values and `type` / `is`
 
-Every value has a **kind** at runtime. Common kinds: `nil`, `num`, `str`, `bool`, array, map, set, function, record instance, …
+Every value has a **kind** at runtime. `type(value)` returns its name as a string. These are the exact strings — note `arr` (not "array") and `fn` (not "function"):
+
+| Kind | `type(...)` returns | Example value |
+|------|--------------------|---------------|
+| nothing | `nil` | `nil` |
+| number | `num` | `42`, `3.14` |
+| string | `str` | `"hi"` |
+| boolean | `bool` | `true` |
+| array (also tuples, D5) | `arr` | `[1, 2]` |
+| map | `map` | `%{a: 1}` |
+| set | `set` | `#{1, 2}` |
+| function | `fn` | `print` |
+| range | `range` | `0 to 3` (D5) |
+| record instance | the record's name | `Point` (Part G) |
+| enum variant | `str` when printed as a value; test with `is` | `Status.Ok` (G2) |
 
 ```vela
 print(type(3));
 print(type("a"));
 print(type([1]));
+print(type(print));
 print(3 is num);
 print("" is empty);
 print(nil is nil);
 ```
 
-`is` is for questions like “what kind of thing is this?” or “is it empty?” — not for comparing two numbers (use `==` for that).
+**Output:**
+
+```text
+num
+str
+arr
+fn
+true
+true
+true
+```
+
+`is` asks "what kind of thing is this?" or "is it empty?" — not "are these two numbers equal?" (use `==` for that). Valid right-hand sides: `num`, `str`, `bool`, `arr` (or `array`), `map`, `set`, `range`, `fn` (or `function`), `nil`, `empty`, `not empty`, and any record or enum name you declared. An unknown name is a runtime error (`unknown type 'banana' in 'is' check`), so a typo will not silently pass. `any` always matches: `1 is any` is `true`. A declared trait name also works: `x is Trait` is true when the record type implements that trait.
+
+```vela
+print([1] is arr, [1] is array, print is fn, [1] is not empty);
+```
+
+**Output:**
+
+```text
+true true true true
+```
 
 ---
 
-## A6. Print, say, input
+## A6. Print, say, input, and building strings
+
+`print` writes its arguments separated by spaces, then a newline. `say` is the same thing under a friendlier name.
 
 ```vela
 print("value:", 42);
 say("say is an alias of print");
 ```
 
-Reading a line from the user:
+**Output:**
+
+```text
+value: 42
+say is an alias of print
+```
+
+**String interpolation** is how you build messages: inside a string, `${expression}` is replaced by that expression's value. Learn it now — the rest of the tutorial uses it everywhere.
 
 ```vela
-// line := readline("Name: ");
-// line := ask("Name: ");   // same thing
+name := "Vela";
+print("Hello, ${name}!");
+print("2 + 2 = ${2 + 2}");
 ```
+
+**Output:**
+
+```text
+Hello, Vela!
+2 + 2 = 4
+```
+
+**Reading a line from the user:** `ask("prompt")` (alias `readline`) prints the prompt, waits for a line, and returns it as a string — or `nil` when input ends (EOF, for example Ctrl-D / Ctrl-Z, or a piped input that runs out). This program is runnable; type a name and press Enter:
+
+```vela
+name := ask("Name: ");
+when name == nil {
+    print("no input given");
+}
+else {
+    print("Hello, ${name}!");
+}
+```
+
+**Sample session** (you type `Ada`):
+
+```text
+Name: Ada
+Hello, Ada!
+```
+
+The `nil` check matters: without it, `"Hello, ${name}!"` would print `Hello, nil!` at end of input instead of failing loudly — and math on `nil` is an error.
 
 Turning text into a number **safely**:
 
@@ -198,16 +352,55 @@ Turning text into a number **safely**:
 n := try_num("12");
 print(n);
 bad := try_num("nope");
-print(bad);   // nil
+print(bad);
 ```
 
-**Never** do `try_num(input) + 1` without checking `nil` — math on `nil` is a runtime error.
+**Output:**
+
+```text
+12
+nil
+```
+
+The full safe-input pattern — ask, convert, check for `nil`, then use:
+
+```vela
+age_text := ask("Age: ");
+age := try_num(age_text);
+when age == nil {
+    print("that is not a number");
+}
+else {
+    print("next year: ${age + 1}");
+}
+```
+
+**Sample session** (you type `36`):
+
+```text
+Age: 36
+next year: 37
+```
+
+**Never** do `try_num(input) + 1` without checking `nil` first — that is the `cannot use '+' with nil` error in Part K.
+
+Conversions the other way: `str(42)` gives `"42"`, `num("42")` gives `42`, and `bool(x)` applies the truthiness rules from A7.
+
+```vela
+print(str(42), num("42"), bool(1), bool(0));
+```
+
+**Output:**
+
+```text
+42 42 true false
+```
 
 ---
 
-## A7. Operators
+## A7. Operators, truthiness, and precedence
 
-Arithmetic and comparison work on numbers; `+` also concatenates strings.
+Arithmetic works on numbers. `+` also joins strings, and if one side is a string the other side is converted to text. Arrays do **not** add: `[1] + [2]` is an error (use spread, D5, to combine lists).
 
 ```vela
 print(2 + 3 * 4);
@@ -215,31 +408,205 @@ print(2 ** 10);
 print(7 % 3);
 print(1 < 2);
 print("a" + "b");
+print("n=" + 42);
 ```
 
-Logic:
+**Output:**
+
+```text
+14
+1024
+1
+true
+ab
+n=42
+```
+
+Division or modulo by zero raises a runtime error (`division by zero`); Part F shows how to catch it.
+
+**How numbers print.** Integers and decimals are one kind (`num`). Whole values print without a decimal point, and long decimals are trimmed:
+
+```vela
+print(3.0, 1 / 3, 0.1 + 0.2);
+```
+
+**Output:**
+
+```text
+3 0.333333333333333 0.3
+```
+
+**Precedence** (what binds tightest): `**` first, then `* / %`, then `+ -`, then comparisons, then `and`, then `or`. When in doubt, use parentheses — they always win and make intent clear.
+
+```vela
+print(2 + 3 * 4, (2 + 3) * 4, 2 ** 3 ** 2);
+```
+
+**Output:**
+
+```text
+14 20 512
+```
+
+**Logic and short-circuit.** `and`/`or` (also `&&`/`||`) stop as soon as the answer is known: the right side is not evaluated when it cannot change the result. That makes `x != nil and x > 0` safe.
 
 ```vela
 print(true and not false);
 print(false or true);
-print(true && true);   // same as and
+print(false and (1 / 0 == 0));
+print(true or (1 / 0 == 0));
 ```
 
-Membership:
+**Output:**
+
+```text
+true
+true
+false
+true
+```
+
+(The last two would error if the division ran — it never does.)
+
+**Truthiness.** In a condition, these are **false**: `false`, `nil`, `0`, `""` (empty string), and `[]` (empty array). Everything else is true — including `"x"`, `[0]`, and negative numbers. `bool(x)` shows the same rule as a value.
+
+```vela
+when 0 { print("zero is true"); } else { print("0 is false"); }
+when "" { print("empty is true"); } else { print("empty string is false"); }
+when [] { print("empty list is true"); } else { print("empty array is false"); }
+when "x" { print("x is true"); }
+print(bool(0), bool(""), bool([]), bool("x"));
+```
+
+**Output:**
+
+```text
+0 is false
+empty string is false
+empty array is false
+x is true
+false false false true
+```
+
+**Comparing different kinds.** `==` across kinds is simply `false`. But ordering with `<` across kinds **throws** — convert first with `try_num` / `num`.
+
+```vela
+print(1 == "1");
+print(1 == 1, "a" < "b");
+```
+
+**Output:**
+
+```text
+false
+true true
+```
+
+**Membership** with `in`:
 
 ```vela
 print(2 in [1, 2, 3]);
 print("x" in %{x: 1});
 ```
 
-Division or modulo by zero raises a runtime error.
+**Output:**
+
+```text
+true
+true
+```
+
+**Ternary choice:** `condition ? value_if_true : value_if_false` is an expression, handy for picking a label:
+
+```vela
+score := 87;
+print(score >= 80 ? "pass" : "retry");
+```
+
+**Output:**
+
+```text
+pass
+```
+
+**Bitwise operators** work on whole numbers only: `&` (and), `|` (or), `^` (xor), `<<` / `>>` (shift), `~` (not). You may never need them, but examples use them, so here is the shape:
+
+```vela
+print(5 & 3, 5 | 2, 5 ^ 1, 1 << 4, 16 >> 2);
+```
+
+**Output:**
+
+```text
+1 7 4 16 4
+```
+
+### Exercises — Part A
+
+1. Create a fixed `name` and a changeable `visits` counter. Add 1 to `visits` twice and print a greeting with `${...}` that includes both.
+2. Predict, then run: what do `type([1])`, `bool("")`, and `"n=" + 42` print?
+3. Write the safe-input pattern: ask for a number, print its double, or print `not a number` if `try_num` returns `nil`.
+
+<details>
+<summary>Solutions — Part A</summary>
+
+1.
+
+```vela
+name := "Ada";
+visits <- 0;
+visits <- visits + 1;
+visits <- visits + 1;
+print("Hello ${name}, visits: ${visits}");
+```
+
+**Output:**
+
+```text
+Hello Ada, visits: 2
+```
+
+2.
+
+```vela
+print(type([1]), bool(""), "n=" + 42);
+```
+
+**Output:**
+
+```text
+arr false n=42
+```
+
+3. (Type `21` when asked.)
+
+```vela
+text := ask("Number: ");
+n := try_num(text);
+when n == nil {
+    print("not a number");
+}
+else {
+    print(n * 2);
+}
+```
+
+**Sample session:**
+
+```text
+Number: 21
+42
+```
+
+</details>
 
 ### Mini checklist after Part A
 
-- [ ] I can create a fixed name with `:=` and a counter with `<-`  
-- [ ] I know `try_num` can return `nil`  
-- [ ] I can print values and build a string with `${...}`  
-- [ ] I know keywords cannot be used as parameter names  
+- [ ] I can create a fixed name with `:=` and a counter with `<-`
+- [ ] I know `try_num` can return `nil`, and I check before math
+- [ ] I can print values and build a string with `${...}`
+- [ ] I know keywords and built-in names cannot be reused as my names
+- [ ] I know `0`, `""`, `[]`, and `nil` are false in a condition
 
 ---
 
@@ -251,7 +618,7 @@ Division or modulo by zero raises a runtime error.
 
 **What it is for:** run one block of code only if a condition is true; optionally handle other cases with `else when` and `else`.
 
-It **always** needs a condition expression before `{`.  
+It **always** needs a condition expression before `{`.
 Think of it as: *when this is true, do that.*
 
 ```vela
@@ -267,22 +634,29 @@ else {
 }
 ```
 
+**Output:**
+
+```text
+negative
+```
+
 **How the chain works:**
 
-1. Test the first `when`. If true, run its block and skip the rest of the chain.  
-2. Otherwise test each `else when` in order.  
+1. Test the first `when`. If true, run its block and skip the rest of the chain.
+2. Otherwise test each `else when` in order.
 3. If none matched and there is `else`, run `else`.
 
 What goes wrong for beginners:
 
-- Writing `when { ... }` with no condition → parse error.  
-- Code **after** a `when` block still runs unless it is inside that block. Vela does not stop the whole program just because a `when` finished.  
-- Chain with `else when`, not a second bare `when`, if you want **only one** branch to run.  
-- Comparing strings and numbers needs the same kind on both sides (`==` on two strings, or two numbers).
+- Writing `when { ... }` with no condition → syntax error (`when needs a condition before '{'`).
+- Code **after** a `when` block still runs unless it is inside that block. Vela does not stop the whole program just because a `when` finished.
+- Chain with `else when`, not a second bare `when`, if you want **only one** branch to run.
+- `==` across kinds is `false`, but `<` across kinds throws (A7) — convert text to numbers before ordering them.
+- Remember truthiness (A7): `when 0 { ... }` never runs its block.
 
 ## B2. `unless`
 
-`unless condition { body }` means “run body when condition is **false**.”
+`unless condition { body }` means "run body when condition is **false**." Use it when the negative reading is clearer than `when not ...`.
 
 ```vela
 ready := false;
@@ -291,9 +665,15 @@ unless ready {
 }
 ```
 
+**Output:**
+
+```text
+still setting up
+```
+
 ## B3. `loop`, `stop`, `next`
 
-**What it is for:** keep doing something until you decide to leave — menus, games, “read input until quit”, and so on.
+**What it is for:** keep doing something until you decide to leave — menus, games, "read input until quit", and so on.
 
 `loop { ... }` repeats **forever** until `stop` (or `bail`) runs.
 
@@ -312,24 +692,49 @@ loop {
 }
 ```
 
+**Output:**
+
+```text
+1
+3
+```
+
 **How to read this example:**
 
-- Each time around, `n` grows by 1.  
-- When `n` is 2, `next` jumps to the next round (nothing is printed for 2).  
-- When `n` is greater than 3, `stop` ends the loop.  
+- Each time around, `n` grows by 1.
+- When `n` is 2, `next` jumps to the next round (nothing is printed for 2).
+- When `n` is greater than 3, `stop` ends the loop.
 - So the printed values are 1 and 3.
 
-Using `stop` or `next` **outside** any loop is a runtime error.
+Using `stop` or `next` **outside** any loop is a runtime error (`'stop'/'bail' only works inside a loop or repeat`). Unusually, that error prints without a line number or caret.
 
 **Pattern — read until the user quits:**
 
-Put `readline` / `ask` **inside** the loop so each turn asks again. If you ask once *before* the loop, the same answer is reused forever.
+Put `ask` **inside** the loop so each turn asks again. If you ask once *before* the loop, the same answer is reused forever. Also handle `nil` (end of input) or the loop never ends on EOF:
+
+```vela
+loop {
+    line := ask("Say something (exit to quit): ");
+    when line == nil or line == "exit" { stop; }
+    print("you said: ${line}");
+}
+print("bye");
+```
+
+**Sample session** (you type `hello`, then `exit`):
+
+```text
+Say something (exit to quit): hello
+you said: hello
+Say something (exit to quit): exit
+bye
+```
 
 ## B4. `repeat` forms
 
-`repeat` is the structured loop.
+`repeat` is the structured loop. The one thing to memorize: **`to` excludes the end value, `through` includes it.**
 
-**Inclusive range with `through`:**
+**Inclusive range with `through`** — 0, 1, 2, **3**:
 
 ```vela
 repeat i from 0 through 3 {
@@ -337,7 +742,16 @@ repeat i from 0 through 3 {
 }
 ```
 
-**Range with step `by`:**
+**Output:**
+
+```text
+0
+1
+2
+3
+```
+
+**Exclusive range with `to`, plus step `by`** — stops *before* 10, so no 10:
 
 ```vela
 repeat i from 0 to 10 by 2 {
@@ -345,12 +759,49 @@ repeat i from 0 to 10 by 2 {
 }
 ```
 
-**Over a collection:**
+**Output:**
+
+```text
+0
+2
+4
+6
+8
+```
+
+**Counting down needs a negative step.** Without `by -1`, `repeat i from 3 to 0` runs zero times (it counts up from 3 and is already past 0) and prints nothing:
+
+```vela
+repeat i from 3 to 0 by -1 {
+    print(i);
+}
+print("done");
+```
+
+**Output:**
+
+```text
+3
+2
+1
+done
+```
+
+A step of `by 0` is an error (`range step cannot be 0`) — it would never finish.
+
+**Over a collection** — each item in turn. This is Vela's replacement for a `for` loop:
 
 ```vela
 repeat item in ["a", "b"] {
     print(item);
 }
+```
+
+**Output:**
+
+```text
+a
+b
 ```
 
 **Fixed count:**
@@ -361,7 +812,17 @@ repeat 3 times {
 }
 ```
 
+**Output:**
+
+```text
+tick
+tick
+tick
+```
+
 ## B5. `until`
+
+`until condition { body }` repeats the body while the condition is false, checking before each round. It is `loop` with the exit test written up front:
 
 ```vela
 n <- 0;
@@ -371,7 +832,80 @@ until n >= 3 {
 }
 ```
 
-Runs the body until the condition becomes true (condition checked like a negated loop guard).
+**Output:**
+
+```text
+0
+1
+2
+```
+
+### Exercises — Part B
+
+1. Classify a number: print `negative`, `zero`, `small` (1–9), or `big` (10+) for `n := 7;` using a `when` chain. Then change `n` and check another branch.
+2. Print a countdown `5 4 3 2 1` (one per line) then `go`, using `repeat ... by -1` and `through` so 1 is included.
+3. Print only the even numbers from 0 through 10 using `repeat` and `next`.
+
+<details>
+<summary>Solutions — Part B</summary>
+
+1.
+
+```vela
+n := 7;
+when n < 0 { print("negative"); }
+else when n == 0 { print("zero"); }
+else when n < 10 { print("small"); }
+else { print("big"); }
+```
+
+**Output:**
+
+```text
+small
+```
+
+2.
+
+```vela
+repeat i from 5 through 1 by -1 {
+    print(i);
+}
+print("go");
+```
+
+**Output:**
+
+```text
+5
+4
+3
+2
+1
+go
+```
+
+3.
+
+```vela
+repeat i from 0 through 10 {
+    when i % 2 != 0 { next; }
+    print(i);
+}
+```
+
+**Output:**
+
+```text
+0
+2
+4
+6
+8
+10
+```
+
+</details>
 
 ---
 
@@ -386,16 +920,24 @@ add(a, b) ==> a + b;
 print(add(2, 3));
 ```
 
+**Output:**
+
+```text
+5
+```
+
 **Pieces of a function declaration:**
 
-1. **Name** — `add`  
-2. **Parameters** — `(a, b)` — names for incoming values  
-3. **`==>`** — “here is the body”  
-4. **Body** — either one expression (`a + b`) or a block `{ ... }`
+1. **Name** — `add`
+2. **Parameters** — `(a, b)` — names for incoming values (keywords like `from`/`to` cannot be parameter names, A3)
+3. **`==>`** — "here is the body"
+4. **Body** — either one expression (`a + b`), whose value is returned, or a block `{ ... }`
 
-Call with `name(arg1, arg2)`. Arguments are matched left to right.
+Call with `name(arg1, arg2)`. Arguments are matched left to right. Calling with the wrong number of arguments is an error that says what it expected: `function 'add' expects 2 arguments, got 1`.
 
-## C2. Block body and `->`
+## C2. Block body, `->`, and returning nothing
+
+With a block body, `-> expression;` returns from the **current function** immediately:
 
 ```vela
 abs_val(x) ==> {
@@ -405,9 +947,34 @@ abs_val(x) ==> {
 print(abs_val(-5));
 ```
 
-`-> expression` returns from the **current function** immediately.
+**Output:**
 
-## C3. Default parameters
+```text
+5
+```
+
+If a block body finishes without `->`, the function returns `nil`. That is fine for functions that only *do* something (like print), but if you expected a value, a missing `->` is the first thing to check:
+
+```vela
+announce(msg) ==> {
+    print("note: ${msg}");
+};
+result := announce("saved");
+print(result);
+```
+
+**Output:**
+
+```text
+note: saved
+nil
+```
+
+Parameters are local names: changing one inside the function (`x <- x + 1;`) does not affect the caller's variable. But if a parameter points at an array or map, changing its *contents* is visible to the caller — that is aliasing, D6.
+
+## C3. Default, named, and typed parameters
+
+A parameter with `:= value` has a **default**, used when the argument is omitted. Defaults must come last (trailing):
 
 ```vela
 greet(name, greeting := "Hi") ==> {
@@ -417,16 +984,222 @@ greet("Ada");
 greet("Ada", "Hello");
 ```
 
-Defaults are evaluated when the argument is omitted. Default parameters must be trailing.
+**Output:**
+
+```text
+Hi, Ada
+Hello, Ada
+```
+
+Arguments can also be given **by name** with `:=`, in any order — useful when a call would otherwise be a mystery row of values:
+
+```vela
+greet(who, greeting := "Hi") ==> "${greeting}, ${who}";
+print(greet(who := "Ada"));
+print(greet(greeting := "Hello", who := "Ada"));
+```
+
+**Output:**
+
+```text
+Hi, Ada
+Hello, Ada
+```
+
+A parameter can declare its kind with `: kind`, and the return kind goes after the parameter list. These are checked at runtime; a wrong kind throws (`binding type mismatch: expected num, got str`). `any` means "no check" and is only valid here, not with `is` (A5):
+
+```vela
+square(n: num) : num ==> n * n;
+print(square(4));
+```
+
+**Output:**
+
+```text
+16
+```
 
 ## C4. Pipe `|>`
 
+`x |> f` means `f(x)`. With extra arguments, `x |> f(y)` means `f(x, y)` — the piped value becomes the **first** argument. Pipes chain left to right, which reads like a recipe:
+
 ```vela
 double(n) ==> n * 2;
+inc(n) ==> n + 1;
+sub(a, b) ==> a - b;
 print(5 |> double);
+print(5 |> double |> inc);
+print(10 |> sub(3));
 ```
 
-`x |> f` means `f(x)`. For multi-arg calls, the piped value is inserted as a leading argument according to language rules.
+**Output:**
+
+```text
+10
+11
+7
+```
+
+## C5. Lambdas and closures — functions as values
+
+A **lambda** is a function without a name: `(params) ==> body`. Store it in a name, or pass it straight to another function:
+
+```vela
+square := (n) ==> n * n;
+print(square(4));
+print(type(square));
+```
+
+**Output:**
+
+```text
+16
+fn
+```
+
+This unlocks the collection builtins from Part D. `map` transforms each item, `filter` keeps items where the function returns true, and `reduce` folds a list into one value starting from a seed:
+
+```vela
+nums := [1, 2, 3, 4];
+print(map(nums, (n) ==> n * n));
+print(filter(nums, (n) ==> n % 2 == 0));
+print(reduce(nums, (total, n) ==> total + n, 0));
+print(sorted([3, 1, 2]));
+print(sorted([3, 1, 2], (a, b) ==> b - a));
+```
+
+**Output:**
+
+```text
+[1, 4, 9, 16]
+[2, 4]
+10
+[1, 2, 3]
+[3, 2, 1]
+```
+
+(`sorted` with a compare function: return a negative number if `a` should come first — `b - a` gives descending order.)
+
+A **closure** is a function that remembers names from where it was defined, even after that code has finished. Here each call to `make_adder` captures its own `n`:
+
+```vela
+make_adder(n) ==> (x) ==> x + n;
+add5 := make_adder(5);
+add10 := make_adder(10);
+print(add5(1), add10(1));
+```
+
+**Output:**
+
+```text
+6 11
+```
+
+Closures can also hold private, changeable state — a counter nobody else can touch:
+
+```vela
+make_counter() ==> {
+    c <- 0;
+    -> () ==> {
+        c <- c + 1;
+        -> c;
+    };
+};
+ctr := make_counter();
+print(ctr(), ctr(), ctr());
+```
+
+**Output:**
+
+```text
+1 2 3
+```
+
+## C6. Recursion
+
+A function may call itself. Every recursive function needs a **base case** that stops the calls, and a step that moves toward it:
+
+```vela
+fact(n) ==> {
+    when n <= 1 { -> 1; }
+    -> n * fact(n - 1);
+};
+print(fact(5));
+```
+
+**Output:**
+
+```text
+120
+```
+
+Read it as: `fact(5)` is `5 * fact(4)`, which is `5 * 4 * fact(3)`, … down to `fact(1)` = 1. Forget the base case and the calls never stop — Vela eventually errors instead of hanging forever. Recursion shines on nested data; for simple counting, `repeat` (B4) is usually clearer.
+
+### Exercises — Part C
+
+1. Write `sum_list(xs)` two ways: once with `repeat`, once with `reduce` and a lambda. Check both on `[1, 2, 3, 4]`.
+2. Write `make_multiplier(k)` returning a closure, then print `triple(7)` where `triple := make_multiplier(3);`.
+3. Write recursive `count_down(n)` that prints `n`, then calls itself with `n - 1`, stopping at 0. Print `go` at the end.
+
+<details>
+<summary>Solutions — Part C</summary>
+
+1.
+
+```vela
+sum_loop(xs) ==> {
+    total <- 0;
+    repeat x in xs { total <- total + x; }
+    -> total;
+};
+sum_reduce(xs) ==> reduce(xs, (total, x) ==> total + x, 0);
+print(sum_loop([1, 2, 3, 4]), sum_reduce([1, 2, 3, 4]));
+```
+
+**Output:**
+
+```text
+10 10
+```
+
+2.
+
+```vela
+make_multiplier(k) ==> (x) ==> x * k;
+triple := make_multiplier(3);
+print(triple(7));
+```
+
+**Output:**
+
+```text
+21
+```
+
+3.
+
+```vela
+count_down(n) ==> {
+    when n == 0 {
+        print("go");
+        -> nil;
+    }
+    print(n);
+    -> count_down(n - 1);
+};
+count_down(3);
+```
+
+**Output:**
+
+```text
+3
+2
+1
+go
+```
+
+</details>
 
 ---
 
@@ -438,17 +1211,61 @@ print(5 |> double);
 
 ```vela
 xs := [10, 20, 30];
-print(xs[0]);      // first element — index starts at 0
-print(len(xs));    // how many elements
-push(xs, 40);      // add at the end (array grows)
+print(xs[0]);
+print(len(xs));
+push(xs, 40);
 print(xs);
 ```
 
-**Index:** `xs[0]` is the first item, `xs[1]` the second. Asking for an index outside the list is an error.
+**Output:**
 
-Useful builtins: `push`, `pop`, `map`, `filter`, `reduce`, `sum`, `sorted`, `reverse`, `unique`, `flatten`, `join`, `zip`, `chunks`, `windows`, …
+```text
+10
+3
+[10, 20, 30, 40]
+```
+
+**Index:** `xs[0]` is the first item, `xs[1]` the second. Negative indexes count from the end: `xs[-1]` is the last item. Asking for an index outside the list is an error (`array index out of bounds`, with a hint about `len(xs) - 1` and negative indexes). Assign into a slot with `<-`:
+
+```vela
+xs := [10, 20, 30];
+print(xs[-1]);
+xs[1] <- 99;
+print(xs);
+print(pop(xs));
+print(xs);
+```
+
+**Output:**
+
+```text
+30
+[10, 99, 30]
+30
+[10, 99]
+```
+
+`pop` removes and returns the last item; popping an empty array errors (`pop from empty array`) — guard with `when len(xs) > 0`.
+
+Useful builtins (full list in Part I): `push`, `pop`, `map`, `filter`, `reduce`, `sum`, `sorted`, `reverse`, `unique`, `flatten`, `zip`, `enumerate`, `chunks`, `windows`, `all`, `any`, `find`. The ones taking a function (`map`/`filter`/`reduce`/`all`/`any`/`find`) need a lambda from C5. For example, `enumerate` pairs each item with its index, and `zip` pairs two lists:
+
+```vela
+print(enumerate(["a", "b"]));
+print(zip([1, 2], ["a", "b"]));
+print(sum([1, 2, 3]), unique([1, 1, 2]), reverse([1, 2, 3]));
+```
+
+**Output:**
+
+```text
+[[0, "a"], [1, "b"]]
+[[1, "a"], [2, "b"]]
+6 [1, 2] [3, 2, 1]
+```
 
 ## D2. Maps
+
+A map connects **keys** to values. Bare keys in `%{name: ...}` become string keys. Read with `person.name` or `person["name"]`:
 
 ```vela
 person := %{name: "Ada", age: 36};
@@ -458,15 +1275,82 @@ print(keys(person));
 print(has(person, "name"));
 ```
 
-Bare keys in `%{name: ...}` become string keys.
+**Output:**
+
+```text
+Ada
+36
+["age", "name"]
+true
+```
+
+Note `keys` comes back **sorted** (`age` before `name`), not in the order you wrote them. Maps always print and iterate in sorted key order — predictable, but do not expect insertion order.
+
+**Missing keys give `nil`**, they do not error (records in Part G are stricter). That makes two operators useful:
+
+- `m?.field` — optional access: `nil` if any step is missing, instead of an error.
+- `value ?? fallback` — use `fallback` only when the left side is `nil`. (`0 ?? 99` is `0`, because `0` is a real value.)
+
+```vela
+cfg := %{host: "localhost"};
+print(cfg.port);
+print(cfg.port ?? 8080);
+print(cfg.missing?.deep);
+print(0 ?? 99);
+cfg.port <- 9090;
+print(cfg);
+```
+
+**Output:**
+
+```text
+nil
+8080
+nil
+0
+%{"host": "localhost", "port": 9090}
+```
+
+`cfg.port <- 9090;` **adds** a new key (or updates an existing one) — even though `cfg` was created with `:=`, because the name is fixed, not the contents (D6).
+
+Iterating a map yields `[key, value]` pairs, in sorted key order. Destructure each pair (D5) to get the pieces:
+
+```vela
+scores := %{bob: 2, ada: 5};
+repeat [name, score] in scores {
+    print(name, score);
+}
+print(values(scores), len(scores));
+```
+
+**Output:**
+
+```text
+ada 5
+bob 2
+[5, 2] 2
+```
 
 ## D3. Sets
+
+A set holds each value at most once. Membership is typed: `1` and `"1"` are different members.
 
 ```vela
 s := #{1, 2, 3};
 print(set_has(s, 2));
 print(set_union(s, #{3, 4}));
+print(union(#{1, 2}, #{2, 3}), intersect(#{1, 2}, #{2, 3}), difference(#{1, 2}, #{2}));
 ```
+
+**Output:**
+
+```text
+true
+#{1, 2, 3, 4}
+#{1, 2, 3} #{2} #{1}
+```
+
+`set_union`/`set_intersect`/`set_difference` and the shorter `union`/`intersect`/`difference` are the same operations. `set_add`, `set_remove`, and `set(...)` (build a set from a list) round out Part I's set list.
 
 ## D4. Strings
 
@@ -478,15 +1362,235 @@ print(split("a,b,c", ","));
 print(join(["a", "b"], "-"));
 ```
 
-**Interpolation:** inside a string, `${expression}` inserts the value of that expression.
+**Output:**
 
-```vela
-name := "Vela";
-print("Hello, ${name}!");
-print("2 + 2 = ${2 + 2}");
+```text
+3
+HI
+true
+["a", "b", "c"]
+a-b
 ```
 
-This is clearer than many `+` concatenations when you build messages.
+More string tools: `lower`, `trim`, `starts_with`, `ends_with`, `index_of`, `replace`, `substr`, `chars`, `pad_left`, `pad_right` (Part I). `join` is a string builtin — it joins a list *into* a string.
+
+**Indexing and slicing** work like arrays, by character. Text is UTF-8 and counted by character, not byte:
+
+```vela
+print("hello"[1], "hello"[1:3]);
+print(len("héllo"), chars("hé"));
+print(trim("  x  "), replace("aaa", "a", "b"), substr("hello", 1, 3));
+```
+
+**Output:**
+
+```text
+e el
+5 ["h", "é"]
+x bbb ell
+```
+
+**Escapes** inside strings: `\n` newline, `\t` tab, `\"` quote, `\\` backslash (also `\r`, `\b`, `\f`, `\0`, `\uXXXX`). Any other escape is a parse error, so a stray backslash fails loudly instead of silently changing your text:
+
+```vela
+print("line one\nline two");
+print("she said \"hi\"");
+```
+
+**Output:**
+
+```text
+line one
+line two
+she said "hi"
+```
+
+Interpolation (`${...}`, A6) is still the clearest way to build messages — clearer than many `+` concatenations.
+
+## D5. Slices, spread, destructuring, tuples, ranges
+
+**Slices** copy part of a list or string: `xs[start:end]` (end excluded, like `to`), `xs[::step]`, and `xs[::-1]` for reversed:
+
+```vela
+letters := ["a", "b", "c", "d", "e"];
+print(letters[1:4]);
+print(letters[::-1]);
+print(letters[::2]);
+```
+
+**Output:**
+
+```text
+["b", "c", "d"]
+["e", "d", "c", "b", "a"]
+["a", "c", "e"]
+```
+
+**Spread** `...` pours one list into another — this is also how you copy a list (D6) or combine lists, since `[1] + [2]` errors:
+
+```vela
+xs := [1, 2];
+ys := [...xs, 3, 4];
+print(ys);
+print([...xs, ...ys]);
+```
+
+**Output:**
+
+```text
+[1, 2, 3, 4]
+[1, 2, 1, 2, 3, 4]
+```
+
+**Destructuring** unpacks a list or map into names in one statement. `...rest` collects what is left:
+
+```vela
+[head, ...tail] := [1, 2, 3, 4];
+print(head, tail);
+user := %{name: "Ada", role: "engineer"};
+%{"name": nm, "role": role} := user;
+print(nm, "is an", role);
+```
+
+**Output:**
+
+```text
+1 [2, 3, 4]
+Ada is an engineer
+```
+
+**Tuples** `(a, b)` are fixed sequences, mainly for returning several values at once. Honest note: a tuple *is* an array underneath — it prints like one and `type` says `arr`. Destructure it at the call site:
+
+```vela
+minmax(xs) ==> {
+    lo <- xs[0];
+    hi <- xs[0];
+    repeat x in xs {
+        when x < lo { lo <- x; }
+        when x > hi { hi <- x; }
+    }
+    -> (lo, hi);
+};
+[lo, hi] := minmax([9, 2, 7, 1, 8]);
+print("min", lo, "max", hi);
+pair := (10, "ok");
+print(pair, type(pair));
+```
+
+**Output:**
+
+```text
+min 1 max 9
+[10, "ok"] arr
+```
+
+**Ranges as values:** `0 to 3` is a value you can spread into a list. The `range(...)` builtin builds the same thing: `range(end)`, `range(start, end)`, or `range(start, end, step)` — end always excluded:
+
+```vela
+print([...(0 to 3)]);
+print([...range(3)]);
+print([...range(0, 10, 2)]);
+```
+
+**Output:**
+
+```text
+[0, 1, 2]
+[0, 1, 2]
+[0, 2, 4, 6, 8]
+```
+
+## D6. Fixed name, changeable contents — aliasing
+
+This is the biggest `:=` misconception, so see it directly. `:=` locks the **name**, not the **contents**. Two names can point at the *same* array; changing it through one name is visible through the other. This is called **aliasing**:
+
+```vela
+xs := [1];
+ys := xs;
+push(ys, 2);
+print(xs);
+```
+
+**Output:**
+
+```text
+[1, 2]
+```
+
+`ys := xs;` did not copy the list — both names point at one array. The same is true for maps, and for arrays passed into functions. When you want an independent copy, spread it (D5):
+
+```vela
+xs := [1, 2];
+copy := [...xs];
+push(copy, 3);
+print(xs, copy);
+```
+
+**Output:**
+
+```text
+[1, 2] [1, 2, 3]
+```
+
+Rule of thumb: numbers, strings, and booleans behave like copies; arrays, maps, and sets are shared until you copy them. (The copy is *shallow* — lists inside the list are still shared.)
+
+### Exercises — Part D
+
+1. Count words with a map: given `words := ["a", "b", "a"];`, build a map of counts and print it. (Hint: `counts[w] ?? 0`.)
+2. Given `xs := [5, 2, 8, 2, 9];`, print the sorted unique values, and the last three items using a slice.
+3. Predict, then run: `a := [1]; b := a; push(b, 2); print(a);` — then fix it so `a` stays `[1]`.
+
+<details>
+<summary>Solutions — Part D</summary>
+
+1.
+
+```vela
+words := ["a", "b", "a"];
+counts := %{};
+repeat w in words {
+    counts[w] <- (counts[w] ?? 0) + 1;
+}
+print(counts);
+```
+
+**Output:**
+
+```text
+%{"a": 2, "b": 1}
+```
+
+2.
+
+```vela
+xs := [5, 2, 8, 2, 9];
+print(sorted(unique(xs)));
+print(xs[-3:]);
+```
+
+**Output:**
+
+```text
+[2, 5, 8, 9]
+[8, 2, 9]
+```
+
+3. It prints `[1, 2]` (aliasing, D6). Copy with spread:
+
+```vela
+a := [1];
+b := [...a];
+push(b, 2);
+print(a, b);
+```
+
+**Output:**
+
+```text
+[1] [1, 2]
+```
+
+</details>
 
 ---
 
@@ -494,35 +1598,116 @@ This is clearer than many `+` concatenations when you build messages.
 
 ## E1. Import
 
+`import "path" as Name;` loads another `.vel` file and puts its top-level names on `Name`, so you call them as `Name.fn(...)`:
+
 ```vela
 import "std/math.vel" as M;
 print(M.clamp(15, 0, 10));
 ```
 
-- Path is relative to the file doing the import (or as resolved by the interpreter).
-- `as Name` puts exports on an object-like namespace `Name`.
+**Output:**
 
-## E2. What ships in `std/`
+```text
+10
+```
 
-| Module | Role |
-|--------|------|
-| `std/str.vel` | upper, lower, strip, starts/ends, replace_all, … |
-| `std/list.vel` | head, tail, take, drop, uniq, flat, … |
-| `std/math.vel` | clamp, sign, lerp, in_range, even, odd, … |
-| `std/util.vel` | default, coalesce, repeat_val, identity |
-| `std/map.vel` | get, put, has_key, … |
-| `std/set.vel` | add, remove, unite, common, without |
-| `std/json.vel` | parse, stringify |
-| `std/io.vel` | read, write, append, exists, list, remove |
-| `std/path.vel` | join2, basename, dirname, extension |
+> **Where imports look — read this before your first import fails.**
+> The path is resolved **relative to the file doing the import**, and
+> then relative to your **current working directory**. There is no
+> built-in search path and `std/` is not embedded in the interpreter.
+> Practical rule: **run from the repo root** (the folder containing
+> `std/`), or copy `std/` next to your own file. The same program saved
+> in another folder and run from elsewhere fails with
+> `cannot open module 'std/math.vel'` — check your folder first, your
+> code second. This applies in the REPL too: start `./vela` from the
+> repo root if you want to import `std/...`.
+
+Two other import forms:
+
+**Selective import** — bring in only the names you list, directly into scope:
+
+```vela
+import { upper } from "std/str.vel";
+print(upper("vela"));
+```
+
+**Output:**
+
+```text
+VELA
+```
+
+**Bare import** — no `as`, all of the module's names land in your scope. Convenient, but names can collide with yours or with builtins, so prefer `as` or selective imports in bigger programs:
+
+```vela
+import "std/math.vel";
+print(clamp(15, 0, 10));
+```
+
+**Output:**
+
+```text
+10
+```
+
+Modules are loaded once and cached by their resolved path, so importing the same file twice is cheap and shares its state. Circular imports (A imports B imports A) are an error.
+
+**Your own module** is just a `.vel` file with functions in it. Two files, shown as plain text because they work as a pair:
+
+```text
+// mylib.vel
+double(n) ==> n * 2;
+```
+
+```text
+// main.vel  (same folder as mylib.vel)
+import "mylib.vel" as Lib;
+print(Lib.double(21));
+```
+
+Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single paste-and-run block like the others.)
+
+## E2. What ships in `std/` — all 33 modules
+
+Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. This is the complete list:
+
+| Module | Functions |
+|--------|-----------|
+| `std/art.vel` | pick_ink, blob, ring, ngon, star, checker, bar |
+| `std/bag.vel` | empty, add, count_of, to_list, size |
 | `std/check.vel` | assert_true, assert_eq, assert_nil |
-| `std/art.vel` | blob, ring, ngon, star, pick_ink |
-| `std/stats.vel` | mean, min_of, max_of, sum_sq, count |
-| `std/text.vel` | lines, words, count_char |
+| `std/chunk.vel` | of, slide |
+| `std/convert.vel` | to_num, to_str, to_bool, to_int |
+| `std/counter.vel` | empty, inc, get_count, total |
+| `std/encode.vel` | to_hex, to_json, from_json |
+| `std/env.vel` | get, set, platform_name, argv, working_dir |
+| `std/find.vel` | index_of, includes, find_first |
+| `std/fmt.vel` | num_pad, map_line, bracket, repeat_str |
+| `std/io.vel` | read, write, append, exists, remove, list |
+| `std/iter.vel` | foreach, filter_map, fold, enumerate_list |
+| `std/json.vel` | parse, stringify |
+| `std/list.vel` | head, tail, last, sum_list, map_list, filter_list, uniq, flat, len_list, is_empty, take, drop, rev, sorted_list, chunks |
+| `std/logic.vel` | all_true, any_true, if_then |
+| `std/map.vel` | get, put, key_list, value_list, size_map, has_key, merge, map_values, pick, omit, invert |
+| `std/math.vel` | clamp, abs_num, sign, minmax, lerp, in_range, even, odd |
+| `std/memo.vel` | empty, has_key, get, set, get_or |
+| `std/pair.vel` | of, first, second, swap |
+| `std/path.vel` | join2, basename, dirname, extension |
+| `std/queue.vel` | empty, enqueue, take_front, front, size, is_empty |
 | `std/rand.vel` | unit, int_between, pick |
-| … | counter, stack, queue, pair, result, iter, fmt, bag, … |
+| `std/range.vel` | ints, ints_by |
+| `std/result.vel` | ok, err, is_ok, is_err, unwrap_or, map_ok |
+| `std/set.vel` | new_set, add, remove, has_item, unite, common, without |
+| `std/sort.vel` | asc, desc, sorted_copy |
+| `std/stack.vel` | empty, push_s, pop_s, peek, size, is_empty |
+| `std/stats.vel` | mean, min_of, max_of, sum_sq, count |
+| `std/str.vel` | upper, lower, pad, pad_end, contains_str, starts, ends, strip, chars_of, replace_all, is_blank, join_with |
+| `std/table.vel` | col, where_eq, nrows |
+| `std/text.vel` | lines, words, count_char, repeat_text, title_case, pad_left, pad_right |
+| `std/time.vel` | now_sec, sleep_ms, sleep_sec |
+| `std/util.vel` | identity, default, coalesce, repeat_val |
 
-Use `std/check.vel` to write small tests in Vela itself.
+Use `std/check.vel` to write small tests in Vela itself — a failed check throws with a message, a passed one is silent:
 
 ```vela
 import "std/check.vel" as C;
@@ -530,9 +1715,21 @@ C.assert_eq(2 + 2, 4);
 print("checks ok");
 ```
 
+**Output:**
+
+```text
+checks ok
+```
+
 ---
 
 # Part F — Errors
+
+## F1. `try` / `catch` / `throw`
+
+**What it is for:** handle a failure where you can do something about it, instead of letting it stop the program.
+
+`throw value;` raises a value (usually a string message, but any value works). `catch e` binds it; bare `catch` ignores it:
 
 ```vela
 try {
@@ -548,17 +1745,148 @@ try {
 }
 ```
 
-- `throw` raises a value.  
-- `catch e` binds it; `catch { }` ignores the value.  
-- Many builtins throw on invalid use (bad types, missing files, division by zero).
+**Output:**
+
+```text
+caught: something went wrong
+failed without binding the error
+```
+
+Many builtins throw on invalid use (bad types, missing files, division by zero). Throwing from your own functions lets callers decide how to react:
+
+```vela
+safe_div(a, b) ==> {
+    when b == 0 { throw "division by zero"; }
+    -> a / b;
+};
+print(safe_div(10, 2));
+try {
+    print(safe_div(1, 0));
+} catch e {
+    print("caught:", e);
+}
+```
+
+**Output:**
+
+```text
+5
+caught: division by zero
+```
+
+When an error is *not* caught, Vela prints the line, the source, a caret (`^`) under the spot, then **What happened** and usually **How to fix** — read those two lines first; they name the rule you broke. Part K lists the common ones.
+
+## F2. `assert` and `defer`
+
+**`assert`** states "this must be true; if not, stop with my message." Use it for checks that should never fail if your code is right (tests, sanity checks), not for normal user input:
+
+```vela
+assert(2 + 2 == 4, "math broke");
+assert 1 < 2, "ordering broke";
+print("asserts ok");
+```
+
+**Output:**
+
+```text
+asserts ok
+```
+
+If the condition is false, the program errors with your message (`math broke`). Both spellings — `assert(cond, "msg");` and `assert cond, "msg";` — work; the message is optional.
+
+**`defer`** schedules a statement to run when the current function returns — including when it returns early with `->`. Use it for cleanup and tracing so the "leaving" code cannot be forgotten on some path:
+
+```vela
+work() ==> {
+    print("enter");
+    defer print("leave");
+    print("working");
+    -> 7;
+};
+print(work());
+```
+
+**Output:**
+
+```text
+enter
+working
+leave
+7
+```
+
+Note: `defer` at the top level of a file (outside any function) never runs — there is no function return to attach it to. Put defers inside functions.
+
+### Exercises — Parts E and F
+
+1. Import `std/math.vel` as `M` and print `M.clamp(-5, 0, 10)` and `M.even(4)`. (Run from the repo root — if you get `cannot open module`, you are in the wrong folder.)
+2. Write `safe_div(a, b)` that returns `nil` instead of throwing when `b` is 0, using `try`/`catch` around `a / b`. Print `safe_div(10, 2)` and `safe_div(1, 0)`.
+3. Add an `assert` that checks your `safe_div(10, 2)` really is `5`, then print `ok`.
+
+<details>
+<summary>Solutions — Parts E and F</summary>
+
+1.
+
+```vela
+import "std/math.vel" as M;
+print(M.clamp(-5, 0, 10), M.even(4));
+```
+
+**Output:**
+
+```text
+0 true
+```
+
+2.
+
+```vela
+safe_div(a, b) ==> {
+    try {
+        -> a / b;
+    } catch {
+        -> nil;
+    }
+};
+print(safe_div(10, 2), safe_div(1, 0));
+```
+
+**Output:**
+
+```text
+5 nil
+```
+
+3.
+
+```vela
+safe_div(a, b) ==> {
+    try {
+        -> a / b;
+    } catch {
+        -> nil;
+    }
+};
+assert(safe_div(10, 2) == 5, "safe_div broken");
+print("ok");
+```
+
+**Output:**
+
+```text
+ok
+```
+
+</details>
 
 ---
 
 # Part G — Records, enums, match (structured data)
 
-## G1. Records
+## G1. Records and methods
 
-**What it is for:** a value with named fields that belong together (a point, a user, a settings object).
+**What it is for:** a value with named fields that belong together (a point, a user, a settings object) — stricter than a map: fields are declared up front, kinds are checked, and a misspelled field is an error instead of a silent `nil`.
 
 ```vela
 record Point {
@@ -568,40 +1896,262 @@ record Point {
 
 p := new Point{x: 3, y: 4};
 print(p.x, p.y);
+print(type(p), p is Point);
+p.x <- 10;
+print(p.x);
+```
+
+**Output:**
+
+```text
+3 4
+Point true
+10
 ```
 
 **How to read this:**
 
-1. `record Point { ... }` declares the shape.  
-2. `new Point{x: 3, y: 4}` builds one value of that shape.  
-3. `p.x` reads field `x`.
+1. `record Point { ... }` declares the shape, with a kind per field.
+2. `new Point{x: 3, y: 4}` builds one value of that shape. A wrong kind (`x: "s"`) errors: `binding type mismatch: expected num, got str`.
+3. `p.x` reads field `x`; `p.x <- 10;` updates it (contents can change even though `p` is fixed — D6 again).
+4. `p.z` would error with `record 'Point' has no field 'z' (fields: x, y)` — the message lists the real fields.
 
-Methods can be attached to records (see method examples under `examples/`). For learning, fields alone are enough: store data, read it back, pass the whole record into functions.
+**Methods** can be declared inside the record body. Inside a method, `self` is the record the method was called on:
 
-## G2. Enums and match
+```vela
+record Point {
+    x: num,
+    y: num,
+    dist() ==> sqrt(self.x ** 2 + self.y ** 2),
+    add(other) ==> new Point{x: self.x + other.x, y: self.y + other.y},
+}
 
-**Enums** define a fixed set of named variants (for example colors or states).
+p := new Point{x: 3, y: 4};
+print(p.dist());
+q := p.add(new Point{x: 1, y: 1});
+print(q.x, q.y);
+```
 
-**`match`** picks a branch by looking at a value’s tag or structure.
+**Output:**
 
-Idea in plain words:
+```text
+5
+4 5
+```
 
-- You write several **patterns**.  
-- The first pattern that fits the value runs its branch.  
-- Patterns can bind names to pieces inside arrays, maps, or enum payloads.
+Methods can also be attached later with `impl` (shown in G3), which is how you add behavior to a record defined elsewhere.
 
-Full pattern demos live in the numbered `examples/` files. When you read them, ask: *what shape does this pattern expect?* and *which names does it bind?*
+## G2. Enums and `match`
+
+**Enums** define a fixed set of named variants — states, kinds, directions — where each variant may carry data (a *payload*). **`match`** picks a branch by pattern: the first pattern that fits the value runs, and patterns can bind names to the pieces inside.
+
+```vela
+enum Shape { Circle(r), Rect(w, h), Point }
+
+area(s) ==> match s {
+    Shape.Circle(r) => 3 * r * r,
+    Shape.Rect(w, h) => w * h,
+    Shape.Point => 0,
+    _ => -1,
+};
+
+print(area(Shape.Circle(2)));
+print(area(Shape.Rect(3, 4)));
+print(area(Shape.Point));
+print(Shape.Point is Shape);
+```
+
+**Output:**
+
+```text
+12
+12
+0
+true
+```
+
+How to read it:
+
+- `enum Shape { Circle(r), Rect(w, h), Point }` — three variants; `Circle` carries one value, `Rect` two, `Point` none.
+- `Shape.Circle(2)` builds a value; `Shape.Point` needs no parentheses.
+- Each `match` arm is `pattern => result`. `Shape.Circle(r)` both tests the variant **and** binds its payload to `r`.
+- `_` matches anything — the catch-all. Arms are tried top to bottom.
+- (`3 * r * r` is used instead of `PI * r * r` only so the output is a round number; `PI` exists — Part I.)
+
+Plain variants without payloads work the same way, and patterns are not limited to enums — literals, guards (`name when condition`), lists, and maps all match:
+
+```vela
+enum Status { Ok, Warn, Error }
+
+describe(s) ==> match s {
+    Status.Ok => "all good",
+    Status.Warn => "careful",
+    Status.Error => "failed",
+    _ => "unknown",
+};
+print(describe(Status.Ok), describe(Status.Error));
+
+classify(v) ==> match v {
+    0 => "zero",
+    n when n < 0 => "negative",
+    [x] => "singleton " + str(x),
+    [h, ...t] => "list, head " + str(h) + ", rest " + str(len(t)),
+    %{kind: "user", name: n} => "user:" + n,
+    _ => "other",
+};
+print(classify(0));
+print(classify(-5));
+print(classify([42]));
+print(classify([1, 2, 3]));
+print(classify(%{kind: "user", name: "Ada"}));
+```
+
+**Output:**
+
+```text
+all good failed
+zero
+negative
+singleton 42
+list, head 1, rest 2
+user:Ada
+```
+
+A **subjectless** `match` (no value after `match`) tests boolean conditions in order — a tidy multi-way `when` that returns a value:
+
+```vela
+score := 87;
+grade := match {
+    score >= 90 => "A",
+    score >= 80 => "B",
+    score >= 70 => "C",
+    _ => "F",
+};
+print("score", score, "grade", grade);
+```
+
+**Output:**
+
+```text
+score 87 grade B
+```
+
+**What goes wrong:** if no arm matches and there is no `_`, `match` throws `no matching arm in match — add a final _ => ... arm`. Ending with `_` is cheap insurance while you are learning; drop it only when you are sure the arms cover everything and you *want* a loud error otherwise.
+
+## G3. Traits and `impl` (basics)
+
+A **trait** names a set of methods a type promises to provide. `impl Trait for Type { ... }` provides them, and Vela checks the promised methods exist. Plain `impl Type { ... }` just attaches methods to a record after the fact:
+
+```vela
+trait Show {
+    show() : str,
+}
+
+record Point {
+    x: num,
+    y: num,
+}
+
+impl Show for Point {
+    show() ==> "Point(${self.x}, ${self.y})",
+}
+
+impl Point {
+    dist() ==> sqrt(self.x ** 2 + self.y ** 2),
+}
+
+p := new Point{x: 3, y: 4};
+print(p.show());
+print(p.dist());
+```
+
+**Output:**
+
+```text
+Point(3, 4)
+5
+```
+
+That is the whole mechanism at beginner level: declare the promise (`trait`), keep it (`impl ... for ...`), call the method like any other. For day-to-day code, record methods (G1) and plain functions cover most needs; reach for traits when several record types should share one interface.
+
+### Exercises — Part G
+
+1. Declare `record Book { title: str, pages: num, }`, build one, and print a sentence with `${...}` using both fields.
+2. Declare `enum Light { Red, Yellow, Green }` and a `match` function returning `stop` / `wait` / `go`. Print all three.
+3. Extend the `Shape` example: add a `Square(side)` variant and its area arm, then print `area(Shape.Square(5))`.
+
+<details>
+<summary>Solutions — Part G</summary>
+
+1.
+
+```vela
+record Book {
+    title: str,
+    pages: num,
+}
+b := new Book{title: "Vela Notes", pages: 120};
+print("${b.title} has ${b.pages} pages");
+```
+
+**Output:**
+
+```text
+Vela Notes has 120 pages
+```
+
+2.
+
+```vela
+enum Light { Red, Yellow, Green }
+action(l) ==> match l {
+    Light.Red => "stop",
+    Light.Yellow => "wait",
+    Light.Green => "go",
+    _ => "?",
+};
+print(action(Light.Red), action(Light.Yellow), action(Light.Green));
+```
+
+**Output:**
+
+```text
+stop wait go
+```
+
+3.
+
+```vela
+enum Shape { Circle(r), Rect(w, h), Square(side), Point }
+area(s) ==> match s {
+    Shape.Circle(r) => 3 * r * r,
+    Shape.Rect(w, h) => w * h,
+    Shape.Square(side) => side * side,
+    Shape.Point => 0,
+    _ => -1,
+};
+print(area(Shape.Square(5)));
+```
+
+**Output:**
+
+```text
+25
+```
+
+</details>
 
 ---
 
 # Part H — Visual art (full drawing system)
 
-Vela can **draw images** without a browser and without p5.js.  
+Vela can **draw images** without a browser and without p5.js.
 You build a picture in memory, then save it as a file (`.bmp` or `.ppm`) and open it on your computer.
+This part needs Parts A–D (names, loops, functions, collections); H8 also uses the import from E1, so run from the repo root.
 
 ## H1. Mental model
 
-Preferred **Vela-style** form — a `draw` block with indentation:
+Preferred **Vela-style** form — a `draw` block (indentation is for humans; it is not required):
 
 ```vela
 draw 300 by 200 {
@@ -613,15 +2163,23 @@ draw 300 by 200 {
 print(save_art("pic.bmp"));
 ```
 
+**Output:**
+
+```text
+pic.bmp
+```
+
+(And a real `pic.bmp` file appears in the folder you ran from — open it to see a pink circle.)
+
 What this means:
 
-1. **`draw W by H { ... }`** — create a canvas of that size, then run the body.  
-2. **`paper(...)`** — paint the whole background (alias of `ground`).  
-3. **`paint(...)`** — set the fill color (alias of `ink`).  
-4. Shapes inside the block use the current style.  
-5. **`save_art`** after the block writes the file.
+1. **`draw W by H { ... }`** — create a canvas of that size, then run the body.
+2. **`paper(...)`** — paint the whole background (alias of `ground`).
+3. **`paint(...)`** — set the fill color (alias of `ink`).
+4. Shapes inside the block use the current style.
+5. **`save_art`** after the block writes the file and returns its path. Drawing without saving produces no file and no visible result — always end with `save_art`.
 
-You can still use `canvas(w, h)` + `ground` / `ink` if you prefer the older call style.
+You can still use `canvas(w, h)` + `ground` / `ink` if you prefer the older call style; they are the same system with different words. This tutorial uses `draw`/`paper`/`paint` in new examples and shows the aliases so example files make sense.
 
 If you draw before any canvas/`draw`, you get: `no canvas — call canvas(width, height) first`.
 
@@ -630,15 +2188,20 @@ If you draw before any canvas/`draw`, you get: `no canvas — call canvas(width,
 ## H2. Creating and clearing
 
 ```vela
-canvas(300, 200);          // width 300, height 200
-ground("#1a1a2e");         // fill entire canvas with a color
-// or:
-// gradient("#000000", "#3333aa");   // vertical top → bottom
-// gradient_h("#ff0000", "#0000ff"); // horizontal left → right
+canvas(300, 200);
+ground("#1a1a2e");
 print(art_width(), art_height());
+print(save_art("blank.bmp"));
 ```
 
-Limits: each dimension must be between 1 and 8192.
+**Output:**
+
+```text
+300 200
+blank.bmp
+```
+
+Instead of a flat `ground`, `gradient("#000000", "#3333aa")` fills top → bottom and `gradient_h("#ff0000", "#0000ff")` fills left → right. Limits: each dimension must be between 1 and 8192.
 
 ## H3. Colors (kept simple)
 
@@ -647,7 +2210,7 @@ Pick **one** style and stay consistent:
 | Style | Example | Notes |
 |-------|---------|--------|
 | **RGB numbers** | `paint(233, 69, 96)` | Clearest for many people |
-| **`rgb` helper** | `paint(rgb(233, 69, 96))` | Same values, as one color value |
+| **`rgb` helper** | `paint(rgb(233, 69, 96))` | Same values, as one color value (`rgba(r, g, b, a)` adds alpha) |
 | **Hex string** | `paint("#e94560")` | Good when you copy from a design tool |
 | **Gray** | `paper(32)` | Single number 0–255 |
 
@@ -668,18 +2231,25 @@ draw 200 by 100 {
     edge_w(2);
     circle(100, 50, 40);
 }
+print(save_art("dot.bmp"));
+```
+
+**Output:**
+
+```text
+dot.bmp
 ```
 
 ## H4. Fill and stroke switches
 
 | Call | Effect |
 |------|--------|
-| `ink(color)` | Set fill color and **enable** fill |
+| `paint(color)` / `ink(color)` | Set fill color and **enable** fill |
 | `edge(color)` | Set stroke color and **enable** stroke |
 | `no_ink()` | Shapes will not fill interiors |
 | `no_edge()` | Shapes will not draw outlines |
 
-Default style is usable after `canvas`, but art sketches usually set `ground` and `ink` explicitly.
+Calling `paint` again after `no_ink()` turns fill back on (same for `edge` after `no_edge()`), so you can switch styles mid-picture. Default style is usable after `canvas`, but art sketches usually set background and fill explicitly.
 
 ## H5. Shapes — what each one means
 
@@ -693,14 +2263,14 @@ Straight segment from first point to second. Uses **edge** color and `edge_w`.
 
 ### Rectangle — `box(x, y, w, h)`
 
-Axis-aligned rectangle. `(x,y)` is the **top-left** corner. `w` and `h` are width and height.  
+Axis-aligned rectangle. `(x,y)` is the **top-left** corner. `w` and `h` are width and height.
 Fill uses `ink` if fill is enabled; border uses `edge` if stroke is enabled.
 
 ### Circle — `circle(cx, cy, size)`
 
 Center `(cx, cy)`. **`size` is the diameter** (not radius).
 
-So `circle(100, 100, 50)` is 50 pixels **across** (radius 25).  
+So `circle(100, 100, 50)` is 50 pixels **across** (radius 25).
 This is a common mistake if you are used to APIs that take a radius — in Vela, size means full width of the circle.
 
 ### Ellipse — `ellipse(cx, cy, width, height)`
@@ -713,18 +2283,55 @@ Three corners. Can be filled and/or stroked.
 
 ### Polygon — `poly([[x,y], [x,y], ...])`
 
-Three or more points. Filled with a fan triangulation; outline connects the edges in order.
+Three or more points; the outline connects the edges in order.
+
+All of them together:
+
+```vela
+draw 200 by 120 {
+    paper(16, 16, 24);
+    paint(0, 210, 255);
+    no_edge();
+    box(10, 10, 50, 30);
+    circle(110, 30, 40);
+    ellipse(160, 90, 60, 30);
+    paint(255, 200, 0);
+    tri(20, 100, 60, 60, 90, 100);
+    edge(255, 255, 255);
+    edge_w(2);
+    line(10, 110, 190, 110);
+    dot(190, 10);
+}
+print(save_art("shapes.bmp"));
+```
+
+**Output:**
+
+```text
+shapes.bmp
+```
 
 ## H6. Pixels and noise
 
+`art_pixel(x, y, color)` sets one pixel; `art_get_pixel(x, y)` reads one back as `[r, g, b]`. `noise(x)` or `noise(x, y)` is deterministic smooth value noise in `[0, 1)` — same inputs, same value every run — good for textures and terrain-like patterns:
+
 ```vela
 canvas(64, 64);
-art_pixel(10, 10, "#ff0000");   // one pixel
-n := noise(3.2, 4.5);           // smooth value in [0, 1)
+ground(0, 0, 0);
+art_pixel(10, 10, "#ff0000");
+print(art_get_pixel(10, 10));
+n := noise(3.2, 4.5);
 print(n);
+print(save_art("pixel.bmp"));
 ```
 
-`noise(x)` or `noise(x, y)` is deterministic value noise — good for textures and terrain-like patterns.
+**Output:**
+
+```text
+[255, 0, 0]
+0.235371171113327
+pixel.bmp
+```
 
 ## H7. Saving files
 
@@ -735,30 +2342,43 @@ path := save_art("picture.bmp");
 print(path);
 ```
 
+**Output:**
+
+```text
+picture.bmp
+```
+
 | Path ending | Format | Notes |
 |-------------|--------|--------|
 | `.bmp` | Windows BMP | Best default — opens almost everywhere |
 | `.ppm` | Portable Pixmap | Simple format; some tools prefer it |
 
-**About PNG:** if you pass a name ending in `.png`, Vela still writes **BMP data** (often using a `.bmp` name). Real PNG encoding is not in v1. Prefer `.bmp` so the file extension matches the contents.
+**About PNG:** if you pass a name ending in `.png`, Vela still writes **BMP data** and returns a `.bmp` name. Real PNG encoding is not in v1. Prefer `.bmp` so the file extension matches the contents.
 
-`save_art` returns the path string of the file it wrote.  
+`save_art` returns the path string of the file it wrote.
 The file appears in the **current working directory** (the folder where you ran `./vela`), unless you pass a full path.
 
 ## H8. Helpers in `std/art.vel`
+
+Run from the repo root so the import resolves (E1). Remember to save at the end — the helpers only draw:
 
 ```vela
 import "std/art.vel" as A;
 
 canvas(200, 200);
 ground("#0a0a12");
-A.blob(100, 100, 40, "#e94560");     // filled circle, no edge
-A.ring(100, 100, 80, "#ffffff", 2);  // stroke only
-// A.ngon(cx, cy, r, sides, rotation)
-// A.star(cx, cy, r_outer, r_inner, points)
-// A.checker(cell, color0, color1)
-// A.bar(x, width, height, color)
+A.blob(100, 100, 40, "#e94560");
+A.ring(100, 100, 80, "#ffffff", 2);
+print(save_art("helpers.bmp"));
 ```
+
+**Output:**
+
+```text
+helpers.bmp
+```
+
+Also available: `A.ngon(cx, cy, r, sides, rotation)`, `A.star(cx, cy, r_outer, r_inner, points)`, `A.checker(cell, color0, color1)`, `A.bar(x, width, height, color)`, and `A.pick_ink(...)` for choosing colors.
 
 ## H9. Generative pattern (how control flow + art combine)
 
@@ -777,109 +2397,316 @@ repeat i from 0 through 150 {
 print(save_art("spiral.bmp"));
 ```
 
-Here **ordinary Vela** (`repeat`, `<-`, `cos`/`sin`) drives drawing. That is the intended style — not a hidden “draw loop” like p5’s `draw()`.
+**Output:**
+
+```text
+spiral.bmp
+```
+
+Here **ordinary Vela** (`repeat`, `<-`, `cos`/`sin` from Part I's math builtins) drives drawing. That is the intended style — not a hidden "draw loop" like p5's `draw()`.
 
 ## H10. Art checklist
 
-1. `canvas` before any draw  
-2. `ground` or `gradient` so the background is intentional  
-3. Set `ink` / `edge` / `no_ink` / `no_edge` before each kind of shape  
-4. Remember **circle size = diameter**  
-5. `save_art` at the end  
-6. Open the **`.bmp`** (or `.ppm`) on your computer  
+1. Start with `draw W by H { ... }` **or** `canvas(w, h)` before any shape
+2. `paper`/`ground` or `gradient` so the background is intentional
+3. Set `paint`/`ink`, `edge`, `no_ink` / `no_edge` before each kind of shape
+4. Remember **circle size = diameter**
+5. `save_art("name.bmp")` at the end — no save, no file
+6. Open the **`.bmp`** (or `.ppm`) on your computer
+
+### Exercises — Part H
+
+1. Draw a checkerboard: 200×200 canvas, `repeat` over rows and columns, `box` each cell, alternating two colors with `(row + col) % 2`. Save as `checker.bmp`.
+2. Change the H9 spiral: make the circles grow (`circle(x, y, 2 + i * 0.05)`) and save under a new name. Predict before opening it: where will the biggest circles be?
+
+<details>
+<summary>Solutions — Part H</summary>
+
+1.
+
+```vela
+canvas(200, 200);
+paper(255, 255, 255);
+no_edge();
+repeat row from 0 through 7 {
+    repeat col from 0 through 7 {
+        when (row + col) % 2 == 0 {
+            paint(30, 30, 40);
+            box(col * 25, row * 25, 25, 25);
+        }
+    }
+}
+print(save_art("checker.bmp"));
+```
+
+**Output:**
+
+```text
+checker.bmp
+```
+
+2. The biggest circles are at the outside of the spiral, because `i` (and so the size) grows as the spiral winds outward:
+
+```vela
+canvas(400, 400);
+ground("#050505");
+no_edge();
+ink("#00d2ff");
+a <- 0;
+repeat i from 0 through 150 {
+    x := 200 + cos(a) * (i * 0.8);
+    y := 200 + sin(a) * (i * 0.8);
+    circle(x, y, 2 + i * 0.05);
+    a <- a + 0.2;
+}
+print(save_art("spiral_growing.bmp"));
+```
+
+**Output:**
+
+```text
+spiral_growing.bmp
+```
+
+</details>
 
 ---
 
-# Part I — Built-in functions (by category)
+# Part I — Built-in functions (complete reference)
 
-These are always available without `import`.
+These are always available without `import`. This is the complete list; the signature notes under each group cover the ones beginners ask about. Wrong argument kinds produce a runtime error naming what was expected.
 
 ### Console and program
 
-`print`, `say`, `eprint`, `readline`, `ask`, `exit`, `args`, `platform`, `cwd`, `chdir`, `sleep`, `now`, `getenv`, `setenv`, `cpu_time`, `mem_usage`, `stack_trace`, `call_depth`, `set_max_depth`
+`print`, `say`, `eprint`, `readline`, `ask`, `exit`, `args`, `platform`, `cwd`, `chdir`, `sleep`, `now`, `getenv`, `setenv`, `run`, `cpu_time`, `mem_usage`, `stack_trace`, `call_depth`, `set_max_depth`
+
+- `ask("prompt")` / `readline("prompt")` → the typed line as a string, or `nil` at end of input (A6).
+- `args()` → list of command-line arguments after the file name (`./vela prog.vel -- hello` gives `["hello"]`).
+- `exit()` ends the program; `sleep(seconds)` pauses; `now()` is the current time in seconds.
 
 ### Types and conversion
 
 `type`, `str`, `num`, `try_num`, `bool`
 
+- `type(x)` → exact kind string (A5). `try_num(text)` → number or `nil`; `num(text)` throws on bad input. `bool(x)` → truthiness (A7).
+
 ### Math
 
-`abs`, `floor`, `ceil`, `round`, `sign`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `log`, `log2`, `log10`, `exp`, `min`, `max`, `gcd`, `lcm`, `is_prime`, `random`
+`abs`, `floor`, `ceil`, `round`, `sign`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `log`, `log2`, `log10`, `exp`, `min`, `max`, `gcd`, `lcm`, `is_prime`, `random`
+
+Constants: `PI`, `E`, `TAU`, `INF`.
+
+- Trig functions take radians. `atan2(y, x)` is the two-argument arctangent.
+- `random()` takes **no arguments** and returns a number in `[0, 1)`. For a whole number under `n`, use `floor(random() * n)`; for a range, `std/rand.vel` has `int_between`.
+
+```vela
+print(PI, E, TAU, INF);
+print(abs(-3), floor(2.7), ceil(2.1), sqrt(16), pow(2, 10));
+r := random();
+print(r >= 0 and r < 1);
+```
+
+**Output:**
+
+```text
+3.14159265358979 2.71828182845905 6.28318530717959 inf
+3 2 3 4 1024
+true
+```
 
 ### Strings
 
-`len` (also arrays/maps), `upper`/`to_upper`, `lower`/`to_lower`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `index_of`, `replace`, `substr`, `chars`, `pad_left`, `pad_right`, `hex_encode`
+`len` (also arrays/maps/sets), `upper`/`to_upper`, `lower`/`to_lower`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `index_of`, `replace`, `substr`, `chars`, `pad_left`, `pad_right`, `hex_encode`, `base64_encode`, `concat`, `reverse` (also arrays)
+
+- `split(text, sep)` → list; `join(list, sep)` → string. `substr(text, start, length)`. `concat(a, b)` joins two lists into a new list.
+
+```vela
+print(concat([1, 2], [3]), base64_encode("hi"), hex_encode("hi"));
+```
+
+**Output:**
+
+```text
+[1, 2, 3] aGk= 6869
+```
 
 ### Collections
 
 `push`, `pop`, `map`, `filter`, `reduce`, `sum`, `sorted`, `reverse`, `unique`, `flatten`, `zip`, `enumerate`, `chunks`, `windows`, `partition`, `group_by`, `all`, `any`, `find`, `range`, `keys`, `values`, `has`
 
+- `map(xs, fn)`, `filter(xs, fn)`, `all(xs, fn)`, `any(xs, fn)`, `find(xs, fn)` take a lambda (C5); `reduce(xs, fn, seed)` folds with a starting value.
+- `sorted(xs)` or `sorted(xs, compare_fn)` (C5). `range(end)`, `range(start, end)`, `range(start, end, step)` (D5).
+- `keys(map)` / `values(map)` come back in sorted key order (D2); `has(map, key)` tests presence.
+
 ### Sets
 
-`set`, `set_add`, `set_remove`, `set_has`, `set_union`, `set_intersect`, `set_difference` (and related)
+`set`, `set_add`, `set_remove`, `set_has`, `set_union`, `set_intersect`, `set_difference`, `union`, `intersect`, `difference`
+
+- The short names are aliases of the `set_...` forms (D3). `set(list)` builds a set from a list.
 
 ### Files and process
 
 `read_file`, `write_file`, `append_file`, `file_exists`, `remove_file`, `list_dir`, `run`
 
+```vela
+write_file("notes.txt", "hello from vela");
+print(file_exists("notes.txt"));
+print(read_file("notes.txt"));
+print(remove_file("notes.txt"));
+```
+
+**Output:**
+
+```text
+true
+hello from vela
+true
+```
+
+(File paths are relative to where you ran `./vela`, like `save_art` output.)
+
 ### JSON and regex
 
 `json_parse`, `json_stringify`, `re_match`, `re_find_all`, `re_replace`
 
+- Regex functions take the **pattern first**: `re_match(pattern, text)` → bool, `re_find_all(pattern, text)` → list of matches, `re_replace(pattern, text, replacement)` → new string.
+
+```vela
+print(json_stringify(%{a: 1}));
+print(json_parse("{\"a\": 1}"));
+print(re_match("\\d+", "ab12cd"));
+print(re_find_all("\\w+", "one two 3"));
+print(re_replace("\\s+", "a  b   c", "-"));
+```
+
+**Output:**
+
+```text
+{"a":1}
+%{"a": 1}
+true
+["one", "two", "3"]
+a-b-c
+```
+
 ### Art
 
-`canvas`, `ground`, `gradient`, `ink`, `edge`, `edge_w`, `no_ink`, `no_edge`, `dot`, `line`, `box`, `circle`, `ellipse`, `tri`, `poly`, `noise`, `art_pixel`, `art_width`, `art_height`, `save_art`
+`canvas`, `ground`, `paper`, `gradient`, `gradient_h`, `ink`, `paint`, `edge`, `edge_w`, `no_ink`, `no_edge`, `dot`, `line`, `box`, `circle`, `ellipse`, `tri`, `poly`, `noise`, `art_pixel`, `art_get_pixel`, `art_width`, `art_height`, `save_art`, `rgb`, `rgba`
 
-Each expects the argument kinds described in earlier sections; wrong kinds produce a **runtime error** with a message.
+(Part H teaches these; `paper`/`paint` are aliases of `ground`/`ink`.)
 
 ---
 
 # Part J — REPL
 
+Run `./vela` with no file (from the repo root if you want `std/` imports to resolve). Expressions echo their value; statements like `x := 41` print nothing; `;` is optional here. Bindings persist across lines:
+
 ```text
-./vela
+$ ./vela
+Vela REPL. Type .help for commands, 'exit' to leave.
 vela> 1 + 2
-vela> .help
+3
+vela> x := 41
+vela> x + 1
+42
 vela> .vars
+  x = 41
 vela> .type [1, 2]
+arr
 vela> .load examples/01_hello.vel
+Welcome to Vela!
+Two values: 42 true
 vela> .clear
 vela> exit
 ```
 
-Multi-line input: if braces are still open, the prompt continues until the block is finished.
+Commands: `.help`, `.vars` (list your bindings), `.type <expr>`, `.load <file>` (run a file in this session), `.clear` (reset state). Both `exit` and `quit` leave. Multi-line input: while braces or a string are still open, the prompt changes to `...>` and continues until the block is finished.
 
 ---
 
 # Part K — Common errors (and what they mean)
 
-| Message / situation | Cause | Fix |
-|---------------------|-------|-----|
+Most errors print the line, the source, a caret (`^`), **What happened**, and **How to fix**. The messages below are quoted exactly (the name in quotes will be yours):
+
+| Message | Cause | Fix |
+|---------|-------|-----|
+| `undefined variable 'nope' — create it first with := (fixed) or <- (changeable)` | Using a name that was never created (or a typo) | Check spelling; create it with `:=` or `<-` first |
+| `cannot use := on 'x' again — name already exists in this scope as immutable` | Second `:=` in same scope — also what you get for `print := 1;` | Use `<-` if it must change, or pick a new name; builtins cannot be rebound |
+| `cannot change 'x' — it was created with := (immutable)` | `<-` on a fixed name | Create it with `<-` from the start |
+| `function 'add' expects 2 arguments, got 1` | Wrong number of arguments | Count against the parameters; defaults may be skipped |
+| `array index out of bounds (valid indices are 0 .. length-1, or negative from the end)` | Index past either end | Last item is `len(xs) - 1`, or use `xs[-1]` |
+| `pop from empty array` | `pop` with nothing left | Guard with `when len(xs) > 0` |
+| `cannot open module 'std/math.vel'` | Import path not found | Run from the repo root, or put `std/` next to your file (E1) |
+| `cannot use '+' with nil — check try_num(...) or make sure both sides have values` | Math on a failed `try_num` / missing map value | Check `== nil` first, or use `?? fallback` |
+| `division by zero` | `/` or `%` with 0 on the right | Guard with `when b != 0`, or `try`/`catch` (F1) |
+| `operator '<' expects two numbers or two strings (got num and str)` | Ordering different kinds | Convert with `try_num`/`num` and check `nil` first |
+| `unknown type 'banana' in 'is' check` | Typo'd kind name after `is` | Valid names are listed in A5 |
+| `no matching arm in match — add a final _ => ... arm to cover remaining cases` | No pattern fit, no catch-all | Add a final `_ => ...` arm (G2) |
+| `record 'Point' has no field 'z' (fields: x, y)` | Misspelled/unknown record field | Check against the listed fields (G1) |
+| `binding type mismatch: expected num, got str` | Wrong kind for a typed field/parameter | Pass the declared kind, or convert |
+| `no canvas — call canvas(width, height) first` | Shape before `draw`/`canvas` | Start with `draw W by H { ... }` or `canvas(w, h)` |
 | `when needs a condition before '{'` | `when { }` | Write `when cond { }` |
-| `cannot use := on 'x' again` | Second `:=` in same scope | Use `<-` if it must change; or pick a new name |
-| `cannot change 'x' — it was created with :=` | `<-` on fixed name | Create with `<-` from the start |
-| `'stop' only works inside a loop` | `stop` at top level | Only inside `loop` / `repeat` |
-| `cannot use '+' with nil` | Math on failed `try_num` | Check `== nil` first |
-| `no canvas — call canvas...` | Shape before canvas | Call `canvas(w,h)` first |
-| `expected a value ... got 'from'` | Keyword used as name | Rename parameter |
-| Parse error near `;` / `{` | Missing punctuation or unclosed block | Match `{` `}` and end statements with `;` |
+| `expected a value here ... but got 'from'` | Keyword used as a name (also `for`, which is not a loop) | Rename the parameter/variable; use `repeat` to loop |
+| `expected ';' after expression` | Missing `;` in a file | End every statement with `;` (REPL excepted) |
+| `'stop'/'bail' only works inside a loop or repeat` | `stop`/`next` outside a loop | Only inside `loop` / `repeat` / `until`. Note: this one prints **without** a line or caret |
 
 ---
 
-# Part L — How to practice
+# Part L — Putting it together, and how to practice
 
-Do these in order if you can:
+One small program using most of the tutorial — input, a function, a loop, a collection, and safe number conversion. It asks for scores until you type `done` (or input ends), then reports:
 
-1. **Bindings** — Read Part A until `:=` / `<-` feels natural. Write five lines that only use names and `print`.  
-2. **Decisions** — Write a `when` / `else when` / `else` that classifies a number.  
-3. **Loops** — Write a `loop` that reads with `ask` until the user types `exit` (put `ask` inside the loop).  
-4. **Functions** — Write `double` and `sum_list` and call them.  
-5. **Examples folder** — Run numbered files in `examples/` in order.  
-6. **Audit** — Run `examples/45_full_language_audit.vel`.  
-7. **Art** — Change colors and sizes in `examples/70_art_hello.vel` … `76_art_bars.vel` and open the BMP files.  
-8. **Tests** — Import `std/check.vel` and `assert_eq` your own functions.
+```vela
+average(xs) ==> {
+    when len(xs) == 0 { -> nil; }
+    -> sum(xs) / len(xs);
+};
 
-When something fails, read the error line and caret (`^`). The message usually names the rule (binding, canvas, nil math, keyword, …).
+scores := [];
+loop {
+    line := ask("Score (done to finish): ");
+    when line == nil or line == "done" { stop; }
+    n := try_num(line);
+    when n == nil {
+        print("not a number, skipped");
+    }
+    else {
+        push(scores, n);
+    }
+}
+avg := average(scores);
+when avg == nil {
+    print("no scores");
+}
+else {
+    print("scores: ${scores}");
+    print("average: ${avg}");
+}
+```
+
+**Sample session** (you type `10`, `20`, `oops`, `done`):
+
+```text
+Score (done to finish): 10
+Score (done to finish): 20
+Score (done to finish): oops
+not a number, skipped
+Score (done to finish): done
+scores: [10, 20]
+average: 15
+```
+
+Then, in order if you can:
+
+1. **Bindings** — Re-read Part A until `:=` / `<-` feels natural. Write five lines that only use names and `print`.
+2. **Decisions and loops** — Redo the Part B exercises without looking at the solutions.
+3. **Functions** — Write `double` and `sum_list` from memory, then a closure of your own.
+4. **Examples folder** — Run the numbered files in `examples/` in order (01–65, then art 70–80), from the repo root. Each one is a short, runnable demo of a feature from this tutorial.
+5. **Audit** — Run `examples/45_full_language_audit.vel` to see the language check itself.
+6. **Art** — Change colors and sizes in `examples/70_art_hello.vel` … `80_art_clean_style.vel` and open the BMP files.
+7. **Tests** — Import `std/check.vel` and `assert_eq` your own functions (E2).
+
+When something fails, read **What happened** and **How to fix** under the caret (`^`). The message usually names the rule (binding, canvas, nil math, keyword, …), and Part K translates the common ones.
 
 ---
 
@@ -892,7 +2719,7 @@ When something fails, read the error line and caret (`^`). The message usually n
 | `explain.md` | Narrative language notes |
 | `SPEC.md` | Working behavior specification |
 | `ROADMAP.md` | What is done vs later |
-| `examples/` | Runnable programs |
-| `std/` | Standard modules |
+| `examples/` | Runnable programs (01–65, art 70–80, plus `utils_mod.vel`) |
+| `std/` | The 33 standard modules (E2) |
 
 Vela is large; you do not need every builtin on day one. Master **names, control flow, functions, collections, and errors** first — then art and `std/` become tools on top of the same rules.

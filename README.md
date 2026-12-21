@@ -1,126 +1,433 @@
 # Vela
 
-**Vela** is an interpreted general-purpose language with its own syntax — not a Python clone.  
-You write `.vel` files and run them with the Vela interpreter (or use the REPL).
+<p align="center"><img src="Vela.png" alt="Vela logo" width="220"></p>
+
+**Vela** is an interpreted, dynamically-typed, general-purpose programming
+language with its own readable syntax — not a Python clone. Fixed names are
+created with `:=`, changeable names with `<-`, functions are declared with
+`==>`, and conditionals read as `when … { … } else { … }`. It ships as a
+single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 77
+example programs, 33 standard-library modules written in Vela itself, and a
+built-in drawing system that saves pictures as BMP/PPM files.
+
+Version **1.0.0** means the language below is implemented and exercised by
+the examples; it does not mean a frozen spec or a package ecosystem — see
+[Honest limits](#honest-limits) and [ROADMAP.md](ROADMAP.md).
+
+## Quickstart
+
+### Prerequisites
+
+- A **C++17 compiler** (`g++` or `clang++`) and **`make`**.
+- **Linux or macOS.** The interpreter uses POSIX APIs, so it does not build
+  natively on Windows yet — on Windows, build and run it inside **WSL**.
+- No other dependencies. There is no installer and no package manager: the
+  binary stays in the repository folder and you run it as `./vela`.
+
+### Clone, build, run
 
 ```bash
-make
-./vela                         # REPL
-./vela examples/01_hello.vel   # run a file
+git clone https://github.com/feti8191-netizen/Vela.git
+cd Vela
+make                            # builds ./vela; single file, can take a minute, prints nothing while compiling
+./vela examples/01_hello.vel    # run an example
+./vela                          # start the REPL (type .help, leave with exit)
 ```
 
-**Learn the language in depth:** see **[TUTORIAL.md](TUTORIAL.md)** — full tutorial (tokens, bindings, control flow, functions, collections, modules, errors, records, **visual art**, builtins, std, REPL, common mistakes).  
-**Behavior notes:** [SPEC.md](SPEC.md) · **Design status:** [ROADMAP.md](ROADMAP.md) · **Narrative guide:** [explain.md](explain.md)
+`./vela examples/01_hello.vel` prints exactly:
 
----
+```text
+Welcome to Vela!
+Two values: 42 true
+```
+
+`make clean` removes the binary.
+
+### Your first program
+
+Save this as `hello.vel` **in the repository folder** (the reason is under
+[Modules](#modules-and-the-standard-library) below), then run
+`./vela hello.vel`:
+
+```vela
+name := "Vela";          // := creates a fixed name; statements end with ;
+count <- 0;              // <- creates a changeable name
+count <- count + 1;      // <- also updates a changeable name
+print(name, count);      // prints: Vela 1
+print("${name} count is ${count}");   // ${...} interpolates; prints: Vela count is 1
+```
+
+Source files use the `.vel` extension, are UTF-8 text, end every statement
+with `;`, use `{ }` blocks, `//` comments, and double-quoted strings
+(`'hi'` and `#` comments are syntax errors).
 
 ## Core rules
 
-1. **`:=`** creates a fixed name once. **`<-`** creates or updates a changeable name.  
-2. **`when`** always needs a condition before `{`.  
-3. **`stop` / `next`** only work inside `loop` / `repeat` (`bail` / `skip` are the same).  
-4. **`and` / `or` / `not`** work like `&&` / `||` / `!`.  
-5. **User input to math:** `try_num(...)` then check for `nil`.  
-6. Keywords such as `from`, `to`, `by`, `new` cannot be parameter names.
+1. A name is created **once**, by `:=` (fixed) or `<-` (changeable). `<-`
+   also updates a changeable name. Re-creating a name, or updating a `:=`
+   name, is an error.
+2. **`when`** always needs a condition before `{`: `when x > 0 { … }`.
+   There is no bare `when { … }`.
+3. **`stop` / `next`** (aliases `bail` / `skip`) only work directly inside
+   `loop` / `repeat` / `until` — not inside a function that is merely
+   called from a loop, and not inside `when` / `unless`.
+4. **`and` / `or` / `not`** work like `&&` / `||` / `!`, they
+   short-circuit, and they always produce `true` / `false` — never one of
+   the operands. So `1 and 2` is `true`, not `2`.
+5. **User input to math:** `try_num(...)` returns a number, or `nil` when
+   the text is not a number — check for `nil` before doing math. (`num(...)`
+   instead throws on bad input.)
+6. Keywords (`when`, `else`, `unless`, `loop`, `repeat`, `until`, `from`,
+   `to`, `through`, `in`, `by`, `new`, `for`, `match`, `record`, `enum`,
+   `trait`, `impl`, `import`, `as`, `try`, `catch`, `throw`, `assert`,
+   `defer`, `draw`, `stop`, `next`, `bail`, `skip`, `and`, `or`, `not`,
+   `is`, `true`, `false`, `nil`) cannot be used as names at all — not for
+   variables, not for parameters. Note `for` is reserved but is **not** a
+   loop; it only appears in `impl Trait for Type`. Use `repeat x in xs`.
+7. `0`, `""`, and `nil` are falsy; everything else is truthy. Values of
+   different kinds are never equal: `1 == "1"` is `false`.
 
----
+Errors are meant to be read: they show the line, the source, a caret, and
+**What happened / How to fix** guidance.
 
-## Quick examples
+## Syntax tour
+
+Every block below is a complete program. Save it in the repository folder
+and run `./vela <file>`; the expected output is in the comments.
+
+### Functions, defaults, lambdas, pipe
 
 ```vela
-name := "Vela";
-count <- 0;
-count <- count + 1;
-print(name, count);
+add(a, b := 10) ==> a + b;        // b defaults to 10 when omitted
+print(add(2, 3));                 // 5
+print(add(2));                    // 12
+print(3 |> add(4));               // 7 — pipe puts 3 in as the first argument
+double := (x) ==> x * 2;          // lambda
+print([1, 2, 3] |> map(double));  // [2, 4, 6]
 ```
 
-```vela
-add(a, b) ==> a + b;
-print(add(2, 3));
-print(3 |> add(4));
-```
+Block-bodied functions return with `-> value;`. Functions also support
+named arguments, optional runtime-checked type annotations
+(`square(n: num) : num ==> n * n;`), closures, and multi-return tuples.
+
+### Control flow
 
 ```vela
 x := 5;
 when x > 0 {
-    print("positive");
-}
-else {
+    print("positive");            // positive
+} else {
     print("not positive");
 }
 
-repeat i from 0 through 2 {
-    print(i);
+repeat i from 0 through 2 {       // through is inclusive; `to` excludes the end
+    print(i);                     // 0, then 1, then 2
+}
+
+repeat w in ["a", "b"] {
+    print(w);                     // a, then b
+}
+
+n <- 0;
+until n >= 3 { n <- n + 1; }
+print(n);                         // 3
+```
+
+Also available: `else when`, `unless`, `loop` with `stop` / `next`,
+`repeat i from A to B by S`, `repeat [k, v] in map`, and
+`repeat N times { … }`.
+
+### Data: arrays, maps, sets, ranges
+
+```vela
+xs := [10, 20, 30];
+print(xs[0], xs[-1], xs[1:3]);        // 10 30 [20, 30]  (negative index counts from the end)
+m := %{"name": "Vela", "age": 1};      // maps are written %{...}
+print(m.name, m["missing"]);           // Vela nil  (a missing key reads as nil)
+print(#{1, 2, 2, 3});                  // #{1, 2, 3}  (sets are written #{...})
+[a, b] := [7, 8];                      // destructuring
+print(a + b);                          // 15
+print([...(0 to 10 by 2)]);            // [0, 2, 4, 6, 8]  (ranges are values)
+print(type(1), type("s"), type([1]), type(nil), type(true));
+                                       // num str arr nil bool
+```
+
+Strings are UTF-8 and counted by character for `len`, indexing, and
+slicing. Maps print with sorted keys.
+
+### Records, enums, and match
+
+```vela
+record Point { x: num, y: num }
+p := new Point{x: 3, y: 4};            // fields are name- and type-checked
+print(p.x, p.y);                       // 3 4
+
+enum Shape { Point, Circle(r) }        // variants can carry data
+area(s) ==> match s {
+    Shape.Circle(r) => 3 * r * r,
+    Shape.Point => 0,
+    _ => -1,
+};
+print(area(Shape.Circle(5)));          // 75
+print(area(Shape.Point));              // 0
+```
+
+`match` also supports guards (`n when n < 0 => …`), list and map patterns,
+and a subjectless condition form. Records can have methods, and
+`trait` / `impl Trait for Type` checks that a type provides the required
+methods (see `examples/28_record_methods.vel` and
+`examples/31_traits_impl.vel`).
+
+### Errors and input
+
+```vela
+print(try_num("42"));                  // 42
+print(try_num("nope"));                // nil — check before doing math
+try {
+    throw "boom";
+} catch e {
+    print("caught:", e);               // caught: boom
 }
 ```
 
+`defer` runs cleanup when a scope exits, and `assert(cond, "msg")` stops
+the program with your message when the condition is false. For interactive
+input use `ask("Your name? ")` or `readline()` (see
+`examples/42_ask_say.vel`); `say(...)` is a readable alias of `print(...)`.
+
+### Logic and small operators
+
 ```vela
-import "std/math.vel" as M;
-print(M.clamp(20, 0, 10));
+print(1 and 2);                        // true (always a boolean)
+print(false and (1 / 0));              // false — short-circuit, no error
+print(nil ?? "fallback");              // fallback (nil-coalescing)
+print("el" in "Vela");                 // true (membership)
 ```
+
+Also: ternary `cond ? a : b`, optional chaining `m?.field`, `is` type and
+emptiness tests (`x is num`, `xs is empty`), power `**`, and bitwise
+`& | ^ << >> ~` on whole numbers.
+
+### Modules and the standard library
+
+```vela
+import "std/math.vel" as M;            // whole module under a name
+print(M.clamp(20, 0, 10));             // 10
+import { upper } from "std/str.vel";   // or pick single functions
+print(upper("vela"));                  // VELA
+```
+
+**Where imports look:** an import path is resolved relative to the file
+doing the importing, then relative to the current working directory. There
+is no global search path and the standard library is not embedded in the
+binary. So `import "std/math.vel"` works when your file sits in the
+repository folder (or you run `./vela` from there); a program in your own
+folder needs the `std/` folder copied next to it, or a path that reaches
+it. A bare `import "path"` injects the module's names directly. Modules are
+loaded once and cached; circular imports are an error.
+
+### Drawing
 
 ```vela
 draw 200 by 200 {
-    paper(26, 26, 46);      // background as r,g,b
-    paint(233, 69, 96);     // fill color
-    no_edge();
-    circle(100, 100, 80);
+    paper(26, 26, 46);        // background color as r, g, b
+    paint(233, 69, 96);       // fill color
+    no_edge();                // no outline
+    circle(100, 100, 80);     // center x, center y, diameter (not radius)
 }
-print(save_art("hello.bmp"));
+print(save_art("hello.bmp")); // writes hello.bmp in the current folder, prints: hello.bmp
 ```
 
----
+`draw W by H { … }` is the block form; the same system is available as
+functions (`canvas(w, h)`, `ground(...)`, `ink(...)` — `paper`/`paint` and
+`ground`/`ink` are two names for the same operations). Shapes: `dot`,
+`line`, `box`, `circle`, `ellipse`, `tri`, `poly`, plus `gradient`,
+deterministic `noise(x, y)`, and per-pixel access. Colors are `r, g, b`
+numbers, a single gray number, `rgb(...)` / `rgba(...)`, or `"#hex"`
+strings. Origin is top-left, y grows downward. `save_art` writes BMP or
+PPM chosen by extension — any other extension (for example `.png`)
+silently writes and returns a `.bmp` file instead. Art files land in the
+current working directory.
 
 ## Running Vela
 
 | Command | Meaning |
 |---------|---------|
-| `./vela` | REPL |
-| `./vela file.vel [args...]` | Run a program (`args()` reads the rest) |
-| `./vela --tokens file.vel` | Dump tokens |
-| `./vela --version` | Version |
-| `./vela --help` | Help |
+| `./vela` | Start the REPL |
+| `./vela file.vel [args...]` | Run a program; `args()` returns the extra arguments as an array of strings |
+| `./vela file.vel -- [args...]` | Same, but arguments may start with `-` (without `--`, `--help` / `--version` / `--tokens` anywhere are taken by Vela itself, not passed to your program) |
+| `./vela --tokens file.vel` | Dump lexer tokens (`line<TAB>lexeme`) — a debugging aid |
+| `./vela --version` (or `-V`) | Print version (`Vela 1.0.0`) |
+| `./vela --help` (or `-h`) | Print help |
 
-REPL: `.help` · `.vars` · `.type <expr>` · `.load <file>` · `.clear` · `exit`
+Exit code is `0` on success and `1` on any error (syntax error, runtime
+error, missing file, unknown option), so Vela programs compose in shell
+scripts.
 
----
+### REPL
+
+`./vela` with no file starts the REPL. Expressions echo their value and
+may omit the trailing `;` (in files, `;` is required). Multi-line blocks
+are accumulated until the braces balance, and bindings persist across
+lines.
+
+| Command | Meaning |
+|---------|---------|
+| `.help` | List REPL commands |
+| `.vars` | List your bindings (prints nothing when there are none) |
+| `.type <expr>` | Show the type of an expression, e.g. `.type [1, 2]` → `arr` |
+| `.load <file>` | Run a `.vel` file in this session |
+| `.clear` | Reset interpreter state (prints `state cleared`) |
+| `exit` / `quit` | Leave the REPL |
+
+### Troubleshooting
+
+- **`make` fails / no compiler:** install a C++17 compiler and `make`
+  first. On Windows, work inside WSL — native Windows builds do not work
+  yet. The build is one large file compiled with `-O3`, so a silent minute
+  is normal.
+- **`cannot open module 'std/math.vel'`:** your file is not in the
+  repository folder and you are not running from there. Move the file into
+  the repository folder, run from there, or copy `std/` next to your file
+  (see [Modules](#modules-and-the-standard-library)).
+- **`error: cannot open <file>`:** the path you passed does not exist from
+  the current folder. Check the spelling and where you are (`pwd`).
+- **Your program never ran and help/version printed instead:** an argument
+  like `--help` was taken by Vela. Put `--` before your program's
+  arguments: `./vela file.vel -- --help`.
+- **Where did `hello.bmp` go?** Art output is written to the current
+  working directory, which is the repository folder if you run examples
+  from there.
 
 ## Feature map
 
-| Area | Highlights |
-|------|------------|
-| Data | arrays, maps `%{}`, sets `#{}`, strings, numbers |
-| Control | `when`, `loop`, `repeat`, `until`, `unless`, `match` |
-| Functions | `name(params) ==> body`, defaults, pipe `\|>` |
-| Modules | `import "path" as Name` |
-| Std | `std/str`, `list`, `math`, `check`, `art`, … |
-| Art | `canvas`, shapes, `noise`, `save_art` → BMP/PPM |
+| Area | What exists |
+|------|-------------|
+| Values | `nil`, numbers (doubles), strings with `${…}` interpolation, booleans, arrays, maps `%{}`, sets `#{}`, ranges, tuples, functions, record instances, enum variants |
+| Bindings | `x := e` fixed, `x <- e` changeable, compound assignment (`+=`, …), destructuring `[x, y] := pair` and map destructuring |
+| Control | `when` / `else when` / `else`, `unless`, `loop`, `repeat` (from/to/through/by, `in`, `times`), `until`, `stop` / `next` (+ `bail` / `skip`), `match` with patterns and guards |
+| Functions | `name(params) ==> body`, block bodies with `->`, defaults, named arguments, typed parameters/returns (runtime-checked), lambdas, closures, pipe `\|>`, multi-return tuples |
+| Structured data | `record` + `new`, record methods, `enum` with payloads, `trait` / `impl` |
+| Errors | `try` / `catch` / `throw`, `defer`, `assert`, `try_num`, line + snippet + What happened / How to fix messages |
+| Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
+| Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
+| Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
+| Standard library | 33 modules in `std/`, written in Vela (table below) |
+| Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
----
+### Standard library — all 33 modules
 
-## Examples folder
+Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
+import single functions selectively.
 
-Numbered programs under `examples/` exercise the language.  
-Broad check: `./vela examples/45_full_language_audit.vel`  
-Art: `examples/70_art_hello.vel` … `76_art_bars.vel`
+| Module | Purpose |
+|--------|---------|
+| `art` | Drawing helpers: `pick_ink`, `blob`, `ring`, `ngon`, `star`, `checker`, `bar` |
+| `bag` | Multiset counts on maps |
+| `check` | Test assertions: `assert_true`, `assert_eq`, `assert_nil` |
+| `chunk` | Split lists into fixed-size / sliding pieces |
+| `convert` | Safe conversions: `to_num`, `to_str`, `to_bool`, `to_int` |
+| `counter` | Counting maps |
+| `encode` | Hex and JSON-as-text helpers |
+| `env` | Environment, platform, argv, working directory |
+| `find` | Search lists: `index_of`, `includes`, `find_first` |
+| `fmt` | Small formatting helpers (padding, brackets, repeats) |
+| `io` | File read/write/append/exists/remove/list |
+| `iter` | `foreach`, `filter_map`, `fold`, enumerate |
+| `json` | `parse` / `stringify` wrappers |
+| `list` | List helpers: head/tail, take/drop, uniq, flatten, chunks, … |
+| `logic` | Boolean helpers over lists |
+| `map` | Map get/put/merge/pick/omit/invert, … |
+| `math` | `clamp`, `lerp`, `in_range`, `even`, `odd`, … |
+| `memo` | Tiny key/value memo maps |
+| `pair` | Two-element pairs |
+| `path` | Path-string helpers: `join2`, `basename`, `dirname`, `extension` |
+| `queue` | FIFO queue |
+| `rand` | Random unit value, integer in range, pick from list |
+| `range` | Integer range lists |
+| `result` | Lightweight ok/err values |
+| `set` | Set helpers |
+| `sort` | Ascending/descending sorts |
+| `stack` | LIFO stack |
+| `stats` | Mean, min, max, sum of squares |
+| `str` | String helpers: upper/lower, pad, strip, replace, join, … |
+| `table` | List-of-maps rows: column extraction, filtering |
+| `text` | Lines, words, title case, text padding/repeats |
+| `time` | Current time and sleep helpers |
+| `util` | Identity, defaults, coalesce, repeat values |
 
----
+## Examples
+
+`examples/` holds 77 `.vel` files: 76 numbered programs plus
+`utils_mod.vel`, a helper module used by the module examples. Numbering
+runs 01–65 for language and standard library (there are no 66–69) and
+70–80 for visual art. Highlights:
+
+- `01_hello.vel` — first program · `02_bindings.vel` — `:=` vs `<-`
+- `03_functions.vel` / `04_lambdas_pipe.vel` — functions, defaults, pipe
+- `11_records.vel`, `12_enums_match.vel`, `31_traits_impl.vel` — structured data
+- `21_modules.vel`, `35_selective_import.vel` — imports
+- `42_ask_say.vel`, `43_readable_syntax.vel` — input and readable aliases
+- `70_art_hello.vel` … `80_art_clean_style.vel` — drawing (these write
+  `.bmp` files into the current folder)
+
+All 77 currently pass. The broad self-check is:
+
+```bash
+./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
+```
+
+## Documentation map
+
+| Document | Read it for |
+|----------|-------------|
+| **README.md** (this file) | What Vela is, building it, the syntax tour, and where everything lives |
+| [TUTORIAL.md](TUTORIAL.md) | Learning the language step by step — start here after the quickstart; Parts A–D cover foundations, control, functions, and collections, later parts cover modules, errors, records/enums, art, builtins, std, and the REPL |
+| [explain.md](explain.md) | A narrative explanation of how the language behaves and why |
+| [SPEC.md](SPEC.md) | The behavior reference (working draft): intended semantics; where SPEC and implementation disagree, one of them has a bug |
+| [ROADMAP.md](ROADMAP.md) | Honest status: what works today, what is decided against, and what comes next |
+| `examples/` | Runnable programs for nearly every feature |
+| `std/` | The standard library source — small, readable Vela modules |
+
+New here? Quickstart above → TUTORIAL Parts A–D → run the examples that
+match what you just read.
+
+## Honest limits
+
+- **Interpreted, by design.** There is no compile-to-binary step
+  (`vela build` was removed). A tree-walking interpreter is the current
+  performance ceiling; a bytecode VM is a roadmap milestone, not a feature.
+- **Single-threaded.** No async, channels, or threads.
+- **No package manager, networking, FFI, debugger, or profiler** yet, and
+  no editor/LSP support. The standard library is the 33 modules in `std/`.
+- **Numbers are doubles.** `type(1)` and `type(1.5)` are both `num`, and
+  very large integers lose precision (`9007199254740993` prints as
+  `9.00719925474099e+15`).
+- **Recursion is capped** at call depth 2000, with a clean error rather
+  than a crash.
+- **POSIX build only** (Linux/macOS/WSL); no native Windows build yet.
+- **Imports have no search path** — see the module rule above.
+- **Programs are trusted code.** Builtins can read/write files and
+  `run(...)` executes shell commands, so treat `.vel` files like shell
+  scripts: only run ones you trust.
 
 ## Project layout
 
 | Path | Role |
 |------|------|
-| `vela.cpp` | Interpreter (lexer, parser, runtime, art, REPL) |
-| `Makefile` | `make` builds `./vela` |
-| `TUTORIAL.md` | Full language tutorial |
-| `examples/` | Sample programs |
-| `std/` | Standard modules |
-
----
+| `vela.cpp` | The whole interpreter: lexer, parser, runtime, builtins, art, REPL |
+| `Makefile` | `make` builds `./vela`; `make clean` removes it |
+| `README.md` | This front door |
+| `TUTORIAL.md` | Step-by-step language tutorial |
+| `explain.md` | Narrative explanation of behavior |
+| `SPEC.md` | Behavior specification (working draft) |
+| `ROADMAP.md` | Status and direction |
+| `examples/` | 77 example programs (01–65 language/std, 70–80 art, plus a helper module) |
+| `std/` | 33 standard-library modules written in Vela |
+| `Vela.png` | Project logo |
+| `LICENSE` | Apache License 2.0 |
 
 ## License
 
-Copyright 2026 Vela contributors  
-
-Licensed under the Apache License, Version 2.0.  
-See <http://www.apache.org/licenses/LICENSE-2.0>
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) or
+<http://www.apache.org/licenses/LICENSE-2.0>.

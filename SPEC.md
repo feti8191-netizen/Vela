@@ -1,162 +1,1084 @@
-# Vela Language Specification (working draft)
+# Vela Language Specification
 
-Vela is an **interpreted** language. This document states intended runtime behavior.  
+Vela is an **interpreted**, dynamically typed language with its own syntax.
+This document is the topical reference for the language as implemented by
+`vela.cpp` (version `Vela 1.0.0`): lexical structure, values, bindings,
+operators, control flow, functions, collections, records/enums/traits/match,
+modules, errors, drawing, the command line and REPL, the 139 built-in
+functions, the 33-module standard library, and known limits.
+
 Where implementation and this SPEC disagree, that is a bug in one of them.
+Where current behaviour is known to be broken or surprising, this SPEC says
+so explicitly (marked **Known limit**) instead of describing the intended
+behaviour as if it already worked. §15 collects those limits in one table.
 
-## 1. Source and evaluation
+Conventions: `e` is an expression, `x` a name, `T` a type name. "Throws"
+means a runtime error (catchable with `try`/`catch`, §10). Examples are in
+exact Vela syntax; a trailing comment shows the printed result where useful.
 
-- Programs are UTF-8 text evaluated top to bottom.
-- Evaluation is eager.
-- Types are dynamic; optional annotations are checked at runtime when present.
+## 1. Source and lexical structure
 
-## 2. Values
+### 1.1 Source text
 
-Nil, number, string, bool, array, map, set, range, function, native, record instance, enum variant.
+- Programs are UTF-8 text, evaluated eagerly, top to bottom. There is no
+  compile step and no `vela build`.
+- Newlines are not significant (except inside comments and string literals).
+- A UTF-8 byte-order mark at the start of a file is a parse error.
 
-## 3. Bindings
+### 1.2 Comments
+
+```vela
+// line comment, to end of line
+/* block comment; block comments do not nest */
+```
+
+An unterminated block comment is a parse error.
+
+### 1.3 Identifiers and keywords
+
+Identifiers are ASCII only: `[A-Za-z_][A-Za-z0-9_]*`. A name such as
+`café` is a parse error ("unexpected character 'é'"), even though strings
+are UTF-8 (§2.3).
+
+The 38 keywords are reserved and cannot name variables, parameters, or
+fields:
+
+```
+when else loop repeat from to through in bail stop skip next and or not
+assert is throw try catch record new match import as enum trait impl for
+defer by until unless draw true false nil
+```
+
+Not keywords (contextual identifiers, usable as ordinary names): `times`,
+`self`, `empty`, and the type names (`num`, `str`, …). Note `for` is
+reserved but is **not** a loop; it appears only in `impl T for P` (§8.4),
+so `for i in xs { }` is a parse error.
+
+### 1.4 Number literals
+
+Decimal integers and floats with optional exponent: `42`, `3.14`, `1e3`,
+`1.5e-2`. Leading zeros are allowed (`007` is 7). There is no hex literal
+(`0x10` is a parse error), no `_` separator, no `.5`, and no trailing-dot
+`5.`. A literal outside double range (`1e999`) is a parse error.
+
+### 1.5 String literals and interpolation
+
+- Double quotes only; there are no single-quote strings.
+- A string literal **may span multiple lines literally**; the newlines are
+  part of the string. (The interpreter's unterminated-string hint currently
+  says the opposite — see §15.)
+- Escapes: `\n \t \r \b \f \\ \" \0` and `\uXXXX` (surrogate pairs allowed,
+  so `"\uD83D\uDE00"` is one character). Any other escape is a parse error,
+  never a silently dropped backslash: write `"\\d"` for a regex `\d`.
+- Interpolation: `"${expr}"` inserts `str(expr)`. The interpolated
+  expression may not itself contain a string literal (`"${"in"}"` is a
+  parse error, "unterminated interpolation"). A bare `$x` or `$$` is
+  literal text.
+
+```vela
+name := "Ada";
+print("hello ${name}, len ${len(name)}");   // hello Ada, len 3
+```
+
+### 1.6 Statement terminators
+
+`;` is required after bindings, expression statements, `->`, `throw`,
+`assert`, imports, `bail`/`stop`, `skip`/`next`, and expression-bodied
+function declarations. It is not required after blocks or after
+`when`/`loop`/`repeat`/`try` bodies, record/enum/trait/impl declarations,
+or block-bodied function declarations. Extra `;` are ignored. In the REPL
+the trailing `;` may be omitted (§12.2).
+
+## 2. Values and types
+
+### 2.1 Value kinds
+
+| Kind | `type(x)` | Literal / construction |
+|------|-----------|------------------------|
+| nil | `nil` | `nil` |
+| number | `num` | `42`, `3.14` |
+| string | `str` | `"text"` |
+| bool | `bool` | `true`, `false` |
+| array | `arr` | `[1, 2, 3]`, tuples (§3.4) |
+| map | `map` | `%{name: "Ada"}` |
+| set | `set` | `#{1, 2, 3}`, `set(...)` |
+| range | `range` | `1 to 5`, `1 through 5 by 2`, `range(...)` |
+| function | `fn` | user functions, lambdas, and native built-ins |
+| record instance | the record name, e.g. `Point` | `new Point{x: 3, y: 4}` |
+| enum value | `"Enum.Variant"` for payload variants | `Shape.Circle(2)`; unit variants are plain strings (§8.3) |
+
+Types are dynamic. Optional annotations (§3.3) are checked at runtime.
+Arrays, maps, sets, and records are **shared references**: `b := a;
+push(b, 3);` also changes what `a` sees.
+
+### 2.2 Numbers
+
+Numbers are IEEE-754 doubles; there is no integer type. Integers are exact
+only up to 2^53. Printing uses 15 significant digits: `0.1 + 0.2` prints
+`0.3`, whole numbers print without `.0` below 1e15 and in exponent form at
+or above it (`1e15` prints `1e+15`), `9007199254740993` prints
+`9.00719925474099e+15`, and `-0` prints `0`.
+
+`nan`, `inf`, and `-inf` exist (from `sqrt(-1)`, `INF`, `log(0)`), but
+division and modulo by zero throw, so `1 / 0` never yields `inf`.
+
+Prebound immutable constants: `PI`, `E`, `TAU`, `INF`.
+
+### 2.3 Strings
+
+Strings are UTF-8 text. `len`, indexing, slices, `chars`, `substr`,
+`reverse`, and `repeat c in s` count **characters** (code points), not
+bytes: `len("héllo")` is 5 and `"héllo"[1]` is `é`. Invalid UTF-8 bytes
+are treated as single characters. String ordering is bytewise UTF-8 order,
+so `"é" < "z"` is false. Case mapping is limited; see §7.3 and §15.
+
+### 2.4 Truthiness
+
+Used by `when`, `unless`, `loop`, `until`, `!`/`not`, `and`/`&&`,
+`or`/`||`, the ternary, `assert`, and `bool(x)`:
+
+- **False:** `nil`, `false`, `0`, `""`, `[]`, `%{}`.
+- **True:** everything else — including `nan`, any range, any function,
+  and an empty set `#{}` (**Known limit**: `#{}` is truthy even though
+  `#{ } is empty` is true; §15).
+
+### 2.5 Equality and ordering
+
+- `==` / `!=` are structural and deep for arrays, maps, sets, and records,
+  including cyclic values: two separately built cyclic values with the
+  same shape are equal, and printing/`==` walk values without a depth
+  limit (a value nested 100000 deep prints and compares correctly).
+- Scalars and ranges compare by value (a range compares start, end,
+  inclusive flag, and step). Functions and natives compare by identity:
+  `print == print` is true.
+- Equality never crosses kinds: `1 == true`, `nil == false`, and
+  `"" == false` are all false. `nan != nan`.
+- Ordering `< <= > >=` is defined for number–number and string–string
+  only; anything else throws. Comparisons do not chain:
+  `1 < 2 < 3` parses left-associatively and then throws because `true < 3`
+  compares bool with num.
+
+### 2.6 Printing and `str(x)`
+
+- `print(...)` space-separates its arguments, adds a newline, and returns
+  `nil`. `say(...)` is the same (with no arguments it prints an empty
+  line); `eprint(...)` writes to stderr.
+- Strings print unquoted at the top level and quoted/escaped when nested
+  inside an array or map.
+- Maps print as `%{"k": v}` with keys in **sorted order** (iteration order
+  is the same). Sets print as `#{...}`. Records print as `Point{x: 3, y: 4}`
+  (methods skipped). Enum payloads print as `Shape.Circle(2)`; unit
+  variants print as the string `Color.Red`.
+- A value that contains itself prints with `[...]` / `%{...}` instead of
+  crashing.
+- Ranges print as `<range 1 to 3>`; **step and fractional parts are
+  dropped**, so `str(1.5 to 3.5 by 0.5)` is `<range 1 to 3>` (§15).
+  Functions print as `<fn name>`, `<fn>` (lambda), or `<native fn>`.
+
+### 2.7 `type(x)`, `is`, and annotations
+
+`type(x)` returns one of `nil num str bool arr map set range fn`, the
+record name for a record instance, or `"Enum.Variant"` for an enum payload
+value. A record *name* itself is just a string (`print(Point)` prints
+`Point`, `type(Point)` is `str`); a trait name likewise; an enum name is a
+map (`type(Color)` is `map`).
+
+`x is T` checks a type or tag:
+
+- Built-in names: `num str bool arr array map set range fn function nil
+  any empty`, plus `x is not empty` (only `empty` may follow `is not`).
+- Declared record, enum, and trait names, and qualified variants such as
+  `x is Shape.Circle`. A dotted string matches `is EnumName` only when that
+  enum is declared and really has that variant.
+- An unknown type name throws ("unknown type … in 'is' check"); it is never
+  silently `false`.
+- `x is any` is always `true`. `x is Trait` is true when the value is a
+  record instance whose type has a checked `impl Trait for Record` and the
+  instance carries the trait methods; an instance created before the `impl`
+  answers `false`.
+
+`x is empty` is true for `nil`, `""`, `[]`, `%{}`, and `#{}`, and false for
+numbers, bools, ranges, and functions.
+
+## 3. Bindings and scope
+
+### 3.1 `:=` and `<-`
 
 | Form | Meaning |
 |------|---------|
-| `x := e` | Bind `x` immutably. Error if `x` already bound in this scope. |
-| `x <- e` | Assign to mutable `x`, or create mutable `x`. Error if `x` is immutable. |
+| `x := e` | Bind `x` immutably in the current scope. Error if `x` is already bound in this scope. |
+| `x <- e` | Assign the nearest enclosing mutable `x`; if none exists, create a mutable `x` in the current scope. Error if the nearest `x` is immutable. |
 
-## 4. Functions
+Immutability is about the **name**, not the value: `a := [1]; push(a, 2);
+a[0] <- 9;` is legal.
 
-- `name(params) ==> body` declares a function.
-- `-> e` returns from the innermost function.
-- Defaults: trailing `param := expr`, evaluated at call time when omitted.
-- Pipe: `x |> f` means `f(x)`; `x |> f(y)` means `f(x, y)`.
+```vela
+x := 1;        // fixed name
+count <- 0;    // mutable name
+count <- count + 1;
+count += 10;   // compound assignment, §4.3
+```
 
-## 5. Control
+### 3.2 Scope and shadowing
 
-- `when` / `else when` / `else` — condition required before `{`
-- `unless`, `until`, `loop`
-- Loop exit: `bail` or `stop`; continue: `skip` or `next` (error outside a loop)
-- `repeat i from A to B [by S]`, `through` for inclusive end
-- `repeat x in collection`
-- `repeat N times { ... }`
+- `{ ... }` is a statement and creates a child scope. `:=` in an inner
+  block shadows outer names, including built-ins (`{ len := 5; }` is
+  legal).
+- Built-ins and `PI`/`E`/`TAU`/`INF` are immutable globals: at top level
+  `len := 5;` and `len <- 5;` throw; they can only be shadowed in an inner
+  scope.
+- `x <- e` where the only enclosing `x` is `:=` throws; where no `x`
+  exists, the new binding dies with the block.
+- Function, record, enum, and trait declarations and plain imports
+  **silently replace** existing names, bypassing `:=` immutability
+  (`f() ==> 1; f() ==> 2;` is legal). The "already bound" error applies
+  only to `:=`.
 
-## 5b. Readable aliases
+### 3.3 Type annotations
 
-| Word form | Symbol form |
-|-----------|-------------|
-| `and` / `or` / `not` | `&&` / `\|\|` / `!` |
-| `stop` / `next` | `bail` / `skip` |
-| `ask` / `say` | `readline` / `print` |
+`x: num := 5;` and `x: num <- 5;` are checked **once, at binding time
+only**: after `z: num <- 5;`, the later `z <- "s";` is legal. Parameter
+and return annotations (§6.1) and record fields (§8.1) are checked at call,
+return, and construction/assignment respectively. A `map` annotation
+rejects sets and vice versa. An unknown annotation name is not rejected up
+front; it fails as a mismatch against the value's type name
+(`y: Ponit := 5;` throws "binding type mismatch: expected Ponit, got num").
 
-## 5c. `is` and `in`
+### 3.4 Destructuring and tuples
 
-- `e is Type` — type or tag checks  
-- `e is empty` / `e is not empty`  
-- `x in collection` — membership  
+```vela
+[a, b] := [1, 2];
+[first, ...rest] := [1, 2, 3];        // first = 1, rest = [2, 3]
+%{"name": name} := %{"name": "Ada"};  // bare keys also work: %{name: name}
+```
 
-## 6. Errors
+Short arrays throw index-out-of-bounds (no `nil` padding); missing map keys
+bind `nil`; strings destructure by character. `a, b := ...` without
+brackets is a parse error.
 
-- `throw e` raises; `try` / `catch` handle.
-- `try_num` returns `nil` on failure; `num` throws.
-- Division or modulo by zero throws.
+Tuples `(1, 2)`, `(1,)`, and `()` are just arrays (`type` is `arr`, they
+print as `[1, 2]`). Multi-return is returning an array/tuple and
+destructuring it.
 
-## 7. Modules
+## 4. Operators and precedence
 
-- `import "path"` / `import "path" as name` / selective import when supported  
-- Paths resolve relative to the importing file; modules are cached.
+### 4.1 Precedence
 
-## 8. Quality
+Tightest binding last. Operands and arguments evaluate left to right.
 
-- Smoke tests: programs under `examples/`
-- Interpreter entry: `./vela` and `./vela file.vel`
+| Level | Operators | Notes |
+|-------|-----------|-------|
+| 1 | `+= -= *= /= %=` | assignment, right-associative (`a += b += 3` works) |
+| 2 | `cond ? a : b` | ternary; one branch evaluates |
+| 3 | `??` | nil-coalescing |
+| 4 | `to` / `through` / `by` | range construction |
+| 5 | `\|\|` / `or` | |
+| 6 | `&&` / `and` | |
+| 7 | `\|` | bitwise or |
+| 8 | `^` | bitwise xor |
+| 9 | `&` | bitwise and |
+| 10 | `==` `!=` | |
+| 11 | `\|>` | pipe (§6.4) |
+| 12 | `< <= > >=`, `in` | `in` does not chain |
+| 13 | `is` | |
+| 14 | `<<` `>>` | shifts |
+| 15 | `+` `-` | |
+| 16 | `*` `/` `%` | |
+| 17 | unary `-` `!`/`not` `~` | |
+| 18 | `**` | right-associative; binds tighter than unary minus |
+| 19 | index, slice, `.field`, `?.field`, call | postfix |
 
-## 9. Audit clarifications (2026-12-15)
+So `-2 ** 2` is `-4` and `2 ** 3 ** 2` is `512`.
 
-- Strings are UTF-8 text: `len`, indexing, slices, `chars`, `substr`,
-  `reverse`, and `repeat c in s` count characters, not bytes.
-- Record construction checks declared fields: missing, unknown, duplicate,
-  or wrongly-typed fields are runtime errors. Assigning a declared record
-  field checks its type. Accessing an undeclared enum variant is an error.
-- A value that contains itself prints with `[...]` / `%{...}` instead of
-  crashing; `json_stringify` on a cycle throws.
-- Circular imports are a runtime error. Modules are cached by resolved path.
-- `repeat n times` accepts a whole-number variable as well as a literal.
-- CLI: `./vela file.vel a b` and `./vela file.vel -- a b` pass `a`, `b` to
-  `args()`. REPL expressions may omit the trailing `;`.
-- `sorted(xs, cmp)`, `range(end)`, `range(start, end, step)`,
-  `reverse(string)`, and `index_of(array, value)` are supported.
-- Runtime errors inside functions print a bounded call stack.
+Readable aliases: `and`/`or`/`not` are `&&`/`||`/`!`; `stop`/`next` are
+`bail`/`skip`; `ask`/`say` are `readline`/`print`.
 
-## 10. Audit clarifications (2026-12-17)
+### 4.2 Arithmetic and logic
 
-- Set membership and `unique` are typed: `1` and `"1"` (likewise `nil` /
-  `"nil"`, `true` / `"true"`) are different members.
-- A function that repeats a parameter name is an error when called,
-  instead of the later parameter silently shadowing the earlier one.
-- `repeat (expr) times { ... }` takes its count from any expression
-  (example: `repeat (len(items)) times { ... }`), read once; the count
-  must be a whole number, like the literal and variable forms.
-- Code nested extremely deeply (thousands of parentheses, brackets, or
-  blocks) is a clean parse error, never a crash.
+- `+`: number + number; string + string concatenates; **string + anything
+  or anything + string concatenates via `str()`** (`"n=" + 42` is `"n=42"`,
+  `"x" + [1, "a"]` works), except `nil` on either side throws.
+  Array + array throws (use `concat`).
+- `-`, `*` need numbers. `/` and `%` by zero throw. `%` is `fmod` (sign of
+  the dividend: `-5 % 3` is `-2`). `**` is `pow` with no zero checks
+  (`0 ** -1` is `inf`, `(-1) ** 0.5` is `nan`).
+- Bitwise `& | ^ << >> ~` need whole numbers in signed 64-bit range;
+  fractions, `nan`/`inf`, shifts outside `0..62`, a negative `<<` base, and
+  overflowing `<<` are runtime errors, never truncation. `>>` is arithmetic.
+- `&&`/`and` and `||`/`or` short-circuit and return a **bool**, not an
+  operand. `!`/`not` uses truthiness (§2.4).
+- `??` returns the left operand unless it is `nil`: `false ?? 3` is
+  `false`, `0 ?? 3` is `0`, `"" ?? 3` is `""`.
+- `m?.field` gives `nil` when `m` is `nil` or the field is absent, instead
+  of throwing.
 
-## std/map helpers (2026-12-20)
+### 4.3 Assignment targets
+
+`<-` and compound assignment (`+= -= *= /= %=`) accept a variable or an
+index target (`a[i] <- v`, `m["k"] += 1`). `m.x += 1` is a parse error
+("invalid assignment target"); write `m.x <- m.x + 1;`. In an index
+assignment the right-hand side evaluates before the target index.
+
+### 4.4 Membership: `in`
+
+- Array: membership by deep equality.
+- String: substring test (`"ell" in "hello"`).
+- Map: key presence; a non-string left side is simply `false`.
+- Set: typed membership — `1` and `"1"` (likewise `nil`/`"nil"`,
+  `true`/`"true"`) are different members.
+- Range: step-aware, with 1e-9 tolerance (`0.6 in (0 to 1 by 0.3)` is true).
+- Any other right side throws. The `contains()` built-in covers
+  array/string/map/set but does **not** accept ranges.
+
+### 4.5 Indexing, slices, spread
+
+- Indexing is 0-based; negative counts from the end. The index must be a
+  whole number (a fractional index throws). Out-of-bounds throws — no
+  `nil`, no growth: `a[5] <- 9;` on a 1-element array throws. Strings index
+  by character.
+- Map index must be a string; a missing key reads as `nil`; index
+  assignment creates or updates keys. Record/enum/set fields are
+  dot-access only: `p["x"]` throws, so indexing cannot bypass field/type
+  checks (§8).
+- Slices `xs[a:b:c]` clamp to bounds, accept negative bounds and a negative
+  step, and **truncate** fractional bounds/step (`[1, 2, 3][0.9:2.9]`
+  works; `[::0.5]` errors as step 0). Slice assignment `a[1:3] <- [9];`
+  splices and can grow or shrink the array; a step in slice assignment is
+  silently ignored (`a[::2] <- [9, 9];` replaces the whole array).
+- Spread `...` in an array literal takes arrays and ranges only; spreading
+  a string, set, or map throws. Range spread respects step and direction:
+  `[...(0 to 10 by 2)]` is `[0, 2, 4, 6, 8]` and
+  `[...(5 through 1 by -1)]` is `[5, 4, 3, 2, 1]`.
+
+## 5. Control flow
+
+Conditions use truthiness (§2.4). `when`/`unless` are statements, not
+expressions.
+
+```vela
+score := 85;
+when score >= 90 { print("A"); }
+else when score >= 80 { print("B"); }
+else { print("C"); }
+
+done <- false;
+unless done { print("still working"); }   // no else allowed
+until done { done <- true; }              // no else allowed
+loop { bail; }                            // infinite loop
+count <- 0;
+loop count < 3 { count += 1; }            // while loop
+```
+
+- `when cond { } else when cond { } else { }` — a condition is required
+  before each `{` except the final `else`.
+- `unless cond { }` and `until cond { }` take no `else` (parse error).
+- `loop { }` is infinite; `loop cond { }` repeats while `cond` is truthy.
+
+### 5.1 `repeat`
+
+```vela
+repeat i from 1 to 5 { print(i); }        // 1 2 3 4 (to excludes the end)
+repeat i from 1 through 5 { print(i); }   // 1 2 3 4 5 (through includes it)
+repeat i from 5 through 1 by -1 { print(i); }
+repeat x in [10, 20] { print(x); }
+repeat [k, v] in %{"a": 1} { print(k, v); }
+repeat 3 times { print("hi"); }
+```
+
+- `repeat i from A to/through B [by S]`: bounds and step are evaluated
+  once, must be finite numbers, step ≠ 0. Direction follows the step sign,
+  so `repeat i from 5 to 1` with the default step `+1` runs zero times.
+  Fractional bounds/steps are allowed. The loop variable is a fresh
+  mutable binding per iteration, scoped to the loop.
+- `repeat x in coll`:
+  - array — a snapshot is taken first; pushing during iteration does not
+    extend the loop. `repeat [a, b] in items` destructures each item
+    (items must be arrays/pairs; strings throw).
+  - map — sorted-key order; `x` is `[key, value]`, or destructure with
+    `repeat [k, v] in m` (extra names bind `nil`).
+  - range — the stepped values.
+  - string — by character.
+  - set — yields the members themselves, in sorted order, from a snapshot
+    taken first (`repeat x in #{3, 1, 2}` prints `1`, `2`, `3`).
+- `repeat N times { }`: `N` may be a literal, a variable, or any
+  parenthesised expression (`repeat (len(items)) times { }`), read once;
+  the count must be a whole number.
+
+### 5.2 `bail`/`stop`, `skip`/`next`, `defer`
+
+- `bail;`/`stop;` exits the innermost loop; `skip;`/`next;` continues it.
+  They work in every loop form, require the `;`, and may not cross a
+  function boundary: a lambda inside a loop cannot bail the loop (runtime
+  error). Outside a loop they are a runtime error.
+- `defer stmt;` runs at exit of the enclosing **block**, last-in-first-out,
+  including on `throw` and on `->` return; inside a loop it is
+  per-iteration. It accepts only a binding or expression statement
+  (`defer throw "x";` is a parse error). **Known limit:** top-level `defer`
+  (no enclosing block) never runs (§15).
+
+```vela
+trace() ==> {
+    print("enter");
+    defer print("leave");
+    print("work");
+    -> "done";
+};
+print(trace());   // enter / work / leave / done
+```
+
+### 5.3 `assert`
+
+`assert(cond, "msg");` and `assert cond, "msg";` both work and fail when
+`cond` is falsy. `assert (x) == 6;` is a grouped condition. The message may
+be any value (stringified). A failed assert is a runtime error; with no
+message it reports "assertion failed".
+
+## 6. Functions
+
+### 6.1 Declaration, lambdas, return
+
+```vela
+add(a, b) ==> a + b;                    // expression body, ; required
+greet(who) ==> {                        // block body, explicit return
+    -> "Hello, " + who + "!";
+};
+square(n: num) : num ==> n * n;         // typed param + return annotation
+double := (x) ==> x * 2;                // lambda
+```
+
+- Expression body `name(params) ==> expr;` returns the expression value.
+  Block body `name(params) ==> { ... }` returns via `-> e;` (`-> ;`
+  returns `nil`); falling off the end returns `nil`. `->` outside a
+  function is a runtime error.
+- Lambdas `(params) ==> body` are expressions; a single parameter still
+  needs parentheses (`x ==> x * 2` is a parse error). Lambdas cannot have a
+  return-type annotation; named functions can, and it is checked at return.
+  Parameter annotations are checked at call. Parameters are mutable locals.
+- A repeated parameter name is an error when the function is called, not a
+  silent shadow.
+
+### 6.2 Defaults and named arguments
+
+```vela
+greet(who, greeting := "Hello") ==> greeting + ", " + who + "!";
+print(greet("Ada"));                              // Hello, Ada!
+print(greet(who := "Grace", greeting := "Hey"));  // Hey, Grace!
+```
+
+- Defaults are trailing `param := expr`, evaluated at call time in order,
+  and may reference earlier parameters (`f(a, b := a * 2)`), not later
+  ones. A required parameter after a defaulted one
+  (`f(a := 1, b) ==> [a, b];`) is a clean runtime error at call time —
+  defaults must come last.
+- Named arguments `f(name := value)` work for user functions; duplicate or
+  unknown named arguments throw. **Known limits:** for native functions the
+  names are silently ignored (`len(x := [1])` returns 1), and named
+  arguments break method calls (`p.get(k := 5)` throws "missing argument
+  'self'") (§15).
+
+### 6.3 Closures and methods
+
+Closures capture variables by reference (a counter closure works).
+Loop-variable capture is per-iteration for `repeat`, but shared for a
+manual `loop` counter.
+
+Method sugar: `obj.m(args)` passes `obj` as the first argument iff the
+stored function's first parameter is named `self`. This applies to plain
+maps as well as records. A detached method (`g := p.get; g();`) requires
+explicit `self`. In a record/impl method, `self` is implicit: writing
+`get(self)` duplicates it and errors at call time (§8.1).
+
+### 6.4 Pipe
+
+`x |> f` means `f(x)`; `x |> f(y)` means `f(x, y)`. Named arguments in a
+piped call are treated positionally.
+
+### 6.5 Recursion limit
+
+The default maximum call depth is **2000 user-function calls**; native
+calls do not count, but each `map`/`filter` callback does. Exceeding it is
+a catchable runtime error ("maximum call depth exceeded (limit 2000)")
+with a bounded stack print. `set_max_depth(n)` changes the limit at
+runtime, clamped to a minimum of 8 (`set_max_depth(5)` yields limit 8; it
+cannot disable the limit), truncates fractions, and returns the clamped
+value. `call_depth()` reports the current depth.
+
+## 7. Collections and strings
+
+### 7.1 Arrays
+
+`[1, 2, 3]`, spread `[0, ...xs, 9]`, indexing/slices per §4.5. `push(xs, v)`
+mutates in place and returns `nil`; `pop(xs)` removes and returns the last
+element and throws on an empty array. `sorted`, `reverse`, `map`, `filter`
+and friends return new arrays (§13). Array `+` array throws; use `concat`.
+
+### 7.2 Maps
+
+`%{name: "Ada", "age": 36}` — bare keys become strings. Read with `m.name`
+or `m["name"]`; a missing key reads as `nil` (and `m?.name` also gives
+`nil`). Assign with `m["name"] <- v;` or `m.name <- v;` (index assignment
+creates keys). Keys iterate and print in sorted order. `keys(m)`,
+`values(m)`, and `has(m, k)` work on maps; on sets/records/enums they leak
+internal marker keys (§15), so do not use them there.
+
+### 7.3 Strings
+
+Character-based operations: `len`, indexing, slices, `chars`, `substr`,
+`reverse`, iteration (§2.3). Concatenation with `+` (§4.2) and
+interpolation (§1.5). `upper`/`lower` (and `to_upper`/`to_lower`) map
+ASCII, Latin-1, Greek, and Cyrillic letters (including `ÿ`→`Ÿ`, `ς`→`Σ`,
+`ё`→`Ё`, Greek tonos, Ukrainian `є/і/ї/ґ`, and `ẞ`→`ß` on lower).
+Characters whose case change is not one-to-one (`ß`, `İ`) are left
+unchanged, and so is everything outside those ranges (Latin Extended
+`ǆ`/`ı`, ligatures `ﬀ`). Mapping is locale-independent
+(`upper("i")` is `I`). Full string built-ins are in §13.4.
+
+### 7.4 Sets
+
+`#{1, 2, 3}` or `set(1, 2, 3)`. Membership is typed (`1` ≠ `"1"`).
+`set_add(s, v)` / `set_remove(s, v)` mutate in place **and return the
+set**; `set_has(s, v)` tests membership; `union`/`intersect`/`difference`
+(aliases `set_union`/`set_intersect`/`set_difference`) return new sets.
+Sets have a fixed shape: a set cannot gain fields; change it only with
+`set_add`/`set_remove`. **Known limits:** iterating a set is broken
+(§5.1), an empty set is truthy (§2.4), and `keys`/`values`/`len` on a set
+leak or miscount internal entries in some cases (§15).
+
+### 7.5 Ranges
+
+`A to B` excludes `B`; `A through B` includes it; `[by S]` sets the step
+(default `1`, may be fractional or negative, never 0; bounds and step must
+be finite numbers). `range(end)`, `range(start, end)`, and
+`range(start, end, step)` build the same value (always exclusive-end).
+Ranges support `len`, `repeat x in r`, spread, and step-aware `in`.
+**Known limit:** `len` can disagree with the contents for fractional steps
+— `len(0 to 0.9 by 0.3)` is 3 while `[...(0 to 0.9 by 0.3)]` has 4 elements
+— and range printing drops step/fractions (§2.6, §15).
+
+## 8. Records, enums, traits, and match
+
+### 8.1 Records
+
+```vela
+record Point {
+    x: num,
+    y: num,
+    dist() ==> sqrt(self.x ** 2 + self.y ** 2),
+}
+p := new Point{x: 3, y: 4};
+print(p.x, p.dist());
+p.x <- 10;              // typed field assignment
+```
+
+- Construction `new Point{...}` requires exactly the declared fields: a
+  missing, unknown, duplicate, or wrongly-typed field is a runtime error.
+  There are no field defaults.
+- Records have a fixed shape and dot-access only: reading or writing an
+  undeclared field throws and lists the real fields; `p["x"]` throws;
+  `p?.nope` still gives `nil`. Assigning a declared field checks its type.
+- Methods get implicit `self`. A field/method name clash silently keeps
+  the method and loses the field value. Duplicate fields/methods are not
+  rejected at declaration (a duplicate field constructs, then fails the
+  first type check). An empty record declaration is legal.
+- Redeclaring a record replaces the type; old instances then fail field
+  checks against the new shape. `impl Point { ... }` (§8.4) adds methods
+  only to instances constructed **after** the impl.
+
+### 8.2 Forged shapes (known limit)
+
+Sets, records, and enum payloads are represented internally as maps with
+marker keys (`__set`, `__record`, `__tag`/`__enum`), and those keys are not
+reserved. A hand-written map such as `%{__set: true, "num\u001f1": 1}` is
+indistinguishable from a real set, and a user map that happens to contain
+a `__set` key silently becomes a set (losing data in printing, `len`, and
+iteration). Do not use `__`-prefixed keys in your own maps (§15).
+
+### 8.3 Enums
+
+```vela
+enum Color { Red, Green }
+enum Shape { Circle(r), Rect(w, h) }
+print(Color.Red);            // Color.Red (a plain string)
+c := Shape.Circle(2);
+print(c, c.r);               // Shape.Circle(2)  2
+```
+
+- Unit variants are plain strings (`"Color.Red"`). Payload variants are
+  constructors returning values with named and positional fields.
+- Accessing an undeclared variant is an error. Enum values have a fixed
+  shape and cannot gain fields. Duplicate variants are not rejected; an
+  empty enum is legal. `type(Shape.Circle(2))` is `"Shape.Circle"`;
+  `len`/`keys` on enum values leak internal entries (§15).
+
+### 8.4 Traits and impl
+
+```vela
+trait Show {
+    show() : str,
+}
+record Point { x: num, y: num }
+impl Show for Point {
+    show() ==> "Point(${self.x}, ${self.y})",
+}
+impl Point {
+    dist() ==> sqrt(self.x ** 2 + self.y ** 2),
+}
+```
+
+`impl T for P { ... }` checks only that the trait's method **names** exist
+on `P`; arity, parameter types, and return type in the trait signature are
+ignored. `impl P { ... }` adds methods to a record directly. **Known
+limit:** `x is T` is always `false`, so traits cannot be tested with `is`
+(§2.7, §15).
+
+### 8.5 Match
+
+`match` is an expression. Subject form, subjectless (condition) form,
+guards, and block or expression arms:
+
+```vela
+enum Status { Ok, Warn, Error }
+enum Shape { Circle(r), Rect(w, h) }
+score := 85;
+
+describe(s) ==> match s {
+    Status.Ok => "all good",
+    _ => "unknown",
+};
+
+grade := match {
+    score >= 90 => "A",
+    score >= 80 => "B",
+    _ => "F",
+};
+
+classify(v) ==> match v {
+    0 => "zero",
+    n when n < 0 => "negative",
+    [x] => "singleton " + str(x),
+    [h, ...t] => "list head=" + str(h),
+    %{kind: "user", name: n} => "user:" + n,
+    Shape.Circle(r) => "circle " + str(r),
+    _ => "other",
+};
+```
+
+Patterns: literals (negative numbers are not patterns), `_`, bindings,
+array `[a, ...rest]`, map `%{key: pat}`, enum `Shape.Circle(r)`, and
+unit-variant `Color.Red`. No matching arm throws. A block arm may `->`
+return from the enclosing function.
+
+Match honesty rules:
+
+- A map pattern key that is absent does not match (a present `nil` does).
+- An enum pattern must name exactly the payload count.
+- A name bound twice in one pattern must match the same value both times
+  (`[a, a]` matches `[1, 1]`, not `[1, 2]`).
+- A guard that cannot compare its value (e.g. `n < 0` when `n` is a list)
+  skips the arm; a guard mistake such as an undefined name is a runtime
+  error, not a silent skip.
+
+## 9. Modules
+
+```vela
+import "std/list.vel";                    // all exports injected
+import "std/list.vel" as L;               // namespace map: L.head(xs)
+import { head, tail } from "std/list.vel"; // selective; missing export throws
+```
+
+- Resolution: relative to the importing file's directory, then as given
+  relative to the current working directory. Absolute paths are allowed.
+  There is no `.vel` extension inference, no package search path, and no
+  special `std/` handling — std is just a directory, so
+  `import "std/list.vel"` works only when the importing file or the working
+  directory can see `std/`. Run from the repo root or copy `std/` next to
+  your program.
+- Modules execute once and are cached by resolved path. Circular imports
+  are a runtime error.
+- A module's scope is a child of the globals: built-ins are visible, the
+  importer's locals are not. There is no export keyword; every top-level
+  name except `__`-prefixed ones is exported.
+- Plain `import "path";` injects exports into the current scope as
+  immutable names, silently overwriting existing names (importing std/list
+  overwrites a user's `head`). `import "path" as Name;` binds a plain
+  **mutable** map (`L.head <- 5;` works). Importing the same module under
+  two names gives two namespace maps that do not compare equal.
+
+## 10. Errors
+
+### 10.1 `throw` / `try` / `catch`
+
+```vela
+try {
+    throw 404;
+} catch e {
+    print("caught:", e);
+}
+try {
+    print(len(5));
+} catch e {
+    print("runtime error:", e);
+}
+```
+
+`throw e;` raises any value. `try { } catch e { }` binds a thrown value
+as-is (any type) and a runtime error as its message **string**. `catch { }`
+without a name discards it. Division/modulo by zero, failed asserts, and
+the other runtime errors in this SPEC are all catchable this way.
+
+### 10.2 Error report format
+
+An uncaught error prints to stderr and the process exits 1:
+
+```
+Runtime error on line 1
+
+    1 |     x := undefined_name + 1;
+      |     ^
+
+  What happened: undefined variable 'undefined_name'
+  How to fix:    ...
+```
+
+- Header: `Syntax error`, `Runtime error`, or `Your program threw an
+  error`, with the line number when known.
+- The source line, then a caret. **Known limit:** the caret always points
+  at the first non-whitespace character of the line, not at the exact
+  error column (tokens carry no column; a tab indent points one space in).
+- `What happened:` with the specific cause (including operand types for
+  operator errors).
+- `How to fix:` **when a hint matches the message** — hints cover indexing,
+  `in`, fields, `is`, JSON, bitwise, sorted compare, enum arity, duplicate
+  parameters, unknown record/trait, slices, and asserts, but many errors
+  (e.g. `len(5)`, type-annotation mismatches) get no hint. Hints are
+  best-effort, not guaranteed.
+- A bounded call stack ("Called from (oldest first):") when more than one
+  frame is active, elided past 12 frames.
+- Exceptions: top-level `->`/`bail`/`skip` errors show no line or source at
+  all. Errors raised inside an imported module show "(inside a library
+  function)" with no source line, because only the main file's lines are
+  kept (§15).
+
+### 10.3 Conversions that throw vs return `nil`
+
+`num(x)` throws on failure; `try_num(x)` returns `nil`. Both accept more
+than strings: `num(true)` is 1, `num("0x10")` is 16 and `num("inf")` is
+`inf` (C `stod` syntax), `try_num(nil)` and `try_num([])` are `nil`.
+
+## 11. Drawing (art)
+
+```vela
+draw 300 by 300 {
+    ground("#1a1a2e");
+    ink("#e94560");
+    no_edge();
+    circle(150, 150, 100);
+}
+save_art("art_hello.bmp");
+```
+
+or equivalently `canvas(300, 300);` followed by the same calls. There is
+one global canvas, 1..8192 per side, origin top-left with y down, default
+dark ground. Drawing before `canvas(...)`/`draw` throws "no canvas".
+
+- State: `ground`/`paper` (background), `ink`/`paint` (fill), `edge`
+  (stroke colour), `edge_w` (stroke width), `no_ink`, `no_edge`,
+  `gradient`, `gradient_h`.
+- Shapes: `dot`, `line`, `box`, `circle` (size is the **diameter**),
+  `ellipse`, `tri`, `poly`. Coordinates truncate fractions.
+- Colours: `"#rgb"`, `"#rrggbb[aa]"`, a gray number, `[r, g, b[, a]]`,
+  `rgb(r, g, b)` / `rgba(r, g, b, a)`, or separate r, g, b[, a] arguments.
+  Components clamp; invalid hex digits silently become 0.
+- `noise(x[, y])` is deterministic in [0, 1). `art_pixel` /
+  `art_get_pixel` read/write single pixels; `art_width()` / `art_height()`
+  report the canvas size.
+- `save_art(path)` writes BMP or PPM by extension and returns the path
+  written; a `.png` name silently writes and returns the `.bmp` name.
+
+Full signatures are in §13.9.
+
+## 12. Command line and REPL
+
+### 12.1 CLI
+
+```
+./vela                      REPL
+./vela file.vel [args...]   run a program; args() returns the args
+./vela file.vel -- args     args after -- may start with '-'
+./vela --tokens file.vel    dump line + lexeme per token
+./vela --version            (also -V) prints "Vela 1.0.0"
+./vela --help               (also -h)
+```
+
+Without `--`, a `-x` argument after the file is still passed to `args()`,
+but before the file it is an unknown-option error. Exit codes: 0 on
+success, 1 on any parse/runtime/thrown error, unknown option, or missing
+file, or the code given to `exit(n)`. Errors go to stderr. There is no
+build/compile command.
+
+### 12.2 REPL
+
+`./vela` with no file starts a REPL with a persistent interpreter:
+bindings survive across lines, multi-line input continues while braces are
+unbalanced or a string is open, the trailing `;` is optional, and
+expression results are echoed when non-`nil`. Commands: `.help`, `.vars`
+(hides natives, constants, and `__` names), `.type <expr>`,
+`.load <file>`, `.clear`, and `exit`/`quit`.
+
+## 13. Built-in functions (139)
+
+All 139 natives, plus the constants `PI`, `E`, `TAU`, `INF`, are immutable
+globals. Natives validate their own arguments; arity checking is
+per-function and inconsistent — extra arguments to some zero-argument
+natives (e.g. `now(1)`, `args(1)`) and to `json_stringify` are silently
+ignored rather than errors. Named-argument names are ignored for natives
+(§6.2). Unless noted, a wrong type/arity throws a runtime error naming the
+expectation.
+
+### 13.1 Core, IO, and program
+
+| Signature | Behaviour |
+|-----------|-----------|
+| `print(...)` | Space-separated args + newline to stdout; returns `nil` |
+| `eprint(...)` | Like `print`, to stderr |
+| `say(...)` | Alias of `print`; no args prints an empty line |
+| `readline([prompt])` / `ask([prompt])` | Read a line from stdin; `nil` at EOF |
+| `len(x)` | Characters (string), elements (array/set/range), entries (map); throws otherwise |
+| `type(x)` | Kind name (§2.1) |
+| `str(x)` | String form (§2.6) |
+| `num(x)` | Convert to number; throws on failure (§10.3) |
+| `try_num(x)` | Convert to number; `nil` on failure |
+| `bool(x)` | Truthiness (§2.4) |
+| `args()` | CLI arguments as an array of strings |
+| `exit([code])` | Exit the process; a non-number code exits 0 |
+| `sleep(seconds)` | Pause; negative is a no-op |
+| `now()` | **Milliseconds** since the epoch (std/time's `now_sec` therefore returns ms) |
+| `platform()` | `"linux"` / `"macos"` / `"windows"`, by compile-time |
+| `getenv(name)` | Environment variable, or `nil` if unset |
+| `setenv(name, value)` | Set an environment variable |
+| `cwd()` | Current working directory |
+| `chdir(path)` | Change working directory |
+| `run(cmd)` | Run via shell; returns `%{status, stdout}` with stderr merged into stdout |
+
+### 13.2 Files
+
+| Signature | Behaviour |
+|-----------|-----------|
+| `read_file(path)` | Whole file as a string |
+| `write_file(path, text)` | Write (replace) a file |
+| `append_file(path, text)` | Append to a file |
+| `list_dir(path)` | Entry names, in unspecified order |
+| `file_exists(path)` | Bool |
+| `remove_file(path)` | Returns bool |
+
+### 13.3 Math
+
+One-argument functions `sqrt sin cos tan asin acos atan log log2 log10 exp
+abs floor ceil round sign` take a number; domain errors yield `nan`/`inf`,
+never throw. Angles are radians; `log` is natural.
+
+| Signature | Behaviour |
+|-----------|-----------|
+| `pow(a, b)` | `a ** b` |
+| `atan2(y, x)` | Two-argument arctangent |
+| `min(a, b)` / `max(a, b)` | Exactly 2 numbers; `nan` propagates by position |
+| `gcd(a, b)` / `lcm(a, b)` | Truncate fractional args (`gcd(4.5, 1.5)` is 1) |
+| `is_prime(n)` | Truncates (`is_prime(2.5)` is true) |
+| `random()` | Uniform in [0, 1); seeded from OS entropy, no seed API; extra args throw |
+
+### 13.4 Strings
+
+All indexes/lengths are in characters (§2.3).
+
+| Signature | Behaviour |
+|-----------|-----------|
+| `upper(s)` / `to_upper(s)`, `lower(s)` / `to_lower(s)` | Limited case mapping (§7.3) |
+| `split(s, sep)` | Empty separator splits into characters; `split("", ",")` is `[""]` |
+| `join(xs, sep)` | Elements stringified |
+| `substr(s, start, len)` | Character-based, clamps; negative start counts from the end; fractional length truncates |
+| `find(s, sub)` | Character index of first match, or -1 |
+| `index_of(s, sub)` / `index_of(xs, v)` | Character index, or array index by deep equality; -1 if absent |
+| `contains(x, v)` | Array membership, substring, map key, or set membership; **not** ranges |
+| `starts_with(s, prefix)` / `ends_with(s, suffix)` | Bool |
+| `replace(s, from, to)` | Empty `from` is a no-op |
+| `trim(s)` | Strip surrounding whitespace |
+| `chars(s)` | Array of one-character strings |
+| `pad_left(s, width[, fill])` / `pad_right(s, width[, fill])` | Character width (fraction truncates); multi-char fill is truncated |
+| `re_match(s, pattern)` | ECMAScript regex **search** (not full match); returns bool only, no capture groups |
+| `re_find_all(s, pattern)` | All matches |
+| `re_replace(s, pattern, replacement)` | `$0` in the replacement is the whole match |
+| `base64_encode(s)` / `hex_encode(s)` | Encoding only; no decode counterparts |
+
+Regex is byte-based, not Unicode-aware (§15).
+
+### 13.5 Arrays and collections
+
+| Signature | Behaviour |
+|-----------|-----------|
+| `push(xs, v)` | Mutates `xs`; returns `nil` |
+| `pop(xs)` | Removes/returns last element; throws on empty |
+| `keys(m)` / `values(m)` / `has(m, k)` | Map only; leak marker keys on sets/records/enums (§15) |
+| `sum(xs)` | Sum of numbers |
+| `map(xs, f)` / `filter(xs, f)` | New array; callback gets one argument |
+| `reduce(xs, f, init)` | Callback gets accumulator and item |
+| `any(xs, f)` / `all(xs, f)` | Bool |
+| `sorted(xs[, cmp])` | New array; numbers or strings only without `cmp`; `cmp` may return a number or bool; `nan` cannot be ordered and a `cmp` returning `nan` throws |
+| `reverse(x)` | New array, or reversed string (by character) |
+| `zip(a, b)` | Pairs, truncated to the shorter input |
+| `enumerate(xs)` | `[[0, x], [1, y], ...]` |
+| `flatten(xs)` | One level only |
+| `unique(xs)` | Typed de-duplication; first occurrence wins |
+| `concat(...)` | Concatenate arrays; non-array arguments are wrapped (`concat("a", "b")` is `["a", "b"]`) |
+| `chunks(xs, n)` / `windows(xs, n)` | Fractional `n` truncates |
+| `partition(xs, f)` | `[matching, rest]` |
+| `group_by(xs, f)` | Map keyed by `str()` of the callback result, so `1` and `"1"` collide |
+| `range(end)` / `range(start, end)` / `range(start, end, step)` | Range value, exclusive end (§7.5) |
+
+### 13.6 Sets
+
+| Signature | Behaviour |
+|-----------|-----------|
+| `set(...)` | Build a set from its arguments |
+| `set_has(s, v)` | Typed membership |
+| `set_add(s, v)` / `set_remove(s, v)` | Mutate in place and return the set |
+| `union(a, b)` / `set_union(a, b)` | New set |
+| `intersect(a, b)` / `set_intersect(a, b)` | New set |
+| `difference(a, b)` / `set_difference(a, b)` | New set |
+
+### 13.7 JSON
+
+| Signature | Behaviour |
+|-----------|-----------|
+| `json_stringify(v)` | JSON text; extra arguments silently ignored (no pretty-print option) |
+| `json_parse(s)` | Parse JSON; duplicate keys: last wins |
+
+A set encodes as a JSON array of its members, a record as an object of its
+fields (methods skipped), plain map keys are kept as-is. Functions,
+ranges, enum values, `nan`, and `inf` have no JSON form and throw instead
+of silently becoming `null`; a cycle throws. `json_parse` rejects invalid
+escapes and lone surrogates. Both directions reject nesting deeper than
+200.
+
+### 13.8 Introspection and limits
+
+| Signature | Behaviour |
+|-----------|-----------|
+| `call_depth()` | Current user-function call depth |
+| `set_max_depth(n)` | Set the recursion limit, clamped to ≥ 8; returns the clamped value (§6.5) |
+| `mem_usage()` | Resident memory in bytes (via /proc) |
+| `cpu_time()` | Process CPU seconds |
+| `stack_trace()` | Current call stack |
+
+### 13.9 Art / canvas
+
+See §11 for the model. `canvas(w, h)` (1..8192 each) creates the one global
+canvas; `ground`/`paper`, `ink`/`paint`, `edge`, `edge_w`, `no_ink()`,
+`no_edge()`, `gradient`, `gradient_h` set state; `dot`, `line`, `box`,
+`circle` (diameter), `ellipse`, `tri`, `poly` draw; `noise(x[, y])` is
+deterministic [0, 1); `art_pixel` / `art_get_pixel` access pixels;
+`art_width()` / `art_height()` report size; `save_art(path)` writes BMP/PPM
+by extension; `rgb(r, g, b)` / `rgba(r, g, b, a)` build colours (components
+clamp).
+
+## 14. Standard library (33 modules, 170 functions)
+
+Std modules are plain `.vel` files, **not auto-loaded**; import them by
+path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`. Import
+resolution depends on the importing file's directory and the working
+directory, so std is reachable only when `std/` sits next to your program
+or you run from the repo root.
+
+Conventions differ per module (throw vs `nil` vs `[]` on bad input, mutate
+vs copy) and several std names shadow built-ins inside their own module
+(noted below). Where a module's behaviour is surprising, it is noted in the
+right column; otherwise the export names are the contract and the module
+source is the detail.
+
+| Module | Exports | Notes |
+|--------|---------|-------|
+| `std/art.vel` | `pick_ink blob ring ngon star checker bar` | Drawing helpers on the global canvas (§11) |
+| `std/bag.vel` | `empty add count_of to_list size` | Keys via `str(item)`, so `1`/`"1"` collide; `to_list` yields strings |
+| `std/check.vel` | `assert_true assert_eq assert_nil` | Throw strings on failure |
+| `std/chunk.vel` | `of slide` | `n <= 0` gives `[]`, unlike built-in `chunks`, which throws |
+| `std/convert.vel` | `to_num to_str to_bool to_int` | `to_bool` disagrees with `bool()` for `[]`/`%{}` (returns true) |
+| `std/counter.vel` | `empty inc get_count total` | |
+| `std/encode.vel` | `to_hex to_json from_json` | |
+| `std/env.vel` | `get set platform_name argv working_dir` | |
+| `std/find.vel` | `index_of includes find_first` | `index_of` shadows the built-in inside the module |
+| `std/fmt.vel` | `num_pad map_line bracket repeat_str` | `repeat_str` is linear-time, unlike `text.repeat_text` |
+| `std/io.vel` | `read write append exists remove list` | |
+| `std/iter.vel` | `foreach filter_map fold enumerate_list` | |
+| `std/json.vel` | `parse stringify` | |
+| `std/list.vel` | `head tail last sum_list map_list filter_list uniq flat len_list is_empty take drop rev sorted_list chunks` | Own `chunks` implementation; shadows the built-in inside the module |
+| `std/logic.vel` | `all_true any_true if_then` | `if_then` arguments evaluate eagerly — it is not a conditional |
+| `std/map.vel` | `get put key_list value_list size_map has_key merge map_values pick omit invert` | See below |
+| `std/math.vel` | `clamp abs_num sign minmax lerp in_range even odd` | `sign` shadows the built-in |
+| `std/memo.vel` | `empty has_key get set get_or` | |
+| `std/pair.vel` | `of first second swap` | |
+| `std/path.vel` | `join2 basename dirname extension` | `/` separators only; no Windows separators |
+| `std/queue.vel` | `empty enqueue take_front front size is_empty` | `take_front` returns `[value, new_queue]`; does not mutate |
+| `std/rand.vel` | `unit _trunc0 int_between pick` | `int_between` swaps lo/hi if reversed |
+| `std/range.vel` | `ints ints_by` | Inclusive at both ends; step 0 gives `[]` |
+| `std/result.vel` | `ok err is_ok is_err unwrap_or map_ok` | Plain maps `%{ok: ..., value/error: ...}` |
+| `std/set.vel` | `new_set add remove has_item unite common without` | |
+| `std/sort.vel` | `asc desc sorted_copy` | |
+| `std/stack.vel` | `empty push_s pop_s peek size is_empty` | `pop_s` on empty gives `nil`, unlike built-in `pop` |
+| `std/stats.vel` | `mean min_of max_of sum_sq count` | Empty input gives `nil` for `mean`/`min_of`/`max_of` |
+| `std/str.vel` | `upper lower pad pad_end contains_str starts ends strip chars_of replace_all is_blank join_with` | |
+| `std/table.vel` | `col where_eq nrows` | |
+| `std/text.vel` | `lines words count_char repeat_text title_case pad_left pad_right` | `pad_left`/`pad_right` shadow the built-ins; `repeat_text(s, n)` requires a whole-number `n` and builds by doubling, so large repeats stay fast |
+| `std/time.vel` | `now_sec sleep_ms sleep_sec` | **Known limit:** `now_sec` returns milliseconds, because `now()` does (§13.1) |
+| `std/util.vel` | `identity default coalesce repeat_val` | |
+
+`std/map.vel` helpers in detail:
 
 - `merge(a, b)` — new map, `b` wins on shared keys, inputs unchanged.
 - `map_values(m, f)` — new map, `f` applied to every value.
-- `pick(m, wanted)` / `omit(m, unwanted)` — new map with only / without keys.
-- `invert(m)` — keys and values swapped; values become text keys via `str()`.
+- `pick(m, wanted)` / `omit(m, unwanted)` — new map with only / without
+  the given keys.
+- `invert(m)` — keys and values swapped; values become text keys via
+  `str()`.
 
-## Error reporting (2026-12-20)
+## 15. Limits and known defects
 
-Parse errors show line, source line, caret, and a syntax hint. Runtime errors
-show line, source line, caret, and the specific cause (including operand
-types for operator errors) — no generic syntax hint.
+Normative limits first, then current defects. A defect listed here is a
+bug against this SPEC's own contract ("where implementation and SPEC
+disagree, that is a bug in one of them"), documented so nobody builds on
+the broken behaviour.
 
-## 11. No silent wrong answers (2026-12-20)
+| Limit | Value / behaviour |
+|-------|-------------------|
+| Call depth | 2000 user-function frames by default; `set_max_depth(n)` sets it, clamped to ≥ 8, fractions truncated; natives don't count, callbacks do; exceeding it is a catchable runtime error (§6.5) |
+| Parser nesting | Extremely deep nesting (thousands of parentheses/brackets/blocks) is a clean parse error ("code is nested too deeply"), never a crash; exact thresholds are implementation detail |
+| Value nesting | Printing and `==`/`!=` are iterative with no depth limit (100000-deep values work; cyclic values print with `[...]` / `%{...}` and compare by shape) |
+| JSON depth | `json_stringify`/`json_parse` reject nesting deeper than 200 (this is also how cycles surface) |
+| Numbers | IEEE-754 doubles only; exact integers to 2^53; 15-significant-digit printing, integer form below 1e15 (§2.2) |
+| Bitwise | Whole numbers in signed 64-bit range; shifts 0..62; `<<` rejects negative base and overflow; `>>` arithmetic (§4.2) |
+| Strings | UTF-8 by code point for `len`/index/slice/`chars`/`substr`/`reverse`/iteration; invalid bytes are single characters; identifiers ASCII only; case mapping limited to ASCII/Latin-1/Greek/Cyrillic (§7.3) |
+| Canvas | 1..8192 per side, one global canvas, BMP/PPM export (§11) |
+| Regex | ECMAScript syntax via the host regex engine, byte-based, not Unicode-aware |
+| Random | `random()` in [0, 1), seeded from OS entropy, no seed API |
+| Time | `now()` is milliseconds since the epoch; `cpu_time()` is process seconds |
+| Memory | No language-level limit; `mem_usage()` reports RSS |
+| Platform | `platform()` is compile-time; `run()` needs a POSIX shell; paths use `/` |
+| Determinism | Map/set iteration and printing order is sorted internal key order; `list_dir` order is unspecified |
 
-- String escapes: `\n \t \r \b \f \\ \" \0` and `\uXXXX` (surrogate pairs
-  allowed). Any other escape (e.g. `\d` — write `"\\d"` for regex) is a
-  parse error, never a silently dropped backslash.
-- Records, enum payloads and sets have a fixed shape: reading or writing a
-  field they do not have is a runtime error listing the real fields.
-  `value?.field` still gives `nil`, and a plain map still gives `nil` for a
-  missing key. Record/enum fields use dot access; `p["x"]` is an error, so
-  index assignment cannot bypass record field/type checks. Enum values and
-  sets cannot gain fields; change a set with `set_add`/`set_remove`.
-- `x is Type`: `Type` must be a built-in (`num str bool arr/array map set
-  range fn/function nil any empty`) or a declared record/enum/trait name.
-  An unknown name is a runtime error, not silently `false`. A dotted string
-  only matches `is EnumName` when that enum is declared and has that variant.
-- Bitwise `& | ^ << >> ~` need whole numbers in 64-bit range; fractions,
-  `nan`/`inf` and overflowing shifts are runtime errors, never truncation.
-- `sorted` cannot order `nan`, and a compare function returning `nan`
-  is a runtime error.
-- `json_stringify`: a set encodes as a JSON array of its members, a record
-  as an object of its fields (methods skipped), plain map keys are kept
-  as-is. Functions, ranges, enum values, `nan` and `inf` have no JSON form
-  and throw instead of silently becoming `null`. `json_parse` rejects
-  invalid escapes and lone surrogates.
-- Error hints name the actual problem (operand kinds for operator errors)
-  and cover indexing, `in`, fields, `is`, JSON, bitwise, sorted compare,
-  enum arity, duplicate parameters, unknown record/trait, slices and asserts.
+Known defects in the current implementation:
 
-## 12. Deep values, match honesty, assert form (2026-12-21)
-
-- Printing and `==`/`!=` walk values without a depth limit: a value
-  nested 100000 deep prints and compares correctly (printing used to
-  crash; equality used to answer `false` past 200 levels). Two
-  separately built cyclic values with the same shape are equal.
-  A native function equals itself (`print == print`).
-- `assert(cond, "msg");` and `assert cond, "msg";` both work and fail
-  when `cond` is false. `assert (x) == 6;` is a grouped condition.
-- Match patterns tell the truth: a map pattern key that is absent does
-  not match (a present `nil` does); an enum pattern must name exactly
-  the payload count; a name bound twice in one pattern must match the
-  same value both times (`[a, a]` matches `[1, 1]`, not `[1, 2]`).
-  A guard that cannot compare its value (e.g. `n < 0` when `n` is a
-  list) skips the arm; a guard mistake such as an undefined name is a
-  runtime error, not a silent skip.
-- Spreading a range respects its step and direction:
-  `[...(0 to 10 by 2)]` is `[0, 2, 4, 6, 8]`,
-  `[...(5 through 1 by -1)]` is `[5, 4, 3, 2, 1]`.
-- `upper`/`lower` (and `to_upper`/`to_lower`) map Latin-1, Greek and
-  Cyrillic letters as well as ASCII. Characters whose case change is
-  not one-to-one (`ß`, `İ`) are left unchanged.
-- std/text `repeat_text(s, n)`: `n` must be a whole number; the text
-  is built by doubling, so large repeats stay fast.
+| Defect | Current behaviour |
+|--------|-------------------|
+| Forged marker shapes | Sets/records/enums are maps with `__set`/`__record`/`__tag` marker keys; a hand-written map with those keys is indistinguishable from the real thing, and any user map containing `__set` silently becomes a set. Avoid `__`-prefixed keys (§8.2) |
+| Marker leaks | `keys(#{1, 2})` includes `"__set"` and internal member keys; `values(#{1})` is `[true, 1]`; `len` of an enum payload counts tag + positional + named fields; `keys`/`len` of a record include `"__record"` and methods (§7.2) |
+| Error caret | Always at the first non-whitespace character of the line, not the error column (§10.2) |
+| Module error lines | Errors inside imported modules show "(inside a library function)" with no source line; only the main file's lines are kept (§10.2) |
+| Empty-set truthiness | `#{}` is truthy while `#{ } is empty` is true (§2.4) |
+| Range `len` vs contents | Fractional-step ranges: `len(0 to 0.9 by 0.3)` is 3 but the spread has 4 elements; range printing drops step/fractions (§7.5) |
+| Named arguments | Names silently ignored for natives; named arguments break method calls (§6.2) |
+| Top-level `defer` | Never runs (no enclosing block) (§5.2) |
+| Multiline-string hint | Strings may span lines, but the unterminated-string hint claims they cannot (§1.5) |
+| Duplicate declarations | Duplicate fields/variants/methods/trait methods/functions/records are accepted silently (duplicate *parameters* do error at call time) (§8.1) |
+| Fractional truncation | Inconsistent: indexing throws on fractions, while slices, `chunks`/`windows` size, `pad_*` width, `gcd`/`lcm`/`is_prime`, `substr` length, and art coordinates truncate (§4.5, §13) |
+| `contains` vs `in` | `contains(range, x)` throws while `x in range` works (§4.4) |
+| Interpolation | `"${"in"}"` is a parse error; interpolated expressions cannot contain string literals (§1.5) |
+| Native arity | Extra arguments to some natives are silently ignored; `exit("x")` exits 0; `sleep(-1)` is a no-op (§13) |
+| `str()`-key collisions | `group_by`, std/bag, and similar key by `str()`, so `1` and `"1"` collide (§13.5, §14) |

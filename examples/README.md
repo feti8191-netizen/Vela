@@ -1,0 +1,132 @@
+# Vela examples
+
+77 `.vel` files: 76 numbered examples (`01`–`65`, `70`–`80`; there are no
+`66`–`69`) plus `utils_mod.vel`, the helper module imported by
+`21_modules.vel`.
+
+## Running them
+
+Build the interpreter, then run examples **from the repo root** — the
+`std/...` imports in many examples resolve relative to the working
+directory:
+
+```sh
+make
+./vela examples/01_hello.vel
+```
+
+Notes:
+
+- `19_json_files.vel` and `48_std_io_range.vel` write small files under
+  `/tmp`. `26_os.vel` runs `uname -s`.
+- The art examples (`70`–`80`) write `.bmp` images into the current
+  directory.
+- `38`–`41` keep their historical `codegen` filenames, but there is no
+  build/compile step in Vela — they are ordinary interpreter examples.
+- `utils_mod.vel` is a module, not a demo: running it directly prints
+  nothing.
+
+## Language basics (01–14)
+
+| File | Shows |
+|------|-------|
+| [01_hello.vel](01_hello.vel) | `print` and comments |
+| [02_bindings.vel](02_bindings.vel) | `:=` fixed vs `<-` changeable bindings |
+| [03_functions.vel](03_functions.vel) | Named functions, `->` return, defaults, named args |
+| [04_lambdas_pipe.vel](04_lambdas_pipe.vel) | Lambdas and the `\|>` pipe |
+| [05_control.vel](05_control.vel) | `when`/`else`, `loop`, `bail`, `skip` |
+| [06_until_unless.vel](06_until_unless.vel) | `until` and `unless` |
+| [07_ranges.vel](07_ranges.vel) | Ranges: `to`, `through`, `by` |
+| [08_arrays_slices.vel](08_arrays_slices.vel) | Arrays, indexing, slices, spread, slice assignment |
+| [09_destructure.vel](09_destructure.vel) | Array and map destructuring |
+| [10_maps.vel](10_maps.vel) | Map literals `%{}`, field access, `?.` |
+| [11_records.vel](11_records.vel) | Records: declare, `new`, fields, `is` |
+| [12_enums_match.vel](12_enums_match.vel) | Enums and `match` |
+| [13_errors_defer.vel](13_errors_defer.vel) | `throw` / `try` / `catch` / `defer` |
+| [14_closures.vel](14_closures.vel) | Closures and higher-order functions |
+
+## Library and data (15–30)
+
+| File | Shows |
+|------|-------|
+| [15_math.vel](15_math.vel) | Math built-ins and constants (`PI`, `E`, …) |
+| [16_collections.vel](16_collections.vel) | `sorted`, `map`, `filter`, and friends |
+| [17_strings.vel](17_strings.vel) | Strings, `${...}` interpolation, regex |
+| [18_sets.vel](18_sets.vel) | Sets `#{} ` and set algebra |
+| [19_json_files.vel](19_json_files.vel) | `json_stringify`/`json_parse`, file I/O |
+| [20_bitwise_types.vel](20_bitwise_types.vel) | Bitwise ops, `is`, `assert`, tuples, `??` |
+| [21_modules.vel](21_modules.vel) | `import ... as` with [utils_mod.vel](utils_mod.vel) |
+| [22_operators.vel](22_operators.vel) | Arithmetic, comparison, logic, ternary |
+| [23_cond_match.vel](23_cond_match.vel) | Subjectless (cond-style) `match` |
+| [24_encoding_dir.vel](24_encoding_dir.vel) | `base64_encode`, `hex_encode`, `list_dir` |
+| [25_try_num.vel](25_try_num.vel) | Soft number conversion with `try_num` |
+| [26_os.vel](26_os.vel) | `platform`, `cwd`, `run`, environment |
+| [27_enum_data.vel](27_enum_data.vel) | Enum payloads + `match` unpacking |
+| [28_record_methods.vel](28_record_methods.vel) | Record methods with implicit `self` |
+| [29_tuples.vel](29_tuples.vel) | Tuple literals `(a, b, ...)` |
+| [30_strings_extra.vel](30_strings_extra.vel) | More string built-ins |
+
+## Records, traits, readable syntax (31–45)
+
+| File | Shows |
+|------|-------|
+| [31_traits_impl.vel](31_traits_impl.vel) | `trait`, `impl Trait for Type`, inherent `impl` |
+| [32_map_repeat.vel](32_map_repeat.vel) | `repeat [k, v] in map` |
+| [33_multi_return.vel](33_multi_return.vel) | Returning several values and destructuring them |
+| [34_std_modules.vel](34_std_modules.vel) | Importing `std/str` and `std/list` |
+| [35_selective_import.vel](35_selective_import.vel) | `import { name } from "..."` |
+| [36_set_ops.vel](36_set_ops.vel) | `union`, `intersect`, `difference` |
+| [37_match_default.vel](37_match_default.vel) | Uncovered `match` fails with a clear error |
+| [38_codegen_core.vel](38_codegen_core.vel) | Core basics: bindings, `repeat`, `when` |
+| [39_codegen_funcs.vel](39_codegen_funcs.vel) | Functions and pipes |
+| [40_codegen_more.vel](40_codegen_more.vel) | Compound assignment, ternary, `assert` |
+| [41_codegen_logic.vel](41_codegen_logic.vel) | `??`, `&&`, `\|\|`, ranges, `is` |
+| [42_ask_say.vel](42_ask_say.vel) | `say` (and `ask`, the `readline` alias) |
+| [43_readable_syntax.vel](43_readable_syntax.vel) | `and`/`or`, `is empty`, `stop`/`next` |
+| [44_in_not_times.vel](44_in_not_times.vel) | `in`, `not`, `repeat N times` |
+| [45_full_language_audit.vel](45_full_language_audit.vel) | Long tour of the whole language |
+
+## Standard library (46–65)
+
+Each imports modules from `std/` (run from the repo root):
+
+| File | Modules |
+|------|---------|
+| [46_std_expanded.vel](46_std_expanded.vel) | `std/str`, `std/list`, `std/math` |
+| [47_std_map_set_json.vel](47_std_map_set_json.vel) | `std/map`, `std/set`, `std/json` |
+| [48_std_io_range.vel](48_std_io_range.vel) | `std/range`, `std/io`, `std/list` |
+| [49_std_text_time.vel](49_std_text_time.vel) | `std/text`, `std/time`, `std/str` |
+| [50_std_check.vel](50_std_check.vel) | `std/check`, `std/math`, `std/list` |
+| [51_std_path.vel](51_std_path.vel) | `std/path`, `std/check` |
+| [52_std_rand_smoke.vel](52_std_rand_smoke.vel) | `std/rand`, `std/check`, `std/list` |
+| [53_std_env.vel](53_std_env.vel) | `std/env`, `std/check` |
+| [54_std_logic_encode.vel](54_std_logic_encode.vel) | `std/logic`, `std/encode`, `std/check` |
+| [55_std_stats.vel](55_std_stats.vel) | `std/stats`, `std/check` |
+| [56_std_table.vel](56_std_table.vel) | `std/table`, `std/check`, `std/stats` |
+| [57_std_stack.vel](57_std_stack.vel) | `std/stack`, `std/check` |
+| [58_std_queue.vel](58_std_queue.vel) | `std/queue`, `std/check` |
+| [59_std_pair_result.vel](59_std_pair_result.vel) | `std/pair`, `std/result`, `std/check` |
+| [60_std_counter.vel](60_std_counter.vel) | `std/counter`, `std/check` |
+| [61_std_sort_memo.vel](61_std_sort_memo.vel) | `std/sort`, `std/memo`, `std/check` |
+| [62_std_chunk_find.vel](62_std_chunk_find.vel) | `std/chunk`, `std/find`, `std/check` |
+| [63_std_convert.vel](63_std_convert.vel) | `std/convert`, `std/check` |
+| [64_std_iter.vel](64_std_iter.vel) | `std/iter`, `std/check` |
+| [65_std_fmt_bag.vel](65_std_fmt_bag.vel) | `std/fmt`, `std/bag`, `std/check` |
+
+## Drawing (70–80)
+
+These write `.bmp` files into the current directory.
+
+| File | Shows |
+|------|-------|
+| [70_art_hello.vel](70_art_hello.vel) | First canvas: `canvas`, `ground`, `ink` |
+| [71_art_grid.vel](71_art_grid.vel) | Grid of shapes with nested `repeat` |
+| [72_art_spiral.vel](72_art_spiral.vel) | Spiral drawing |
+| [73_art_noise.vel](73_art_noise.vel) | Per-pixel noise |
+| [74_art_particles.vel](74_art_particles.vel) | Particles with `std/art` helpers |
+| [75_art_shapes.vel](75_art_shapes.vel) | Shape helpers from `std/art` |
+| [76_art_bars.vel](76_art_bars.vel) | Bar chart from data |
+| [77_art_gradient_h.vel](77_art_gradient_h.vel) | Horizontal gradient |
+| [78_art_checker_bars.vel](78_art_checker_bars.vel) | Checkerboard and bars |
+| [79_art_draw_block.vel](79_art_draw_block.vel) | The `draw W by H { ... }` block |
+| [80_art_clean_style.vel](80_art_clean_style.vel) | Clean `draw`-block style |
