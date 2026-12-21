@@ -1029,140 +1029,286 @@ static std::vector<std::string> utf8Chars(const std::string& s) {
 }
 static size_t utf8Len(const std::string& s) { return utf8Chars(s).size(); }
 
-static std::string valueToString(const Value& v, bool nested,
-                                 std::unordered_set<const void*>& seen, int depth);
-std::string Value::toString(bool nested) const {
-    std::unordered_set<const void*> seen;
-    return valueToString(*this, nested, seen, 0);
+// Simple (one-character) Unicode case mapping for upper/lower: ASCII,
+// Latin-1, Greek and Cyrillic. std::toupper only handled ASCII bytes, so
+// upper("héllo") kept the é small and Cyrillic/Greek never changed.
+// Characters whose case change is not one-to-one (ß -> SS, İ) are left
+// unchanged rather than mangled.
+static uint32_t utf8Decode(const std::string& ch) {
+    const unsigned char* u = reinterpret_cast<const unsigned char*>(ch.data());
+    if (ch.size() == 1) return u[0];
+    if (ch.size() == 2) return ((u[0] & 0x1F) << 6) | (u[1] & 0x3F);
+    if (ch.size() == 3) return ((u[0] & 0x0F) << 12) | ((u[1] & 0x3F) << 6) | (u[2] & 0x3F);
+    if (ch.size() == 4) return ((u[0] & 0x07) << 18) | ((u[1] & 0x3F) << 12) | ((u[2] & 0x3F) << 6) | (u[3] & 0x3F);
+    return 0xFFFFFFFFu;
 }
-static std::string valueToString(const Value& self, bool nested,
-                                 std::unordered_set<const void*>& seen, int depth) {
-    const Value& v = self;
-    (void)depth;
-    // Cycle guard: a value that contains itself prints as [...] / %{...}
-    const void* selfPtr = nullptr;
-    if (v.kind == Value::Kind::Arr) selfPtr = v.arr.get();
-    if (v.kind == Value::Kind::Map) selfPtr = v.map.get();
-    if (selfPtr) {
-        if (seen.count(selfPtr))
-            return v.kind == Value::Kind::Arr ? "[...]" : "%{...}";
-        seen.insert(selfPtr);
+static std::string utf8Encode(uint32_t cp) {
+    std::string r;
+    if (cp < 0x80) r += static_cast<char>(cp);
+    else if (cp < 0x800) {
+        r += static_cast<char>(0xC0 | (cp >> 6));
+        r += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        r += static_cast<char>(0xE0 | (cp >> 12));
+        r += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        r += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        r += static_cast<char>(0xF0 | (cp >> 18));
+        r += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        r += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        r += static_cast<char>(0x80 | (cp & 0x3F));
     }
-    struct SeenGuard {
-        std::unordered_set<const void*>& seen; const void* p;
-        ~SeenGuard() { if (p) seen.erase(p); }
-    } guard{seen, selfPtr};
-    switch (v.kind) {
-        case Value::Kind::Nil:  return "nil";
-        case Value::Kind::Num:  return numToString(v.n);
-        case Value::Kind::Bool: return v.b ? "true" : "false";
-        case Value::Kind::Str:  return nested ? quoteString(v.s) : v.s;
-        case Value::Kind::Arr: {
-            std::string r = "[";
-            for (size_t i = 0; i < v.arr->size(); i++) {
-                if (i) r += ", ";
-                r += valueToString((*v.arr)[i], true, seen, depth + 1);
-            }
-            r += "]";
-            return r;
+    return r;
+}
+static uint32_t caseMapCodePoint(uint32_t cp, bool toUpper) {
+    if (toUpper) {
+        if (cp >= 'a' && cp <= 'z') return cp - 32;
+        if ((cp >= 0xE0 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFE)) return cp - 32; // à-ö, ø-þ
+        if (cp == 0xFF) return 0x178;                    // ÿ -> Ÿ
+        if (cp >= 0x3B1 && cp <= 0x3C1) return cp - 32;  // α-ρ
+        if (cp == 0x3C2) return 0x3A3;                   // ς -> Σ
+        if (cp >= 0x3C3 && cp <= 0x3CB) return cp - 32;  // σ-ϋ
+        if (cp >= 0x430 && cp <= 0x44F) return cp - 32;  // а-я
+        if (cp == 0x451) return 0x401;                   // ё -> Ё
+        if (cp == 0x454) return 0x404;                   // є -> Є
+        if (cp == 0x456) return 0x406;                   // і -> І
+        if (cp == 0x457) return 0x407;                   // ї -> Ї
+        if (cp == 0x491) return 0x490;                   // ґ -> Ґ
+        switch (cp) { // Greek with tonos
+            case 0x3AC: return 0x386; case 0x3AD: return 0x388;
+            case 0x3AE: return 0x389; case 0x3AF: return 0x38A;
+            case 0x3CC: return 0x38C; case 0x3CD: return 0x38E;
+            case 0x3CE: return 0x38F;
+            default: return cp;
         }
-        case Value::Kind::Map: {
+    }
+    if (cp >= 'A' && cp <= 'Z') return cp + 32;
+    if ((cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xDE)) return cp + 32; // À-Ö, Ø-Þ
+    if (cp == 0x178) return 0xFF;                        // Ÿ -> ÿ
+    if (cp == 0x1E9E) return 0xDF;                       // ẞ -> ß
+    if (cp >= 0x391 && cp <= 0x3A1) return cp + 32;      // Α-Ρ
+    if (cp >= 0x3A3 && cp <= 0x3AB) return cp + 32;      // Σ-Ϋ (Σ -> σ)
+    if (cp >= 0x410 && cp <= 0x42F) return cp + 32;      // А-Я
+    if (cp == 0x401) return 0x451;
+    if (cp == 0x404) return 0x454;
+    if (cp == 0x406) return 0x456;
+    if (cp == 0x407) return 0x457;
+    if (cp == 0x490) return 0x491;
+    switch (cp) {
+        case 0x386: return 0x3AC; case 0x388: return 0x3AD;
+        case 0x389: return 0x3AE; case 0x38A: return 0x3AF;
+        case 0x38C: return 0x3CC; case 0x38E: return 0x3CD;
+        case 0x38F: return 0x3CE;
+        default: return cp;
+    }
+}
+static std::string caseMapString(const std::string& s, bool toUpper) {
+    std::string out;
+    for (const std::string& ch : utf8Chars(s)) {
+        uint32_t cp = utf8Decode(ch);
+        if (cp == 0xFFFFFFFFu) { out += ch; continue; } // invalid byte: pass through
+        uint32_t mapped = caseMapCodePoint(cp, toUpper);
+        out += (mapped == cp) ? ch : utf8Encode(mapped);
+    }
+    return out;
+}
+
+
+// Printing walks values with an explicit stack, not C++ recursion:
+// a value nested 100000 deep (a <- [a] in a loop) used to segfault the
+// interpreter when printed. Cycle markers ([...] / %{...}) are unchanged.
+static std::string valueToString(const Value& root, bool nested) {
+    struct Item {
+        bool isLit;
+        std::string lit;
+        Value val;
+        static Item Lit(std::string t) { Item i; i.isLit = true; i.lit = std::move(t); return i; }
+        static Item Val(const Value& v) { Item i; i.isLit = false; i.val = v; return i; }
+    };
+    struct Frame {
+        std::vector<Item> items;
+        size_t next = 0;
+        const void* selfPtr = nullptr;
+    };
+    auto scalarText = [](const Value& v, bool nestedFlag, std::string& out) -> bool {
+        switch (v.kind) {
+            case Value::Kind::Nil:  out = "nil"; return true;
+            case Value::Kind::Num:  out = numToString(v.n); return true;
+            case Value::Kind::Bool: out = v.b ? "true" : "false"; return true;
+            case Value::Kind::Str:  out = nestedFlag ? quoteString(v.s) : v.s; return true;
+            case Value::Kind::Range:
+                out = "<range " + std::to_string(static_cast<long long>(v.rangeStart)) +
+                      (v.rangeIncl ? " through " : " to ") +
+                      std::to_string(static_cast<long long>(v.rangeEnd)) + ">";
+                return true;
+            case Value::Kind::Func:
+                out = (v.func && !v.func->name.empty() && v.func->name != "<lambda>")
+                          ? ("<fn " + v.func->name + ">") : "<fn>";
+                return true;
+            case Value::Kind::Native: out = "<native fn>"; return true;
+            default: return false; // Arr / Map expand into frames
+        }
+    };
+    std::string result;
+    std::string rootScalar;
+    if (scalarText(root, nested, rootScalar)) return rootScalar;
+
+    std::unordered_set<const void*> seen;
+    std::vector<Frame> stack;
+    auto pushFrame = [&](const Value& v) {
+        // Caller checked: v is Arr/Map and not already on the path.
+        Frame f;
+        f.selfPtr = (v.kind == Value::Kind::Arr)
+                        ? static_cast<const void*>(v.arr.get())
+                        : static_cast<const void*>(v.map.get());
+        seen.insert(f.selfPtr);
+        if (v.kind == Value::Kind::Arr) {
+            f.items.push_back(Item::Lit("["));
+            for (size_t i = 0; i < v.arr->size(); i++) {
+                if (i) f.items.push_back(Item::Lit(", "));
+                f.items.push_back(Item::Val((*v.arr)[i]));
+            }
+            f.items.push_back(Item::Lit("]"));
+        } else {
             auto tit = v.map->find("__tag");
+            auto eit = v.map->find("__enum");
+            auto rit = v.map->find("__record");
             if (tit != v.map->end() && tit->second.kind == Value::Kind::Str) {
-                std::string r = tit->second.s + "(";
+                f.items.push_back(Item::Lit(tit->second.s + "("));
                 bool first = true;
                 for (size_t i = 0;; i++) {
                     auto ait = v.map->find(std::to_string(i));
                     if (ait == v.map->end()) break;
-                    if (!first) r += ", ";
+                    if (!first) f.items.push_back(Item::Lit(", "));
                     first = false;
-                    r += valueToString(ait->second, true, seen, depth + 1);
+                    f.items.push_back(Item::Val(ait->second));
                 }
-                r += ")";
-                return r;
-            }
-            auto eit = v.map->find("__enum");
-            if (eit != v.map->end() && eit->second.kind == Value::Kind::Str) {
-                return "<enum " + eit->second.s + ">";
-            }
-            auto rit = v.map->find("__record");
-            if (rit != v.map->end() && rit->second.kind == Value::Kind::Str) {
-                std::string r = rit->second.s + "{";
+                f.items.push_back(Item::Lit(")"));
+            } else if (eit != v.map->end() && eit->second.kind == Value::Kind::Str) {
+                f.items.push_back(Item::Lit("<enum " + eit->second.s + ">"));
+            } else if (rit != v.map->end() && rit->second.kind == Value::Kind::Str) {
+                f.items.push_back(Item::Lit(rit->second.s + "{"));
                 bool first = true;
                 for (const auto& kv : *v.map) {
                     if (kv.first == "__record") continue;
                     if (kv.second.kind == Value::Kind::Func || kv.second.kind == Value::Kind::Native) continue;
-                    if (!first) r += ", ";
+                    if (!first) f.items.push_back(Item::Lit(", "));
                     first = false;
-                    r += kv.first + ": " + valueToString(kv.second, true, seen, depth + 1);
+                    f.items.push_back(Item::Lit(kv.first + ": "));
+                    f.items.push_back(Item::Val(kv.second));
                 }
-                r += "}";
-                return r;
-            }
-            if (v.map->count("__set")) {
-                std::string r = "#{";
+                f.items.push_back(Item::Lit("}"));
+            } else if (v.map->count("__set")) {
+                f.items.push_back(Item::Lit("#{"));
                 bool first = true;
                 for (const auto& kv : *v.map) {
                     if (kv.first == "__set") continue;
-                    if (!first) r += ", ";
+                    if (!first) f.items.push_back(Item::Lit(", "));
                     first = false;
-                    r += valueToString(kv.second, true, seen, depth + 1);
+                    f.items.push_back(Item::Val(kv.second));
                 }
-                r += "}";
-                return r;
+                f.items.push_back(Item::Lit("}"));
+            } else {
+                f.items.push_back(Item::Lit("%{"));
+                bool first = true;
+                for (const auto& kv : *v.map) {
+                    if (!first) f.items.push_back(Item::Lit(", "));
+                    first = false;
+                    f.items.push_back(Item::Lit(quoteString(kv.first) + ": "));
+                    f.items.push_back(Item::Val(kv.second));
+                }
+                f.items.push_back(Item::Lit("}"));
             }
-            std::string r = "%{";
-            bool first = true;
-            for (const auto& kv : *v.map) {
-                if (!first) r += ", ";
-                first = false;
-                r += quoteString(kv.first) + ": " + valueToString(kv.second, true, seen, depth + 1);
-            }
-            r += "}";
-            return r;
         }
-        case Value::Kind::Range: {
-            return "<range " + std::to_string(static_cast<long long>(v.rangeStart)) +
-                   (v.rangeIncl ? " through " : " to ") +
-                   std::to_string(static_cast<long long>(v.rangeEnd)) + ">";
+        stack.push_back(std::move(f));
+    };
+
+    pushFrame(root);
+    while (!stack.empty()) {
+        Frame& f = stack.back();
+        if (f.next >= f.items.size()) {
+            seen.erase(f.selfPtr);
+            stack.pop_back();
+            continue;
         }
-        case Value::Kind::Func:
-            return (v.func && !v.func->name.empty() && v.func->name != "<lambda>")
-                       ? ("<fn " + v.func->name + ">") : "<fn>";
-        case Value::Kind::Native: return "<native fn>";
+        Item item = f.items[f.next++];
+        if (item.isLit) { result += item.lit; continue; }
+        std::string text;
+        if (scalarText(item.val, true, text)) { result += text; continue; }
+        const void* ptr = (item.val.kind == Value::Kind::Arr)
+                              ? static_cast<const void*>(item.val.arr.get())
+                              : static_cast<const void*>(item.val.map.get());
+        if (seen.count(ptr)) {
+            result += (item.val.kind == Value::Kind::Arr) ? "[...]" : "%{...}";
+            continue;
+        }
+        pushFrame(item.val); // may reallocate stack; f not used after this
     }
-    return "nil";
+    return result;
+}
+std::string Value::toString(bool nested) const {
+    // Scalar fast path: string "+" calls toString on both sides, and
+    // routing every call through the container walker below made
+    // s <- s + "x" in a loop 2.5x slower.
+    switch (kind) {
+        case Kind::Nil:  return "nil";
+        case Kind::Num:  return numToString(n);
+        case Kind::Bool: return b ? "true" : "false";
+        case Kind::Str:  return nested ? quoteString(s) : s;
+        default:         return valueToString(*this, nested);
+    }
 }
 
-static bool valuesEqual(const Value& a, const Value& b, int depth = 0) {
-    if (depth > 200) return a.arr == b.arr && a.map == b.map; // cycle guard
-    if (a.kind != b.kind) return false;
-    switch (a.kind) {
-        case Value::Kind::Nil:  return true;
-        case Value::Kind::Num:  return a.n == b.n;
-        case Value::Kind::Str:  return a.s == b.s;
-        case Value::Kind::Bool: return a.b == b.b;
-        case Value::Kind::Arr: {
-            if (a.arr->size() != b.arr->size()) return false;
-            for (size_t i = 0; i < a.arr->size(); i++)
-                if (!valuesEqual((*a.arr)[i], (*b.arr)[i], depth + 1)) return false;
-            return true;
-        }
-        case Value::Kind::Map: {
-            if (a.map->size() != b.map->size()) return false;
-            for (const auto& kv : *a.map) {
-                auto it = b.map->find(kv.first);
-                if (it == b.map->end() || !valuesEqual(kv.second, it->second, depth + 1)) return false;
+// Equality walks with an explicit stack and remembers container pairs
+// already being compared, so deeply nested values compare correctly
+// (the old depth-200 guard silently answered false past 200 levels)
+// and two separately built cyclic values with the same shape are equal.
+static bool valuesEqual(const Value& a0, const Value& b0) {
+    std::vector<std::pair<Value, Value>> work;
+    work.emplace_back(a0, b0);
+    std::unordered_set<const void*> seenPairs; // hashed pair of container ptrs
+    auto pairKey = [](const void* x, const void* y) {
+        return reinterpret_cast<const void*>(
+            reinterpret_cast<uintptr_t>(x) * 1000003u ^ reinterpret_cast<uintptr_t>(y));
+    };
+    while (!work.empty()) {
+        auto [a, b] = work.back();
+        work.pop_back();
+        if (a.kind != b.kind) return false;
+        switch (a.kind) {
+            case Value::Kind::Nil:  break;
+            case Value::Kind::Num:  if (a.n != b.n) return false; break;
+            case Value::Kind::Str:  if (a.s != b.s) return false; break;
+            case Value::Kind::Bool: if (a.b != b.b) return false; break;
+            case Value::Kind::Arr: {
+                if (a.arr == b.arr) break;
+                if (a.arr->size() != b.arr->size()) return false;
+                if (!seenPairs.insert(pairKey(a.arr.get(), b.arr.get())).second) break;
+                for (size_t i = 0; i < a.arr->size(); i++)
+                    work.emplace_back((*a.arr)[i], (*b.arr)[i]);
+                break;
             }
-            return true;
+            case Value::Kind::Map: {
+                if (a.map == b.map) break;
+                if (a.map->size() != b.map->size()) return false;
+                if (!seenPairs.insert(pairKey(a.map.get(), b.map.get())).second) break;
+                for (const auto& kv : *a.map) {
+                    auto it = b.map->find(kv.first);
+                    if (it == b.map->end()) return false;
+                    work.emplace_back(kv.second, it->second);
+                }
+                break;
+            }
+            case Value::Kind::Range:
+                if (!(a.rangeStart == b.rangeStart && a.rangeEnd == b.rangeEnd &&
+                      a.rangeIncl == b.rangeIncl && a.rangeStep == b.rangeStep))
+                    return false;
+                break;
+            case Value::Kind::Func:   if (a.func != b.func) return false; break;
+            case Value::Kind::Native: if (a.native != b.native) return false; break;
         }
-        case Value::Kind::Range:
-            return a.rangeStart == b.rangeStart && a.rangeEnd == b.rangeEnd &&
-                   a.rangeIncl == b.rangeIncl && a.rangeStep == b.rangeStep;
-        case Value::Kind::Func: return a.func == b.func;
-        case Value::Kind::Native: return false;
     }
-    return false;
+    return true;
 }
 
 static bool truthy(const Value& v) {
@@ -1284,6 +1430,13 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
     if (op == "+") {
         if (a.kind == Value::Kind::Nil || b.kind == Value::Kind::Nil)
             throw RuntimeError(line, "cannot use '+' with nil — check try_num(...) or make sure both sides have values");
+        if (a.kind == Value::Kind::Str && b.kind == Value::Kind::Str) {
+            std::string r;
+            r.reserve(a.s.size() + b.s.size());
+            r += a.s;
+            r += b.s;
+            return Value::Str(std::move(r));
+        }
         if (a.kind == Value::Kind::Str || b.kind == Value::Kind::Str) {
             return Value::Str(a.toString(false) + b.toString(false));
         }
@@ -1877,9 +2030,16 @@ bool Pattern::match(const Value& v, const EnvPtr& binds) const {
     switch (kind) {
         case PKind::Wildcard:
             return true;
-        case PKind::Binding:
+        case PKind::Binding: {
+            // A name used twice in one pattern must match the same value
+            // both times ([a, a] matches [1, 1], not [1, 2]) instead of
+            // the second binding silently hiding the first.
+            auto existing = binds->vars.find(bind);
+            if (existing != binds->vars.end())
+                return valuesEqual(existing->second, v);
             binds->define(bind, v, true);
             return true;
+        }
         case PKind::Literal:
             return valuesEqual(v, literal);
         case PKind::Array: {
@@ -1892,6 +2052,9 @@ bool Pattern::match(const Value& v, const EnvPtr& binds) const {
                 }
                 auto restArr = std::make_shared<std::vector<Value>>();
                 for (size_t i = elems.size(); i < arr.size(); i++) restArr->push_back(arr[i]);
+                if (binds->vars.count(rest) &&
+                    !valuesEqual(binds->vars.at(rest), Value::Arr(restArr)))
+                    return false;
                 binds->define(rest, Value::Arr(restArr), true);
                 return true;
             }
@@ -1904,9 +2067,11 @@ bool Pattern::match(const Value& v, const EnvPtr& binds) const {
         case PKind::Map: {
             if (v.kind != Value::Kind::Map) return false;
             for (const auto& e : mapEntries) {
+                // A missing key does not match — binding it to nil hid
+                // misspelled keys. Use _ or a guard for "maybe present".
                 auto it = v.map->find(e.first);
-                Value mv = (it != v.map->end()) ? it->second : Value::Nil();
-                if (!e.second.match(mv, binds)) return false;
+                if (it == v.map->end()) return false;
+                if (!e.second.match(it->second, binds)) return false;
             }
             return true;
         }
@@ -1918,11 +2083,13 @@ bool Pattern::match(const Value& v, const EnvPtr& binds) const {
             if (it->second.s != enumTag) return false;
             // Bind payload fields by order: elems[i] matches map field names stored in order under __fields array
             // or positional keys "0","1",...
+            // Payload count must match exactly: S.Circle(r, q) must not
+            // match a Circle that carries only one value (q was nil).
+            size_t payload = 0;
+            while (v.map->count(std::to_string(payload))) payload++;
+            if (payload != elems.size()) return false;
             for (size_t i = 0; i < elems.size(); i++) {
-                std::string key = std::to_string(i);
-                auto fit = v.map->find(key);
-                Value mv = (fit != v.map->end()) ? fit->second : Value::Nil();
-                if (!elems[i].match(mv, binds)) return false;
+                if (!elems[i].match(v.map->at(std::to_string(i)), binds)) return false;
             }
             return true;
         }
@@ -1938,8 +2105,22 @@ Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
         if (arm.guard) {
             try {
                 if (!truthy(arm.guard->eval(binds, I))) continue;
-            } catch (const RuntimeError&) {
-                continue; // guard type errors => arm does not match (see examples/12)
+            } catch (const RuntimeError& e) {
+                // A guard that cannot compare its value (n < 0 when n is
+                // a list, examples/12) means "this arm does not match".
+                // Real mistakes — an undefined name, a failed call —
+                // must surface, not silently skip to the next arm.
+                std::string msg = e.what();
+                bool typeMismatch =
+                    msg.rfind("operator ", 0) == 0 ||
+                    msg.find("expects") != std::string::npos ||
+                    msg.find("cannot index") != std::string::npos ||
+                    msg.find("cannot access field") != std::string::npos ||
+                    msg.find("cannot call") != std::string::npos ||
+                    msg.find("cannot iterate") != std::string::npos ||
+                    msg.find("with nil") != std::string::npos;
+                if (!typeMismatch) throw;
+                continue;
             }
         }
         if (arm.blockBody) return arm.blockBody->exec(binds, I);
@@ -1957,10 +2138,17 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
             if (val.kind == Value::Kind::Arr) {
                 for (const auto& x : *val.arr) v->push_back(x);
             } else if (val.kind == Value::Kind::Range) {
+                // [...(0 to 10 by 2)] must step by 2 like repeat does;
+                // it used to ignore the step and yield every number.
+                double step = val.rangeStep == 0 ? 1.0 : val.rangeStep;
                 double cur = val.rangeStart;
-                while (val.rangeIncl ? cur <= val.rangeEnd : cur < val.rangeEnd) {
+                auto inRange = [&]() {
+                    if (step > 0) return val.rangeIncl ? cur <= val.rangeEnd : cur < val.rangeEnd;
+                    return val.rangeIncl ? cur >= val.rangeEnd : cur > val.rangeEnd;
+                };
+                while (inRange()) {
                     v->push_back(Value::Num(cur));
-                    cur += 1.0;
+                    cur += step;
                 }
             } else {
                 throw RuntimeError(line, "spread expects array or range");
@@ -3138,17 +3326,13 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("upper", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "upper expects a string");
-        std::string s = args[0].s;
-        for (auto& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        return Value::Str(s);
+        return Value::Str(caseMapString(args[0].s, true));
     });
 
     def("lower", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "lower expects a string");
-        std::string s = args[0].s;
-        for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return Value::Str(s);
+        return Value::Str(caseMapString(args[0].s, false));
     });
 
     def("split", [](std::vector<Value>& args) -> Value {
@@ -3423,16 +3607,12 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("to_upper", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "to_upper expects a string");
-        std::string s = args[0].s;
-        for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        return Value::Str(s);
+        return Value::Str(caseMapString(args[0].s, true));
     });
     def("to_lower", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "to_lower expects a string");
-        std::string s = args[0].s;
-        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return Value::Str(s);
+        return Value::Str(caseMapString(args[0].s, false));
     });
     def("index_of", [](std::vector<Value>& args) -> Value {
         if (args.size() == 2 && args[0].kind == Value::Kind::Arr) {
@@ -4623,9 +4803,35 @@ private:
         }
         if (check(Tok::Assert)) {
             int l = advance().line;
-            ExprPtr cond = expression();
+            ExprPtr cond;
             ExprPtr msg = nullptr;
-            if (match(Tok::Comma)) msg = expression();
+            // assert(cond, "msg"); is the parenthesised form people
+            // naturally write — without it, that parsed as asserting a
+            // tuple (cond, "msg"), which is always truthy, so the
+            // assert silently never failed. But assert (x) == 6; is a
+            // grouped condition: only treat '(' as the call form when
+            // its matching ')' is followed by ';' or ','.
+            bool parenForm = false;
+            if (check(Tok::LParen)) {
+                int depth = 0;
+                for (size_t i = pos; i < toks.size(); i++) {
+                    if (toks[i].type == Tok::LParen) depth++;
+                    else if (toks[i].type == Tok::RParen && --depth == 0) {
+                        Tok after = (i + 1 < toks.size()) ? toks[i + 1].type : Tok::Eof;
+                        parenForm = (after == Tok::Semi || after == Tok::Comma);
+                        break;
+                    }
+                }
+            }
+            if (parenForm && match(Tok::LParen)) {
+                cond = expression();
+                if (match(Tok::Comma)) msg = expression();
+                expect(Tok::RParen, "expected ')' after assert(...)");
+                if (!msg && match(Tok::Comma)) msg = expression();
+            } else {
+                cond = expression();
+                if (match(Tok::Comma)) msg = expression();
+            }
             expect(Tok::Semi, "expected ';' after assert");
             return std::make_shared<AssertStmt>(cond, msg, l);
         }

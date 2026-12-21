@@ -212,4 +212,52 @@ check("is unit variant", Status.Ok is Status);
 check("sorted nan throws", throws(() ==> sorted([3, sqrt(-1), 1])));
 check("sorted cmp nan throws", throws(() ==> sorted([3, 1, 2], (u, v) ==> sqrt(-1))));
 
+
+// Deep values, match honesty, assert form (2026-12-21 deep session)
+// Printing/comparing deeply nested values must not crash or lie:
+// equality used to answer false past 200 levels, printing segfaulted.
+deep_a <- [1];
+deep_b <- [1];
+repeat 5000 times { deep_a <- [deep_a]; deep_b <- [deep_b]; }
+check("deep equality", deep_a == deep_b);
+check("deep print", len(str(deep_a)) == 10003);
+cyc_a <- [1, 2]; cyc_a[0] <- cyc_a;
+cyc_b <- [1, 2]; cyc_b[0] <- cyc_b;
+check("cyclic equality same shape", cyc_a == cyc_b);
+check("native fn equals itself", print == print and not (print == len));
+
+// assert(cond, "msg") must actually fail when cond is false — it used
+// to parse as asserting a tuple, which is always truthy.
+assert(true, "never shown");
+assert 1 == 1, "never shown either";
+check("assert paren form passes when true", true);
+check("assert paren form fails when false", throws(() ==> { assert(false, "boom"); }));
+
+// Match: missing map keys and wrong enum arity do not match, a name
+// bound twice must agree, guard mistakes surface instead of skipping.
+check("match missing map key no match",
+      (match %{a: 1} { %{b: x} => "bound", _ => "no" }) == "no");
+check("match present nil map key matches",
+      (match %{b: nil} { %{b: x} => "present", _ => "no" }) == "present");
+enum MatchShape { Circle(r), Rect(w, h) }
+check("match enum arity exact",
+      (match MatchShape.Circle(3) { MatchShape.Circle(r, q) => "wrong", MatchShape.Circle(r) => r, _ => 0 }) == 3);
+check("match duplicate binding agrees",
+      (match [1, 1] { [a, a] => a, _ => "no" }) == 1);
+check("match duplicate binding disagrees",
+      (match [1, 2] { [a, a] => a, _ => "no" }) == "no");
+check("match guard undefined name throws",
+      throws(() ==> match 5 { n when nope_guard_xyz > 3 => "big", _ => "small" }));
+classify_guard(v) ==> match v { n when n < 0 => "neg", [x] => "one", _ => "other" };
+check("match guard type mismatch falls through", classify_guard([42]) == "one");
+
+// Spread respects the range step, in both directions
+check("spread range step", [...(0 to 10 by 2)] == [0, 2, 4, 6, 8]);
+check("spread range descending", [...(5 through 1 by -1)] == [5, 4, 3, 2, 1]);
+
+// upper/lower are Unicode-aware, not ASCII-only
+check("upper latin-1", upper("héllo") == "HÉLLO" and lower("HÉLLO") == "héllo");
+check("upper cyrillic", upper("привет") == "ПРИВЕТ" and lower("ПРИВЕТ") == "привет");
+check("upper greek", upper("αβγς") == "ΑΒΓΣ" and lower("ΑΒΓΣ") == "αβγσ");
+
 print("audit suite:", passed, "checks passed");

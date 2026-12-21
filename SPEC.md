@@ -135,3 +135,28 @@ types for operator errors) — no generic syntax hint.
 - Error hints name the actual problem (operand kinds for operator errors)
   and cover indexing, `in`, fields, `is`, JSON, bitwise, sorted compare,
   enum arity, duplicate parameters, unknown record/trait, slices and asserts.
+
+## 12. Deep values, match honesty, assert form (2026-12-21)
+
+- Printing and `==`/`!=` walk values without a depth limit: a value
+  nested 100000 deep prints and compares correctly (printing used to
+  crash; equality used to answer `false` past 200 levels). Two
+  separately built cyclic values with the same shape are equal.
+  A native function equals itself (`print == print`).
+- `assert(cond, "msg");` and `assert cond, "msg";` both work and fail
+  when `cond` is false. `assert (x) == 6;` is a grouped condition.
+- Match patterns tell the truth: a map pattern key that is absent does
+  not match (a present `nil` does); an enum pattern must name exactly
+  the payload count; a name bound twice in one pattern must match the
+  same value both times (`[a, a]` matches `[1, 1]`, not `[1, 2]`).
+  A guard that cannot compare its value (e.g. `n < 0` when `n` is a
+  list) skips the arm; a guard mistake such as an undefined name is a
+  runtime error, not a silent skip.
+- Spreading a range respects its step and direction:
+  `[...(0 to 10 by 2)]` is `[0, 2, 4, 6, 8]`,
+  `[...(5 through 1 by -1)]` is `[5, 4, 3, 2, 1]`.
+- `upper`/`lower` (and `to_upper`/`to_lower`) map Latin-1, Greek and
+  Cyrillic letters as well as ASCII. Characters whose case change is
+  not one-to-one (`ß`, `İ`) are left unchanged.
+- std/text `repeat_text(s, n)`: `n` must be a whole number; the text
+  is built by doubling, so large repeats stay fast.

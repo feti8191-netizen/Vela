@@ -55,3 +55,9 @@ Goal: a serious, powerful language — not a toy. Milestones, in order:
    (2026-12-20 evening: silent-wrong-answer sweep — JSON internal-key leaks,
    record typo fields, unknown `is` types, string/bitwise/sorted truncation
    all now clean errors with hints; see SPEC §11.)
+   (2026-12-21: deep values no longer crash printing or lie in `==`;
+   match patterns require present keys/exact enum arity/agreeing
+   duplicate bindings and guard mistakes surface; `assert(cond, "msg")`
+   actually asserts; range spread respects step; upper/lower are
+   Unicode-aware; string building ~5x faster, repeat_text by doubling.
+   See SPEC §12.)

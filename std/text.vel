@@ -24,8 +24,18 @@ count_char(s, ch) ==> {
 repeat_text(s, n) ==> {
     // repeat a text n times: repeat_text("ha", 3) is "hahaha"
     when n < 0 { throw "repeat_text count must not be negative"; }
+    when n != floor(n) { throw "repeat_text count must be a whole number, got " + str(n); }
+    // Build by doubling: appending one copy at a time copies the whole
+    // text every step, so 100000 repeats took seconds. Doubling the
+    // chunk keeps the total copying proportional to the result size.
     out <- "";
-    repeat n times { out <- out + str(s); }
+    chunk <- str(s);
+    left <- n;
+    until left == 0 {
+        when left % 2 == 1 { out <- out + chunk; }
+        left <- floor(left / 2);
+        when left > 0 { chunk <- chunk + chunk; }
+    }
     -> out;
 };
 title_case(s) ==> {
