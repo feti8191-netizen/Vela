@@ -1,0 +1,50 @@
+# Vela benchmarks
+
+Small, fixed programs that measure the interpreter on real shapes of
+work. Every program prints a checkable result (stated in its header
+comment), uses no randomness, and runs the same data every time, so
+numbers are comparable across changes and machines.
+
+## Run
+
+From this folder, with `vela` built at the repository root:
+
+```sh
+./run.py            # uses ../vela
+./run.py /path/to/vela
+```
+
+Each benchmark runs 3 times; the best (least noisy) time is reported.
+
+## The programs
+
+| File | Measures |
+|------|----------|
+| `bench_fib.vel` | Recursive `fib(25)` — function calls + arithmetic |
+| `bench_loop.vel` | Plain loop summing 1..2,000,000 |
+| `bench_maps.vel` | 100,000 map increments over 500 keys |
+| `bench_sort.vel` | `sorted()` on 20,000 fixed scrambled numbers |
+| `bench_strings.vel` | 50,000 `text +=` appends, then `join` of 20,000 parts |
+
+## Measured
+
+2026-12-22, Linux x86-64 (shared CI-class VM, so treat absolute times
+as rough; ratios between runs on the same machine are the signal):
+
+```
+bench_fib.vel         1.96 s   fib(25) = 75025
+bench_loop.vel        0.75 s   sum 2000001000000
+bench_maps.vel        0.26 s   keys 500 total 100000 word7 200
+bench_sort.vel        0.04 s   first 0 last 19999 sum 199990000
+bench_strings.vel     0.17 s   len 250000 joined len 99999
+```
+
+`bench_strings.vel` was 1.88 s before 2026-12-22: `text += piece` in a
+loop copied the whole string on every append (quadratic). It now
+appends in place, which is safe because strings are values in Vela —
+another name holding the old text has its own copy.
+
+Rule (ROADMAP item 8): no performance claim in the docs without a
+benchmark here that reproduces it. When you change the interpreter,
+run these before and after and update the table with the date and
+machine.

@@ -138,7 +138,7 @@ stringify_pretty(v, indent := "  ") ==> {
             until _json_i >= len(_json_keys) {
                 _json_key := _json_keys[_json_i];
                 _json_field := _json_values[_json_i];
-                when _json_key != "__record" and type(_json_field) != "fn" {
+                when _json_key != "__record" and _json_key != "__record_id" and type(_json_field) != "fn" {
                     push(_json_parts, _json_pad_for(depth + 1) + json_stringify(_json_key) + ": " +
                                 _json_render(_json_field, depth + 1));
                 }

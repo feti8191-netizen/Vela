@@ -1,0 +1,7 @@
+// Benchmark: recursive fib — function call + arithmetic dispatch.
+// Expected output: fib(25) = 75025
+fib(n) ==> {
+    when n < 2 { -> n; }
+    -> fib(n - 1) + fib(n - 2);
+};
+print("fib(25) =", fib(25));

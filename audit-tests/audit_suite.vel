@@ -634,4 +634,130 @@ check("json: strict numbers reject 1-2/+1/01/1..2, accept exponents",
 check("json: raw control character in string rejected",
       throws(() ==> json_parse("\"a\nb\"")));
 
+// =====================================================================
+// 29. Defer errors, match-pattern typos, enum named args, declarations
+// (2026-12-22 deep session) — four silent-wrong-answer bugs:
+// a throw inside defer vanished on return/bail/skip; a typo'd enum
+// variant in a match pattern silently fell to the catch-all; enum
+// constructor named arguments bound positionally (reordering swapped
+// fields); a declaration silently overwrote a := variable. Plus:
+// importing a folder silently succeeded, and text += in a loop must
+// append without changing value semantics for other names.
+// =====================================================================
+defer_boom() ==> { throw "defer boom"; };
+defer_return() ==> { defer defer_boom(); -> 7; };
+check("defer: error on return propagates, not swallowed",
+      throws(() ==> defer_return()));
+defer_order <- [];
+defer_all() ==> {
+    defer push(defer_order, "first");
+    defer defer_boom();
+    defer push(defer_order, "last");
+    -> 1;
+};
+check("defer: every defer runs even when one throws",
+      throws(() ==> defer_all()) and defer_order == ["last", "first"]);
+defer_loop() ==> {
+    repeat 3 times { defer defer_boom(); bail; }
+    -> "escaped";
+};
+check("defer: error on bail propagates", throws(() ==> defer_loop()));
+
+enum AuditShape { Rect(w, h), Dot }
+check("match: typo'd variant errors instead of catch-all",
+      throws(() ==> match AuditShape.Rect(3, 4) {
+          AuditShape.Rct(w, h) => w, _ => -1 }));
+check("match: unknown enum in pattern errors",
+      throws(() ==> match AuditShape.Rect(3, 4) {
+          Nope.Rect(w, h) => w, _ => -1 }));
+check("match: correct enum pattern still matches",
+      (match AuditShape.Rect(3, 4) {
+          AuditShape.Rect(w, h) => w + h, _ => -1 }) == 7);
+audit_rect := AuditShape.Rect(h := 4, w := 3);
+check("enum: named arguments bind by name, not position",
+      audit_rect.w == 3 and audit_rect.h == 4);
+check("enum: unknown named argument errors",
+      throws(() ==> AuditShape.Rect(z := 3, h := 4)));
+check("enum: duplicate named argument errors",
+      throws(() ==> AuditShape.Rect(w := 3, w := 4)));
+
+decl_clash() ==> { fixed := 1; fixed() ==> 2; -> fixed; };
+check("decl: function cannot overwrite a := variable",
+      throws(() ==> decl_clash()));
+audit_redecl() ==> 1;
+audit_redecl() ==> 2;
+check("decl: redeclaring a function replaces it", audit_redecl() == 2);
+
+record AuditPoint { a: num }
+audit_old := new AuditPoint{a: 1};
+record AuditPoint { b: num }
+check("record: old instance fails is after redeclaration",
+      (audit_old is AuditPoint) == false and
+      (new AuditPoint{b: 2} is AuditPoint) == true);
+
+check("import: a folder is not a module",
+      throws(() ==> { import "../std"; }));
+check("import: missing module error lists searched places",
+      throws(() ==> { import "definitely_missing_12345.vel"; }));
+
+audit_text <- "sail";
+audit_alias := audit_text;
+audit_text += " on";
+check("text += appends; other names keep the old value",
+      audit_text == "sail on" and audit_alias == "sail");
+
+// =====================================================================
+// 30. Crashes, hangs, and silent wrong answers (2026-12-22, part 2)
+// union/intersect/difference segfaulted on non-sets; sorted with an
+// inconsistent compare function segfaulted; range iteration hung at
+// 1e18; sets merged distinct numbers that print alike; gcd(1e20)
+// was negative; float ranges emitted the exclusive endpoint; slice
+// bounds cast inf/huge to garbage; chunks accepted negative sizes;
+// subnormal literals were rejected; selective import leaked
+// __-private names.
+// =====================================================================
+check("set ops: non-set arguments throw, never crash",
+      throws(() ==> union(#{1}, [2])) and
+      throws(() ==> intersect(#{1}, "x")) and
+      throws(() ==> difference(%{a: 1}, #{1})) and
+      union(#{1, 2}, #{2, 3}) == #{1, 2, 3});
+audit_xs <- [];
+repeat i from 0 to 17 { push(audit_xs, i); }
+check("sorted: inconsistent compare function cannot crash",
+      len(sorted(audit_xs, (a, b) ==> -1)) == 17);
+check("range: huge-magnitude range terminates with len elements",
+      len([...(1e18 through 1e18)]) == 1);
+audit_count <- 0;
+repeat 100000 times { audit_count += 1; }
+check("repeat: 100000 times runs exactly 100000 times",
+      audit_count == 100000);
+check("range: len and spread agree on fractional steps",
+      len(0 to 0.9 by 0.3) == len([...(0 to 0.9 by 0.3)]));
+check("range: float range excludes the exclusive endpoint",
+      len([...(0 to 1 by 0.1)]) == 10 and
+      [...(0 to 1 by 0.1)][9] < 1);
+audit_a := 1.000000000000010;
+audit_b := 1.000000000000011;
+check("sets: distinct numbers that print alike stay distinct",
+      audit_a != audit_b and set_has(#{audit_a}, audit_b) == false and
+      len(#{audit_a, audit_b}) == 2);
+check("gcd/lcm: large values, no negative gcd",
+      gcd(1e20, 1e20) == 1e20 and gcd(12, 18) == 6 and
+      lcm(4, 6) == 12 and throws(() ==> gcd(sqrt(-1), 2)));
+check("slice: huge bounds clamp, nan bounds throw",
+      [1, 2, 3][0:1e20] == [1, 2, 3] and
+      throws(() ==> [1, 2, 3][0:sqrt(-1)]));
+check("chunks: negative and nan sizes throw",
+      throws(() ==> chunks([1, 2, 3], -1)) and
+      throws(() ==> chunks([1, 2, 3], sqrt(-1))));
+check("numbers: subnormals are valid doubles",
+      num("5e-324") > 0 and num("1e-320") > 0 and
+      throws(() ==> num("1e999")));
+check("sign: sign of nan is nan", sign(sqrt(-1)) != sign(sqrt(-1)));
+check("import: selective import cannot take __-private names",
+      throws(() ==> { import { __secret } from "import_helper.vel"; }));
+import { public_value } from "import_helper.vel";
+check("import: selective import of a public name works",
+      public_value == 7);
+
 print("audit suite:", passed, "checks passed");

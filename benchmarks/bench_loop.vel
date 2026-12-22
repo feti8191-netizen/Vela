@@ -1,0 +1,9 @@
+// Benchmark: plain loop + arithmetic — sum 1..2,000,000.
+// Expected output: sum 2000001000000
+total <- 0;
+i <- 1;
+until i > 2000000 {
+    total += i;
+    i += 1;
+}
+print("sum", total);

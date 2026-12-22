@@ -6,6 +6,58 @@ the scenario suites pass before a change is recorded here).
 
 ## Unreleased
 
+Deep session 2026-12-22: import search path, committed benchmarks, and
+a crash/hang/silent-wrong-answer sweep (audit suite now 195 checks in
+30 sections).
+
+### Added
+
+- Import resolution now falls back to each `VELA_PATH` folder and then
+  to the folder containing the `vela` executable, so
+  `import "std/math.vel"` works from any project folder while `std/`
+  sits beside the binary. Missing-module errors list every place
+  searched and explain the rule.
+- `benchmarks/` — five fixed programs (fib, loop, maps, sort, string
+  building) with a runner and dated measurements, so performance
+  claims are reproducible.
+
+### Fixed
+
+- Segfaults: `union`/`intersect`/`difference` (and `set_*` aliases) on
+  non-set arguments; `sorted` with an inconsistent compare function
+  (now a merge sort, stable and crash-proof).
+- Hang: range iteration at huge magnitudes (`1e18 through 1e18`) and
+  float ranges emitting the exclusive endpoint — iteration is now
+  count-based, so spread/`repeat`/`len` agree.
+- `defer` errors were silently swallowed on `->`/`bail`/`skip`; every
+  defer now runs and its error propagates.
+- Match patterns with a typo'd enum/variant silently fell to the
+  catch-all; they now error naming the real variants. Enum
+  constructor named arguments bound positionally (reordering swapped
+  fields); they now bind by name and validate.
+- A declaration could silently overwrite a `:=` variable in the same
+  scope; it now errors (redeclaration of the same kind still
+  replaces). Old record instances now fail `is` after redeclaration.
+- Sets merged distinct numbers that print alike
+  (`1.000000000000010` vs `...011`); membership keys are now exact.
+- `gcd(1e20, 1e20)` was negative, `gcd(nan, 2)` answered 2, `lcm`
+  overflowed; all fixed. `sign(nan)` is `nan`, not 0.
+- Slice bounds cast inf/huge values to garbage (`[1,2,3][0:1e20]` was
+  `[]`); huge bounds clamp, nan/inf throw. `chunks` accepted
+  negative/nan sizes. Subnormal numbers (`1e-320`, `5e-324`) were
+  rejected as out of range in literals, `num()`, and JSON.
+- Selective import could take `__`-private names; module load errors
+  now name the module and line and are catchable; module-function
+  errors name the module file/line; importing the main program back
+  is circular instead of re-executing it; deep import chains no
+  longer leak file descriptors; `p is T.Point` / `x is T.Shape`
+  through a namespace now answer correctly. Importing a directory
+  silently succeeded; it now errors.
+- `text += piece` in a loop copied the whole string every append
+  (quadratic); it now appends in place — string-building benchmark
+  1.88 s → 0.17 s, with value semantics for other names preserved.
+
+
 Standard-library lock-in: every `std/` module was rewritten against a
 shared contract — bad input throws a message naming the function,
 what it got, and how to fix the call; nothing silently guesses. Each

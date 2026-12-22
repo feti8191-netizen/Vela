@@ -286,10 +286,12 @@ lines.
   first. On Windows, work inside WSL — native Windows builds do not work
   yet. The build is one large file compiled with `-O3`, so a silent minute
   is normal.
-- **`cannot open module 'std/math.vel'`:** your file is not in the
-  repository folder and you are not running from there. Move the file into
-  the repository folder, run from there, or copy `std/` next to your file
-  (see [Modules](#modules-and-the-standard-library)).
+- **`cannot open module 'std/math.vel'`:** Vela looks beside your file,
+  then in the current folder, then in each `VELA_PATH` folder, then
+  beside the `vela` program itself — so `std/...` works from anywhere
+  while `std/` sits next to the binary. The error lists every place
+  searched; check the spelling against it (see
+  [Modules](#modules-and-the-standard-library)).
 - **`error: cannot open <file>`:** the path you passed does not exist from
   the current folder. Check the spelling and where you are (`pwd`).
 - **Your program never ran and help/version printed instead:** an argument
@@ -393,7 +395,7 @@ The regression suites live in `audit-tests/`; run them from the repo
 root so `std/...` imports resolve:
 
 ```bash
-./vela audit-tests/audit_suite.vel            # 166 checks in 28 sections
+./vela audit-tests/audit_suite.vel            # 195 checks in 30 sections
 ./vela audit-tests/std_all.vel                # 80 behaviour checks, all 33 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
@@ -441,7 +443,9 @@ match what you just read.
 - **Recursion is capped** at call depth 2000, with a clean error rather
   than a crash.
 - **POSIX build only** (Linux/macOS/WSL); no native Windows build yet.
-- **Imports have no search path** — see the module rule above.
+- **Imports** resolve beside the importing file, then the current
+  folder, then `VELA_PATH`, then beside the `vela` binary (how `std/`
+  is found from anywhere) — see the module rule above.
 - **Programs are trusted code.** Builtins can read/write files and
   `run(...)` executes shell commands, so treat `.vel` files like shell
   scripts: only run ones you trust.

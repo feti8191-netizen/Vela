@@ -1,0 +1,13 @@
+// Benchmark: sorting — build 20,000 numbers in a fixed scrambled order
+// (no randomness, so every run sorts the same data), then sorted().
+// Expected output: first 0 last 19999 sum 199990000
+nums <- [];
+i <- 0;
+repeat 20000 times {
+    push(nums, (i * 7919) % 20000);
+    i += 1;
+}
+ordered := sorted(nums);
+total <- 0;
+repeat n in ordered { total += n; }
+print("first", ordered[0], "last", ordered[19999], "sum", total);

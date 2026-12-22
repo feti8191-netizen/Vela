@@ -30,14 +30,13 @@ After it, an **Output:** block shows exactly what it prints, so you can
 check your run. Save the block in a file (for example `try.vel`) in the
 repo root and run `./vela try.vel`, or paste it into the REPL.
 
-> **Important — where you run from.** Imports like `import "std/math.vel"`
-> are resolved relative to the file doing the import, and then relative to
-> your current working directory. There is no global `std/` search path.
-> So **run your programs from the repo root** (the folder containing
-> `std/`), or keep a copy of `std/` next to your file. If your file lives
-> somewhere else you will get `cannot open module 'std/math.vel'` — that
-> error almost always means "wrong folder", not "broken code". Part E
-> explains this in full.
+> **Where imports look.** Imports like `import "std/math.vel"` are
+> resolved relative to the file doing the import, then your current
+> working directory, then each folder in the `VELA_PATH` environment
+> variable, and finally relative to the folder containing the `vela`
+> program itself. That last step means `std/...` works from any folder,
+> as long as `std/` sits beside the binary — you do not need to copy it
+> or run from the repo root. Part E explains this in full.
 
 ---
 
@@ -1611,16 +1610,15 @@ print(M.clamp(15, 0, 10));
 10
 ```
 
-> **Where imports look — read this before your first import fails.**
-> The path is resolved **relative to the file doing the import**, and
-> then relative to your **current working directory**. There is no
-> built-in search path and `std/` is not embedded in the interpreter.
-> Practical rule: **run from the repo root** (the folder containing
-> `std/`), or copy `std/` next to your own file. The same program saved
-> in another folder and run from elsewhere fails with
-> `cannot open module 'std/math.vel'` — check your folder first, your
-> code second. This applies in the REPL too: start `./vela` from the
-> repo root if you want to import `std/...`.
+> **Where imports look.** The path is resolved, in order: relative to
+> the **file doing the import**, then your **current working
+> directory**, then each folder in the **`VELA_PATH`** environment
+> variable (colon-separated, like `PATH`), and finally relative to the
+> **folder containing the `vela` program**. That last step is how
+> `import "std/math.vel"` works from your own project folder anywhere:
+> the bundled `std/` sits beside the binary. A `std/` folder beside
+> your own file shadows the bundled one. If an import fails, the error
+> lists every place that was searched.
 
 Two other import forms:
 
@@ -1807,7 +1805,7 @@ The repository ships its regression suites in `audit-tests/`. Run
 them from the repo root (so `std/...` imports resolve):
 
 ```bash
-./vela audit-tests/audit_suite.vel            # 166 checks in 28 sections
+./vela audit-tests/audit_suite.vel            # 195 checks in 30 sections
 ./vela audit-tests/std_all.vel                # 80 behaviour checks, all 33 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks

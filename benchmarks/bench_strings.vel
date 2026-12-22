@@ -1,0 +1,8 @@
+// Benchmark: string building — 50,000 appends in a loop, then join.
+// Expected output: len 250000 joined len 99999
+text <- "";
+repeat 50000 times { text += "vela "; }
+parts <- [];
+repeat 20000 times { push(parts, "sail"); }
+joined := join(parts, "-");
+print("len", len(text), "joined len", len(joined));

@@ -1,0 +1,13 @@
+// Benchmark: map-heavy counting — 100,000 word counts over 500 keys.
+// Expected output: keys 500 total 100000 word7 200
+counts <- %{};
+i <- 0;
+repeat 100000 times {
+    key := "word" + str(i % 500);
+    when key in counts { counts[key] += 1; }
+    else { counts[key] <- 1; }
+    i += 1;
+}
+total <- 0;
+repeat k in keys(counts) { total += counts[k]; }
+print("keys", len(counts), "total", total, "word7", counts["word7"]);

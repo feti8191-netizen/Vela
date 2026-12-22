@@ -21,8 +21,8 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   (WSL is the Windows path).
 - Tests today: the examples act as smoke tests, and the real
   regression gate is committed in `audit-tests/` with documented run
-  commands (README Tests section): `audit_suite.vel` (166 checks in
-  28 sections), `std_all.vel` (80 behaviour checks over all 33 std
+  commands (README Tests section): `audit_suite.vel` (195 checks in
+  30 sections), `std_all.vel` (80 behaviour checks over all 33 std
   modules), and five `scenarios_*.vel` suites of whole small programs
   with exact expected outputs (core 7 programs/46 checks, text 131,
   collections 194, math 113, system 82).
@@ -48,7 +48,8 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 - **Modules** — `import "path" as Name`, selective
   `import { f } from "path"`, bare import, caching, circular-import
   detection. Resolution is relative to the importing file, then the
-  working directory; there is no search path yet.
+  working directory, then `VELA_PATH`, then beside the `vela`
+  executable (so `std/` works from any project folder).
 - **Builtins** — collections, strings (UTF-8 aware), math, JSON, regex,
   hex/base64, files, environment, and process execution (`run(...)`).
 - **Standard library** — 33 modules in `std/` (list/map/set/str/text/
@@ -66,6 +67,13 @@ One line each; detail in SPEC §11–§12.
   present keys, exact enum arity, and agreeing duplicate bindings;
   `assert(cond, "msg")` actually asserts; range spread respects step;
   `upper`/`lower` are Unicode-aware; string building by doubling.
+- 2026-12-22: crash/hang/silent-wrong sweep — `union`/`sorted`
+  segfaults, range hang at 1e18, defer errors swallowed, match-pattern
+  and enum named-argument typos, declaration overwriting `:=`,
+  selective-import `__` leak, module error attribution, main-program
+  re-execution; import search path (`VELA_PATH` + beside the binary);
+  committed benchmarks; `text +=` in a loop ~11x faster. Audit suite
+  195 checks in 30 sections.
 - 2026-12-21 (std lock-in, Unreleased in CHANGELOG): all 33 std modules
   rewritten to one contract — named throw on bad input, no silent
   guesses, mutation stated per function; 22 functions added (191
@@ -113,17 +121,17 @@ checkable, and the examples staying green is a condition of every item.
    every public function in real programs, and README/TUTORIAL/SPEC
    list all 191. The standing part is keeping new functions to the
    same bar.)
-7. **Import ergonomics.** A beginner's own project folder should be able
-   to use `std/` without copying it or running from the repository root.
-   Acceptance: a documented resolution rule (for example a search path
-   relative to the interpreter or an environment variable) that the
-   README can state in one sentence, with the old relative behavior
-   preserved for existing programs.
-8. **Performance, measured.** Profile dispatch/collections/strings and
-   benchmark real programs (fib, sort, string building, map-heavy)
-   before/after every change; benchmark programs are committed so numbers
-   are reproducible. Acceptance: no performance claim in docs without a
-   committed benchmark that reproduces it.
+7. **Import ergonomics.** Done 2026-12-22: resolution is importing
+   file's folder → working directory → `VELA_PATH` → beside the `vela`
+   executable, so a beginner's own project folder uses `std/` without
+   copying it, and the old relative behaviour is preserved. The
+   standing part is keeping the rule documented in one sentence.
+8. **Performance, measured.** Benchmarks committed 2026-12-22 in
+   `benchmarks/` (fib, loop, maps, sort, strings) with a runner and
+   dated measurements; `text +=` string building fixed under them
+   (1.88 s → 0.17 s). Acceptance stands: no performance claim in docs
+   without a committed benchmark that reproduces it, and profile
+   dispatch/collections before/after future changes.
 
 ### Later (reach)
 
@@ -169,8 +177,9 @@ checkable, and the examples staying green is a condition of every item.
 - Numbers are doubles (large integers lose precision); recursion is
   capped at call depth 2000 with a clean error.
 - POSIX build only (Linux/macOS/WSL); no native Windows build.
-- Imports resolve relative to the importing file, then the working
-  directory — no search path, std not embedded.
+- Imports resolve beside the importing file, then the working
+  directory, then `VELA_PATH`, then beside the executable; `std/` is
+  not embedded in the binary, it must sit beside it.
 
 ## Design boundary
 

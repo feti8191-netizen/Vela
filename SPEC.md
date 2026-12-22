@@ -412,9 +412,12 @@ repeat 3 times { print("hi"); }
   error). Outside a loop they are a runtime error.
 - `defer stmt;` runs at exit of the enclosing **block**, last-in-first-out,
   including on `throw` and on `->` return; inside a loop it is
-  per-iteration. It accepts only a binding or expression statement
-  (`defer throw "x";` is a parse error). **Known limit:** top-level `defer`
-  (no enclosing block) never runs (§15).
+  per-iteration. Every defer runs even if one throws. A defer error on
+  a normal exit, `->`, `bail`, or `skip` propagates (catchable); if an
+  error is already in flight, that error wins and the defer failure is
+  named in its message. It accepts only a binding or expression
+  statement (`defer throw "x";` is a parse error). **Known limit:**
+  top-level `defer` (no enclosing block) never runs (§15).
 
 ```vela
 trace() ==> {
@@ -671,7 +674,11 @@ return from the enclosing function.
 Match honesty rules:
 
 - A map pattern key that is absent does not match (a present `nil` does).
-- An enum pattern must name exactly the payload count.
+- An enum pattern with the wrong payload count simply does not match
+  (a later arm with the right count can still win); an unknown enum or
+  variant name in a pattern is a runtime error, because it is always a
+  typo. Enum constructors bind named arguments by name
+  (`Rect(h := 4, w := 3)`), and unknown/duplicate names throw.
 - A name bound twice in one pattern must match the same value both times
   (`[a, a]` matches `[1, 1]`, not `[1, 2]`).
 - A guard that cannot compare its value (e.g. `n < 0` when `n` is a list)
@@ -686,15 +693,24 @@ import "std/list.vel" as L;               // namespace map: L.head(xs)
 import { head, tail } from "std/list.vel"; // selective; missing export throws
 ```
 
-- Resolution: relative to the importing file's directory, then as given
-  relative to the current working directory. Absolute paths are allowed.
-  There is no `.vel` extension inference, no package search path, and no
-  special `std/` handling — std is just a directory, so
-  `import "std/list.vel"` works only when the importing file or the working
-  directory can see `std/`. Run from the repo root or copy `std/` next to
-  your program.
+- Resolution, in order: (1) relative to the importing file's directory,
+  (2) relative to the current working directory, (3) each directory in
+  the `VELA_PATH` environment variable (colon-separated, like `PATH`),
+  (4) relative to the directory containing the `vela` executable. The
+  last step is how `import "std/list.vel"` works from any project
+  folder, as long as `std/` sits beside the binary — no copying, no
+  running from the repo root. A local `std/` beside your file shadows
+  the bundled one (rule 1 wins). Absolute paths are allowed; there is
+  no `.vel` extension inference. Importing a directory is an error,
+  and a missing module's error lists every place searched.
 - Modules execute once and are cached by resolved path. Circular imports
-  are a runtime error.
+  are a runtime error — including a module importing the main program
+  back, which does not re-execute it. A syntax or runtime error while a
+  module loads names the module and its line (`in module 'x.vel' line
+  3: ...`) and is catchable with `try`/`catch`; an error inside a
+  module function reports the call-site line and names the module file
+  and line in the message. Selective import cannot take `__`-private
+  names.
 - A module's scope is a child of the globals: built-ins are visible, the
   importer's locals are not. There is no export keyword; every top-level
   name except `__`-prefixed ones is exported.
@@ -1113,13 +1129,13 @@ Known defects in the current implementation:
 | Forged marker shapes | Sets/records/enums are maps with `__set`/`__record`/`__tag` marker keys; a hand-written map with those keys is indistinguishable from the real thing, and any user map containing `__set` silently becomes a set. Avoid `__`-prefixed keys (§8.2) |
 | Marker leaks | `keys(#{1, 2})` includes `"__set"` and internal member keys; `values(#{1})` is `[true, 1]`; `len` of an enum payload counts tag + positional + named fields; `keys`/`len` of a record include `"__record"` and methods (§7.2) |
 | Error caret | Always at the first non-whitespace character of the line, not the error column (§10.2) |
-| Module error lines | Errors inside imported modules show "(inside a library function)" with no source line; only the main file's lines are kept (§10.2) |
+| Module error lines | Module load errors name the module and line; module-function errors show the call-site line plus the module file/line in the message, but the source snippet shown is still the main file's (§9, §10.2) |
 | Empty-set truthiness | `#{}` is truthy while `#{ } is empty` is true (§2.4) |
-| Range `len` vs contents | Fractional-step ranges: `len(0 to 0.9 by 0.3)` is 3 but the spread has 4 elements; range printing drops step/fractions (§7.5) |
-| Named arguments | Names silently ignored for natives; named arguments break method calls (§6.2) |
+| Range printing | Range printing drops step/fractions (§7.5); `len`, spread, and `repeat` agree on the count |
+| Named arguments | Names silently ignored for built-in natives (enum constructors bind by name and validate); named arguments break method calls (§6.2) |
 | Top-level `defer` | Never runs (no enclosing block) (§5.2) |
 | Multiline-string hint | Strings may span lines, but the unterminated-string hint claims they cannot (§1.5) |
-| Duplicate declarations | Duplicate fields/variants/methods/trait methods/functions/records are accepted silently (duplicate *parameters* do error at call time) (§8.1) |
+| Duplicate declarations | Redeclaring a function/record/enum/trait replaces it; duplicate fields/variants/methods/trait methods are accepted silently. A declaration cannot overwrite a `:=`/`<-` variable in the same scope — that errors. After a record is redeclared, old instances fail `is` against the new shape (§8.1) |
 | Fractional truncation | Inconsistent: indexing throws on fractions, while slices, `chunks`/`windows` size, `pad_*` width, `gcd`/`lcm`/`is_prime`, `substr` length, and art coordinates truncate (§4.5, §13) |
 | `contains` vs `in` | `contains(range, x)` throws while `x in range` works (§4.4) |
 | Interpolation | `"${"in"}"` is a parse error; interpolated expressions cannot contain string literals (§1.5) |

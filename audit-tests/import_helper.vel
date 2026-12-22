@@ -1,0 +1,4 @@
+// Helper for audit_suite section 30: private name + failing function.
+__secret := 42;
+public_value := 7;
+boom() ==> undefined_thing + 1;

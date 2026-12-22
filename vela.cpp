@@ -19,6 +19,10 @@
 #include <cstdio>
 #include <limits.h>
 #include <dirent.h>
+#include <sys/stat.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -293,8 +297,11 @@ private:
         Token t;
         t.type = Tok::Number;
         t.lexeme = text;
-        try { t.num = std::stod(text); }
-        catch (...) { throw ParseError(l, "number literal out of range: " + text); }
+        // strtod, not stod: stod throws for subnormals (1e-320 is a
+        // valid double). Only overflow to inf is out of range.
+        t.num = std::strtod(text.c_str(), nullptr);
+        if (std::isinf(t.num))
+            throw ParseError(l, "number literal out of range: " + text);
         t.line = l;
         return t;
     }
@@ -492,6 +499,10 @@ Value Value::Native(std::shared_ptr<NativeFunction> f) {
 
 struct NativeFunction {
     std::function<Value(std::vector<Value>&)> fn;
+    // When set (enum variant constructors), named arguments bind by
+    // these names instead of being silently treated as positional.
+    std::vector<std::string> paramNames;
+    std::string displayName;
 };
 
 // ---------------------------------------------------------------------------
@@ -501,11 +512,16 @@ struct Env {
     EnvPtr parent;
     std::unordered_map<std::string, Value> vars;
     std::unordered_set<std::string> consts;
+    // name -> "function"/"record"/"enum"/"trait" for declarations made
+    // in this scope, so a declaration can replace an earlier declaration
+    // of the same kind but never silently overwrite a := / <- variable.
+    std::unordered_map<std::string, std::string> declKinds;
 
     explicit Env(EnvPtr p = nullptr) : parent(std::move(p)) {}
 
     void define(const std::string& name, const Value& v, bool isConst) {
         vars[name] = v;
+        declKinds.erase(name);
         if (isConst) consts.insert(name);
         else         consts.erase(name);
     }
@@ -929,6 +945,7 @@ struct RecordConstructExpr : Expr {
 // ---------------------------------------------------------------------------
 struct Function {
     std::string name;
+    std::string sourceFile; // module file it was declared in, if any
     std::vector<Param> params;
     std::string returnType = "any";
     std::shared_ptr<BlockStmt> body;
@@ -940,6 +957,7 @@ struct Function {
 // ---------------------------------------------------------------------------
 struct RecordType {
     std::string name;
+    long long id = 0; // unique per declaration; old instances keep theirs
     std::vector<std::pair<std::string, std::string>> fields; // name, type
     // method name -> function value template (closure filled at construct)
     std::vector<std::pair<std::string, std::shared_ptr<Function>>> methods;
@@ -956,6 +974,11 @@ struct Interpreter {
     int maxDepth = 2000;
     std::mt19937_64 rng;
     std::unordered_map<std::string, std::shared_ptr<RecordType>> recordTypes;
+    long long nextRecordId = 1;
+    // enum name -> variant name -> payload field names, for match-pattern
+    // validation (a typo'd variant must error, not silently never match)
+    std::unordered_map<std::string,
+        std::unordered_map<std::string, std::vector<std::string>>> enumTypes;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
     // trait name -> record type names with a checked `impl Trait for Type`
     std::unordered_map<std::string, std::unordered_set<std::string>> traitImpls;
@@ -966,6 +989,7 @@ struct Interpreter {
     std::vector<std::string> callStack;
     std::vector<std::string> errorStack; // snapshot for error reporting after unwind
     std::unordered_set<std::string> loadingModules;
+    std::vector<std::string> fileStack; // module files being loaded
 
     Interpreter();
     void run(const std::vector<StmtPtr>& program);
@@ -1197,7 +1221,7 @@ static std::string valueToString(const Value& root, bool nested) {
                 f.items.push_back(Item::Lit(rit->second.s + "{"));
                 bool first = true;
                 for (const auto& kv : *v.map) {
-                    if (kv.first == "__record") continue;
+                    if (kv.first == "__record" || kv.first == "__record_id") continue;
                     if (kv.second.kind == Value::Kind::Func || kv.second.kind == Value::Kind::Native) continue;
                     if (!first) f.items.push_back(Item::Lit(", "));
                     first = false;
@@ -1360,9 +1384,78 @@ static std::string typeName(const Value& v) {
 // Identity key for set membership / unique(): type-tagged so values that
 // print the same but are different types stay different members
 // (1 vs "1", nil vs "nil", true vs "true"). Nested strings are quoted.
-static std::string setKey(const Value& v) {
-    if (v.kind == Value::Kind::Num && v.n == 0) return "num\x1f" "0"; // -0 == 0
-    return typeName(v) + "\x1f" + v.toString(true);
+static std::string setKey(const Value& v, int depth = 0) {
+    // Exact encoding: numbers by their bit pattern, not by their
+    // 15-significant-digit printed form — 1.000000000000010 and
+    // 1.000000000000011 print alike but are different numbers, and a
+    // set must agree with == about whether they are the same member.
+    if (depth > 100) return typeName(v) + "\x1f" + v.toString(true);
+    switch (v.kind) {
+        case Value::Kind::Nil: return "nil";
+        case Value::Kind::Bool: return v.b ? "bool\x1f" "1" : "bool\x1f" "0";
+        case Value::Kind::Num: {
+            if (v.n == 0) return "num\x1f" "0"; // -0 == 0
+            if (std::isnan(v.n)) return "num\x1fnan";
+            uint64_t bits;
+            std::memcpy(&bits, &v.n, sizeof(bits));
+            // Order-preserving transform, so set iteration/printing
+            // stays in numeric order like it did with printed keys.
+            bits = (bits & 0x8000000000000000ULL) ? ~bits
+                                                  : bits | 0x8000000000000000ULL;
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "num\x1f%016llx",
+                          static_cast<unsigned long long>(bits));
+            return buf;
+        }
+        case Value::Kind::Str: {
+            // Alphabetical order (like the old printed keys), with the
+            // separator bytes escaped so nested encodings stay exact.
+            std::string out = "str\x1f";
+            for (char c : v.s) {
+                out += c;
+                if (c == '\x1e' || c == '\x1f') out += c;
+            }
+            return out + "\x1e";
+        }
+        case Value::Kind::Arr: {
+            std::string out = "arr\x1f[";
+            for (const auto& e : *v.arr) { out += setKey(e, depth + 1); out += "\x1e"; }
+            return out + "]";
+        }
+        case Value::Kind::Map: {
+            std::string out = typeName(v) + "\x1f{";
+            for (const auto& kv : *v.map) {
+                out += kv.first;
+                out += "\x1f";
+                out += setKey(kv.second, depth + 1);
+                out += "\x1e";
+            }
+            return out + "}";
+        }
+        case Value::Kind::Range:
+            return "range\x1f" + setKey(Value::Num(v.rangeStart), depth + 1) +
+                   setKey(Value::Num(v.rangeEnd), depth + 1) +
+                   setKey(Value::Num(v.rangeStep), depth + 1) +
+                   (v.rangeIncl ? "i" : "x");
+        case Value::Kind::Func:
+        case Value::Kind::Native:
+            return typeName(v) + "\x1f" + v.toString(true);
+    }
+    return typeName(v);
+}
+
+// How many values a range yields. Iteration is count-based
+// (start + k*step) everywhere, so spread / repeat / len always agree
+// and a step smaller than the float spacing at huge magnitudes
+// (1e18 through 1e18) terminates instead of looping forever.
+static double rangeCount(double s, double e, double st, bool incl) {
+    if (st == 0) st = 1.0;
+    double span = st > 0 ? (e - s) / st : (s - e) / (-st);
+    if (!(span > 0)) return (incl && s == e) ? 1 : 0;
+    // Relative epsilon: an absolute 1e-12 vanishes below the float
+    // spacing at large magnitudes (repeat 100000 times ran 100001).
+    if (incl) return std::floor(span + 1e-9) + 1;
+    return std::ceil(span - 1e-9);
 }
 
 static void checkType(const Value& v, const std::string& type, int line, bool isReturn = false) {
@@ -1600,6 +1693,16 @@ Value AssignExpr::eval(const EnvPtr& env, Interpreter& I) {
         }
         Value rhs = value->eval(env, I);
         Value& slot = owner->vars[ve->name];
+        // Fast path: text += appends in place (amortized) instead of
+        // copying the whole string every time, which made building a
+        // long string in a loop quadratic. Safe because strings are
+        // values in Vela: any other name holding the old text has its
+        // own copy and does not see the append.
+        if (op == "+=" && slot.kind == Value::Kind::Str &&
+            rhs.kind == Value::Kind::Str) {
+            slot.s += rhs.s;
+            return slot;
+        }
         slot = applyBinary(bop, slot, rhs, line);
         return slot;
     }
@@ -1679,6 +1782,50 @@ Value CallExpr::eval(const EnvPtr& env, Interpreter& I) {
     // Named args: resolve against function params
     bool anyNamed = false;
     for (const auto& a : args) if (!a.name.empty()) anyNamed = true;
+
+    if (anyNamed && callee.kind == Value::Kind::Native &&
+        !callee.native->paramNames.empty()) {
+        // Enum variant constructor: S.R(h := 4, w := 3) must bind by
+        // name. Names used to be ignored, so reordering silently
+        // swapped the fields.
+        const auto& names = callee.native->paramNames;
+        std::vector<Value> vals(names.size());
+        std::vector<bool> filled(names.size(), false);
+        size_t positional = 0;
+        for (const auto& a : args) {
+            Value v = a.expr->eval(env, I);
+            if (a.name.empty()) {
+                while (positional < names.size() && filled[positional]) positional++;
+                if (positional >= names.size())
+                    throw RuntimeError(line, "too many arguments to '" +
+                                       callee.native->displayName + "'");
+                vals[positional] = v;
+                filled[positional] = true;
+                positional++;
+            } else {
+                bool found = false;
+                for (size_t i = 0; i < names.size(); i++) {
+                    if (names[i] == a.name) {
+                        if (filled[i])
+                            throw RuntimeError(line, "argument '" + a.name +
+                                               "' was given more than once");
+                        vals[i] = v;
+                        filled[i] = true;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                    throw RuntimeError(line, "unknown argument name '" + a.name +
+                                       "' for '" + callee.native->displayName + "'");
+            }
+        }
+        for (size_t i = 0; i < names.size(); i++)
+            if (!filled[i])
+                throw RuntimeError(line, "missing argument '" + names[i] +
+                                   "' for '" + callee.native->displayName + "'");
+        return I.call(callee, vals, line);
+    }
 
     if (anyNamed && callee.kind == Value::Kind::Func) {
         auto fn = callee.func;
@@ -1811,7 +1958,7 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
             if (rit != obj.map->end() && rit->second.kind == Value::Kind::Str) {
                 std::string fields;
                 for (const auto& kv : *obj.map) {
-                    if (kv.first == "__record") continue;
+                    if (kv.first == "__record" || kv.first == "__record_id") continue;
                     if (!fields.empty()) fields += ", ";
                     fields += kv.first;
                 }
@@ -1846,14 +1993,24 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
     if (step) {
         Value stv = step->eval(env, I);
         if (stv.kind != Value::Kind::Num) throw RuntimeError(line, "slice step must be number");
-        stepVal = static_cast<long long>(stv.n);
+        if (!std::isfinite(stv.n))
+            throw RuntimeError(line, "slice step must be a finite number");
+        stepVal = stv.n > 4e18 ? 4000000000000000000LL
+                : stv.n < -4e18 ? -4000000000000000000LL
+                : static_cast<long long>(stv.n);
         if (stepVal == 0) throw RuntimeError(line, "slice step cannot be 0");
     }
     auto resolve = [&](ExprPtr& ep, long long def, long long n) -> long long {
         if (!ep) return def;
         Value v = ep->eval(env, I);
         if (v.kind != Value::Kind::Num) throw RuntimeError(line, "slice index must be number");
-        long long i = static_cast<long long>(v.n);
+        if (!std::isfinite(v.n))
+            throw RuntimeError(line, "slice index must be a finite number");
+        // Clamp instead of casting: [1,2,3][0:1e20] is the whole list,
+        // not [] from an overflowing cast.
+        long long i = v.n > 4e18 ? 4000000000000000000LL
+                    : v.n < -4e18 ? -4000000000000000000LL
+                    : static_cast<long long>(v.n);
         if (i < 0) i += n;
         return i;
     };
@@ -1931,6 +2088,51 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
     // `any` accepts every value, matching `x: any := v` annotations.
     if (this->typeName == "any") return Value::Bool(true);
 
+    // Dotted type through a module namespace: p is T.Point, x is T.Shape.
+    // Resolve T in scope; if it is a namespace map holding that name,
+    // test against what it actually is (record name / enum descriptor)
+    // instead of silently answering false.
+    {
+        size_t dot = this->typeName.find('.');
+        if (dot != std::string::npos) {
+            std::string nsName = this->typeName.substr(0, dot);
+            std::string member = this->typeName.substr(dot + 1);
+            Value* ns = env->lookup(nsName);
+            if (ns && ns->kind == Value::Kind::Map && ns->map->count(member)) {
+                const Value& desc = ns->map->at(member);
+                if (desc.kind == Value::Kind::Str) {
+                    // Record descriptor: the record's name.
+                    if (v.kind == Value::Kind::Map) {
+                        auto rit = v.map->find("__record");
+                        return Value::Bool(rit != v.map->end() &&
+                                           rit->second.kind == Value::Kind::Str &&
+                                           rit->second.s == desc.s);
+                    }
+                    return Value::Bool(false);
+                }
+                if (desc.kind == Value::Kind::Map && desc.map->count("__enum")) {
+                    std::string enumName = desc.map->at("__enum").s;
+                    if (v.kind == Value::Kind::Map) {
+                        auto tit = v.map->find("__tag");
+                        if (tit != v.map->end() && tit->second.kind == Value::Kind::Str) {
+                            std::string prefix = enumName + ".";
+                            return Value::Bool(
+                                tit->second.s.compare(0, prefix.size(), prefix) == 0);
+                        }
+                        return Value::Bool(false);
+                    }
+                    if (v.kind == Value::Kind::Str) {
+                        std::string prefix = enumName + ".";
+                        return Value::Bool(
+                            v.s.compare(0, prefix.size(), prefix) == 0 &&
+                            desc.map->count(v.s.substr(prefix.size())));
+                    }
+                    return Value::Bool(false);
+                }
+            }
+        }
+    }
+
     // `x is Trait`: true only for a record instance whose type has a
     // checked `impl Trait for Type` AND which actually carries the trait
     // methods (an instance built before the impl does not gain them).
@@ -1951,6 +2153,23 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
                 return Value::Bool(false);
         }
         return Value::Bool(true);
+    }
+
+    // A record instance built before the record was redeclared belongs
+    // to the old shape: `p is P` must be false for it, not true for both
+    // shapes at once. (Instances with no id predate this check.)
+    {
+        auto rtIt = I.recordTypes.find(this->typeName);
+        if (rtIt != I.recordTypes.end() && v.kind == Value::Kind::Map) {
+            auto rit = v.map->find("__record");
+            if (rit != v.map->end() && rit->second.kind == Value::Kind::Str &&
+                rit->second.s == this->typeName) {
+                auto idIt = v.map->find("__record_id");
+                if (idIt != v.map->end() && idIt->second.kind == Value::Kind::Num &&
+                    idIt->second.n != static_cast<double>(rtIt->second->id))
+                    return Value::Bool(false);
+            }
+        }
     }
 
     std::string actual = ::typeName(v);
@@ -2129,7 +2348,42 @@ bool Pattern::match(const Value& v, const EnvPtr& binds) const {
     return false;
 }
 
+// Validate enum patterns before matching: S.Z(w, h) with a typo'd
+// variant, Nope.R(...) with an unknown enum, or S.R(w) with the wrong
+// payload count used to silently never match, so a typo quietly routed
+// to the catch-all arm. Construction already errors on these; patterns
+// now do too.
+static void validatePattern(const Pattern& p, Interpreter& I) {
+    if (p.kind == Pattern::PKind::EnumData) {
+        size_t dot = p.enumTag.find('.');
+        std::string enumName = p.enumTag.substr(0, dot);
+        std::string variant = dot == std::string::npos ? "" : p.enumTag.substr(dot + 1);
+        auto eit = I.enumTypes.find(enumName);
+        if (eit == I.enumTypes.end())
+            throw RuntimeError(p.line, "unknown enum '" + enumName +
+                               "' in match pattern '" + p.enumTag +
+                               "' — declare the enum first and check the spelling");
+        auto vit = eit->second.find(variant);
+        if (vit == eit->second.end()) {
+            std::string known;
+            for (const auto& kv : eit->second) {
+                if (!known.empty()) known += ", ";
+                known += kv.first;
+            }
+            throw RuntimeError(p.line, "enum '" + enumName + "' has no variant '" +
+                               variant + "' in match pattern (variants: " + known + ")");
+        }
+        // Wrong payload count is NOT an error: it simply does not match
+        // (pinned by the audit suite, so a later arm with the right
+        // count can still win). Only unknown enum/variant names error,
+        // because those are always typos.
+    }
+    for (const auto& e : p.elems) validatePattern(e, I);
+    for (const auto& e : p.mapEntries) validatePattern(e.second, I);
+}
+
 Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
+    for (const auto& arm : arms) validatePattern(arm.pat, I);
     Value subj = subject->eval(env, I);
     for (const auto& arm : arms) {
         EnvPtr binds = std::make_shared<Env>(env);
@@ -2173,15 +2427,10 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
                 // [...(0 to 10 by 2)] must step by 2 like repeat does;
                 // it used to ignore the step and yield every number.
                 double step = val.rangeStep == 0 ? 1.0 : val.rangeStep;
-                double cur = val.rangeStart;
-                auto inRange = [&]() {
-                    if (step > 0) return val.rangeIncl ? cur <= val.rangeEnd : cur < val.rangeEnd;
-                    return val.rangeIncl ? cur >= val.rangeEnd : cur > val.rangeEnd;
-                };
-                while (inRange()) {
-                    v->push_back(Value::Num(cur));
-                    cur += step;
-                }
+                double count = rangeCount(val.rangeStart, val.rangeEnd,
+                                          step, val.rangeIncl);
+                for (double k = 0; k < count; k += 1)
+                    v->push_back(Value::Num(val.rangeStart + k * step));
             } else {
                 throw RuntimeError(line, "spread expects array or range");
             }
@@ -2202,8 +2451,9 @@ Value MapExpr::eval(const EnvPtr& env, Interpreter& I) {
     return Value::Map(m);
 }
 
-Value LambdaExpr::eval(const EnvPtr& env, Interpreter&) {
+Value LambdaExpr::eval(const EnvPtr& env, Interpreter& I) {
     auto fn = std::make_shared<Function>();
+    if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
     fn->name = "<lambda>";
     fn->params = params;
     fn->returnType = returnType;
@@ -2228,22 +2478,49 @@ Value BlockStmt::exec(const EnvPtr& env, Interpreter& I) {
     }
     EnvPtr child = std::make_shared<Env>(env);
     size_t deferMark = I.defers.size();
-    try {
-        for (const auto& s : stmts) s->exec(child, I);
-    } catch (...) {
-        // run defers even on exception
+    // Run every defer (LIFO), even if one throws: a failing defer must
+    // never stop the others, and its error must never vanish silently.
+    // Returns the first defer error, if any, for the caller to throw.
+    auto runDefers = [&]() -> std::exception_ptr {
+        std::exception_ptr firstError = nullptr;
         while (I.defers.size() > deferMark) {
             auto d = I.defers.back();
             I.defers.pop_back();
-            try { d.second->exec(d.first, I); } catch (...) {}
+            try { d.second->exec(d.first, I); }
+            catch (...) { if (!firstError) firstError = std::current_exception(); }
+        }
+        return firstError;
+    };
+    try {
+        for (const auto& s : stmts) s->exec(child, I);
+    } catch (const ReturnSignal&) {
+        // Returning is not an error: a defer error replaces the return.
+        if (auto e = runDefers()) std::rethrow_exception(e);
+        throw;
+    } catch (const BreakSignal&) {
+        if (auto e = runDefers()) std::rethrow_exception(e);
+        throw;
+    } catch (const ContinueSignal&) {
+        if (auto e = runDefers()) std::rethrow_exception(e);
+        throw;
+    } catch (const RuntimeError& orig) {
+        // An error is already in flight: keep it (it is the root cause),
+        // but do not silently drop a defer failure either — name it.
+        if (auto e = runDefers()) {
+            std::string extra;
+            try { std::rethrow_exception(e); }
+            catch (const RuntimeError& de) { extra = de.what(); }
+            catch (const ErrorSignal& de) { extra = de.value.toString(false); }
+            catch (...) { extra = "unknown error"; }
+            throw RuntimeError(orig.line, std::string(orig.what()) +
+                               " (also, a defer failed: " + extra + ")");
         }
         throw;
+    } catch (...) {
+        runDefers();
+        throw;
     }
-    while (I.defers.size() > deferMark) {
-        auto d = I.defers.back();
-        I.defers.pop_back();
-        d.second->exec(d.first, I);
-    }
+    if (auto e = runDefers()) std::rethrow_exception(e);
     return Value::Nil();
 }
 
@@ -2426,11 +2703,9 @@ Value ForRangeStmt::exec(const EnvPtr& env, Interpreter& I) {
     if (var == "__times" && (e < 0 || e != std::floor(e))) {
         throw RuntimeError(line, "repeat N times needs a whole number of times, got " + numToString(e));
     }
-    auto cont = [&](double i) {
-        if (st > 0) return inclusive ? (i <= e) : (i < e);
-        return inclusive ? (i >= e) : (i > e);
-    };
-    for (double i = s; cont(i); i += st) {
+    double count = rangeCount(s, e, st, inclusive);
+    for (double k = 0; k < count; k += 1) {
+        double i = s + k * st;
         EnvPtr iter = std::make_shared<Env>(env);
         iter->define(var, Value::Num(i), false);
         try {
@@ -2547,26 +2822,18 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
     }
 
     if (it.kind == Value::Kind::Range) {
-        double cur = it.rangeStart;
-        double end = it.rangeEnd;
         double step = it.rangeStep == 0 ? 1.0 : it.rangeStep;
-        bool incl = it.rangeIncl;
-        auto cont = [&](double c) {
-            if (step > 0) return incl ? c <= end : c < end;
-            return incl ? c >= end : c > end;
-        };
-        while (cont(cur)) {
+        double count = rangeCount(it.rangeStart, it.rangeEnd, step, it.rangeIncl);
+        for (double k = 0; k < count; k += 1) {
             EnvPtr iter = std::make_shared<Env>(env);
-            iter->define(var, Value::Num(cur), false);
+            iter->define(var, Value::Num(it.rangeStart + k * step), false);
             try {
                 body->exec(iter, I);
             } catch (const BreakSignal&) {
                 break;
             } catch (const ContinueSignal&) {
-                cur += step;
                 continue;
             }
-            cur += step;
         }
         return Value::Nil();
     }
@@ -2610,14 +2877,33 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
     throw RuntimeError(line, "cannot iterate over value of type " + typeName(it));
 }
 
-Value FuncDeclStmt::exec(const EnvPtr& env, Interpreter&) {
+// A declaration may replace an earlier declaration of the same kind
+// (redeclaring a function/record/enum/trait), but it must never
+// silently overwrite a variable: `x := 1; x() ==> 2;` used to replace
+// the fixed binding with no error, breaking the := promise.
+static void checkDeclaration(const EnvPtr& env, const std::string& name,
+                             const std::string& kind, int line) {
+    if (!env->vars.count(name)) return;
+    auto it = env->declKinds.find(name);
+    if (it != env->declKinds.end() && it->second == kind) return;
+    throw RuntimeError(line, "cannot declare " + kind + " '" + name +
+                       "' — the name '" + name + "' already exists in this scope" +
+                       (env->consts.count(name) ? " as a fixed (:=) binding" : "") +
+                       ". Rename one of them, or declare the " + kind +
+                       " in an inner scope.");
+}
+
+Value FuncDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
+    checkDeclaration(env, name, "function", line);
     auto fn = std::make_shared<Function>();
     fn->name = name;
     fn->params = params;
     fn->returnType = returnType;
     fn->body = body;
     fn->closure = env;
+    if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
     env->define(name, Value::Func(fn), true);
+    env->declKinds[name] = "function";
     return Value::Nil();
 }
 
@@ -2669,8 +2955,10 @@ Value TryCatchStmt::exec(const EnvPtr& env, Interpreter& I) {
 }
 
 Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
+    checkDeclaration(env, name, "record", line);
     auto rt = std::make_shared<RecordType>();
     rt->name = name;
+    rt->id = I.nextRecordId++;
     rt->fields = fields;
     for (auto& fn : methods) rt->methods.push_back({fn->name, fn});
     I.recordTypes[name] = rt;
@@ -2678,11 +2966,15 @@ Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     // the old shape no longer count for `x is Trait`.
     for (auto& kv : I.traitImpls) kv.second.erase(name);
     env->define(name, Value::Str(name), true);
+    env->declKinds[name] = "record";
     return Value::Nil();
 }
 
 Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
-    (void)I;
+    checkDeclaration(env, name, "enum", line);
+    auto& registry = I.enumTypes[name];
+    registry.clear();
+    for (const auto& vd : variants) registry[vd.name] = vd.fields;
     auto m = std::make_shared<std::map<std::string, Value>>();
     (*m)["__enum"] = Value::Str(name);
     for (const auto& vd : variants) {
@@ -2692,6 +2984,8 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
         } else {
             // Constructor: Shape.Circle(r) -> %{__tag: "Shape.Circle", 0: r, ...}
             auto nf = std::make_shared<NativeFunction>();
+            nf->paramNames = vd.fields;
+            nf->displayName = tag;
             auto fieldNames = vd.fields;
             auto tagCopy = tag;
             nf->fn = [fieldNames, tagCopy](std::vector<Value>& args) -> Value {
@@ -2710,13 +3004,16 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
         }
     }
     env->define(name, Value::Map(m), true);
+    env->declKinds[name] = "enum";
     return Value::Nil();
 }
 
 Value TraitDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
+    checkDeclaration(env, name, "trait", line);
     I.traits[name] = methods;
     I.traitImpls.erase(name); // redeclared trait: old impls were checked against the old shape
     env->define(name, Value::Str(name), true);
+    env->declKinds[name] = "trait";
     return Value::Nil();
 }
 
@@ -2760,6 +3057,9 @@ Value ImportStmt::exec(const EnvPtr& env, Interpreter& I) {
     if (!names.empty()) {
         // import { a, b } from "x.vel"
         for (const auto& n : names) {
+            if (n.size() >= 2 && n[0] == '_' && n[1] == '_')
+                throw RuntimeError(line, "module does not export '" + n +
+                                   "' — names starting with __ are private to the module");
             Value* v = mod->lookup(n);
             if (!v)
                 throw RuntimeError(line, "module does not export '" + n + "'");
@@ -2788,6 +3088,7 @@ Value RecordConstructExpr::eval(const EnvPtr& env, Interpreter& I) {
     }
     auto m = std::make_shared<std::map<std::string, Value>>();
     (*m)["__record"] = Value::Str(typeName);
+    (*m)["__record_id"] = Value::Num(static_cast<double>(it->second->id));
     for (const auto& f : fields) {
         bool declared = false;
         for (const auto& df : it->second->fields) if (df.first == f.first) declared = true;
@@ -2902,6 +3203,18 @@ Value Interpreter::call(const Value& callee, std::vector<Value>& args, int line)
     } catch (const ContinueSignal&) {
         callStack.pop_back();
         throw RuntimeError(line, "'next'/'skip' only works inside a loop or repeat");
+    } catch (const RuntimeError& e) {
+        if (errorStack.empty()) errorStack = callStack;
+        callStack.pop_back();
+        // An error inside a module function used to be reported against
+        // the import line in the main file. Keep the call-site line and
+        // name the module file and its line in the message.
+        if (!fn->sourceFile.empty() &&
+            std::string(e.what()).find(fn->sourceFile) == std::string::npos)
+            throw RuntimeError(line, std::string(e.what()) + " (inside " +
+                               fn->sourceFile + " line " +
+                               std::to_string(e.line) + ")");
+        throw;
     } catch (...) {
         if (errorStack.empty()) errorStack = callStack;
         callStack.pop_back();
@@ -3209,20 +3522,12 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             size_t n = v.map->size();
             if (v.map->count("__set")) n--;
             if (v.map->count("__record")) n--;
+            if (v.map->count("__record_id")) n--;
             return Value::Num(static_cast<double>(n));
         }
         if (v.kind == Value::Kind::Range) {
-            double s = v.rangeStart, e = v.rangeEnd;
-            double st = v.rangeStep == 0 ? 1.0 : v.rangeStep;
-            if (st > 0) {
-                if (s > e || (!v.rangeIncl && s == e)) return Value::Num(0);
-                double last = v.rangeIncl ? e : e - 1e-12;
-                return Value::Num(std::max(0.0, std::floor((last - s) / st) + 1));
-            } else {
-                if (s < e || (!v.rangeIncl && s == e)) return Value::Num(0);
-                double last = v.rangeIncl ? e : e + 1e-12;
-                return Value::Num(std::max(0.0, std::floor((s - last) / (-st)) + 1));
-            }
+            return Value::Num(rangeCount(v.rangeStart, v.rangeEnd,
+                                         v.rangeStep, v.rangeIncl));
         }
         throw RuntimeError(0, "len expects a string, array, map, set, or range");
     });
@@ -3256,8 +3561,16 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (v.kind == Value::Kind::Bool) return Value::Num(v.b ? 1.0 : 0.0);
         if (v.kind == Value::Kind::Str) {
             try {
-                size_t idx = 0;
-                double d = std::stod(v.s, &idx);
+                char* endp = nullptr;
+                double d = std::strtod(v.s.c_str(), &endp);
+                size_t idx = static_cast<size_t>(endp - v.s.c_str());
+                if (idx == 0) throw std::invalid_argument("empty");
+                if (std::isinf(d)) {
+                    std::string t = v.s;
+                    for (auto& c : t) c = std::tolower(static_cast<unsigned char>(c));
+                    if (t.find("inf") == std::string::npos)
+                        throw std::out_of_range("overflow");
+                }
                 while (idx < v.s.size() && std::isspace(static_cast<unsigned char>(v.s[idx]))) idx++;
                 if (idx != v.s.size()) throw std::invalid_argument("trailing");
                 return Value::Num(d);
@@ -3278,8 +3591,16 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (v.kind == Value::Kind::Str) {
             if (v.s.empty()) return Value::Nil();
             try {
-                size_t idx = 0;
-                double d = std::stod(v.s, &idx);
+                char* endp = nullptr;
+                double d = std::strtod(v.s.c_str(), &endp);
+                size_t idx = static_cast<size_t>(endp - v.s.c_str());
+                if (idx == 0) throw std::invalid_argument("empty");
+                if (std::isinf(d)) {
+                    std::string t = v.s;
+                    for (auto& c : t) c = std::tolower(static_cast<unsigned char>(c));
+                    if (t.find("inf") == std::string::npos)
+                        throw std::out_of_range("overflow");
+                }
                 while (idx < v.s.size() && std::isspace(static_cast<unsigned char>(v.s[idx]))) idx++;
                 if (idx != v.s.size()) return Value::Nil();
                 return Value::Num(d);
@@ -3460,8 +3781,15 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (args.size() != 3 || args[0].kind != Value::Kind::Str ||
             args[1].kind != Value::Kind::Num || args[2].kind != Value::Kind::Num)
             throw RuntimeError(0, "substr expects a string, start, and length");
-        long long start = static_cast<long long>(args[1].n);
-        long long len = static_cast<long long>(args[2].n);
+        if (!std::isfinite(args[1].n) || !std::isfinite(args[2].n))
+            throw RuntimeError(0, "substr start and length must be finite numbers");
+        auto clampLL = [](double d) {
+            return d > 4e18 ? 4000000000000000000LL
+                 : d < -4e18 ? -4000000000000000000LL
+                 : static_cast<long long>(d);
+        };
+        long long start = clampLL(args[1].n);
+        long long len = clampLL(args[2].n);
         auto uchars = utf8Chars(args[0].s);
         long long n = static_cast<long long>(uchars.size());
         if (start < 0) start += n;
@@ -3505,7 +3833,10 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     addMath1("floor", [](double x) { return std::floor(x); });
     addMath1("ceil",  [](double x) { return std::ceil(x); });
     addMath1("round", [](double x) { return std::round(x); });
-    addMath1("sign",  [](double x) { return (x > 0) - (x < 0); });
+    addMath1("sign",  [](double x) {
+        if (std::isnan(x)) return x;
+        return static_cast<double>((x > 0) - (x < 0));
+    });
 
     def("pow", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
@@ -3565,7 +3896,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         auto out = std::make_shared<std::vector<Value>>(*args[0].arr);
         if (args.size() == 2) {
             Value cmp = args[1];
-            std::sort(out->begin(), out->end(), [&](const Value& a, const Value& b) {
+            auto less = [&](const Value& a, const Value& b) {
                 std::vector<Value> ca{a, b};
                 Value r = call(cmp, ca, 0);
                 if (r.kind == Value::Kind::Bool) return r.b;
@@ -3575,7 +3906,25 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                     return r.n < 0;
                 }
                 throw RuntimeError(0, "sorted compare function must return a number or bool");
-            });
+            };
+            // Merge sort, not std::sort: an inconsistent compare
+            // function (always -1, always true) violates std::sort's
+            // strict-weak-ordering requirement and segfaulted. Merge
+            // sort always terminates with some permutation, and is
+            // stable for consistent comparators.
+            std::vector<Value> tmp(out->size());
+            for (size_t width = 1; width < out->size(); width *= 2) {
+                for (size_t lo = 0; lo < out->size(); lo += 2 * width) {
+                    size_t mid = std::min(lo + width, out->size());
+                    size_t hi = std::min(lo + 2 * width, out->size());
+                    size_t i = lo, j = mid, k = lo;
+                    while (i < mid && j < hi)
+                        tmp[k++] = less((*out)[j], (*out)[i]) ? (*out)[j++] : (*out)[i++];
+                    while (i < mid) tmp[k++] = (*out)[i++];
+                    while (j < hi) tmp[k++] = (*out)[j++];
+                }
+                *out = tmp;
+            }
         } else {
             // Default order is defined only within one kind: numbers
             // numerically, strings lexically. Mixing kinds used to fall
@@ -3719,6 +4068,8 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("pad_left", [](std::vector<Value>& args) -> Value {
         if (args.size() < 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Num)
             throw RuntimeError(0, "pad_left expects (string, width, [fill])");
+        if (!std::isfinite(args[1].n) || args[1].n > 10000000)
+            throw RuntimeError(0, "pad_left width must be a finite number up to 10000000");
         std::string s = args[0].s;
         size_t w = static_cast<size_t>(args[1].n > 0 ? args[1].n : 0);
         std::string fill = " ";
@@ -3732,6 +4083,8 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("pad_right", [](std::vector<Value>& args) -> Value {
         if (args.size() < 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Num)
             throw RuntimeError(0, "pad_right expects (string, width, [fill])");
+        if (!std::isfinite(args[1].n) || args[1].n > 10000000)
+            throw RuntimeError(0, "pad_right width must be a finite number up to 10000000");
         std::string s = args[0].s;
         size_t w = static_cast<size_t>(args[1].n > 0 ? args[1].n : 0);
         std::string fill = " ";
@@ -3787,14 +4140,18 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
 
     def("union", [](std::vector<Value>& args) -> Value {
         // alias
-        if (args.size() != 2) throw RuntimeError(0, "union expects two sets");
+        if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
+            !args[0].map->count("__set") || !args[1].map->count("__set"))
+            throw RuntimeError(0, "union expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>(*args[0].map);
         for (const auto& kv : *args[1].map) (*m)[kv.first] = kv.second;
         (*m)["__set"] = Value::Bool(true);
         return Value::Map(m);
     });
     def("intersect", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2) throw RuntimeError(0, "intersect expects two sets");
+        if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
+            !args[0].map->count("__set") || !args[1].map->count("__set"))
+            throw RuntimeError(0, "intersect expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>();
         (*m)["__set"] = Value::Bool(true);
         for (const auto& kv : *args[0].map) {
@@ -3804,7 +4161,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Map(m);
     });
     def("difference", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2) throw RuntimeError(0, "difference expects two sets");
+        if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
+            !args[0].map->count("__set") || !args[1].map->count("__set"))
+            throw RuntimeError(0, "difference expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>();
         (*m)["__set"] = Value::Bool(true);
         for (const auto& kv : *args[0].map) {
@@ -3814,7 +4173,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Map(m);
     });
     def("set_union", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map)
+        if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
+            !args[0].map->count("__set") || !args[1].map->count("__set"))
             throw RuntimeError(0, "set_union expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>(*args[0].map);
         for (const auto& kv : *args[1].map) (*m)[kv.first] = kv.second;
@@ -3822,7 +4182,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Map(m);
     });
     def("set_intersect", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map)
+        if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
+            !args[0].map->count("__set") || !args[1].map->count("__set"))
             throw RuntimeError(0, "set_intersect expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>();
         (*m)["__set"] = Value::Bool(true);
@@ -3833,7 +4194,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Map(m);
     });
     def("set_difference", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map)
+        if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
+            !args[0].map->count("__set") || !args[1].map->count("__set"))
             throw RuntimeError(0, "set_difference expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>();
         (*m)["__set"] = Value::Bool(true);
@@ -3990,7 +4352,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     std::string r = "{";
                     bool first = true;
                     for (const auto& kv : *v.map) {
-                        if (kv.first == "__record") continue;
+                        if (kv.first == "__record" || kv.first == "__record_id") continue;
                         if (isRecord && (kv.second.kind == Value::Kind::Func ||
                                          kv.second.kind == Value::Kind::Native)) continue;
                         if (!first) r += ",";
@@ -4170,8 +4532,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     throw RuntimeError(0, "json: invalid number — digits required in exponent");
                 while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) i++;
             }
-            try { return Value::Num(std::stod(s.substr(start, i - start))); }
-            catch (...) { throw RuntimeError(0, "json: invalid number"); }
+            double d = std::strtod(s.substr(start, i - start).c_str(), nullptr);
+            if (std::isinf(d)) throw RuntimeError(0, "json: invalid number");
+            return Value::Num(d);
         };
         Value result = parse(0);
         skip();
@@ -4230,8 +4593,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("chunks", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Arr || args[1].kind != Value::Kind::Num)
             throw RuntimeError(0, "chunks expects (array, size)");
+        if (!std::isfinite(args[1].n) || args[1].n < 1 ||
+            args[1].n != std::floor(args[1].n))
+            throw RuntimeError(0, "chunks size must be a whole number > 0");
         size_t n = static_cast<size_t>(args[1].n);
-        if (n == 0) throw RuntimeError(0, "chunks size must be > 0");
         auto out = std::make_shared<std::vector<Value>>();
         for (size_t i = 0; i < args[0].arr->size(); i += n) {
             auto chunk = std::make_shared<std::vector<Value>>();
@@ -4274,24 +4639,34 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Nil();
     });
 
-    def("gcd", [](std::vector<Value>& args) -> Value {
+    // gcd/lcm in long double: casting 1e20 to int64 was undefined
+    // behaviour and produced a negative gcd; inf/nan answered 2.
+    auto gcdImpl = [](double x, double y, const char* who) -> long double {
+        if (!std::isfinite(x) || !std::isfinite(y))
+            throw RuntimeError(0, std::string(who) +
+                               " expects finite numbers (got inf or nan)");
+        long double a = std::fabs(static_cast<long double>(x));
+        long double b = std::fabs(static_cast<long double>(y));
+        a = std::floor(a); b = std::floor(b);
+        while (b != 0) { long double t = std::fmod(a, b); a = b; b = t; }
+        return a;
+    };
+    def("gcd", [gcdImpl](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
             throw RuntimeError(0, "gcd expects two numbers");
-        long long a = std::abs(static_cast<long long>(args[0].n));
-        long long b = std::abs(static_cast<long long>(args[1].n));
-        while (b) { long long t = b; b = a % b; a = t; }
-        return Value::Num(static_cast<double>(a));
+        return Value::Num(static_cast<double>(gcdImpl(args[0].n, args[1].n, "gcd")));
     });
 
-    def("lcm", [](std::vector<Value>& args) -> Value {
+    def("lcm", [gcdImpl](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
             throw RuntimeError(0, "lcm expects two numbers");
-        long long a = std::abs(static_cast<long long>(args[0].n));
-        long long b = std::abs(static_cast<long long>(args[1].n));
-        long long g = a, bb = b;
-        while (bb) { long long t = bb; bb = g % bb; g = t; }
+        long double g = gcdImpl(args[0].n, args[1].n, "lcm");
         if (g == 0) return Value::Num(0);
-        return Value::Num(static_cast<double>((a / g) * b));
+        long double r = std::fabs(static_cast<long double>(args[0].n)) / g *
+                        std::fabs(static_cast<long double>(args[1].n));
+        if (r > static_cast<long double>(std::numeric_limits<double>::max()))
+            throw RuntimeError(0, "lcm result is too large to represent");
+        return Value::Num(static_cast<double>(r));
     });
 
     def("is_prime", [](std::vector<Value>& args) -> Value {
@@ -6073,6 +6448,7 @@ private:
                 if (match(Tok::LParen)) {
                     p.kind = Pattern::PKind::EnumData;
                     p.enumTag = tag;
+                    p.line = t.line;
                     if (!check(Tok::RParen)) {
                         do {
                             p.elems.push_back(parsePattern());
@@ -6129,60 +6505,123 @@ private:
 // ---------------------------------------------------------------------------
 // Module loading (after Parser is defined)
 // ---------------------------------------------------------------------------
+// Directory containing the vela executable, set in main(). Imports fall
+// back to it last, so the std/ folder that sits beside the binary works
+// from any project folder — no copying std/ or running from the repo root.
+static std::string g_exeDir;
+
+static bool isRegularFile(const std::string& p) {
+    struct stat st;
+    return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static std::string canonicalPath(const std::string& p) {
+    char* rp = realpath(p.c_str(), nullptr);
+    if (!rp) return p;
+    std::string out = rp;
+    free(rp);
+    return out;
+}
+
 EnvPtr Interpreter::loadModule(const std::string& path, int line) {
-    std::string full = path;
-    if (!dirStack.empty() && !path.empty() && path[0] != '/') {
-        full = dirStack.back() + "/" + path;
+    // Resolution order for a relative import (absolute paths are used as-is):
+    //   1. the importing file's folder   (existing behaviour, preserved)
+    //   2. the current working directory (existing behaviour, preserved)
+    //   3. each folder in VELA_PATH (colon-separated, like PATH)
+    //   4. the folder containing the vela executable (finds std/ anywhere)
+    std::vector<std::string> candidates;
+    auto addCandidate = [&](const std::string& c) {
+        if (std::find(candidates.begin(), candidates.end(), c) == candidates.end())
+            candidates.push_back(c);
+    };
+    if (!path.empty() && path[0] == '/') {
+        addCandidate(path);
+    } else {
+        if (!dirStack.empty()) addCandidate(dirStack.back() + "/" + path);
+        addCandidate(path);
+        if (const char* vp = std::getenv("VELA_PATH")) {
+            std::string rest = vp;
+            while (!rest.empty()) {
+                size_t colon = rest.find(':');
+                std::string dir = rest.substr(0, colon);
+                if (!dir.empty()) addCandidate(dir + "/" + path);
+                if (colon == std::string::npos) break;
+                rest = rest.substr(colon + 1);
+            }
+        }
+        if (!g_exeDir.empty()) addCandidate(g_exeDir + "/" + path);
     }
-    {
-        char* rp = realpath(full.c_str(), nullptr);
-        if (rp) { full = rp; free(rp); }
+
+    std::string full;
+    for (const std::string& c : candidates) {
+        if (!isRegularFile(c)) continue; // a folder is not a module
+        full = canonicalPath(c);
+        break;
     }
+    if (full.empty()) {
+        std::string searched;
+        for (size_t i = 0; i < candidates.size(); i++) {
+            if (i) searched += ", ";
+            searched += candidates[i];
+        }
+        throw RuntimeError(line, "cannot open module '" + path +
+                           "' (searched: " + searched + ")");
+    }
+
     auto it = moduleCache.find(full);
     if (it != moduleCache.end()) return it->second;
     if (loadingModules.count(full))
         throw RuntimeError(line, "circular import of module '" + path + "'");
 
-    std::ifstream in(full, std::ios::binary);
-    if (!in && full != path) {
-        in.open(path, std::ios::binary);
-        if (in) full = path;
+    std::string src;
+    {
+        // Close the file before executing the module: holding it open
+        // while nested imports run leaked one fd per import level, so
+        // deep chains died with a misleading "cannot open module".
+        std::ifstream in(full, std::ios::binary);
+        if (!in) throw RuntimeError(line, "cannot open module '" + path + "'");
+        std::stringstream ss; ss << in.rdbuf();
+        src = ss.str();
     }
-    // also try cwd/std/... and parent/std/...
-    if (!in) {
-        std::string alt = std::string("./") + path;
-        in.open(alt, std::ios::binary);
-        if (in) full = alt;
-    }
-    if (!in) throw RuntimeError(line, "cannot open module '" + path + "'");
-    std::stringstream ss; ss << in.rdbuf();
-    std::string src = ss.str();
 
     std::string dir = ".";
     size_t slash = full.find_last_of('/');
-    if (slash != std::string::npos) dir = full.substr(0, slash);
+    if (slash != std::string::npos && slash > 0) dir = full.substr(0, slash);
+    else if (slash == 0) dir = "/";
 
-    {
-        char* rp = realpath(full.c_str(), nullptr);
-        if (rp) { full = rp; free(rp); }
-    }
-    if (loadingModules.count(full))
-        throw RuntimeError(line, "circular import of module '" + path + "'");
     EnvPtr modEnv = std::make_shared<Env>(builtins);
     dirStack.push_back(dir);
+    fileStack.push_back(full);
     loadingModules.insert(full);
     try {
         Lexer lex(src);
         Parser parser(lex.scan());
         auto prog = parser.parseProgram();
         for (auto& s : prog) s->exec(modEnv, *this);
+    } catch (const ParseError& e) {
+        loadingModules.erase(full);
+        dirStack.pop_back();
+        fileStack.pop_back();
+        // A syntax error in a module is a runtime failure of the import:
+        // name the module and its line, and let try/catch catch it.
+        throw RuntimeError(line, "in module '" + path + "' line " +
+                           std::to_string(e.line) + ": " + e.what());
+    } catch (const RuntimeError& e) {
+        loadingModules.erase(full);
+        dirStack.pop_back();
+        fileStack.pop_back();
+        if (std::string(e.what()).rfind("in module '", 0) == 0) throw;
+        throw RuntimeError(line, "in module '" + path + "' line " +
+                           std::to_string(e.line) + ": " + e.what());
     } catch (...) {
         loadingModules.erase(full);
         dirStack.pop_back();
+        fileStack.pop_back();
         throw;
     }
     loadingModules.erase(full);
     dirStack.pop_back();
+    fileStack.pop_back();
     moduleCache[full] = modEnv;
     return modEnv;
 }
@@ -6196,6 +6635,10 @@ static std::vector<std::string> g_sourceLines;
 // output teaches instead of just failing.
 static std::string hintFor(const std::string& msg) {
     auto has = [&](const char* needle) { return msg.find(needle) != std::string::npos; };
+    if (has("cannot open module"))
+        return "Check the path spelling. Vela looks beside the importing file, then in the current folder, then in each VELA_PATH folder, then beside the vela program itself (that is how std/... is found from anywhere). The message lists every place searched.";
+    if (has("circular import"))
+        return "Two modules import each other in a circle. Move the shared code into a third module that both import, or import only in one direction.";
     if (has("undefined variable"))
         return "Check the spelling, or create the name first:  x := value;  (fixed)  or  x <- value;  (changeable).";
     if (has("division by zero") || has("modulo by zero"))
@@ -6345,9 +6788,11 @@ static void setSource(const std::string& src) {
     if (!cur.empty() || src.empty() || src.back() == '\n') g_sourceLines.push_back(cur);
 }
 
-int runSource(const std::string& src, bool replMode, const std::string& baseDir) {
+int runSource(const std::string& src, bool replMode, const std::string& baseDir,
+              const std::string& mainPath) {
     setSource(src);
     Interpreter I;
+    if (!mainPath.empty()) I.loadingModules.insert(mainPath);
     g_activeInterp = &I;
     try {
         Lexer lex(src);
@@ -6492,11 +6937,29 @@ std::string dirOf(const std::string& path) {
     return p == std::string::npos ? "." : path.substr(0, p);
 }
 
-int runSource(const std::string& src, bool replMode, const std::string& baseDir);
+int runSource(const std::string& src, bool replMode, const std::string& baseDir,
+              const std::string& mainPath = "");
 
 // =============================================================================
 
 int main(int argc, char** argv) {
+    {
+        // Folder containing this executable, for the import fallback above.
+        std::string exe;
+#if defined(__linux__)
+        char buf[4096];
+        ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (n > 0) { buf[n] = '\0'; exe = buf; }
+#elif defined(__APPLE__)
+        char buf[4096];
+        uint32_t size = sizeof(buf);
+        if (_NSGetExecutablePath(buf, &size) == 0) exe = buf;
+#endif
+        if (exe.empty() && argc > 0 && argv[0]) exe = argv[0];
+        size_t slash = exe.find_last_of('/');
+        if (slash != std::string::npos)
+            g_exeDir = slash == 0 ? "/" : exe.substr(0, slash);
+    }
     std::string path;
     bool dumpTokens = false;
 
@@ -6557,6 +7020,11 @@ int main(int argc, char** argv) {
     auto slash = path.find_last_of("/\\");
     if (slash != std::string::npos) dir = path.substr(0, slash);
 
-    return runSource(src, false, dir);
+    std::string mainFull = path;
+    {
+        char* rp = realpath(path.c_str(), nullptr);
+        if (rp) { mainFull = rp; free(rp); }
+    }
+    return runSource(src, false, dir, mainFull);
 }
 
