@@ -1,0 +1,888 @@
+// std/compress — lossless text compression in pure Vela: LZ77 + Huffman.
+//
+// Import (from the repository root, or adjust the path to your file):
+//     import "std/compress.vel" as C;
+//     packed := C.compress(long_repetitive_text);
+//     print(len(packed), len(long_repetitive_text));
+//     print(C.decompress(packed) == long_repetitive_text);   // true
+//
+// How it works:
+//   - The text is taken as UTF-8 bytes. An LZ77 pass (32 KiB window,
+//     hash chains on 3-byte sequences, matches of 4..258 bytes) turns
+//     repeated stretches into (distance, length) back-references.
+//   - A canonical Huffman code over the 257 token symbols (256 literal
+//     bytes + one match symbol) then packs frequent tokens into few
+//     bits. Distance/length use tiered codes, so a nearby short match
+//     costs far fewer bits than a far long one.
+//   - compress() measures three encodings exactly — raw bytes, LZ77
+//     with fixed 9-bit symbols, and LZ77 + Huffman — and emits the
+//     smallest, so empty, tiny, or incompressible (random) input is
+//     stored raw instead of being bloated by a Huffman table.
+//   - The bit stream is packed 6 bits per character into a printable
+//     alphabet behind a "VLC1:" prefix, so compressed text is safe in
+//     JSON, files, and copy-paste. It is about 4/3 the size of the
+//     raw bit stream; that is the price of text safety.
+//   - An Adler-32 checksum of the original bytes ends the stream.
+//     decompress() validates the prefix, alphabet, mode, Huffman
+//     table, every match, the exact output length, the checksum, and
+//     the zero padding, and throws a named "corrupt" error instead of
+//     returning wrong text.
+//
+// Contract:
+//   - decompress(compress(s)) == s for every string s, including "",
+//     unicode, newlines, and NUL characters.
+//   - Repetitive text shrinks a lot; random text grows by at most the
+//     prefix, a few header bytes, and the 4/3 text packing.
+//   - This is a text compressor: it takes and returns strings, not
+//     arbitrary binary data. Feed it text (or hex/base64 of binary).
+// This module is self-contained: it imports nothing. Local names carry
+// a _compress_ prefix so they can never collide with, or overwrite, a
+// same-named global in your program.
+
+_compress_prefix := "VLC1:";
+_compress_alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+_compress_window := 32768;
+_compress_max_match := 258;
+_compress_match_symbol := 256;
+
+// ---- bytes <-> text -------------------------------------------------
+
+// UTF-8 bytes of a string, as a list of numbers 0..255, via hex.
+_compress_bytes_of(s) ==> {
+    _compress_hex := chars(hex_encode(s));
+    _compress_digit := %{
+        "0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7,
+        "8": 8, "9": 9, "a": 10, "b": 11, "c": 12, "d": 13, "e": 14, "f": 15
+    };
+    _compress_bytes <- [];
+    _compress_i <- 0;
+    until _compress_i >= len(_compress_hex) {
+        push(_compress_bytes,
+             _compress_digit[_compress_hex[_compress_i]] * 16 +
+             _compress_digit[_compress_hex[_compress_i + 1]]);
+        _compress_i <- _compress_i + 2;
+    }
+    -> _compress_bytes;
+};
+
+// Bytes back to text, rejecting anything that is not valid UTF-8
+// (overlong forms, surrogates, cut-off characters) as corruption.
+_compress_text_of(bytes) ==> {
+    _compress_parts <- [];
+    _compress_i <- 0;
+    until _compress_i >= len(bytes) {
+        _compress_byte := bytes[_compress_i];
+        when _compress_byte < 128 {
+            push(_compress_parts, chr(_compress_byte));
+            _compress_i <- _compress_i + 1;
+        } else {
+        _compress_need <- 1;
+        _compress_cp <- _compress_byte;
+        when _compress_byte >= 194 and _compress_byte <= 223 {
+            _compress_need <- 2; _compress_cp <- _compress_byte - 192;
+        } else when _compress_byte >= 224 and _compress_byte <= 239 {
+            _compress_need <- 3; _compress_cp <- _compress_byte - 224;
+        } else when _compress_byte >= 240 and _compress_byte <= 244 {
+            _compress_need <- 4; _compress_cp <- _compress_byte - 240;
+        } else when _compress_byte >= 128 {
+            throw "decompress(s): corrupt compressed text — the decoded " +
+                  "bytes are not valid UTF-8 text";
+        }
+        when _compress_i + _compress_need > len(bytes) {
+            throw "decompress(s): corrupt compressed text — the decoded " +
+                  "bytes end in the middle of a character";
+        }
+        _compress_j <- 1;
+        until _compress_j >= _compress_need {
+            _compress_cont := bytes[_compress_i + _compress_j];
+            when _compress_cont < 128 or _compress_cont > 191 {
+                throw "decompress(s): corrupt compressed text — the " +
+                      "decoded bytes are not valid UTF-8 text";
+            }
+            _compress_cp <- _compress_cp * 64 + (_compress_cont - 128);
+            _compress_j <- _compress_j + 1;
+        }
+        when (_compress_need == 2 and _compress_cp < 128) or
+             (_compress_need == 3 and _compress_cp < 2048) or
+             (_compress_need == 4 and (_compress_cp < 65536 or _compress_cp > 1114111)) or
+             (_compress_cp >= 55296 and _compress_cp <= 57343) {
+            throw "decompress(s): corrupt compressed text — the decoded " +
+                  "bytes are not valid UTF-8 text";
+        }
+        push(_compress_parts, chr(_compress_cp));
+        _compress_i <- _compress_i + _compress_need;
+        }
+    }
+    -> join(_compress_parts, "");
+};
+
+// Adler-32 checksum of a byte list, as one number under 2^32.
+_compress_adler(bytes) ==> {
+    _compress_a <- 1;
+    _compress_b <- 0;
+    repeat _compress_byte in bytes {
+        _compress_a <- (_compress_a + _compress_byte) % 65521;
+        _compress_b <- (_compress_b + _compress_a) % 65521;
+    }
+    -> _compress_b * 65536 + _compress_a;
+};
+
+// ---- bit stream, 6 bits per output character ------------------------
+
+// Writer state: [output characters, pending bits as a number, how
+// many pending bits]. Pending stays under 38 bits, exact in a number.
+_compress_writer() ==> [[], 0, 0];
+
+_compress_write(w, value, nbits) ==> {
+    w[1] <- w[1] * pow(2, nbits) + value;
+    w[2] <- w[2] + nbits;
+    until w[2] < 6 {
+        _compress_shift := w[2] - 6;
+        _compress_group := floor(w[1] / pow(2, _compress_shift));
+        push(w[0], substr(_compress_alphabet, _compress_group, 1));
+        w[1] <- w[1] - _compress_group * pow(2, _compress_shift);
+        w[2] <- _compress_shift;
+    }
+    -> w;
+};
+
+// A non-negative whole number in 8-bit groups: 7 data bits plus a
+// "more groups follow" bit, least significant group first.
+_compress_write_varint(w, value) ==> {
+    _compress_rest <- value;
+    loop {
+        _compress_chunk := _compress_rest % 128;
+        _compress_rest <- floor(_compress_rest / 128);
+        when _compress_rest > 0 {
+            _compress_write(w, _compress_chunk + 128, 8);
+        } else {
+            _compress_write(w, _compress_chunk, 8);
+            stop;
+        }
+    }
+    -> w;
+};
+
+_compress_finish(w) ==> {
+    when w[2] > 0 {
+        // Pad the last group with zero bits on the right.
+        push(w[0], substr(_compress_alphabet,
+                          w[1] * pow(2, 6 - w[2]), 1));
+        w[1] <- 0;
+        w[2] <- 0;
+    }
+    -> join(w[0], "");
+};
+
+// Reader state: [6-bit values, next group index, buffered bits as a
+// number, how many buffered bits].
+_compress_reader(text) ==> {
+    _compress_values <- [];
+    repeat _compress_ch in chars(text) {
+        _compress_v := index_of(_compress_alphabet, _compress_ch);
+        when _compress_v < 0 {
+            throw "decompress(s): corrupt compressed text — character \"" +
+                  _compress_ch + "\" is not in the compressed alphabet";
+        }
+        push(_compress_values, _compress_v);
+    }
+    -> [_compress_values, 0, 0, 0];
+};
+
+_compress_read(r, nbits) ==> {
+    until r[3] >= nbits {
+        when r[1] >= len(r[0]) {
+            throw "decompress(s): corrupt compressed text — it ends " +
+                  "before the data is complete";
+        }
+        r[2] <- r[2] * 64 + r[0][r[1]];
+        r[1] <- r[1] + 1;
+        r[3] <- r[3] + 6;
+    }
+    _compress_shift := r[3] - nbits;
+    _compress_value := floor(r[2] / pow(2, _compress_shift));
+    r[2] <- r[2] - _compress_value * pow(2, _compress_shift);
+    r[3] <- _compress_shift;
+    -> _compress_value;
+};
+
+// Bits not yet consumed, buffered plus unread groups.
+_compress_remaining(r) ==> r[3] + (len(r[0]) - r[1]) * 6;
+
+_compress_read_varint(r) ==> {
+    _compress_value <- 0;
+    _compress_place <- 1;
+    _compress_groups <- 0;
+    loop {
+        _compress_chunk := _compress_read(r, 8);
+        _compress_value <- _compress_value + (_compress_chunk % 128) * _compress_place;
+        _compress_place <- _compress_place * 128;
+        _compress_groups <- _compress_groups + 1;
+        when _compress_chunk < 128 { stop; }
+        when _compress_groups > 8 {
+            throw "decompress(s): corrupt compressed text — a length " +
+                  "field is impossibly large";
+        }
+    }
+    -> _compress_value;
+};
+
+// ---- LZ77 tokenising --------------------------------------------------
+
+// Bits a match's distance+length fields cost, beyond its symbol.
+// Distance: 2-bit class (<=256 / <=4096 / <=32768) + 8/12/15 bits.
+// Length: 1 flag bit + 4 bits (3..18) or 8 bits (19..258).
+_compress_match_extra_bits(dist, length) ==> {
+    _compress_bits <- 0;
+    when dist <= 256 { _compress_bits <- 10; }
+    else when dist <= 4096 { _compress_bits <- 14; }
+    else { _compress_bits <- 17; }
+    when length <= 18 { _compress_bits <- _compress_bits + 5; }
+    else { _compress_bits <- _compress_bits + 9; }
+    -> _compress_bits;
+};
+
+_compress_write_match(w, dist, length) ==> {
+    when dist <= 256 {
+        _compress_write(w, 0, 2);
+        _compress_write(w, dist - 1, 8);
+    } else when dist <= 4096 {
+        _compress_write(w, 1, 2);
+        _compress_write(w, dist - 1, 12);
+    } else {
+        _compress_write(w, 2, 2);
+        _compress_write(w, dist - 1, 15);
+    }
+    when length <= 18 {
+        _compress_write(w, 0, 1);
+        _compress_write(w, length - 3, 4);
+    } else {
+        _compress_write(w, 1, 1);
+        _compress_write(w, length - 3, 8);
+    }
+    -> w;
+};
+
+// Returns [distance, length]; validates the tiered fields strictly.
+_compress_read_match(r) ==> {
+    _compress_class := _compress_read(r, 2);
+    _compress_dist <- 0;
+    when _compress_class == 0 {
+        _compress_dist <- _compress_read(r, 8) + 1;
+    } else when _compress_class == 1 {
+        _compress_dist <- _compress_read(r, 12) + 1;
+        when _compress_dist <= 256 {
+            throw "decompress(s): corrupt compressed text — a match " +
+                  "distance uses the wrong size class";
+        }
+    } else when _compress_class == 2 {
+        _compress_dist <- _compress_read(r, 15) + 1;
+        when _compress_dist <= 4096 {
+            throw "decompress(s): corrupt compressed text — a match " +
+                  "distance uses the wrong size class";
+        }
+    } else {
+        throw "decompress(s): corrupt compressed text — a match " +
+              "distance has an unknown size class";
+    }
+    _compress_long := _compress_read(r, 1);
+    _compress_length <- 0;
+    when _compress_long == 0 {
+        _compress_length <- _compress_read(r, 4) + 3;
+    } else {
+        _compress_length <- _compress_read(r, 8) + 3;
+        when _compress_length <= 18 {
+            throw "decompress(s): corrupt compressed text — a match " +
+                  "length uses the wrong size class";
+        }
+    }
+    -> [_compress_dist, _compress_length];
+};
+
+// Tokens as three parallel lists: symbols (0..255 literal byte, 256
+// match), distances (0 for literals), lengths (1 literal, else match).
+_compress_tokenize(bytes) ==> {
+    _compress_n := len(bytes);
+    _compress_syms <- [];
+    _compress_dists <- [];
+    _compress_lens <- [];
+    _compress_head <- %{};          // 3-byte key -> newest position
+    _compress_prev <- [];           // position -> previous same-key pos
+    _compress_i <- 0;
+    until _compress_i >= _compress_n {
+        push(_compress_prev, -1);
+        _compress_i <- _compress_i + 1;
+    }
+    _compress_key_at(pos) ==> chr(bytes[pos]) + chr(bytes[pos + 1]) +
+                              chr(bytes[pos + 2]);
+    _compress_insert(pos) ==> {
+        when pos + 2 < _compress_n {
+            _compress_key := _compress_key_at(pos);
+            when has(_compress_head, _compress_key) {
+                _compress_prev[pos] <- _compress_head[_compress_key];
+            }
+            _compress_head[_compress_key] <- pos;
+        }
+    };
+    _compress_key <- "";
+    _compress_i <- 0;
+    until _compress_i >= _compress_n {
+        _compress_best_len <- 0;
+        _compress_best_dist <- 0;
+        when _compress_i + 2 < _compress_n {
+            _compress_key <- chr(bytes[_compress_i]) +
+                             chr(bytes[_compress_i + 1]) +
+                             chr(bytes[_compress_i + 2]);
+        }
+        when _compress_i + 3 < _compress_n {
+            _compress_cand <- -1;
+            when has(_compress_head, _compress_key) {
+                _compress_cand <- _compress_head[_compress_key];
+            }
+            _compress_tries <- 0;
+            _compress_room <- _compress_n - _compress_i;
+            when _compress_room > _compress_max_match {
+                _compress_room <- _compress_max_match;
+            }
+            until _compress_cand < 0 or _compress_tries >= 8 or
+                  _compress_i - _compress_cand > _compress_window {
+                _compress_len <- 0;
+                until _compress_len >= _compress_room or
+                      bytes[_compress_cand + _compress_len] !=
+                      bytes[_compress_i + _compress_len] {
+                    _compress_len <- _compress_len + 1;
+                }
+                when _compress_len > _compress_best_len {
+                    _compress_best_len <- _compress_len;
+                    _compress_best_dist <- _compress_i - _compress_cand;
+                    when _compress_best_len >= _compress_room { stop; }
+                }
+                _compress_cand <- _compress_prev[_compress_cand];
+                _compress_tries <- _compress_tries + 1;
+            }
+        }
+        // Index this position for future matches (inlined; it is the
+        // hot path). The candidate search above already ran, so this
+        // position can never match itself.
+        when _compress_i + 2 < _compress_n {
+            when has(_compress_head, _compress_key) {
+                _compress_prev[_compress_i] <- _compress_head[_compress_key];
+            }
+            _compress_head[_compress_key] <- _compress_i;
+        }
+        // A match must beat the literals it replaces: 4+ bytes always
+        // can, 3 bytes only when the distance is near and cheap.
+        when _compress_best_len >= 4 or
+             (_compress_best_len == 3 and _compress_best_dist <= 256) {
+            push(_compress_syms, _compress_match_symbol);
+            push(_compress_dists, _compress_best_dist);
+            push(_compress_lens, _compress_best_len);
+            when _compress_best_len > 4 {
+                _compress_insert(_compress_i + _compress_best_len - 2);
+            }
+            _compress_i <- _compress_i + _compress_best_len;
+        } else {
+            push(_compress_syms, bytes[_compress_i]);
+            push(_compress_dists, 0);
+            push(_compress_lens, 1);
+            _compress_i <- _compress_i + 1;
+        }
+    }
+    -> [_compress_syms, _compress_dists, _compress_lens];
+};
+
+// ---- Huffman ----------------------------------------------------------
+
+// Code lengths for the 257 symbols from their frequencies, or nil when
+// the tree would be deeper than 24 bits (caller falls back to fixed).
+_compress_huffman_lengths(freq) ==> {
+    _compress_weight <- [];    // node -> total frequency
+    _compress_left <- [];      // node -> left child node or -1
+    _compress_right <- [];
+    _compress_symbol <- [];    // node -> symbol, or -1 for a merge
+    _compress_active <- [];    // node ids still to merge
+    _compress_sym <- 0;
+    until _compress_sym > 256 {
+        when freq[_compress_sym] > 0 {
+            push(_compress_weight, freq[_compress_sym]);
+            push(_compress_left, -1);
+            push(_compress_right, -1);
+            push(_compress_symbol, _compress_sym);
+            push(_compress_active, len(_compress_weight) - 1);
+        }
+        _compress_sym <- _compress_sym + 1;
+    }
+    _compress_lengths <- [];
+    _compress_sym <- 0;
+    until _compress_sym > 256 {
+        push(_compress_lengths, 0);
+        _compress_sym <- _compress_sym + 1;
+    }
+    when len(_compress_active) == 0 { -> nil; }
+    when len(_compress_active) == 1 {
+        _compress_lengths[_compress_symbol[_compress_active[0]]] <- 1;
+        -> _compress_lengths;
+    }
+    until len(_compress_active) <= 1 {
+        // The two lightest active nodes merge into a parent. Ties go
+        // to the earlier node, so the same input always compresses
+        // to the same output.
+        _compress_first <- -1;
+        _compress_second <- -1;
+        repeat _compress_node in _compress_active {
+            when _compress_first < 0 or
+                 _compress_weight[_compress_node] < _compress_weight[_compress_first] {
+                _compress_second <- _compress_first;
+                _compress_first <- _compress_node;
+            } else when _compress_second < 0 or
+                        _compress_weight[_compress_node] < _compress_weight[_compress_second] {
+                _compress_second <- _compress_node;
+            }
+        }
+        push(_compress_weight,
+             _compress_weight[_compress_first] + _compress_weight[_compress_second]);
+        push(_compress_left, _compress_first);
+        push(_compress_right, _compress_second);
+        push(_compress_symbol, -1);
+        _compress_parent := len(_compress_weight) - 1;
+        _compress_rest <- [];
+        repeat _compress_node in _compress_active {
+            when _compress_node != _compress_first and
+                 _compress_node != _compress_second {
+                push(_compress_rest, _compress_node);
+            }
+        }
+        push(_compress_rest, _compress_parent);
+        _compress_active <- _compress_rest;
+    }
+    // Walk the tree with an explicit stack, recording leaf depths.
+    _compress_stack <- [[_compress_active[0], 0]];
+    until len(_compress_stack) == 0 {
+        _compress_top := pop(_compress_stack);
+        _compress_node := _compress_top[0];
+        _compress_depth := _compress_top[1];
+        when _compress_depth > 24 { -> nil; }
+        when _compress_symbol[_compress_node] >= 0 {
+            _compress_lengths[_compress_symbol[_compress_node]] <-
+                _compress_depth;
+        } else {
+            push(_compress_stack,
+                 [_compress_left[_compress_node], _compress_depth + 1]);
+            push(_compress_stack,
+                 [_compress_right[_compress_node], _compress_depth + 1]);
+        }
+    }
+    -> _compress_lengths;
+};
+
+// Canonical codes from lengths: symbols ordered by (length, symbol)
+// receive consecutive codes, the standard Huffman table form.
+_compress_canonical_codes(lengths) ==> {
+    _compress_codes <- [];
+    _compress_sym <- 0;
+    until _compress_sym > 256 {
+        push(_compress_codes, 0);
+        _compress_sym <- _compress_sym + 1;
+    }
+    _compress_code <- 0;
+    _compress_len <- 1;
+    until _compress_len > 24 {
+        _compress_sym <- 0;
+        until _compress_sym > 256 {
+            when lengths[_compress_sym] == _compress_len {
+                _compress_codes[_compress_sym] <- _compress_code;
+                _compress_code <- _compress_code + 1;
+            }
+            _compress_sym <- _compress_sym + 1;
+        }
+        _compress_code <- _compress_code * 2;
+        _compress_len <- _compress_len + 1;
+    }
+    -> _compress_codes;
+};
+
+// ---- public API -------------------------------------------------------
+
+// compress(s) — text as smaller text: "VLC1:" plus printable packing.
+//   s:       string, any text including "", unicode, and newlines.
+//   returns: the compressed string. decompress of it is s exactly.
+//            Repetitive text shrinks greatly; incompressible text is
+//            stored raw and grows only by the prefix, a few header
+//            characters, and the 6-bit text packing (about 4/3).
+//   throws:  when s is not a string.
+compress(s) ==> {
+    when type(s) != "str" {
+        throw "compress(s): s must be a string, got " + type(s) +
+              " — convert it first, e.g. compress(str(value))";
+    }
+    _compress_bytes := _compress_bytes_of(s);
+    _compress_n := len(_compress_bytes);
+    _compress_tokens := _compress_tokenize(_compress_bytes);
+    _compress_syms := _compress_tokens[0];
+    _compress_dists := _compress_tokens[1];
+    _compress_lens := _compress_tokens[2];
+    _compress_freq <- [];
+    _compress_sym <- 0;
+    until _compress_sym > 256 {
+        push(_compress_freq, 0);
+        _compress_sym <- _compress_sym + 1;
+    }
+    _compress_match_bits <- 0;
+    _compress_t <- 0;
+    until _compress_t >= len(_compress_syms) {
+        _compress_sym <- _compress_syms[_compress_t];
+        _compress_freq[_compress_sym] <- _compress_freq[_compress_sym] + 1;
+        when _compress_sym == _compress_match_symbol {
+            _compress_match_bits <- _compress_match_bits +
+                _compress_match_extra_bits(_compress_dists[_compress_t],
+                                           _compress_lens[_compress_t]);
+        }
+        _compress_t <- _compress_t + 1;
+    }
+    // Exact payload bit counts; the smallest encoding wins. Mode 0 is
+    // raw bytes, 1 is LZ77 with fixed 9-bit symbols, 2 adds Huffman.
+    _compress_mode <- 0;
+    _compress_best_bits <- _compress_n * 8;
+    _compress_fixed_bits <- len(_compress_syms) * 9 + _compress_match_bits;
+    when _compress_fixed_bits < _compress_best_bits {
+        _compress_mode <- 1;
+        _compress_best_bits <- _compress_fixed_bits;
+    }
+    _compress_distinct <- 0;
+    _compress_lengths := _compress_huffman_lengths(_compress_freq);
+    when _compress_lengths != nil {
+        _compress_distinct <- 0;
+        _compress_huff_bits <- 9;    // the distinct-symbol count field
+        _compress_sym <- 0;
+        until _compress_sym > 256 {
+            when _compress_freq[_compress_sym] > 0 {
+                _compress_distinct <- _compress_distinct + 1;
+                _compress_huff_bits <- _compress_huff_bits + 14 +
+                    _compress_freq[_compress_sym] * _compress_lengths[_compress_sym];
+            }
+            _compress_sym <- _compress_sym + 1;
+        }
+        _compress_huff_bits <- _compress_huff_bits + _compress_match_bits;
+        when _compress_huff_bits < _compress_best_bits {
+            _compress_mode <- 2;
+            _compress_best_bits <- _compress_huff_bits;
+        }
+    }
+    _compress_w := _compress_writer();
+    _compress_write(_compress_w, _compress_mode, 2);
+    _compress_write_varint(_compress_w, _compress_n);
+    when _compress_mode == 0 {
+        // Inlined _compress_write(w, byte, 8): raw mode is one call
+        // per byte otherwise, the slowest path in the module.
+        repeat _compress_byte in _compress_bytes {
+            _compress_w[1] <- _compress_w[1] * 256 + _compress_byte;
+            _compress_w[2] <- _compress_w[2] + 8;
+            until _compress_w[2] < 6 {
+                _compress_shift := _compress_w[2] - 6;
+                _compress_group := floor(_compress_w[1] /
+                                         pow(2, _compress_shift));
+                push(_compress_w[0],
+                     substr(_compress_alphabet, _compress_group, 1));
+                _compress_w[1] <- _compress_w[1] -
+                    _compress_group * pow(2, _compress_shift);
+                _compress_w[2] <- _compress_shift;
+            }
+        }
+    } else {
+        _compress_codes <- nil;
+        when _compress_mode == 2 {
+            _compress_codes <- _compress_canonical_codes(_compress_lengths);
+            _compress_write(_compress_w, _compress_distinct - 1, 9);
+            _compress_sym <- 0;
+            until _compress_sym > 256 {
+                when _compress_freq[_compress_sym] > 0 {
+                    _compress_write(_compress_w, _compress_sym, 9);
+                    _compress_write(_compress_w,
+                                    _compress_lengths[_compress_sym], 5);
+                }
+                _compress_sym <- _compress_sym + 1;
+            }
+        }
+        _compress_t <- 0;
+        until _compress_t >= len(_compress_syms) {
+            _compress_sym <- _compress_syms[_compress_t];
+            // Inlined _compress_write for the symbol (hot path).
+            _compress_value <- _compress_sym;
+            _compress_nbits <- 9;
+            when _compress_mode == 2 {
+                _compress_value <- _compress_codes[_compress_sym];
+                _compress_nbits <- _compress_lengths[_compress_sym];
+            }
+            _compress_w[1] <- _compress_w[1] * pow(2, _compress_nbits) +
+                              _compress_value;
+            _compress_w[2] <- _compress_w[2] + _compress_nbits;
+            until _compress_w[2] < 6 {
+                _compress_shift := _compress_w[2] - 6;
+                _compress_group := floor(_compress_w[1] /
+                                         pow(2, _compress_shift));
+                push(_compress_w[0],
+                     substr(_compress_alphabet, _compress_group, 1));
+                _compress_w[1] <- _compress_w[1] -
+                    _compress_group * pow(2, _compress_shift);
+                _compress_w[2] <- _compress_shift;
+            }
+            when _compress_sym == _compress_match_symbol {
+                _compress_write_match(_compress_w,
+                                      _compress_dists[_compress_t],
+                                      _compress_lens[_compress_t]);
+            }
+            _compress_t <- _compress_t + 1;
+        }
+    }
+    _compress_write(_compress_w, _compress_adler(_compress_bytes), 32);
+    -> _compress_prefix + _compress_finish(_compress_w);
+};
+
+// decompress(s) — compressed text back to the original string.
+//   s:       string produced by compress().
+//   returns: the exact original text.
+//   throws:  when s is not a string, lacks the "VLC1:" prefix, or is
+//            corrupt in any checked way (bad character, bad Huffman
+//            table, match reaching before the start, wrong length,
+//            checksum mismatch, trailing junk). It never returns
+//            half-decoded or silently wrong text.
+decompress(s) ==> {
+    when type(s) != "str" {
+        throw "decompress(s): s must be a string from compress(), got " +
+              type(s);
+    }
+    when not starts_with(s, _compress_prefix) {
+        throw "decompress(s): this is not compressed text — it must " +
+              "start with \"" + _compress_prefix + "\"";
+    }
+    _compress_body := substr(s, len(_compress_prefix),
+                             len(s) - len(_compress_prefix));
+    _compress_r := _compress_reader(_compress_body);
+    _compress_mode := _compress_read(_compress_r, 2);
+    when _compress_mode > 2 {
+        throw "decompress(s): corrupt compressed text — unknown " +
+              "encoding mode " + str(_compress_mode);
+    }
+    _compress_n := _compress_read_varint(_compress_r);
+    when _compress_n > 100000000 or
+         _compress_n > 64 * len(s) + 1024 {
+        throw "decompress(s): corrupt compressed text — it claims to " +
+              "hold " + str(_compress_n) + " bytes, far more than " +
+              "its size allows";
+    }
+    _compress_out <- [];
+    when _compress_mode == 0 {
+        // Inlined _compress_read(r, 8), same reason as the writer.
+        _compress_i <- 0;
+        until _compress_i >= _compress_n {
+            until _compress_r[3] >= 8 {
+                when _compress_r[1] >= len(_compress_r[0]) {
+                    throw "decompress(s): corrupt compressed text — " +
+                          "it ends before the data is complete";
+                }
+                _compress_r[2] <- _compress_r[2] * 64 +
+                                  _compress_r[0][_compress_r[1]];
+                _compress_r[1] <- _compress_r[1] + 1;
+                _compress_r[3] <- _compress_r[3] + 6;
+            }
+            _compress_shift := _compress_r[3] - 8;
+            _compress_byte := floor(_compress_r[2] /
+                                    pow(2, _compress_shift));
+            _compress_r[2] <- _compress_r[2] -
+                _compress_byte * pow(2, _compress_shift);
+            _compress_r[3] <- _compress_shift;
+            push(_compress_out, _compress_byte);
+            _compress_i <- _compress_i + 1;
+        }
+    } else {
+        // Symbol decoder for this mode.
+        _compress_decode <- %{};    // "length:code" -> symbol (mode 2)
+        _compress_table <- [];      // 9-bit peek -> [symbol, length]
+        _compress_k <- 0;
+        until _compress_k >= 512 {
+            push(_compress_table, nil);
+            _compress_k <- _compress_k + 1;
+        }
+        _compress_max_len <- 9;
+        when _compress_mode == 2 {
+            _compress_distinct := _compress_read(_compress_r, 9) + 1;
+            _compress_lengths <- [];
+            _compress_sym <- 0;
+            until _compress_sym > 256 {
+                push(_compress_lengths, 0);
+                _compress_sym <- _compress_sym + 1;
+            }
+            _compress_max_len <- 0;
+            _compress_kraft <- 0;    // sum of 2^(24-length); must be 2^24
+            _compress_seen <- 0;
+            until _compress_seen >= _compress_distinct {
+                _compress_sym := _compress_read(_compress_r, 9);
+                _compress_len := _compress_read(_compress_r, 5);
+                when _compress_sym > 256 or _compress_len < 1 or
+                     _compress_len > 24 or
+                     _compress_lengths[_compress_sym] != 0 {
+                    throw "decompress(s): corrupt compressed text — " +
+                          "the Huffman table is invalid";
+                }
+                _compress_lengths[_compress_sym] <- _compress_len;
+                when _compress_len > _compress_max_len {
+                    _compress_max_len <- _compress_len;
+                }
+                _compress_kraft <- _compress_kraft + pow(2, 24 - _compress_len);
+                _compress_seen <- _compress_seen + 1;
+            }
+            when _compress_distinct == 1 {
+                when _compress_max_len != 1 {
+                    throw "decompress(s): corrupt compressed text — " +
+                          "the Huffman table is invalid";
+                }
+            } else when _compress_kraft != pow(2, 24) {
+                throw "decompress(s): corrupt compressed text — the " +
+                      "Huffman table does not form a complete code";
+            }
+            _compress_codes <- _compress_canonical_codes(_compress_lengths);
+            _compress_sym <- 0;
+            until _compress_sym > 256 {
+                when _compress_lengths[_compress_sym] > 0 {
+                    _compress_key := str(_compress_lengths[_compress_sym]) +
+                        ":" + str(_compress_codes[_compress_sym]);
+                    _compress_decode[_compress_key] <- _compress_sym;
+                    // Peek table: every 9-bit window starting with a
+                    // code of 9 bits or fewer maps straight to
+                    // [symbol, code length]. Longer codes (rare
+                    // symbols) leave their windows empty and take the
+                    // bit-by-bit path below.
+                    when _compress_lengths[_compress_sym] <= 9 {
+                        _compress_span := pow(2,
+                            9 - _compress_lengths[_compress_sym]);
+                        _compress_base := _compress_codes[_compress_sym] *
+                                          _compress_span;
+                        _compress_k <- 0;
+                        until _compress_k >= _compress_span {
+                            _compress_table[_compress_base + _compress_k] <-
+                                [_compress_sym,
+                                 _compress_lengths[_compress_sym]];
+                            _compress_k <- _compress_k + 1;
+                        }
+                    }
+                }
+                _compress_sym <- _compress_sym + 1;
+            }
+        }
+        until len(_compress_out) >= _compress_n {
+            _compress_sym <- -1;
+            when _compress_mode == 1 {
+                _compress_sym <- _compress_read(_compress_r, 9);
+                when _compress_sym > 256 {
+                    throw "decompress(s): corrupt compressed text — " +
+                          "unknown token symbol " + str(_compress_sym);
+                }
+            } else {
+                // Peek 9 bits without consuming; a table hit consumes
+                // exactly the code's length. A miss means a longer
+                // code (or corruption): decode bit by bit instead.
+                until _compress_r[3] >= 9 or
+                      _compress_r[1] >= len(_compress_r[0]) {
+                    _compress_r[2] <- _compress_r[2] * 64 +
+                                      _compress_r[0][_compress_r[1]];
+                    _compress_r[1] <- _compress_r[1] + 1;
+                    _compress_r[3] <- _compress_r[3] + 6;
+                }
+                _compress_peek <- 0;
+                when _compress_r[3] >= 9 {
+                    _compress_peek <- floor(_compress_r[2] /
+                                            pow(2, _compress_r[3] - 9));
+                } else {
+                    _compress_peek <- _compress_r[2] *
+                                      pow(2, 9 - _compress_r[3]);
+                }
+                _compress_entry := _compress_table[_compress_peek];
+                when _compress_entry != nil {
+                    _compress_sym <- _compress_entry[0];
+                    _compress_r[3] <- _compress_r[3] - _compress_entry[1];
+                    when _compress_r[3] < 0 {
+                        throw "decompress(s): corrupt compressed text — " +
+                              "it ends before the data is complete";
+                    }
+                    _compress_r[2] <- _compress_r[2] -
+                        floor(_compress_r[2] / pow(2, _compress_r[3])) *
+                        pow(2, _compress_r[3]);
+                }
+                _compress_code <- 0;
+                _compress_len <- 0;
+                until _compress_sym >= 0 {
+                    when _compress_len >= _compress_max_len {
+                        throw "decompress(s): corrupt compressed text — " +
+                              "a Huffman code matches no symbol";
+                    }
+                    _compress_code <- _compress_code * 2 +
+                                      _compress_read(_compress_r, 1);
+                    _compress_len <- _compress_len + 1;
+                    _compress_key := str(_compress_len) + ":" +
+                                     str(_compress_code);
+                    when has(_compress_decode, _compress_key) {
+                        _compress_sym <- _compress_decode[_compress_key];
+                    }
+                }
+            }
+            when _compress_sym == _compress_match_symbol {
+                _compress_match := _compress_read_match(_compress_r);
+                _compress_dist := _compress_match[0];
+                _compress_length := _compress_match[1];
+                when _compress_dist > len(_compress_out) {
+                    throw "decompress(s): corrupt compressed text — a " +
+                          "match reaches back " + str(_compress_dist) +
+                          " bytes with only " + str(len(_compress_out)) +
+                          " decoded so far";
+                }
+                when len(_compress_out) + _compress_length > _compress_n {
+                    throw "decompress(s): corrupt compressed text — a " +
+                          "match overruns the declared length";
+                }
+                _compress_k <- 0;
+                until _compress_k >= _compress_length {
+                    push(_compress_out,
+                         _compress_out[len(_compress_out) - _compress_dist]);
+                    _compress_k <- _compress_k + 1;
+                }
+            } else {
+                push(_compress_out, _compress_sym);
+            }
+        }
+    }
+    _compress_checksum := _compress_read(_compress_r, 32);
+    when _compress_checksum != _compress_adler(_compress_out) {
+        throw "decompress(s): corrupt compressed text — the checksum " +
+              "does not match the decoded data";
+    }
+    // Only zero padding bits (fewer than 6) may remain.
+    _compress_left := _compress_remaining(_compress_r);
+    when _compress_left >= 6 {
+        throw "decompress(s): corrupt compressed text — extra data " +
+              "after the end of the stream";
+    }
+    when _compress_left > 0 and
+         _compress_read(_compress_r, _compress_left) != 0 {
+        throw "decompress(s): corrupt compressed text — the final " +
+              "padding bits are not zero";
+    }
+    -> _compress_text_of(_compress_out);
+};
+
+// is_compressed(s) — true when s has the compressed-text shape:
+// the "VLC1:" prefix and only alphabet characters after it. This is
+// a shape check, not a validity proof: a string can pass it and
+// still be corrupt, which decompress() then reports. Non-strings
+// are simply false.
+is_compressed(s) ==> {
+    when type(s) != "str" { -> false; }
+    when not starts_with(s, _compress_prefix) { -> false; }
+    _compress_i <- len(_compress_prefix);
+    until _compress_i >= len(s) {
+        when index_of(_compress_alphabet, substr(s, _compress_i, 1)) < 0 {
+            -> false;
+        }
+        _compress_i <- _compress_i + 1;
+    }
+    -> len(s) > len(_compress_prefix);
+};

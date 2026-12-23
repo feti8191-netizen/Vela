@@ -1,0 +1,15 @@
+// std/sqlite.vel — real SQLite database (system libsqlite3, loaded at
+// runtime; a clean named error if it is absent). open(path) or
+// open(":memory:"); exec(db, sql, params) binds ? placeholders from an
+// array and returns rows as an array of maps; close(db) releases it.
+open(path) ==> {
+    when type(path) != "str" or path is empty { throw "sqlite.open expects a database path"; }
+    -> sqlite_open(path);
+};
+exec(db, sql, params := []) ==> {
+    when type(sql) != "str" { throw "sqlite.exec expects SQL text"; }
+    when type(params) != "arr" { throw "sqlite.exec params must be an array"; }
+    -> sqlite_exec(db, sql, params);
+};
+query(db, sql, params := []) ==> exec(db, sql, params);
+close(db) ==> sqlite_close(db);

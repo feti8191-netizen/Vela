@@ -1,0 +1,34 @@
+// Cooperative tasks, channels, and a real SQLite database.
+import "std/task.vel" as Task;
+import "std/sqlite.vel" as Db;
+
+// Two producers and one consumer share a bounded channel. One task
+// runs at a time, so the shared total needs no locks.
+jobs := Task.channel(2);
+producer(id) ==> {
+    repeat i in 1 through 3 {
+        Task.send(jobs, id * 100 + i);
+        Task.yield();
+    }
+    -> id;
+};
+consumer() ==> {
+    total <- 0;
+    repeat i in 1 through 6 { total <- total + Task.recv(jobs); }
+    -> total;
+};
+a := Task.spawn(producer, 1);
+b := Task.spawn(producer, 2);
+c := Task.spawn(consumer);
+Task.run();
+print("producers:", Task.result(a), Task.result(b),
+      "consumer total:", Task.result(c));
+
+// SQLite: create, insert with bound parameters, query rows as maps.
+db := Db.open(":memory:");
+Db.exec(db, "create table sailors (name text, knots real)");
+Db.exec(db, "insert into sailors values (?, ?)", ["ada", 12]);
+Db.exec(db, "insert into sailors values (?, ?)", ["sam", 9]);
+rows := Db.query(db, "select name, knots from sailors order by knots desc");
+repeat row in rows { print(row.name, "sailed", row.knots, "knots"); }
+Db.close(db);

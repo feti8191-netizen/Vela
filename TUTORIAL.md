@@ -1665,10 +1665,10 @@ print(Lib.double(21));
 
 Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single paste-and-run block like the others.)
 
-## E2. What ships in `std/` — all 46 modules
+## E2. What ships in `std/` — all 58 modules
 
 Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. There
-are 471 public functions across the 46 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
+are 608 public functions across the 58 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
 list:
 
 | Module | Functions |

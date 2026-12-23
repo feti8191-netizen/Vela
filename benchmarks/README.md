@@ -62,3 +62,16 @@ bench_train.vel       0.469 s   train mlp 100 epochs accuracy 0.99609375
 core doing the work (the same loops written in Vela would be orders
 of magnitude slower); 100 epochs of forward+backward+Adam on 512
 rows in under half a second is the autograd graph on top of it.
+
+Keep-working round measured 2026-12-23, same VM class (shared, noisy;
+no regression beyond noise vs the tables above):
+
+```
+bench_fib.vel         2.387 s   fib(25) = 75025
+bench_loop.vel        0.813 s   sum 2000001000000
+bench_maps.vel        0.289 s   keys 500 total 100000 word7 200
+bench_matmul.vel      0.101 s   matmul 256x256 x20 mean 256
+bench_sort.vel        0.046 s   first 0 last 19999 sum 199990000
+bench_strings.vel     0.173 s   len 250000 joined len 99999
+bench_train.vel       0.536 s   train mlp 100 epochs accuracy 0.99609375
+```

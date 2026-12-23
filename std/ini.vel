@@ -1,0 +1,349 @@
+// std/ini — INI configuration text: [sections] of key = value.
+//
+// Import:  import "std/ini.vel" as Ini;
+//     cfg := Ini.parse("[server]\nhost = example.com\nport = 8080\n");
+//     Ini.get(cfg, "server", "host")        // "example.com"
+//     Ini.get_num(cfg, "server", "port")    // 8080
+//     print(Ini.stringify(cfg));
+//
+// Shape: parse returns a map of section name -> map of key ->
+// value, and every value is TEXT (INI has no types; convert with
+// get_num/get_bool). Keys before the first [section] live under
+// the root section, whose name is "" — it appears in the result
+// only when root keys exist. Section and key names keep their
+// case and may contain spaces inside (trimmed at the edges).
+//
+// Reading rules:
+//   * ; and # start a comment — a whole line, or trailing after
+//     a value when preceded by a space ("port = 80 ; http").
+//     Inside a quoted value they are ordinary characters.
+//   * key = value and key : value both work; the first = or :
+//     separates, so values may contain the other character.
+//   * Values are trimmed. "double quoted" values keep their inner
+//     spaces and understand \" \\ \n \t escapes; 'single quoted'
+//     values are literal (no escapes).
+//   * A repeated [section] merges into the first one. A repeated
+//     key inside one section THROWS naming the line — silently
+//     keeping one of two values hides config mistakes.
+//   * A line that is none of section/key/comment/blank throws
+//     naming its line number. A UTF-8 BOM and CRLF are handled.
+//
+// Writing rules (stringify): root keys first, then sections and
+// keys in sorted order, so output is deterministic. Values are
+// quoted only when they need it (edge spaces, comment characters,
+// quotes, newlines), with escapes parse reads back —
+// parse(stringify(cfg)) equals cfg for any cfg parse produced.
+
+_ini_need_data(name, data) ==> {
+    when not (data is map) {
+        throw name + ": expected INI data (map of section -> map), got " +
+              type(data);
+    }
+    repeat _section in keys(data) {
+        when not (data[_section] is map) {
+            throw name + ": section '" + _section +
+                  "' must be a map of key -> value, got " +
+                  type(data[_section]);
+        }
+    }
+    -> true;
+};
+
+// Strip a trailing comment from an unquoted value: a ; or # that
+// is preceded by a space or tab. Returns the value before it.
+_ini_strip_comment(value) ==> {
+    _i <- 1;
+    until _i >= len(value) {
+        _c := substr(value, _i, 1);
+        _before := substr(value, _i - 1, 1);
+        when (_c == ";" or _c == "#") and (_before == " " or _before == "\t") {
+            _out := trim(substr(value, 0, _i));
+            -> _out;
+        }
+        _i <- _i + 1;
+    }
+    -> value;
+};
+
+// Decode a double-quoted value body (quotes already removed).
+_ini_unescape(name, body, line_no) ==> {
+    _out <- "";
+    _i <- 0;
+    until _i >= len(body) {
+        _c := substr(body, _i, 1);
+        when _c == "\\" {
+            when _i + 1 >= len(body) {
+                throw name + ": line " + str(line_no) +
+                      " ends with a lone backslash inside a quoted value";
+            }
+            _next := substr(body, _i + 1, 1);
+            when _next == "n" { _out <- _out + "\n"; }
+            else when _next == "t" { _out <- _out + "\t"; }
+            else when _next == "r" { _out <- _out + "\r"; }
+            else when _next == "\"" { _out <- _out + "\""; }
+            else when _next == "\\" { _out <- _out + "\\"; }
+            else {
+                throw name + ": line " + str(line_no) +
+                      " has unknown escape \\" + _next +
+                      " (use \\\\, \\\", \\n, \\t or \\r)";
+            }
+            _i <- _i + 2;
+        } else {
+            _out <- _out + _c;
+            _i <- _i + 1;
+        }
+    }
+    -> _out;
+};
+
+_ini_parse_value(name, raw, line_no) ==> {
+    _value := trim(raw);
+    when starts_with(_value, "\"") {
+        // Find the closing quote (an escaped \" does not close);
+        // after it only a comment may follow.
+        _i <- 1;
+        _close <- -1;
+        until _i >= len(_value) {
+            _c := substr(_value, _i, 1);
+            when _c == "\\" { _i <- _i + 2; }
+            else when _c == "\"" { _close <- _i; _i <- len(_value); }
+            else { _i <- _i + 1; }
+        }
+        when _close == -1 {
+            throw name + ": line " + str(line_no) +
+                  " has an unclosed double-quoted value";
+        }
+        _rest := trim(substr(_value, _close + 1, len(_value) - _close - 1));
+        when _rest != "" and not starts_with(_rest, ";") and
+             not starts_with(_rest, "#") {
+            throw name + ": line " + str(line_no) +
+                  " has text after the closing quote: '" + _rest + "'";
+        }
+        _body := substr(_value, 1, _close - 1);
+        _out := _ini_unescape(name, _body, line_no);
+        -> _out;
+    }
+    when starts_with(_value, "'") {
+        _close := index_of(substr(_value, 1, len(_value) - 1), "'");
+        when _close == -1 {
+            throw name + ": line " + str(line_no) +
+                  " has an unclosed single-quoted value";
+        }
+        _rest := trim(substr(_value, _close + 2, len(_value) - _close - 2));
+        when _rest != "" and not starts_with(_rest, ";") and
+             not starts_with(_rest, "#") {
+            throw name + ": line " + str(line_no) +
+                  " has text after the closing quote: '" + _rest + "'";
+        }
+        _out := substr(_value, 1, _close);
+        -> _out;
+    }
+    _out := _ini_strip_comment(_value);
+    -> _out;
+};
+
+// parse(text) -> map of section -> map of key -> text value.
+parse(text) ==> {
+    when not (text is str) {
+        throw "ini.parse: text must be a string, got " + type(text);
+    }
+    _t <- text;
+    when starts_with(_t, chr(65279)) { _t <- substr(_t, 3, len(_t) - 3); }
+    _data <- %{};
+    _section <- "";
+    _lines := split(_t, "\n");
+    _line_no <- 0;
+    repeat _raw_line in _lines {
+        _line_no <- _line_no + 1;
+        _line := trim(_raw_line);
+        when _line == "" or starts_with(_line, ";") or
+             starts_with(_line, "#") {
+            // Blank line or comment: nothing to do.
+        } else when starts_with(_line, "[") {
+            _close := index_of(_line, "]");
+            when _close == -1 {
+                throw "ini.parse: line " + str(_line_no) +
+                      " starts a section but never closes it with ]: '" +
+                      _line + "'";
+            }
+            _rest := trim(substr(_line, _close + 1, len(_line) - _close - 1));
+            when _rest != "" and not starts_with(_rest, ";") and
+                 not starts_with(_rest, "#") {
+                throw "ini.parse: line " + str(_line_no) +
+                      " has text after the section header: '" + _rest + "'";
+            }
+            _name := trim(substr(_line, 1, _close - 1));
+            when _name == "" {
+                throw "ini.parse: line " + str(_line_no) +
+                      " has an empty section name []";
+            }
+            _section <- _name;
+            when not has(_data, _section) { _data[_section] <- %{}; }
+        } else {
+            _eq := index_of(_line, "=");
+            _colon := index_of(_line, ":");
+            _sep <- _eq;
+            when _sep == -1 or (_colon != -1 and _colon < _sep) {
+                _sep <- _colon;
+            }
+            when _sep == -1 {
+                throw "ini.parse: line " + str(_line_no) +
+                      " is not a section, key = value, or comment: '" +
+                      _line + "'";
+            }
+            _key := trim(substr(_line, 0, _sep));
+            when _key == "" {
+                throw "ini.parse: line " + str(_line_no) +
+                      " has a value but no key before the separator";
+            }
+            _raw_value := substr(_line, _sep + 1, len(_line) - _sep - 1);
+            _value := _ini_parse_value("ini.parse", _raw_value, _line_no);
+            when not has(_data, _section) { _data[_section] <- %{}; }
+            when has(_data[_section], _key) {
+                throw "ini.parse: line " + str(_line_no) +
+                      " repeats key '" + _key + "' in section '" +
+                      _section + "' — keep one of them";
+            }
+            _data[_section][_key] <- _value;
+        }
+    }
+    -> _data;
+};
+
+_ini_escape(value) ==> {
+    _out <- "";
+    _i <- 0;
+    until _i >= len(value) {
+        _c := substr(value, _i, 1);
+        when _c == "\\" { _out <- _out + "\\\\"; }
+        else when _c == "\"" { _out <- _out + "\\\""; }
+        else when _c == "\n" { _out <- _out + "\\n"; }
+        else when _c == "\t" { _out <- _out + "\\t"; }
+        else when _c == "\r" { _out <- _out + "\\r"; }
+        else { _out <- _out + _c; }
+        _i <- _i + 1;
+    }
+    -> _out;
+};
+
+_ini_format_value(value) ==> {
+    _needs_quotes <- value != trim(value) or
+                     contains(value, ";") or contains(value, "#") or
+                     contains(value, "\"") or contains(value, "\\") or
+                     contains(value, "\n") or contains(value, "\t") or
+                     contains(value, "\r") or
+                     starts_with(value, "[");
+    when _needs_quotes {
+        _escaped := _ini_escape(value);
+        _out <- "\"" + _escaped + "\"";
+        -> _out;
+    }
+    -> value;
+};
+
+// stringify(data) -> INI text, root keys first, then sections and
+//   keys sorted. Values must be text (numbers/bools are written
+//   with str() so a hand-built map still works; nested maps/arrays
+//   throw). Ends with a newline; empty data gives "".
+stringify(data) ==> {
+    _ini_need_data("ini.stringify", data);
+    _lines <- [];
+    _section_names := keys(data);
+    // Root ("") first: keys() sorts it first already, but say so
+    // explicitly rather than depending on sort order of "".
+    _ordered <- [];
+    when has(data, "") { push(_ordered, ""); }
+    repeat _name in _section_names {
+        when _name != "" { push(_ordered, _name); }
+    }
+    repeat _section in _ordered {
+        when _section != "" {
+            when len(_lines) > 0 { push(_lines, ""); }
+            push(_lines, "[" + _section + "]");
+        }
+        repeat _key in keys(data[_section]) {
+            _value := data[_section][_key];
+            when _value is map or _value is arr {
+                throw "ini.stringify: value for '" + _key + "' in section '" +
+                      _section + "' must be text, got " + type(_value);
+            }
+            _text <- "";
+            when _value is str { _text <- _value; }
+            else { _text <- str(_value); }
+            _formatted := _ini_format_value(_text);
+            push(_lines, _key + " = " + _formatted);
+        }
+    }
+    when len(_lines) == 0 { -> ""; }
+    _out := join(_lines, "\n") + "\n";
+    -> _out;
+};
+
+// sections(data) -> sorted arr of section names, root "" excluded.
+sections(data) ==> {
+    _ini_need_data("ini.sections", data);
+    _out <- [];
+    repeat _name in keys(data) {
+        when _name != "" { push(_out, _name); }
+    }
+    -> _out;
+};
+
+// has_section(data, section) / has_key(data, section, key) -> bool
+has_section(data, section) ==> {
+    _ini_need_data("ini.has_section", data);
+    _out := has(data, section);
+    -> _out;
+};
+
+has_key(data, section, key) ==> {
+    _ini_need_data("ini.has_key", data);
+    when not has(data, section) { -> false; }
+    _out := has(data[section], key);
+    -> _out;
+};
+
+// get(data, section, key, fallback) -> text value, or fallback
+//   (default nil) when the section or key is absent. Use section
+//   "" for root keys.
+get(data, section, key, fallback := nil) ==> {
+    _ini_need_data("ini.get", data);
+    when has(data, section) and has(data[section], key) {
+        _out := data[section][key];
+        -> _out;
+    }
+    -> fallback;
+};
+
+// get_num(data, section, key, fallback) -> value as a number.
+//   Absent key gives fallback (default nil); a present value that
+//   is not a number throws naming the key — a typo'd port must
+//   not quietly become nil.
+get_num(data, section, key, fallback := nil) ==> {
+    _raw := get(data, section, key, nil);
+    when _raw == nil { -> fallback; }
+    _value := try_num(trim(str(_raw)));
+    when _value == nil {
+        throw "ini.get_num: '" + key + "' in section '" + section +
+              "' is '" + str(_raw) + "', which is not a number";
+    }
+    -> _value;
+};
+
+// get_bool(data, section, key, fallback) -> value as a bool.
+//   Accepts true/false, yes/no, on/off, 1/0 in any case. Absent
+//   key gives fallback (default nil); anything else throws.
+get_bool(data, section, key, fallback := nil) ==> {
+    _raw := get(data, section, key, nil);
+    when _raw == nil { -> fallback; }
+    _word := lower(trim(str(_raw)));
+    when _word == "true" or _word == "yes" or _word == "on" or _word == "1" {
+        -> true;
+    }
+    when _word == "false" or _word == "no" or _word == "off" or _word == "0" {
+        -> false;
+    }
+    throw "ini.get_bool: '" + key + "' in section '" + section + "' is '" +
+          str(_raw) + "', which is not a boolean (use true/false, " +
+          "yes/no, on/off or 1/0)";
+};

@@ -6,8 +6,8 @@
 language with its own readable syntax — not a Python clone. Fixed names are
 created with `:=`, changeable names with `<-`, functions are declared with
 `==>`, and conditionals read as `when … { … } else { … }`. It ships as a
-single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 92
-numbered example programs, 46 standard-library modules written in Vela
+single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 93
+numbered example programs, 58 standard-library modules written in Vela
 itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
 training neural nets.
@@ -383,14 +383,14 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 46 modules in `std/`, written in Vela — 471 public functions (table below) |
+| Standard library | 58 modules in `std/`, written in Vela — 608 public functions (table below) |
 | AI | Native tensors + `std/ai.vel` (169 functions): autograd, MLP/CNN (stride/padding/dilation)/embedding/attention/transformer/tiny-GPT/RNN/GRU/LSTM, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, int8 quantized export, schedulers/clipping/metrics |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
-### Standard library — all 46 modules
+### Standard library — all 58 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively. 471 public functions in total;
+import single functions selectively. 608 public functions in total;
 each module file opens with a header that is the detailed contract
 for its functions. The shared rule: **bad input throws a message
 naming the function** — wrong types, negative/fractional counts, and
@@ -450,10 +450,22 @@ stored value. Most functions return new values; the mutating ones
 | `time` | `now_sec` (true seconds since the epoch), `sleep_ms`, `sleep_sec` |
 | `url` | URL parse/build, percent-encoding, query maps |
 | `util` | Identity, defaults, coalesce, repeat values |
+| `rng` | Seeded reproducible RNG objects: next_int, choice, shuffle, state save/restore |
+| `heap` | Binary-heap priority queue (min/max, stable ties) |
+| `deque` | Double-ended queue, both ends O(1) amortized |
+| `graph` | Weighted graphs: BFS/DFS, Dijkstra, toposort, components |
+| `complex` | Complex numbers: arithmetic, polar, exp/log/sqrt |
+| `fraction` | Exact rational arithmetic, always normalized |
+| `ini` | INI config parse/stringify with typed getters |
+| `semver` | Semantic versions: parse, compare, satisfies ^ ~ >= |
+| `compress` | Pure-Vela LZ77+Huffman lossless text compression with checksum |
+| `store` | Embedded key/value document store in one JSON file, atomic-ish writes |
+| `task` | Cooperative tasks + bounded channels (no data races by construction) |
+| `sqlite` | Real SQLite via system libsqlite3: open/exec/query/close with ? parameters |
 
 ## Examples
 
-`examples/` holds 93 `.vel` files: 92 numbered programs plus
+`examples/` holds 94 `.vel` files: 93 numbered programs plus
 `utils_mod.vel`, a helper module used by the module examples. Numbering
 runs 01–65 for language and standard library (there are no 66–69),
 70–80 for visual art, 81–93 for tensors/AI, and 94–96 for the
@@ -471,7 +483,7 @@ grand-sweep tools. Highlights:
   `85_ai_digits.vel` — train real neural nets (XOR, moons, regression,
   noisy digit pictures)
 
-All 92 numbered examples currently pass. The broad self-check is:
+All 93 numbered examples currently pass. The broad self-check is:
 
 ```bash
 ./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
@@ -484,7 +496,7 @@ root so `std/...` imports resolve:
 
 ```bash
 ./vela audit-tests/audit_suite.vel            # 203 checks in 31 sections
-./vela audit-tests/std_all.vel                # 99 behaviour checks, all 46 std modules
+./vela audit-tests/std_all.vel                # 111 behaviour checks, all 46 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
@@ -492,6 +504,7 @@ root so `std/...` imports resolve:
 ./vela audit-tests/scenarios_system.vel       # 82 checks
 ./vela audit-tests/scenarios_ai.vel           # 136 checks: tensors, autograd, training, checkpoints, layers
 ./vela audit-tests/scenarios_grand.vel        # 77 checks: tail calls, safe regex, csv/date/hash/cli/stream/fs, conv/LSTM/quantize
+./vela audit-tests/scenarios_keep.vel         # 28 checks: tail positions, markers, forged shapes, tasks, sqlite, profiler
 ```
 
 `audit_suite.vel` pins individual promises that once broke (crashes,
@@ -561,8 +574,8 @@ match what you just read.
 | `explain.md` | Narrative explanation of behavior |
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
-| `examples/` | 92 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–96 tools, plus a helper module) |
-| `std/` | 46 standard-library modules written in Vela (471 public functions) |
+| `examples/` | 93 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–97 tools, plus a helper module) |
+| `std/` | 58 standard-library modules written in Vela (608 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |

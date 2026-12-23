@@ -1,0 +1,578 @@
+// std/semver — Semantic Versioning 2.0.0: parse, compare, ranges.
+//
+// Import:  import "std/semver.vel" as Semver;
+//     v := Semver.parse("1.4.2-beta.1+build.7");
+//     v.major                        // 1
+//     Semver.compare("1.0.0-alpha", "1.0.0")     // -1
+//     Semver.satisfies("1.4.2", "^1.2.0")        // true
+//     Semver.satisfies("2.0.0", "^1.2.0")        // false
+//
+// parse is strict SemVer: major.minor.patch, no leading zeroes,
+// optional -prerelease and +build of dot-separated [0-9A-Za-z-]
+// identifiers. It returns a map:
+//     %{"major": 1, "minor": 4, "patch": 2,
+//       "prerelease": ["beta", "1"], "build": "build.7",
+//       "version": "1.4.2-beta.1+build.7"}
+// prerelease identifiers stay text (numeric ones compare as
+// numbers); build is "" when absent. Everywhere a version is
+// expected, text or a parse() map both work.
+//
+// compare follows SemVer precedence exactly: core numbers first;
+// a prerelease is BELOW the same release (1.0.0-alpha < 1.0.0);
+// prerelease identifiers compare numerically when both numeric,
+// numeric below alphanumeric, text in ASCII order, and a shorter
+// list below a longer one it prefixes. Build metadata is ignored
+// by compare/equals (1.0.0+a equals 1.0.0+b in precedence).
+//
+// satisfies(version, range) range grammar:
+//   * comparators:  >=1.2.3  <=1.2.3  >1.2.3  <1.2.3  =1.2.3  1.2.3
+//   * caret:  ^1.2.3  :=  >=1.2.3 <2.0.0
+//             ^0.2.3  :=  >=0.2.3 <0.3.0   (leftmost non-zero pins)
+//             ^0.0.3  :=  >=0.0.3 <0.0.4
+//   * tilde:  ~1.2.3  :=  >=1.2.3 <1.3.0
+//             ~1.2    :=  >=1.2.0 <1.3.0 ;  ~1 := >=1.0.0 <2.0.0
+//   * wildcards:  1.2.x  1.x  x  *   (also 1.2 and 1 as bare terms)
+//   * hyphen:  1.2.3 - 2.3.4  (both ends included; partial ends
+//     widen: 1.2 - 2.3 means >=1.2.0 <2.4.0)
+//   * space-separated terms must ALL hold (AND);
+//     "||" separates alternatives (OR):  "^1.0.0 || ^3.0.0"
+//   Partial versions in comparators fill with zeroes, so >=1.2
+//   means >=1.2.0. One deliberate difference from npm: a
+//   prerelease version may satisfy a range by plain comparison
+//   (1.5.0-beta satisfies ^1.2.3 here); npm additionally requires
+//   a comparator with the same core to mention a prerelease.
+//
+// Bad versions and bad ranges throw naming the function and the
+// offending text; is_valid answers instead of throwing.
+
+_semver_is_digit(c) ==> {
+    _out := c >= "0" and c <= "9";
+    -> _out;
+};
+
+_semver_is_ident_char(c) ==> {
+    _out := (c >= "0" and c <= "9") or (c >= "A" and c <= "Z") or
+            (c >= "a" and c <= "z") or c == "-";
+    -> _out;
+};
+
+_semver_all_digits(text) ==> {
+    when text == "" { -> false; }
+    _i <- 0;
+    until _i >= len(text) {
+        when not _semver_is_digit(substr(text, _i, 1)) { -> false; }
+        _i <- _i + 1;
+    }
+    -> true;
+};
+
+// Validate dot-separated identifiers; numeric ones must not have
+// leading zeroes when forbid_leading_zeroes (prerelease rule;
+// build identifiers may).
+_semver_check_idents(name, whole, part, what, forbid_leading_zeroes) ==> {
+    when part == "" {
+        throw name + ": '" + whole + "' has an empty " + what + " part";
+    }
+    _idents := split(part, ".");
+    repeat _ident in _idents {
+        when _ident == "" {
+            throw name + ": '" + whole + "' has an empty " + what +
+                  " identifier (check for doubled or trailing dots)";
+        }
+        _i <- 0;
+        until _i >= len(_ident) {
+            when not _semver_is_ident_char(substr(_ident, _i, 1)) {
+                throw name + ": '" + whole + "' has character '" +
+                      substr(_ident, _i, 1) + "' in its " + what +
+                      " — only letters, digits and - are allowed";
+            }
+            _i <- _i + 1;
+        }
+        when forbid_leading_zeroes and _semver_all_digits(_ident) and
+             len(_ident) > 1 and starts_with(_ident, "0") {
+            throw name + ": '" + whole + "' has leading zero in numeric " +
+                  what + " identifier '" + _ident + "'";
+        }
+    }
+    -> _idents;
+};
+
+_semver_core_number(name, whole, part, what) ==> {
+    when not _semver_all_digits(part) {
+        throw name + ": '" + whole + "' — " + what +
+              " must be a whole number, got '" + part + "'";
+    }
+    when len(part) > 1 and starts_with(part, "0") {
+        throw name + ": '" + whole + "' — " + what +
+              " must not have a leading zero: '" + part + "'";
+    }
+    when len(part) > 15 {
+        throw name + ": '" + whole + "' — " + what + " is too large";
+    }
+    _out := num(part);
+    -> _out;
+};
+
+// parse(text) -> version map (see header). Throws on any
+//   deviation from strict SemVer, naming the problem.
+parse(text) ==> {
+    when not (text is str) {
+        throw "semver.parse: expected version text, got " + type(text);
+    }
+    _t := trim(text);
+    _rest <- _t;
+    _build <- "";
+    _plus := index_of(_rest, "+");
+    when _plus != -1 {
+        _build <- substr(_rest, _plus + 1, len(_rest) - _plus - 1);
+        _semver_check_idents("semver.parse", _t, _build, "build", false);
+        _rest <- substr(_rest, 0, _plus);
+    }
+    _prerelease <- [];
+    _dash := index_of(_rest, "-");
+    when _dash != -1 {
+        _pre_text := substr(_rest, _dash + 1, len(_rest) - _dash - 1);
+        _prerelease <- _semver_check_idents("semver.parse", _t, _pre_text,
+                                            "prerelease", true);
+        _rest <- substr(_rest, 0, _dash);
+    }
+    _core := split(_rest, ".");
+    when len(_core) != 3 {
+        throw "semver.parse: '" + _t + "' must be major.minor.patch " +
+              "(three numbers), got '" + _rest + "'";
+    }
+    _major := _semver_core_number("semver.parse", _t, _core[0], "major");
+    _minor := _semver_core_number("semver.parse", _t, _core[1], "minor");
+    _patch := _semver_core_number("semver.parse", _t, _core[2], "patch");
+    _version_text <- str(_major) + "." + str(_minor) + "." + str(_patch);
+    when len(_prerelease) > 0 {
+        _version_text <- _version_text + "-" + join(_prerelease, ".");
+    }
+    when _build != "" {
+        _version_text <- _version_text + "+" + _build;
+    }
+    _out := %{major: _major, minor: _minor, patch: _patch,
+              prerelease: _prerelease, build: _build,
+              version: _version_text};
+    -> _out;
+};
+
+// is_valid(text) -> bool: strict SemVer or not, never throws.
+is_valid(text) ==> {
+    when not (text is str) { -> false; }
+    try {
+        parse(text);
+        -> true;
+    } catch _err {
+        -> false;
+    }
+};
+
+// Accept text or a parse() map; always hand back a fresh map.
+_semver_of(name, version) ==> {
+    when version is str {
+        _out := parse(version);
+        -> _out;
+    }
+    when version is map and has(version, "major") and
+         has(version, "minor") and has(version, "patch") {
+        _text <- str(version.major) + "." + str(version.minor) + "." +
+                 str(version.patch);
+        when has(version, "prerelease") and version.prerelease is arr and
+             len(version.prerelease) > 0 {
+            _text <- _text + "-" + join(version.prerelease, ".");
+        }
+        when has(version, "build") and version.build is str and
+             version.build != "" {
+            _text <- _text + "+" + version.build;
+        }
+        _out := parse(_text);
+        -> _out;
+    }
+    throw name + ": expected version text or a Semver.parse map, got " +
+          type(version);
+};
+
+// to_string(version) -> canonical text, build included if present.
+to_string(version) ==> {
+    _v := _semver_of("semver.to_string", version);
+    _out := _v.version;
+    -> _out;
+};
+
+_semver_compare_idents(a, b) ==> {
+    _a_num := _semver_all_digits(a);
+    _b_num := _semver_all_digits(b);
+    when _a_num and _b_num {
+        when num(a) < num(b) { -> -1; }
+        when num(a) > num(b) { -> 1; }
+        -> 0;
+    }
+    when _a_num { -> -1; }
+    when _b_num { -> 1; }
+    when a < b { -> -1; }
+    when a > b { -> 1; }
+    -> 0;
+};
+
+// compare(a, b) -> -1, 0 or 1 by SemVer precedence (build ignored).
+compare(a, b) ==> {
+    _va := _semver_of("semver.compare", a);
+    _vb := _semver_of("semver.compare", b);
+    when _va.major != _vb.major {
+        when _va.major < _vb.major { -> -1; }
+        -> 1;
+    }
+    when _va.minor != _vb.minor {
+        when _va.minor < _vb.minor { -> -1; }
+        -> 1;
+    }
+    when _va.patch != _vb.patch {
+        when _va.patch < _vb.patch { -> -1; }
+        -> 1;
+    }
+    _pa := _va.prerelease;
+    _pb := _vb.prerelease;
+    when len(_pa) == 0 and len(_pb) == 0 { -> 0; }
+    when len(_pa) == 0 { -> 1; }
+    when len(_pb) == 0 { -> -1; }
+    _i <- 0;
+    loop {
+        when _i >= len(_pa) and _i >= len(_pb) { -> 0; }
+        when _i >= len(_pa) { -> -1; }
+        when _i >= len(_pb) { -> 1; }
+        _c := _semver_compare_idents(_pa[_i], _pb[_i]);
+        when _c != 0 { -> _c; }
+        _i <- _i + 1;
+    }
+};
+
+// equals(a, b) -> bool by precedence (build metadata ignored).
+equals(a, b) ==> {
+    _c := compare(a, b);
+    _out := _c == 0;
+    -> _out;
+};
+
+// Parse one range term's version part, allowing partials and
+// wildcards. Returns [major, minor, patch, prerelease, given]
+// where missing/wildcard parts are nil and given counts how many
+// leading numeric parts were present (0..3).
+_semver_parse_partial(name, range_text, term) ==> {
+    _rest <- term;
+    _plus := index_of(_rest, "+");
+    when _plus != -1 {
+        _build := substr(_rest, _plus + 1, len(_rest) - _plus - 1);
+        _semver_check_idents(name, range_text, _build, "build", false);
+        _rest <- substr(_rest, 0, _plus);
+    }
+    _prerelease <- [];
+    _dash := index_of(_rest, "-");
+    when _dash != -1 {
+        _pre_text := substr(_rest, _dash + 1, len(_rest) - _dash - 1);
+        _prerelease <- _semver_check_idents(name, range_text, _pre_text,
+                                            "prerelease", true);
+        _rest <- substr(_rest, 0, _dash);
+    }
+    when _rest == "" {
+        throw name + ": range '" + range_text + "' has an empty term";
+    }
+    _parts := split(_rest, ".");
+    when len(_parts) > 3 {
+        throw name + ": range '" + range_text + "' term '" + term +
+              "' has more than three version parts";
+    }
+    _nums <- [nil, nil, nil];
+    _given <- 0;
+    _wild_seen <- false;
+    _i <- 0;
+    until _i >= len(_parts) {
+        _part := _parts[_i];
+        when _part == "x" or _part == "X" or _part == "*" {
+            _wild_seen <- true;
+        } else {
+            when _wild_seen {
+                throw name + ": range '" + range_text + "' term '" + term +
+                      "' puts a number after a wildcard";
+            }
+            _nums[_i] <- _semver_core_number(name, range_text, _part,
+                                             "version part");
+            _given <- _i + 1;
+        }
+        _i <- _i + 1;
+    }
+    when len(_prerelease) > 0 and _given < 3 {
+        throw name + ": range '" + range_text + "' term '" + term +
+              "' needs a full major.minor.patch before a prerelease";
+    }
+    _out := [_nums[0], _nums[1], _nums[2], _prerelease, _given];
+    -> _out;
+};
+
+_semver_make_version(major, minor, patch, prerelease) ==> {
+    _text <- str(major) + "." + str(minor) + "." + str(patch);
+    when len(prerelease) > 0 {
+        _text <- _text + "-" + join(prerelease, ".");
+    }
+    _out := parse(_text);
+    -> _out;
+};
+
+_semver_filled(partial) ==> {
+    _major <- partial[0];
+    _minor <- partial[1];
+    _patch <- partial[2];
+    when _major == nil { _major <- 0; }
+    when _minor == nil { _minor <- 0; }
+    when _patch == nil { _patch <- 0; }
+    _out := _semver_make_version(_major, _minor, _patch, partial[3]);
+    -> _out;
+};
+
+// Does version v satisfy one comparator term (no spaces, no ||)?
+_semver_term_ok(name, range_text, v, term) ==> {
+    when term == "*" or term == "x" or term == "X" { -> true; }
+    _op <- "";
+    _rest <- term;
+    repeat _candidate in [">=", "<=", ">", "<", "=", "^", "~"] {
+        when _op == "" and starts_with(term, _candidate) {
+            _op <- _candidate;
+            _rest <- substr(term, len(_candidate),
+                            len(term) - len(_candidate));
+        }
+    }
+    when _rest == "" {
+        throw name + ": range '" + range_text + "' term '" + term +
+              "' is an operator with no version";
+    }
+    _partial := _semver_parse_partial(name, range_text, _rest);
+    _given := _partial[4];
+    _base := _semver_filled(_partial);
+    _cmp := compare(v, _base);
+    when _op == ">=" { -> _cmp >= 0; }
+    when _op == "<=" {
+        // <=1.2 means <1.3.0 (anything in the 1.2 line counts).
+        when _given == 3 { -> _cmp <= 0; }
+        when _given == 2 {
+            _upper := _semver_make_version(_base.major, _base.minor + 1, 0, []);
+            _c := compare(v, _upper);
+            -> _c < 0;
+        }
+        when _given == 1 {
+            _upper := _semver_make_version(_base.major + 1, 0, 0, []);
+            _c := compare(v, _upper);
+            -> _c < 0;
+        }
+        -> true;
+    }
+    when _op == ">" {
+        // >1.2 means >=1.3.0.
+        when _given == 3 { -> _cmp > 0; }
+        when _given == 2 {
+            _lower := _semver_make_version(_base.major, _base.minor + 1, 0, []);
+            _c := compare(v, _lower);
+            -> _c >= 0;
+        }
+        when _given == 1 {
+            _lower := _semver_make_version(_base.major + 1, 0, 0, []);
+            _c := compare(v, _lower);
+            -> _c >= 0;
+        }
+        -> false;
+    }
+    when _op == "<" { -> _cmp < 0; }
+    when _op == "^" {
+        when _cmp < 0 { -> false; }
+        _upper <- nil;
+        when _given == 0 { -> true; }
+        when _given == 1 or _base.major > 0 {
+            _upper <- _semver_make_version(_base.major + 1, 0, 0, []);
+        } else when _given == 2 or _base.minor > 0 {
+            _upper <- _semver_make_version(0, _base.minor + 1, 0, []);
+        } else {
+            _upper <- _semver_make_version(0, 0, _base.patch + 1, []);
+        }
+        _c := compare(v, _upper);
+        -> _c < 0;
+    }
+    when _op == "~" {
+        when _cmp < 0 { -> false; }
+        when _given == 0 { -> true; }
+        _upper <- nil;
+        when _given == 1 {
+            _upper <- _semver_make_version(_base.major + 1, 0, 0, []);
+        } else {
+            _upper <- _semver_make_version(_base.major, _base.minor + 1, 0, []);
+        }
+        _c := compare(v, _upper);
+        -> _c < 0;
+    }
+    // Bare or "=" term: full version is exact; partial is a
+    // wildcard range (1.2 means >=1.2.0 <1.3.0).
+    when _given == 3 { -> _cmp == 0; }
+    when _given == 0 { -> true; }
+    when _cmp < 0 { -> false; }
+    _upper <- nil;
+    when _given == 1 {
+        _upper <- _semver_make_version(_base.major + 1, 0, 0, []);
+    } else {
+        _upper <- _semver_make_version(_base.major, _base.minor + 1, 0, []);
+    }
+    _c := compare(v, _upper);
+    -> _c < 0;
+};
+
+// One AND-group: space-separated terms, or a hyphen range.
+_semver_group_ok(name, range_text, v, group) ==> {
+    _g := trim(group);
+    when _g == "" {
+        throw name + ": range '" + range_text + "' has an empty alternative";
+    }
+    when contains(_g, " - ") {
+        _ends := split(_g, " - ");
+        when len(_ends) != 2 {
+            throw name + ": range '" + range_text +
+                  "' hyphen range must have exactly two ends";
+        }
+        _lo_partial := _semver_parse_partial(name, range_text, trim(_ends[0]));
+        _hi_partial := _semver_parse_partial(name, range_text, trim(_ends[1]));
+        _lo := _semver_filled(_lo_partial);
+        _c_lo := compare(v, _lo);
+        when _c_lo < 0 { -> false; }
+        when _hi_partial[4] == 3 {
+            _hi := _semver_filled(_hi_partial);
+            _c_hi := compare(v, _hi);
+            -> _c_hi <= 0;
+        }
+        when _hi_partial[4] == 2 {
+            _hi := _semver_filled(_hi_partial);
+            _upper := _semver_make_version(_hi.major, _hi.minor + 1, 0, []);
+            _c := compare(v, _upper);
+            -> _c < 0;
+        }
+        when _hi_partial[4] == 1 {
+            _hi := _semver_filled(_hi_partial);
+            _upper := _semver_make_version(_hi.major + 1, 0, 0, []);
+            _c := compare(v, _upper);
+            -> _c < 0;
+        }
+        -> true;
+    }
+    _terms <- [];
+    repeat _piece in split(_g, " ") {
+        when trim(_piece) != "" { push(_terms, trim(_piece)); }
+    }
+    // An operator may be separated from its version by a space
+    // (">= 1.2.3"): glue a bare operator onto the next term.
+    _glued <- [];
+    _i <- 0;
+    until _i >= len(_terms) {
+        _term := _terms[_i];
+        when contains([">=", "<=", ">", "<", "=", "^", "~"], _term) {
+            when _i + 1 >= len(_terms) {
+                throw name + ": range '" + range_text + "' ends with " +
+                      "operator '" + _term + "' and no version";
+            }
+            push(_glued, _term + _terms[_i + 1]);
+            _i <- _i + 2;
+        } else {
+            push(_glued, _term);
+            _i <- _i + 1;
+        }
+    }
+    repeat _term in _glued {
+        when not _semver_term_ok(name, range_text, v, _term) { -> false; }
+    }
+    -> true;
+};
+
+// satisfies(version, range) -> bool. See the header for the range
+//   grammar. Throws on a bad version or a bad range.
+satisfies(version, range_text) ==> {
+    when not (range_text is str) {
+        throw "semver.satisfies: range must be text, got " + type(range_text);
+    }
+    _v := _semver_of("semver.satisfies", version);
+    _range := trim(range_text);
+    when _range == "" {
+        throw "semver.satisfies: range must not be empty (use \"*\" for any)";
+    }
+    repeat _group in split(_range, "||") {
+        when _semver_group_ok("semver.satisfies", _range, _v, _group) {
+            -> true;
+        }
+    }
+    -> false;
+};
+
+// max_version(versions) / min_version(versions) -> the highest /
+//   lowest version TEXT in the list by precedence. Ties keep the
+//   first seen. Throws on an empty list.
+max_version(versions) ==> {
+    when not (versions is arr) or len(versions) == 0 {
+        throw "semver.max_version: expected a non-empty array of versions";
+    }
+    _best <- versions[0];
+    _i <- 1;
+    until _i >= len(versions) {
+        when compare(versions[_i], _best) > 0 { _best <- versions[_i]; }
+        _i <- _i + 1;
+    }
+    _out := to_string(_best);
+    -> _out;
+};
+
+min_version(versions) ==> {
+    when not (versions is arr) or len(versions) == 0 {
+        throw "semver.min_version: expected a non-empty array of versions";
+    }
+    _best <- versions[0];
+    _i <- 1;
+    until _i >= len(versions) {
+        when compare(versions[_i], _best) < 0 { _best <- versions[_i]; }
+        _i <- _i + 1;
+    }
+    _out := to_string(_best);
+    -> _out;
+};
+
+// sort_versions(versions) -> NEW array of version texts, lowest
+//   first by precedence. The input array is unchanged.
+sort_versions(versions) ==> {
+    when not (versions is arr) {
+        throw "semver.sort_versions: expected an array of versions, got " +
+              type(versions);
+    }
+    _texts <- [];
+    repeat _v in versions {
+        _text := to_string(_v);
+        push(_texts, _text);
+    }
+    _out := sorted(_texts, (a, b) ==> {
+        _c := compare(a, b);
+        -> _c;
+    });
+    -> _out;
+};
+
+// bump(version, part) -> next version text: bump(v, "major") is
+//   (major+1).0.0, "minor" is major.(minor+1).0, "patch" is
+//   major.minor.(patch+1). Prerelease and build are dropped.
+bump(version, part) ==> {
+    _v := _semver_of("semver.bump", version);
+    when part == "major" {
+        _out := str(_v.major + 1) + ".0.0";
+        -> _out;
+    }
+    when part == "minor" {
+        _out := str(_v.major) + "." + str(_v.minor + 1) + ".0";
+        -> _out;
+    }
+    when part == "patch" {
+        _out := str(_v.major) + "." + str(_v.minor) + "." +
+                str(_v.patch + 1);
+        -> _out;
+    }
+    throw "semver.bump: part must be \"major\", \"minor\" or \"patch\", got " +
+          str(part);
+};

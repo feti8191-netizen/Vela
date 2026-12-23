@@ -11,10 +11,10 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **92/92 numbered examples pass** (01–65 language/std, 70–80 art,
-  81–93 tensors/AI, 94–96 grand-sweep tools, plus a helper module), including
+- **92/93 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–93 tensors/AI, 94–97 grand-sweep tools, plus a helper module), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **46 standard-library modules** in `std/` — 471 public functions,
+- **58 standard-library modules** in `std/` — 608 public functions,
   each module header documenting its contract (bad input throws a
   named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.
@@ -23,7 +23,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 - Tests today: the examples act as smoke tests, and the real
   regression gate is committed in `audit-tests/` with documented run
   commands (README Tests section): `audit_suite.vel` (203 checks in
-  31 sections), `std_all.vel` (99 behaviour checks over all 46 std
+  31 sections), `std_all.vel` (111 behaviour checks over all 46 std
   modules), and seven `scenarios_*.vel` suites of whole small programs
   with exact expected outputs (core 7 programs/46 checks, text 131,
   collections 194, math 113, system 82, ai 136, grand 77).
@@ -74,7 +74,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   executable (so `std/` works from any project folder).
 - **Builtins** — collections, strings (UTF-8 aware), math, JSON, regex,
   hex/base64, files, environment, and process execution (`run(...)`).
-- **Standard library** — 46 modules in `std/`, including csv, date,
+- **Standard library** — 58 modules in `std/`, including csv, date,
   hash, url, log, cli, test, stream, fs, regex, and http (plain
   HTTP; https needs TLS and errors honestly).
 - **Visual art** — `draw W by H { … }` / `canvas`, shapes, gradients,
@@ -142,7 +142,7 @@ checkable, and the examples staying green is a condition of every item.
    listed in the README/TUTORIAL; no undocumented module surface.
    (Largely met by the 2026-12-21 std lock-in: scenario suites cover
    every public function in real programs, and README/TUTORIAL/SPEC
-   list all 191. The standing part is keeping new functions to the
+   list all 608. The standing part is keeping new functions to the
    same bar.)
 7. **Import ergonomics.** Done 2026-12-22: resolution is importing
    file's folder → working directory → `VELA_PATH` → beside the `vela`
@@ -162,8 +162,7 @@ checkable, and the examples staying green is a condition of every item.
    VM is the milestone that lifts it. Acceptance: same language, same
    examples green, measured speedup on the committed benchmarks. This is
    still interpretation — it does not reopen native compilation.
-10. **Tooling.** Formatter, `vela check` (parse + static checks without
-    running), and editor/LSP support. Acceptance: each tool runs on the
+10. **Tooling.** Formatter and `vela check` shipped; editor/LSP support remains. Acceptance: each tool runs on the
     full examples tree and reports cleanly.
 11. **Windows-native build.** Remove or shim the POSIX-only APIs.
     Acceptance: builds and passes the examples on native Windows, not
@@ -183,9 +182,9 @@ checkable, and the examples staying green is a condition of every item.
 
 | Item | Status |
 |------|--------|
-| Package manager | Not yet (revisit when the std surface stabilizes; until then `std/` plus relative imports is the whole story) |
-| Debugger / profiler | Not yet (revisit after the bytecode VM, which gives better hooks) |
-| Concurrency — async, channels, threads | Not yet (single-threaded today; revisit only with a design that keeps the readable syntax) |
+| Package manager | Local manifest shipped 2026-12-23 (`vela pkg init/add/list`, `vela.toml` local deps + `packages/`); no registry/network installs yet |
+| Debugger / profiler | Profiler shipped 2026-12-23 (`--profile`, `profile_start/stop`); debugger not yet |
+| Concurrency — async, channels, threads | Cooperative tasks + bounded channels shipped 2026-12-23 (`std/task.vel`); no preemptive threads/async IO yet |
 | HTTPS / TLS | Not yet (plain HTTP client shipped 2026-12-23; TLS needs a dependency decision) |
 | FFI to native libraries | Not yet |
 | Full formal SPEC for every edge | In progress as a draft (`SPEC.md`); see Near item 5 |
@@ -194,16 +193,15 @@ checkable, and the examples staying green is a condition of every item.
 
 - Interpreted tree-walking: no compile-to-binary step, and performance is
   bounded accordingly until the bytecode VM lands.
-- Single-threaded; no async/channels/threads.
-- No package manager, FFI, debugger, profiler, formatter, or LSP yet.
+- Cooperative tasks only (one runs at a time); no preemptive threads or async IO.
+- No registry package manager, FFI, debugger, or LSP yet. Formatter, profiler, and local packages shipped 2026-12-23.
   HTTP is plain `http://` only; no TLS.
 - Numbers are doubles (large integers lose precision); recursion is
   capped at call depth 2000 with a clean error, but tail calls run
   in constant stack.
 - No cycle collector: cyclic values and closures bound in the scope
-  they capture leak until the program ends. Exported mutable module
-  variables are snapshots (functions see live values; `M.counter`
-  does not).
+  they capture leak until the program ends. (Exported mutable module
+  variables are live bindings since 2026-12-23.)
 - POSIX build only (Linux/macOS/WSL); no native Windows build.
 - Imports resolve beside the importing file, then the working
   directory, then `VELA_PATH`, then beside the executable; `std/` is

@@ -1,0 +1,241 @@
+// std/deque — a double-ended queue: push and pop at both ends.
+//
+// Import:  import "std/deque.vel" as Deque;
+//     d := Deque.empty();
+//     Deque.push_back(d, "b");    // [b]
+//     Deque.push_front(d, "a");   // [a, b]
+//     Deque.pop_front(d)          // "a", leaving [b]
+//     Deque.pop_back(d)           // "b", leaving []
+//
+// Why not std/queue or std/stack? A queue array pays O(n) to take
+// from the front and cannot take from the back cheaply in spirit;
+// a stack only works at one end. A deque does all four operations
+// in amortised O(1): it is a circular buffer that grows by
+// doubling when full (and hands memory back when it shrinks to a
+// quarter full), so neither end ever shifts the other elements.
+//
+// Mutation, precisely: push_back/push_front/pop_back/pop_front/
+// set/clear/rotate all change the deque you pass in; the push and
+// set forms also return it for chaining. to_list() returns a NEW
+// plain array, front first, and leaves the deque untouched.
+// peek_front/peek_back/get/size/is_empty never change anything.
+//
+// Empty behaviour: popping or peeking an empty deque THROWS a
+// message naming the function, instead of returning nil — nil is
+// a perfectly good stored value here, and the two must never be
+// confused. Check is_empty(d) when emptiness is expected.
+//
+// Indexing: get(d, 0) is the front, get(d, -1) is the back,
+// get(d, size(d) - 1) is also the back. Out-of-range throws.
+
+_deque_check(name, d) ==> {
+    when not (d is map) or not has(d, "kind") or d.kind != "vela-deque" or
+         not has(d, "buf") or not (d.buf is arr) or
+         not has(d, "head") or not has(d, "count") {
+        throw name + ": expected a deque from Deque.empty/from_list, got " +
+              type(d);
+    }
+    -> true;
+};
+
+_deque_blank(cap) ==> {
+    _buf <- [];
+    _i <- 0;
+    until _i >= cap { push(_buf, nil); _i <- _i + 1; }
+    -> _buf;
+};
+
+// Re-lay the elements front-first into a fresh buffer of new_cap
+// slots. Called when the buffer fills (double) or drains to a
+// quarter (halve, never below the starting size of 8).
+_deque_resize(d, new_cap) ==> {
+    _old := to_list(d);
+    d.buf <- _deque_blank(new_cap);
+    d.head <- 0;
+    _i <- 0;
+    until _i >= len(_old) {
+        d.buf[_i] <- _old[_i];
+        _i <- _i + 1;
+    }
+    -> true;
+};
+
+_deque_maybe_shrink(d) ==> {
+    when len(d.buf) > 8 and d.count * 4 <= len(d.buf) {
+        _deque_resize(d, floor(len(d.buf) / 2));
+    }
+    -> true;
+};
+
+_deque_slot(d, index) ==> (d.head + index) % len(d.buf);
+
+// empty() -> deque
+//   A new empty deque. Each call makes a fresh, independent deque.
+empty() ==> {
+    _d := %{kind: "vela-deque", buf: _deque_blank(8), head: 0, count: 0};
+    -> _d;
+};
+
+// from_list(xs) -> deque holding xs front-first: xs[0] is the
+//   front. xs itself is not changed and not shared as storage.
+from_list(xs) ==> {
+    when not (xs is arr) {
+        throw "deque.from_list: expected an array, got " + type(xs);
+    }
+    _d := empty();
+    repeat _x in xs { push_back(_d, _x); }
+    -> _d;
+};
+
+// push_back(d, x) / push_front(d, x) -> the same deque d
+//   Add x at the back / front, mutating d, and return d so calls
+//   can chain or be ignored. Any value may be stored, nil included.
+push_back(d, x) ==> {
+    _deque_check("deque.push_back", d);
+    when d.count == len(d.buf) { _deque_resize(d, len(d.buf) * 2); }
+    d.buf[_deque_slot(d, d.count)] <- x;
+    d.count <- d.count + 1;
+    -> d;
+};
+
+push_front(d, x) ==> {
+    _deque_check("deque.push_front", d);
+    when d.count == len(d.buf) { _deque_resize(d, len(d.buf) * 2); }
+    d.head <- (d.head - 1 + len(d.buf)) % len(d.buf);
+    d.buf[d.head] <- x;
+    d.count <- d.count + 1;
+    -> d;
+};
+
+// pop_front(d) / pop_back(d) -> the removed value
+//   Remove and return the front / back value, mutating d.
+//   Throws when d is empty (see the header: nil is a real value).
+pop_front(d) ==> {
+    _deque_check("deque.pop_front", d);
+    when d.count == 0 {
+        throw "deque.pop_front: the deque is empty — check is_empty(d) first";
+    }
+    _x := d.buf[d.head];
+    d.buf[d.head] <- nil;
+    d.head <- (d.head + 1) % len(d.buf);
+    d.count <- d.count - 1;
+    _deque_maybe_shrink(d);
+    -> _x;
+};
+
+pop_back(d) ==> {
+    _deque_check("deque.pop_back", d);
+    when d.count == 0 {
+        throw "deque.pop_back: the deque is empty — check is_empty(d) first";
+    }
+    _slot := _deque_slot(d, d.count - 1);
+    _x := d.buf[_slot];
+    d.buf[_slot] <- nil;
+    d.count <- d.count - 1;
+    _deque_maybe_shrink(d);
+    -> _x;
+};
+
+// peek_front(d) / peek_back(d) -> value, without removing it.
+//   Throws when d is empty, like the pops.
+peek_front(d) ==> {
+    _deque_check("deque.peek_front", d);
+    when d.count == 0 {
+        throw "deque.peek_front: the deque is empty — check is_empty(d) first";
+    }
+    -> d.buf[d.head];
+};
+
+peek_back(d) ==> {
+    _deque_check("deque.peek_back", d);
+    when d.count == 0 {
+        throw "deque.peek_back: the deque is empty — check is_empty(d) first";
+    }
+    _x := d.buf[_deque_slot(d, d.count - 1)];
+    -> _x;
+};
+
+// size(d) -> num;  is_empty(d) -> bool
+size(d) ==> {
+    _deque_check("deque.size", d);
+    -> d.count;
+};
+
+is_empty(d) ==> {
+    _deque_check("deque.is_empty", d);
+    -> d.count == 0;
+};
+
+// clear(d) -> the same deque d, now empty and back to its
+//   starting capacity. Stored values are released.
+clear(d) ==> {
+    _deque_check("deque.clear", d);
+    d.buf <- _deque_blank(8);
+    d.head <- 0;
+    d.count <- 0;
+    -> d;
+};
+
+// to_list(d) -> NEW array of the values, front first. The deque
+//   is unchanged; the values inside are shared, not copied.
+to_list(d) ==> {
+    _deque_check("deque.to_list", d);
+    _out <- [];
+    _i <- 0;
+    until _i >= d.count {
+        push(_out, d.buf[_deque_slot(d, _i)]);
+        _i <- _i + 1;
+    }
+    -> _out;
+};
+
+_deque_index(name, d, index) ==> {
+    when not (index is num) or index != floor(index) {
+        throw name + ": index must be a whole number, got " + str(index);
+    }
+    _i <- index;
+    when _i < 0 { _i <- _i + d.count; }
+    when _i < 0 or _i >= d.count {
+        throw name + ": index " + str(index) + " is out of range for a " +
+              "deque of size " + str(d.count);
+    }
+    -> _i;
+};
+
+// get(d, index) -> value at index (0 is the front, -1 the back).
+//   Throws when the index is out of range.
+get(d, index) ==> {
+    _deque_check("deque.get", d);
+    _x := d.buf[_deque_slot(d, _deque_index("deque.get", d, index))];
+    -> _x;
+};
+
+// set(d, index, x) -> the same deque d, with the value at index
+//   replaced by x. Negative indices count from the back, as get.
+set(d, index, x) ==> {
+    _deque_check("deque.set", d);
+    d.buf[_deque_slot(d, _deque_index("deque.set", d, index))] <- x;
+    -> d;
+};
+
+// rotate(d, n) -> the same deque d, rotated by n places: positive
+//   n moves the front element to the back, n times; negative n
+//   moves the back element to the front. rotate(d, size(d)) is a
+//   no-op, as is rotating an empty or one-element deque.
+rotate(d, n) ==> {
+    _deque_check("deque.rotate", d);
+    when not (n is num) or n != floor(n) {
+        throw "deque.rotate: n must be a whole number, got " + str(n);
+    }
+    when d.count <= 1 { -> d; }
+    _shift <- n % d.count;
+    when _shift < 0 { _shift <- _shift + d.count; }
+    when _shift == 0 { -> d; }
+    _items := to_list(d);
+    _i <- 0;
+    until _i >= d.count {
+        d.buf[_deque_slot(d, _i)] <- _items[(_i + _shift) % d.count];
+        _i <- _i + 1;
+    }
+    -> d;
+};

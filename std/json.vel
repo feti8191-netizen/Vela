@@ -119,16 +119,15 @@ stringify_pretty(v, indent := "  ") ==> {
         }
         // A record (type is its name, not "map") expands like a map
         // over its fields only. keys/values come back in the same
-        // alphabetical order; the __record marker and method values
-        // are skipped, matching stringify. A hand-made map carrying
-        // __record is indistinguishable from a record and is treated
-        // the same way, again matching stringify.
+        // alphabetical order with internal markers already hidden;
+        // method values are skipped, matching stringify. A hand-made
+        // map carrying __record is a plain map (forged shapes are
+        // rejected by the interpreter) and takes the map path above.
         when type(value) != "nil" and type(value) != "bool" and
              type(value) != "num" and type(value) != "str" and
              type(value) != "arr" and type(value) != "map" and
              type(value) != "set" and type(value) != "fn" and
-             type(value) != "range" and type(value) != "tensor" and
-             has(value, "__record") {
+             type(value) != "range" and type(value) != "tensor" {
             _json_keys := keys(value);
             _json_values := values(value);
             _json_parts <- [];
@@ -136,7 +135,7 @@ stringify_pretty(v, indent := "  ") ==> {
             until _json_i >= len(_json_keys) {
                 _json_key := _json_keys[_json_i];
                 _json_field := _json_values[_json_i];
-                when _json_key != "__record" and _json_key != "__record_id" and type(_json_field) != "fn" {
+                when type(_json_field) != "fn" {
                     push(_json_parts, _json_pad_for(depth + 1) + json_stringify(_json_key) + ": " +
                                 _json_render(_json_field, depth + 1));
                 }

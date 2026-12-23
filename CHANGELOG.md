@@ -6,6 +6,39 @@ the scenario suites pass before a change is recorded here).
 
 ## Unreleased
 
+Keep-working round (2026-12-23): remaining feasible gaps attacked.
+
+### Added
+
+- **Formatter**: `vela fmt file.vel [--check]` — reindents by block
+  depth, never rewrites tokens/strings/comments, idempotent, refuses
+  to format a program that does not parse.
+- **Profiler**: `vela --profile file.vel`, plus `profile_start()` /
+  `profile_stop()` returning per-function calls and seconds.
+- **Cooperative tasks + channels**: `spawn_task`, `yield_task`,
+  `run_tasks`, `task_result`, bounded `channel`/`chan_send`/`chan_recv`
+  (one task runs at a time — no data races by construction;
+  deadlock is a named error), wrapped by `std/task.vel`.
+- **SQLite**: `sqlite_open`/`sqlite_exec`/`sqlite_close` via dlopen of
+  the system libsqlite3 (honest error when absent), `?` parameters,
+  rows as maps; wrapped by `std/sqlite.vel`.
+- **Packages**: `vela pkg init|add|list` with a `vela.toml` manifest;
+  imports resolve local dependencies and `packages/`.
+- **12 new std modules** (58 total, 608 public functions): `rng`
+  (seeded), `heap`, `deque`, `graph`, `complex`, `fraction`, `ini`,
+  `semver`, `compress` (pure-Vela LZ77+Huffman), `store` (embedded
+  JSON document store), `task`, `sqlite`.
+- **Tail calls** now flow through match arms, ternary branches, `??`
+  and pipes. **Live import bindings**: selective/bare imports and
+  namespace maps see module variables changed after import.
+- **Forged shapes rejected**: records, enum payloads and sets carry
+  unguessable construction tokens — `%{"__record": "Point"}` is a
+  plain map, not a Point; internal markers no longer leak through
+  `keys`/`values`/`len`/`has`/JSON/print.
+- `s <- s + text` appends in place like `s += text`.
+- Example 97; `audit-tests/scenarios_keep.vel` (28 checks);
+  std_all 111 checks across 58 modules; 93/93 examples pass.
+
 Grand sweep (2026-12-23): Vela compared against Python/Rust/Go/JS/
 Lua/Ruby/Elixir/Zig/Kotlin/Swift; gaps filled, holes closed.
 

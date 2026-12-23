@@ -1,0 +1,100 @@
+// Keep-working scenarios: tail positions, live imports are covered by
+// examples/97 + manual module checks, marker hiding, forged records,
+// tasks/channels, sqlite, profiler, string building.
+import "../std/check.vel" as C;
+import "../std/task.vel" as Task;
+import "../std/sqlite.vel" as Db;
+passed <- 0;
+check(name, cond) ==> { C.assert_true(cond, "FAILED: " + name); passed <- passed + 1; };
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+
+// Tail calls through match / ternary / ??
+via_match(n, acc) ==> {
+    when n == 0 { -> acc; }
+    -> match n { _ => via_match(n - 1, acc + 1) };
+};
+check("tail via match 200k", via_match(200000, 0) == 200000);
+via_ternary(n) ==> { -> n == 0 ? 0 : via_ternary(n - 1); };
+check("tail via ternary 200k", via_ternary(200000) == 0);
+via_coal(n) ==> { -> n == 0 ? 0 : (nil ?? via_coal(n - 1)); };
+check("tail via ?? 200k", via_coal(200000) == 0);
+
+// Returning a map/list must not tail-call its nested calls.
+inner() ==> 41;
+make_map() ==> { -> %{"answer": inner() + 1}; };
+check("return map nested call", make_map().answer == 42);
+make_list() ==> { -> [inner() + 1]; };
+check("return list nested call", make_list()[0] == 42);
+mutated <- "A";
+mutate_and_give() ==> { mutated <- "Z"; -> "B"; };
+mutated <- mutated + mutate_and_give();
+check("append eval order keeps left value", mutated == "AB");
+
+// Markers never leak; forged records are not records.
+record Point { x: num, y: num }
+p := new Point{x: 1, y: 2};
+check("record keys", keys(p) == ["x", "y"]);
+check("record len", len(p) == 2);
+check("record has no marker", has(p, "__record_token") == false);
+check("real record is Point", p is Point and type(p) == "Point");
+fake := %{"__record": "Point", "x": 1, "y": 2};
+check("forged record is not Point", (fake is Point) == false and type(fake) == "map");
+s := #{3, 1, 2};
+check("set keys are members", sorted(keys(s)) == [1, 2, 3]);
+check("set len/has", len(s) == 3 and has(s, "__set") == false);
+enum Shape { Circle(r), Square }
+circ := Shape.Circle(2);
+check("enum keys/len", keys(circ) == ["r"] and len(circ) == 1);
+
+// String self-append stays correct (and in place).
+text <- "";
+repeat i in 1 through 5000 { text <- text + "ab"; }
+check("string build", len(text) == 10000);
+other := text;
+text <- text + "z";
+check("string value semantics", len(other) == 10000 and len(text) == 10001);
+
+// Tasks + bounded channel producer/consumer.
+ch := Task.channel(1);
+prod(id) ==> {
+    repeat i in 1 through 4 { Task.send(ch, id + i); Task.yield(); }
+    -> id;
+};
+cons() ==> {
+    total <- 0;
+    repeat i in 1 through 8 { total <- total + Task.recv(ch); }
+    -> total;
+};
+t1 := Task.spawn(prod, 10);
+t2 := Task.spawn(prod, 20);
+t3 := Task.spawn(cons);
+Task.run();
+check("task results", Task.result(t1) == 10 and Task.result(t2) == 20);
+check("channel total", Task.result(t3) == 140);
+check("task done", Task.done(t1));
+boom() ==> { throw "kaput"; };
+t4 := Task.spawn(boom);
+Task.run();
+check("task error surfaces", throws(() ==> Task.result(t4)));
+check("yield outside task throws", throws(() ==> Task.yield()));
+
+// SQLite round trip with parameters.
+db := Db.open(":memory:");
+Db.exec(db, "create table t (name text, n real)");
+Db.exec(db, "insert into t values (?, ?)", ["ada", 3]);
+Db.exec(db, "insert into t values (?, ?)", ["sam", nil]);
+rows := Db.query(db, "select name, n from t order by name");
+check("sqlite rows", len(rows) == 2 and rows[0].name == "ada" and rows[0].n == 3);
+check("sqlite null", rows[1].n == nil);
+check("sqlite bad sql throws", throws(() ==> Db.exec(db, "select from nowhere")));
+check("sqlite close", Db.close(db) == true);
+check("sqlite closed throws", throws(() ==> Db.exec(db, "select 1")));
+
+// Profiler counts calls.
+fib(n) ==> { when n < 2 { -> n; } -> fib(n - 1) + fib(n - 2); };
+profile_start();
+check("fib value", fib(12) == 144);
+report := profile_stop();
+check("profile fib calls", len(report) >= 1 and report[0].name == "fib" and report[0].calls == 465);
+
+print("scenarios_keep:", passed, "checks passed");

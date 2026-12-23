@@ -1,0 +1,246 @@
+// std/heap — a binary-heap priority queue.
+//
+// Import:  import "std/heap.vel" as Heap;
+//     jobs := Heap.make_min();
+//     Heap.push_h(jobs, 5, "email");     // priority 5, value "email"
+//     Heap.push_h(jobs, 1, "fire");      // priority 1: more urgent
+//     Heap.pop_h(jobs)                   // "fire" (smallest first)
+//     Heap.pop_h(jobs)                   // "email"
+//
+// A min-heap pops the smallest priority first, a max-heap the
+// largest. push_h(h, priority) with no value stores the priority
+// itself as the value, so a heap of plain numbers reads naturally:
+//     h := Heap.from_list([3, 1, 2]); Heap.pop_h(h)   // 1
+//
+// Priorities must all be numbers (never nan) or all be text — one
+// kind per heap, decided by the first push. Mixing kinds throws,
+// because a number and a word have no honest order. Values may be
+// anything at all, including nil and maps.
+//
+// Ties are stable: equal priorities pop in the order they were
+// pushed (first in, first out), like a fair queue. Every push
+// stamps a rising sequence number to guarantee that.
+//
+// Mutation, precisely: push_h/pop_h/clear/drain change the heap
+// you pass in. to_list() does not — it returns the values in pop
+// order and leaves the heap exactly as it was. peek_h and
+// peek_priority never change anything.
+//
+// Cost: push and pop are O(log n), peek is O(1). (The _h suffixes
+// exist because push/pop are builtins, as in std/stack.)
+
+_heap_check(name, h) ==> {
+    when not (h is map) or not has(h, "kind") or h.kind != "vela-heap" or
+         not has(h, "order") or not has(h, "items") or
+         not (h.items is arr) or not has(h, "next_seq") {
+        throw name + ": expected a heap from Heap.make_min/make_max/" +
+              "make_heap/from_list, got " + type(h);
+    }
+    when h.order != "min" and h.order != "max" {
+        throw name + ": heap order must be \"min\" or \"max\", got " +
+              str(h.order);
+    }
+    -> true;
+};
+
+_heap_check_priority(name, h, priority) ==> {
+    when not (priority is num) and not (priority is str) {
+        throw name + ": priority must be a number or text, got " +
+              type(priority);
+    }
+    when priority is num and (priority != priority) {
+        throw name + ": priority must not be nan — nan cannot be ordered";
+    }
+    when len(h.items) > 0 and type(priority) != type(h.items[0][0]) {
+        throw name + ": this heap holds " + type(h.items[0][0]) +
+              " priorities; cannot push a " + type(priority) + " priority";
+    }
+    -> true;
+};
+
+// Each item is [priority, sequence, value]. _heap_before(a, b, order)
+// is true when a must pop before b: priority first (direction by
+// order), then the earlier push wins the tie.
+_heap_before(a, b, order) ==> {
+    when a[0] != b[0] {
+        when order == "min" { -> a[0] < b[0]; }
+        else { -> a[0] > b[0]; }
+    }
+    -> a[1] < b[1];
+};
+
+_heap_swap(items, i, j) ==> {
+    _tmp := items[i];
+    items[i] <- items[j];
+    items[j] <- _tmp;
+    -> true;
+};
+
+_heap_sift_up(h, start) ==> {
+    _i <- start;
+    loop {
+        when _i <= 0 { stop; }
+        _parent := floor((_i - 1) / 2);
+        when _heap_before(h.items[_i], h.items[_parent], h.order) {
+            _heap_swap(h.items, _i, _parent);
+            _i <- _parent;
+        } else { stop; }
+    }
+    -> true;
+};
+
+_heap_sift_down(h, start) ==> {
+    _i <- start;
+    _n := len(h.items);
+    loop {
+        _left := _i * 2 + 1;
+        _right := _left + 1;
+        _best <- _i;
+        when _left < _n and
+             _heap_before(h.items[_left], h.items[_best], h.order) {
+            _best <- _left;
+        }
+        when _right < _n and
+             _heap_before(h.items[_right], h.items[_best], h.order) {
+            _best <- _right;
+        }
+        when _best == _i { stop; }
+        _heap_swap(h.items, _i, _best);
+        _i <- _best;
+    }
+    -> true;
+};
+
+// make_heap(order) -> heap; order is "min" (default) or "max".
+make_heap(order := "min") ==> {
+    when order != "min" and order != "max" {
+        throw "heap.make_heap: order must be \"min\" or \"max\", got " +
+              str(order);
+    }
+    -> %{kind: "vela-heap", order: order, items: [], next_seq: 0};
+};
+
+// make_min() / make_max() -> heap
+//   The two spellings most call sites want. Each call is a fresh,
+//   independent heap.
+make_min() ==> make_heap("min");
+make_max() ==> make_heap("max");
+
+// push_h(h, priority, value) -> the same heap h
+//   Adds value at the given priority, mutating h, and returns h so
+//   calls can chain or be ignored. When value is omitted (or nil)
+//   the priority itself is stored as the value. To store a real
+//   nil, wrap it: push_h(h, p, [nil]) and unwrap after popping.
+push_h(h, priority, value := nil) ==> {
+    _heap_check("heap.push_h", h);
+    _heap_check_priority("heap.push_h", h, priority);
+    _stored <- value;
+    when value == nil { _stored <- priority; }
+    push(h.items, [priority, h.next_seq, _stored]);
+    h.next_seq <- h.next_seq + 1;
+    _heap_sift_up(h, len(h.items) - 1);
+    -> h;
+};
+
+// peek_h(h) -> value that pop_h would return next.
+//   Throws on an empty heap instead of returning nil, so a stored
+//   nil can never be mistaken for "nothing there". Pair with
+//   is_empty(h) when emptiness is expected.
+peek_h(h) ==> {
+    _heap_check("heap.peek_h", h);
+    when len(h.items) == 0 {
+        throw "heap.peek_h: the heap is empty — check is_empty(h) first";
+    }
+    -> h.items[0][2];
+};
+
+// peek_priority(h) -> priority of the next value to pop.
+//   Throws on an empty heap, like peek_h.
+peek_priority(h) ==> {
+    _heap_check("heap.peek_priority", h);
+    when len(h.items) == 0 {
+        throw "heap.peek_priority: the heap is empty — check is_empty(h) first";
+    }
+    -> h.items[0][0];
+};
+
+// pop_h(h) -> value with the smallest (min-heap) or largest
+//   (max-heap) priority; ties pop in push order. Mutates h.
+//   Throws on an empty heap instead of returning nil.
+pop_h(h) ==> {
+    _heap_check("heap.pop_h", h);
+    when len(h.items) == 0 {
+        throw "heap.pop_h: the heap is empty — check is_empty(h) first";
+    }
+    _top := h.items[0][2];
+    _last := h.items[len(h.items) - 1];
+    pop(h.items);
+    when len(h.items) > 0 {
+        h.items[0] <- _last;
+        _heap_sift_down(h, 0);
+    }
+    -> _top;
+};
+
+// size(h) -> num;  is_empty(h) -> bool
+size(h) ==> {
+    _heap_check("heap.size", h);
+    -> len(h.items);
+};
+
+is_empty(h) ==> {
+    _heap_check("heap.is_empty", h);
+    -> len(h.items) == 0;
+};
+
+// clear(h) -> the same heap h, now empty. The heap keeps its
+//   order; its priority kind resets, so a cleared number heap may
+//   be refilled with text priorities.
+clear(h) ==> {
+    _heap_check("heap.clear", h);
+    h.items <- [];
+    h.next_seq <- 0;
+    -> h;
+};
+
+// from_list(xs, order) -> heap holding every element of xs as both
+//   priority and value, built by heapifying in O(n). xs is not
+//   changed. Elements must be all numbers or all text.
+from_list(xs, order := "min") ==> {
+    when not (xs is arr) {
+        throw "heap.from_list: expected an array, got " + type(xs);
+    }
+    _h := make_heap(order);
+    _i <- 0;
+    until _i >= len(xs) {
+        _heap_check_priority("heap.from_list", _h, xs[_i]);
+        push(_h.items, [xs[_i], _i, xs[_i]]);
+        _i <- _i + 1;
+    }
+    _h.next_seq <- len(xs);
+    _j <- floor(len(xs) / 2) - 1;
+    until _j < 0 {
+        _heap_sift_down(_h, _j);
+        _j <- _j - 1;
+    }
+    -> _h;
+};
+
+// to_list(h) -> arr of values in pop order. h is NOT changed:
+//   this drains a copy. Values are shared, not copied.
+to_list(h) ==> {
+    _heap_check("heap.to_list", h);
+    _copy := %{kind: "vela-heap", order: h.order,
+               items: h.items[0:len(h.items)], next_seq: h.next_seq};
+    _out <- [];
+    until is_empty(_copy) { push(_out, pop_h(_copy)); }
+    -> _out;
+};
+
+// drain(h) -> arr of values in pop order, emptying h as it goes.
+drain(h) ==> {
+    _heap_check("heap.drain", h);
+    _out <- [];
+    until is_empty(h) { push(_out, pop_h(h)); }
+    -> _out;
+};

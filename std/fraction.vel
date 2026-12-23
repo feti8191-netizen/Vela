@@ -1,0 +1,363 @@
+// std/fraction — exact rational arithmetic: fractions that never
+// drift the way 0.1 + 0.2 does in floating point.
+//
+// Import:  import "std/fraction.vel" as Fraction;
+//     third := Fraction.make(1, 3);
+//     Fraction.add(third, third)          // 2/3, exactly
+//     Fraction.to_string(Fraction.make(6, 8))   // "3/4"
+//     Fraction.parse("1.25")              // 5/4, exactly
+//
+// Representation: a plain map %{"num": 3, "den": 4}, always
+// normalised — the fraction is reduced to lowest terms, the
+// denominator is positive, and zero is 0/1. Everywhere a fraction
+// is expected, a plain whole number is accepted (5 means 5/1),
+// and hand-built maps are normalised before use, so
+// Fraction.add(%{"num": 2, "den": 4}, 1) is 3/2.
+//
+// Exactness limit, honestly: Vela numbers are doubles, so whole
+// numbers are exact only up to 2^53. Rather than silently rounding
+// past that, any operation whose exact result would leave the
+// safe range THROWS naming the function. Multiplication and
+// division cross-cancel before multiplying, and addition works
+// through the least common denominator, so results stay exact far
+// longer than the naive formulas would.
+
+_fraction_limit := 9007199254740992;   // 2^53
+
+_fraction_need_whole(name, x) ==> {
+    when not (x is num) or x != x or x - x != 0 or x != floor(x) or
+         x > _fraction_limit or x < -_fraction_limit {
+        throw name + ": expected a whole number within exact range, got " +
+              str(x);
+    }
+    -> true;
+};
+
+_fraction_gcd(a, b) ==> {
+    _x <- abs(a);
+    _y <- abs(b);
+    until _y == 0 {
+        _r := _x % _y;
+        _x <- _y;
+        _y <- _r;
+    }
+    -> _x;
+};
+
+// Checked multiply: throws instead of returning a rounded product.
+_fraction_mul_checked(name, a, b) ==> {
+    when a != 0 and abs(b) > _fraction_limit / abs(a) {
+        throw name + ": exact result would exceed 2^53 — this fraction " +
+              "is too large for exact arithmetic in Vela numbers";
+    }
+    _out := a * b;
+    -> _out;
+};
+
+_fraction_add_checked(name, a, b) ==> {
+    _out := a + b;
+    when _out > _fraction_limit or _out < -_fraction_limit {
+        throw name + ": exact result would exceed 2^53 — this fraction " +
+              "is too large for exact arithmetic in Vela numbers";
+    }
+    -> _out;
+};
+
+// Build a normalised fraction from raw parts (already validated).
+_fraction_build(name, num, den) ==> {
+    when den == 0 {
+        throw name + ": denominator must not be zero";
+    }
+    _n <- num;
+    _d <- den;
+    when _d < 0 {
+        _n <- -_n;
+        _d <- -_d;
+    }
+    when _n == 0 {
+        _zero := %{num: 0, den: 1};
+        -> _zero;
+    }
+    _g := _fraction_gcd(_n, _d);
+    _out := %{num: _n / _g, den: _d / _g};
+    -> _out;
+};
+
+// Normalise a number-or-map into a fraction map, validating.
+_fraction_of(name, f) ==> {
+    when f is num {
+        _fraction_need_whole(name, f);
+        _out := _fraction_build(name, f, 1);
+        -> _out;
+    }
+    when f is map and has(f, "num") and has(f, "den") {
+        _fraction_need_whole(name, f.num);
+        _fraction_need_whole(name, f.den);
+        _out := _fraction_build(name, f.num, f.den);
+        -> _out;
+    }
+    throw name + ": expected a fraction (map with num/den) or a whole " +
+          "number, got " + type(f);
+};
+
+// make(num, den) -> normalised fraction num/den. den defaults to
+//   1. make(6, -8) is -3/4; make(0, 5) is 0/1. Throws when den
+//   is 0 or either part is not a whole number.
+make(num, den := 1) ==> {
+    _fraction_need_whole("fraction.make", num);
+    _fraction_need_whole("fraction.make", den);
+    _out := _fraction_build("fraction.make", num, den);
+    -> _out;
+};
+
+// numerator(f) / denominator(f) -> the normalised parts.
+numerator(f) ==> {
+    _fr := _fraction_of("fraction.numerator", f);
+    _out := _fr.num;
+    -> _out;
+};
+
+denominator(f) ==> {
+    _fr := _fraction_of("fraction.denominator", f);
+    _out := _fr.den;
+    -> _out;
+};
+
+// add(a, b) / sub(a, b) -> exact sum / difference, via the least
+//   common denominator so intermediates stay as small as possible.
+add(a, b) ==> {
+    _fa := _fraction_of("fraction.add", a);
+    _fb := _fraction_of("fraction.add", b);
+    _g := _fraction_gcd(_fa.den, _fb.den);
+    _left := _fraction_mul_checked("fraction.add", _fa.num, _fb.den / _g);
+    _right := _fraction_mul_checked("fraction.add", _fb.num, _fa.den / _g);
+    _num := _fraction_add_checked("fraction.add", _left, _right);
+    _den := _fraction_mul_checked("fraction.add", _fa.den / _g, _fb.den);
+    _out := _fraction_build("fraction.add", _num, _den);
+    -> _out;
+};
+
+sub(a, b) ==> {
+    _fb := _fraction_of("fraction.sub", b);
+    _neg := _fraction_build("fraction.sub", -_fb.num, _fb.den);
+    _out := add(a, _neg);
+    -> _out;
+};
+
+// mul(a, b) / div(a, b) -> exact product / quotient, cross-
+//   cancelled before multiplying. div throws when b is zero.
+mul(a, b) ==> {
+    _fa := _fraction_of("fraction.mul", a);
+    _fb := _fraction_of("fraction.mul", b);
+    _g1 := _fraction_gcd(_fa.num, _fb.den);
+    _g2 := _fraction_gcd(_fb.num, _fa.den);
+    _num := _fraction_mul_checked("fraction.mul",
+                                  _fa.num / _g1, _fb.num / _g2);
+    _den := _fraction_mul_checked("fraction.mul",
+                                  _fa.den / _g2, _fb.den / _g1);
+    _out := _fraction_build("fraction.mul", _num, _den);
+    -> _out;
+};
+
+div(a, b) ==> {
+    _fa := _fraction_of("fraction.div", a);
+    _fb := _fraction_of("fraction.div", b);
+    when _fb.num == 0 {
+        throw "fraction.div: division by zero";
+    }
+    _recip := _fraction_build("fraction.div", _fb.den, _fb.num);
+    _out := mul(_fa, _recip);
+    -> _out;
+};
+
+// neg(f) -> -f;  abs_f(f) -> |f| (abs is a builtin, hence abs_f);
+//   reciprocal(f) -> 1/f, throwing when f is zero.
+neg(f) ==> {
+    _fr := _fraction_of("fraction.neg", f);
+    _out := _fraction_build("fraction.neg", -_fr.num, _fr.den);
+    -> _out;
+};
+
+abs_f(f) ==> {
+    _fr := _fraction_of("fraction.abs_f", f);
+    _out := _fraction_build("fraction.abs_f", abs(_fr.num), _fr.den);
+    -> _out;
+};
+
+reciprocal(f) ==> {
+    _fr := _fraction_of("fraction.reciprocal", f);
+    when _fr.num == 0 {
+        throw "fraction.reciprocal: zero has no reciprocal";
+    }
+    _out := _fraction_build("fraction.reciprocal", _fr.den, _fr.num);
+    -> _out;
+};
+
+// pow_f(f, n) -> f raised to the whole-number power n. Negative n
+//   inverts first; n = 0 gives 1/1 even for f = 0. Throws for 0
+//   to a negative power, fractional n, and exact-range overflow.
+pow_f(f, n) ==> {
+    _fr := _fraction_of("fraction.pow_f", f);
+    _fraction_need_whole("fraction.pow_f", n);
+    when n == 0 {
+        _one := _fraction_build("fraction.pow_f", 1, 1);
+        -> _one;
+    }
+    when _fr.num == 0 and n < 0 {
+        throw "fraction.pow_f: zero cannot be raised to a negative power";
+    }
+    _base <- _fr;
+    _exp <- n;
+    when _exp < 0 {
+        _base <- reciprocal(_fr);
+        _exp <- -_exp;
+    }
+    _result <- _fraction_build("fraction.pow_f", 1, 1);
+    until _exp == 0 {
+        when _exp % 2 == 1 { _result <- mul(_result, _base); }
+        _exp <- floor(_exp / 2);
+        when _exp > 0 { _base <- mul(_base, _base); }
+    }
+    -> _result;
+};
+
+// compare(a, b) -> -1, 0 or 1 as a is below, equal to, or above b.
+compare(a, b) ==> {
+    _fa := _fraction_of("fraction.compare", a);
+    _fb := _fraction_of("fraction.compare", b);
+    _g := _fraction_gcd(_fa.den, _fb.den);
+    _left := _fraction_mul_checked("fraction.compare",
+                                   _fa.num, _fb.den / _g);
+    _right := _fraction_mul_checked("fraction.compare",
+                                    _fb.num, _fa.den / _g);
+    when _left < _right { -> -1; }
+    when _left > _right { -> 1; }
+    -> 0;
+};
+
+// equals(a, b) -> bool, exact (2/4 equals 1/2).
+equals(a, b) ==> {
+    _c := compare(a, b);
+    _out := _c == 0;
+    -> _out;
+};
+
+// is_zero(f) / is_integer(f) -> bool.
+is_zero(f) ==> {
+    _fr := _fraction_of("fraction.is_zero", f);
+    _out := _fr.num == 0;
+    -> _out;
+};
+
+is_integer(f) ==> {
+    _fr := _fraction_of("fraction.is_integer", f);
+    _out := _fr.den == 1;
+    -> _out;
+};
+
+// to_float(f) -> the nearest Vela number (may round: 1/3 becomes
+//   0.333...). to_num is the same function under the other name.
+to_float(f) ==> {
+    _fr := _fraction_of("fraction.to_float", f);
+    _out := _fr.num / _fr.den;
+    -> _out;
+};
+
+to_num(f) ==> {
+    _out := to_float(f);
+    -> _out;
+};
+
+// to_string(f) -> "3/4", "-3/4", or "5" when the denominator is 1.
+to_string(f) ==> {
+    _fr := _fraction_of("fraction.to_string", f);
+    when _fr.den == 1 {
+        _out := str(_fr.num);
+        -> _out;
+    }
+    _out <- str(_fr.num) + "/" + str(_fr.den);
+    -> _out;
+};
+
+// parse(text) -> fraction, exactly. Accepts "3/4", "-3/4", "5",
+//   and decimal text "1.25" (which is exactly 5/4 — the digits
+//   are read as digits, never through a float), including an
+//   exponent: "1.25e2" is 125, "5e-3" is 1/200. Spaces around
+//   the slash are allowed. Throws naming the text otherwise.
+parse(text) ==> {
+    when not (text is str) {
+        throw "fraction.parse: expected text, got " + type(text);
+    }
+    _t := trim(text);
+    when _t == "" {
+        throw "fraction.parse: empty text is not a fraction";
+    }
+    when contains(_t, "/") {
+        _parts := split(_t, "/");
+        when len(_parts) != 2 {
+            throw "fraction.parse: '" + text + "' is not a fraction " +
+                  "(expected one slash, like 3/4)";
+        }
+        _num := try_num(trim(_parts[0]));
+        _den := try_num(trim(_parts[1]));
+        when _num == nil or _den == nil {
+            throw "fraction.parse: '" + text + "' is not a fraction";
+        }
+        _out := make(_num, _den);
+        -> _out;
+    }
+    // Decimal form: [sign] digits [. digits] [e[sign]digits]
+    _s <- _t;
+    _sign <- 1;
+    when starts_with(_s, "-") {
+        _sign <- -1;
+        _s <- substr(_s, 1, len(_s) - 1);
+    } else when starts_with(_s, "+") {
+        _s <- substr(_s, 1, len(_s) - 1);
+    }
+    _exp <- 0;
+    _e_at <- index_of(_s, "e");
+    when _e_at == -1 { _e_at <- index_of(_s, "E"); }
+    when _e_at != -1 {
+        _exp_text := substr(_s, _e_at + 1, len(_s) - _e_at - 1);
+        _exp_value := try_num(_exp_text);
+        when _exp_value == nil or _exp_value != floor(_exp_value) {
+            throw "fraction.parse: '" + text + "' is not a fraction";
+        }
+        _exp <- _exp_value;
+        _s <- substr(_s, 0, _e_at);
+    }
+    _whole <- _s;
+    _frac_digits <- "";
+    _dot := index_of(_s, ".");
+    when _dot != -1 {
+        _whole <- substr(_s, 0, _dot);
+        _frac_digits <- substr(_s, _dot + 1, len(_s) - _dot - 1);
+    }
+    when _whole == "" and _frac_digits == "" {
+        throw "fraction.parse: '" + text + "' is not a fraction";
+    }
+    when _whole == "" { _whole <- "0"; }
+    _digits := _whole + _frac_digits;
+    _i <- 0;
+    until _i >= len(_digits) {
+        _c := substr(_digits, _i, 1);
+        when _c < "0" or _c > "9" {
+            throw "fraction.parse: '" + text + "' is not a fraction";
+        }
+        _i <- _i + 1;
+    }
+    when len(_digits) > 15 {
+        throw "fraction.parse: '" + text + "' has more than 15 digits — " +
+              "too many for exact arithmetic in Vela numbers";
+    }
+    _num <- _sign * num(_digits);
+    _den <- 10 ** len(_frac_digits);
+    when _exp > 0 {
+        _num <- _fraction_mul_checked("fraction.parse", _num, 10 ** _exp);
+    } else when _exp < 0 {
+        _den <- _fraction_mul_checked("fraction.parse", _den, 10 ** (-_exp));
+    }
+    _out := make(_num, _den);
+    -> _out;
+};

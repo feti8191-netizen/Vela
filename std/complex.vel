@@ -1,0 +1,378 @@
+// std/complex — complex numbers: a real part plus an imaginary part.
+//
+// Import:  import "std/complex.vel" as Complex;
+//     z := Complex.make(3, 4);            // 3 + 4i
+//     Complex.to_string(z)                // "3+4i"
+//     Complex.abs_c(z)                    // 5
+//     Complex.mul(z, Complex.conj(z))     // 25 (as 25+0i)
+//
+// Representation: a plain map %{"re": 3, "im": 4}, so values print
+// readably and store as JSON. Everywhere a complex is expected, a
+// plain number is accepted as a real complex (5 means 5+0i), and
+// hand-built maps with numeric re/im work too. Results are always
+// fresh maps; inputs are never changed.
+//
+// Contract: bad input throws a message naming the function.
+// Division by 0+0i, log of zero, and arg of zero throw instead of
+// returning a quiet nan/inf. exp/log/sqrt use the principal
+// branch, matching the usual mathematical convention.
+
+_complex_need_finite(name, x) ==> {
+    when not (x is num) or x != x or x - x != 0 {
+        throw name + ": expected a finite number, got " + str(x);
+    }
+    -> true;
+};
+
+// Normalise a number-or-map into [re, im], validating as we go.
+_complex_parts(name, z) ==> {
+    when z is num {
+        _complex_need_finite(name, z);
+        -> [z, 0];
+    }
+    when z is map and has(z, "re") and has(z, "im") {
+        _complex_need_finite(name, z.re);
+        _complex_need_finite(name, z.im);
+        -> [z.re, z.im];
+    }
+    throw name + ": expected a complex (map with re/im) or a number, got " +
+          type(z);
+};
+
+_complex_make(re, im) ==> {
+    // Normalise -0 to 0 so printing and equality stay clean.
+    _re <- re;
+    _im <- im;
+    when _re == 0 { _re <- 0; }
+    when _im == 0 { _im <- 0; }
+    _z := %{re: _re, im: _im};
+    -> _z;
+};
+
+// make(re, im) -> complex re + im*i. im defaults to 0.
+make(re, im := 0) ==> {
+    _complex_need_finite("complex.make", re);
+    _complex_need_finite("complex.make", im);
+    _z := _complex_make(re, im);
+    -> _z;
+};
+
+// from_polar(r, theta) -> complex with magnitude r at angle theta
+//   radians from the positive real axis: r*(cos theta + i sin theta).
+//   r must be >= 0.
+from_polar(r, theta) ==> {
+    _complex_need_finite("complex.from_polar", r);
+    _complex_need_finite("complex.from_polar", theta);
+    when r < 0 {
+        throw "complex.from_polar: r (magnitude) must be >= 0, got " + str(r);
+    }
+    _re := r * cos(theta);
+    _im := r * sin(theta);
+    _z := _complex_make(_re, _im);
+    -> _z;
+};
+
+// re(z) / im(z) -> the real / imaginary part as a plain number.
+re(z) ==> {
+    _p := _complex_parts("complex.re", z);
+    _out := _p[0];
+    -> _out;
+};
+
+im(z) ==> {
+    _p := _complex_parts("complex.im", z);
+    _out := _p[1];
+    -> _out;
+};
+
+// add(a, b) / sub(a, b) / mul(a, b) -> complex
+add(a, b) ==> {
+    _pa := _complex_parts("complex.add", a);
+    _pb := _complex_parts("complex.add", b);
+    _z := _complex_make(_pa[0] + _pb[0], _pa[1] + _pb[1]);
+    -> _z;
+};
+
+sub(a, b) ==> {
+    _pa := _complex_parts("complex.sub", a);
+    _pb := _complex_parts("complex.sub", b);
+    _z := _complex_make(_pa[0] - _pb[0], _pa[1] - _pb[1]);
+    -> _z;
+};
+
+mul(a, b) ==> {
+    _pa := _complex_parts("complex.mul", a);
+    _pb := _complex_parts("complex.mul", b);
+    _re := _pa[0] * _pb[0] - _pa[1] * _pb[1];
+    _im := _pa[0] * _pb[1] + _pa[1] * _pb[0];
+    _z := _complex_make(_re, _im);
+    -> _z;
+};
+
+// div(a, b) -> complex a / b. Throws when b is 0+0i. The scaling
+//   below (dividing through by the larger part of b) keeps the
+//   intermediate squares from overflowing for very large or very
+//   small divisors where the textbook formula would break.
+div(a, b) ==> {
+    _pa := _complex_parts("complex.div", a);
+    _pb := _complex_parts("complex.div", b);
+    when _pb[0] == 0 and _pb[1] == 0 {
+        throw "complex.div: division by zero (0+0i)";
+    }
+    _scale <- abs(_pb[0]);
+    when abs(_pb[1]) > _scale { _scale <- abs(_pb[1]); }
+    _br := _pb[0] / _scale;
+    _bi := _pb[1] / _scale;
+    _denom := _br * _br + _bi * _bi;
+    _re := ((_pa[0] / _scale) * _br + (_pa[1] / _scale) * _bi) / _denom;
+    _im := ((_pa[1] / _scale) * _br - (_pa[0] / _scale) * _bi) / _denom;
+    _z := _complex_make(_re, _im);
+    -> _z;
+};
+
+// neg(z) -> -z;  conj(z) -> conjugate (imaginary part negated).
+neg(z) ==> {
+    _p := _complex_parts("complex.neg", z);
+    _out := _complex_make(-_p[0], -_p[1]);
+    -> _out;
+};
+
+conj(z) ==> {
+    _p := _complex_parts("complex.conj", z);
+    _out := _complex_make(_p[0], -_p[1]);
+    -> _out;
+};
+
+// abs_c(z) -> magnitude sqrt(re^2 + im^2), computed with scaling
+//   so huge parts do not overflow the squares. (Named abs_c
+//   because abs is a builtin; magnitude is the same function.)
+abs_c(z) ==> {
+    _p := _complex_parts("complex.abs_c", z);
+    _big <- abs(_p[0]);
+    _small <- abs(_p[1]);
+    when _small > _big {
+        _tmp := _big;
+        _big <- _small;
+        _small <- _tmp;
+    }
+    when _big == 0 { -> 0; }
+    _ratio := _small / _big;
+    _out := _big * sqrt(1 + _ratio * _ratio);
+    -> _out;
+};
+
+magnitude(z) ==> {
+    _out := abs_c(z);
+    -> _out;
+};
+
+// arg(z) -> angle in radians, -pi..pi (principal value).
+//   Throws for 0+0i, which has no angle.
+arg(z) ==> {
+    _p := _complex_parts("complex.arg", z);
+    when _p[0] == 0 and _p[1] == 0 {
+        throw "complex.arg: 0+0i has no angle";
+    }
+    _out := atan2(_p[1], _p[0]);
+    -> _out;
+};
+
+// pow_c(z, n) -> z raised to the whole-number power n (negative
+//   n inverts; n = 0 gives 1, even for z = 0, by convention).
+//   Throws for 0 raised to a negative power and for fractional n
+//   (use exp_c/log_c composition if you truly need that).
+pow_c(z, n) ==> {
+    _p := _complex_parts("complex.pow_c", z);
+    when not (n is num) or n != floor(n) or n - n != 0 {
+        throw "complex.pow_c: exponent must be a whole number, got " + str(n);
+    }
+    when n == 0 {
+        _one := _complex_make(1, 0);
+        -> _one;
+    }
+    when _p[0] == 0 and _p[1] == 0 and n < 0 {
+        throw "complex.pow_c: zero cannot be raised to a negative power";
+    }
+    _base <- _complex_make(_p[0], _p[1]);
+    _exp <- n;
+    when _exp < 0 {
+        _base <- div(1, _base);
+        _exp <- -_exp;
+    }
+    _result <- _complex_make(1, 0);
+    until _exp == 0 {
+        when _exp % 2 == 1 { _result <- mul(_result, _base); }
+        _exp <- floor(_exp / 2);
+        when _exp > 0 { _base <- mul(_base, _base); }
+    }
+    -> _result;
+};
+
+// exp_c(z) -> e^z = e^re * (cos im + i sin im).
+exp_c(z) ==> {
+    _p := _complex_parts("complex.exp_c", z);
+    _scale := exp(_p[0]);
+    _out := _complex_make(_scale * cos(_p[1]), _scale * sin(_p[1]));
+    -> _out;
+};
+
+// log_c(z) -> principal natural log: log|z| + i*arg(z).
+//   Throws for 0+0i.
+log_c(z) ==> {
+    _p := _complex_parts("complex.log_c", z);
+    when _p[0] == 0 and _p[1] == 0 {
+        throw "complex.log_c: log of zero is undefined";
+    }
+    _mag := abs_c(z);
+    _angle := arg(z);
+    _out := _complex_make(log(_mag), _angle);
+    -> _out;
+};
+
+// sqrt_c(z) -> principal square root: the root with non-negative
+//   real part (for a negative real, the root with positive
+//   imaginary part, so sqrt_c(-4) is 2i). sqrt_c(0) is 0.
+sqrt_c(z) ==> {
+    _p := _complex_parts("complex.sqrt_c", z);
+    when _p[0] == 0 and _p[1] == 0 {
+        _zero := _complex_make(0, 0);
+        -> _zero;
+    }
+    _mag := abs_c(z);
+    _re := sqrt((_mag + _p[0]) / 2);
+    _im <- sqrt((_mag - _p[0]) / 2);
+    when _p[1] < 0 { _im <- -_im; }
+    _out := _complex_make(_re, _im);
+    -> _out;
+};
+
+// equals(a, b, tol) -> bool. Exact when tol is omitted (0);
+//   with tol > 0, true when both parts differ by at most tol —
+//   the right test after floating-point arithmetic.
+equals(a, b, tol := 0) ==> {
+    _pa := _complex_parts("complex.equals", a);
+    _pb := _complex_parts("complex.equals", b);
+    _complex_need_finite("complex.equals", tol);
+    when tol < 0 {
+        throw "complex.equals: tol must be >= 0, got " + str(tol);
+    }
+    _same := abs(_pa[0] - _pb[0]) <= tol and abs(_pa[1] - _pb[1]) <= tol;
+    -> _same;
+};
+
+// is_real(z) / is_imaginary(z) -> bool: imaginary part zero /
+//   real part zero (0 itself counts as both).
+is_real(z) ==> {
+    _p := _complex_parts("complex.is_real", z);
+    _out := _p[1] == 0;
+    -> _out;
+};
+
+is_imaginary(z) ==> {
+    _p := _complex_parts("complex.is_imaginary", z);
+    _out := _p[0] == 0;
+    -> _out;
+};
+
+_complex_fmt(x) ==> {
+    _s := str(x);
+    -> _s;
+};
+
+// to_string(z) -> text like "3+4i", "3-4i", "4i", "-i", "i", "3",
+//   "0". A coefficient of 1 before i is written as just i.
+to_string(z) ==> {
+    _p := _complex_parts("complex.to_string", z);
+    _re := _p[0];
+    _im := _p[1];
+    when _im == 0 {
+        _out := _complex_fmt(_re);
+        -> _out;
+    }
+    _imag_part <- "";
+    when _im == 1 { _imag_part <- "i"; }
+    else when _im == -1 { _imag_part <- "-i"; }
+    else {
+        _coef := _complex_fmt(_im);
+        _imag_part <- _coef + "i";
+    }
+    when _re == 0 { -> _imag_part; }
+    when _im > 0 {
+        _head := _complex_fmt(_re);
+        _out <- _head + "+" + _imag_part;
+        -> _out;
+    }
+    _head := _complex_fmt(_re);
+    _out <- _head + _imag_part;
+    -> _out;
+};
+
+// parse(text) -> complex. Accepts what to_string produces, plus
+//   spaces: "3+4i", "3 - 4i", "-i", "i", "4i", "3", "-2.5+0.5i".
+//   Throws naming the text when it is not a complex number.
+parse(text) ==> {
+    when not (text is str) {
+        throw "complex.parse: expected text, got " + type(text);
+    }
+    _t <- replace(trim(text), " ", "");
+    when _t == "" {
+        throw "complex.parse: empty text is not a complex number";
+    }
+    when not contains(_t, "i") {
+        _value := try_num(_t);
+        when _value == nil {
+            throw "complex.parse: '" + text + "' is not a complex number";
+        }
+        _z := _complex_make(_value, 0);
+        -> _z;
+    }
+    when not ends_with(_t, "i") {
+        throw "complex.parse: '" + text + "' is not a complex number " +
+              "(the i must come last)";
+    }
+    _body := substr(_t, 0, len(_t) - 1);
+    when _body == "" or _body == "+" {
+        _z := _complex_make(0, 1);
+        -> _z;
+    }
+    when _body == "-" {
+        _z := _complex_make(0, -1);
+        -> _z;
+    }
+    // Find the + or - separating real from imaginary: scan from
+    // the end, skipping a sign that belongs to an exponent (1e-3).
+    _split <- -1;
+    _i <- len(_body) - 1;
+    until _i <= 0 {
+        _c := substr(_body, _i, 1);
+        when (_c == "+" or _c == "-") and
+             substr(_body, _i - 1, 1) != "e" and
+             substr(_body, _i - 1, 1) != "E" {
+            _split <- _i;
+            _i <- 0;
+        } else {
+            _i <- _i - 1;
+        }
+    }
+    when _split == -1 {
+        // Pure imaginary: "4i", "-2.5i".
+        _coef := try_num(_body);
+        when _coef == nil {
+            throw "complex.parse: '" + text + "' is not a complex number";
+        }
+        _z := _complex_make(0, _coef);
+        -> _z;
+    }
+    _re_text := substr(_body, 0, _split);
+    _im_text := substr(_body, _split, len(_body) - _split);
+    _re_value := try_num(_re_text);
+    _im_value <- nil;
+    when _im_text == "+" { _im_value <- 1; }
+    else when _im_text == "-" { _im_value <- -1; }
+    else { _im_value <- try_num(_im_text); }
+    when _re_value == nil or _im_value == nil {
+        throw "complex.parse: '" + text + "' is not a complex number";
+    }
+    _z := _complex_make(_re_value, _im_value);
+    -> _z;
+};

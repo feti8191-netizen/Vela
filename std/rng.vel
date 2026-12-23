@@ -1,0 +1,322 @@
+// std/rng — seeded, reproducible random number generators.
+//
+// Import:  import "std/rng.vel" as Rng;
+//     rng := Rng.make_rng(42);
+//     rng["next"]()              // a number in [0, 1)
+//     rng.next_int(1, 6)         // a dice roll: 1..6, both ends in
+//     rng["range"](10, 20)       // a number in [10, 20)
+//     rng.choice(["a", "b"])     // one element
+//     saved := rng.state();      // plain map, safe to store as JSON
+//     rng.restore(saved);        // the sequence continues from there
+//
+// Why this exists next to std/rand: rand uses the builtin random(),
+// seeded from OS entropy, so its answers differ every run. An rng
+// here is fully determined by its seed — same seed, same sequence,
+// on every machine and every run. Use it for tests, simulations,
+// procedural generation, and anything you must replay exactly.
+//
+// "next" and "range" are Vela keywords, so those two methods are
+// called with brackets, rng["next"]() and rng["range"](lo, hi);
+// the dot-friendly alias rng.between(lo, hi) does the same as
+// rng["range"](lo, hi). Every other method uses a dot.
+//
+// Method list (all on the object make_rng returns):
+//   next()               -> num in [0, 1)
+//   next_int(lo, hi)     -> whole num, lo..hi both ends included
+//   next_int(count)      -> whole num, 0 <= x < count
+//   range(lo, hi)        -> num in [lo, hi); range(x, x) is x
+//   between(lo, hi)      -> same as range(lo, hi)
+//   chance(p)            -> bool, true with probability p (0..1)
+//   choice(xs)           -> one element of xs; throws when empty
+//   shuffle(xs)          -> NEW array, xs shuffled, xs unchanged
+//   sample(xs, k)        -> NEW array of k distinct-position items
+//   gauss(mu, sigma)     -> normal sample; gauss() is mean 0, sd 1
+//   state()              -> snapshot map (see restore)
+//   restore(saved)       -> put this rng back to a state() snapshot
+//   reseed(seed)         -> restart this rng from a fresh seed
+//   clone()              -> independent rng at the same position
+//
+// Contract: bad input throws a message naming the method instead
+// of quietly returning a wrong answer. Integer draws are unbiased
+// (rejection sampling, never a bare modulo of a raw draw).
+//
+// Algorithm: a 32-bit linear congruential generator
+// (state <- state * 1664525 + 1013904223, modulo 2^32, the
+// Numerical Recipes constants) whose output passes through a
+// MurmurHash-style bit-mixing finaliser, with Box-Muller for
+// gauss. The mixer matters: a raw LCG's low bits are badly
+// patterned (state % 6 would only ever roll even dice faces), so
+// no draw ever exposes the raw state. Every intermediate stays
+// below 2^53 (32-bit multiplies are done in 16-bit halves), so
+// Vela's numbers hold everything exactly and the sequence is
+// bit-for-bit reproducible.
+// This is for simulation and games, NOT for secrets: the whole
+// future sequence follows from one observed state. For tokens or
+// passwords use the operating system's randomness, not this.
+
+_rng_modulus := 4294967296;   // 2^32
+
+_rng_need_whole(name, x) ==> {
+    when not (x is num) or x != x or x - x != 0 or x != floor(x) or
+         x > 9007199254740992 or x < -9007199254740992 {
+        throw name + ": expected a whole number, got " + str(x);
+    }
+    -> true;
+};
+
+_rng_need_finite(name, x) ==> {
+    when not (x is num) or x != x or x - x != 0 {
+        throw name + ": expected a finite number, got " + str(x);
+    }
+    -> true;
+};
+
+// Any whole seed is folded into 0..2^32-1, so make_rng(-1) and
+// make_rng(4294967295) are the same generator, and big seeds wrap
+// instead of throwing. Seed 0 is allowed and deterministic.
+_rng_normalize_seed(name, seed) ==> {
+    _rng_need_whole(name, seed);
+    _s <- seed % _rng_modulus;
+    when _s < 0 { _s <- _s + _rng_modulus; }
+    -> _s;
+};
+
+_rng_check_state(name, saved) ==> {
+    when not (saved is map) {
+        throw name + ": expected a state map from rng.state(), got " +
+              type(saved);
+    }
+    when not has(saved, "kind") or saved.kind != "vela-rng-state" or
+         not has(saved, "version") or saved.version != 1 or
+         not has(saved, "state") or not has(saved, "has_spare") or
+         not has(saved, "spare") {
+        throw name + ": this map is not an rng state (kind/version/state/" +
+              "has_spare/spare) — pass back exactly what rng.state() gave you";
+    }
+    _rng_need_whole(name, saved.state);
+    when saved.state < 0 or saved.state >= _rng_modulus {
+        throw name + ": state must be in 0.." + str(_rng_modulus - 1) +
+              ", got " + str(saved.state);
+    }
+    when not (saved.has_spare is bool) {
+        throw name + ": has_spare must be true or false, got " +
+              str(saved.has_spare);
+    }
+    when saved.has_spare { _rng_need_finite(name, saved.spare); }
+    -> true;
+};
+
+// The one place an rng object is built. make_rng, from_state and
+// clone all come through here, so every rng behaves identically.
+_rng_build(start_state, start_spare, start_has_spare) ==> {
+    _state <- start_state;
+    _spare <- start_spare;
+    _has_spare <- start_has_spare;
+
+    // Exact (a * b) mod 2^32 in 16-bit halves: a direct product
+    // of two 32-bit numbers would pass 2^53 and round.
+    _mul32 <- (a, b) ==> {
+        _a_lo := a % 65536;
+        _a_hi := floor(a / 65536);
+        _b_lo := b % 65536;
+        _b_hi := floor(b / 65536);
+        _mid := (_a_lo * _b_hi + _a_hi * _b_lo) % 65536;
+        _out := (_a_lo * _b_lo + _mid * 65536) % _rng_modulus;
+        -> _out;
+    };
+
+    // One 32-bit draw: advance the LCG, then mix the bits so no
+    // draw exposes the raw state's patterned low bits.
+    _advance <- () ==> {
+        _state <- (_state * 1664525 + 1013904223) % _rng_modulus;
+        _x <- _state;
+        _x <- _x ^ (_x >> 16);
+        _x <- _mul32(_x, 2246822507);
+        _x <- _x ^ (_x >> 13);
+        _x <- _mul32(_x, 3266489909);
+        _x <- _x ^ (_x >> 16);
+        -> _x;
+    };
+
+    _next_float <- () ==> _advance() / _rng_modulus;
+
+    // A whole number in 0..count-1 with no modulo bias: raw draws
+    // in the short tail above the largest multiple of count are
+    // rejected and redrawn. count must be 1..2^32.
+    _below <- (count) ==> {
+        _limit := _rng_modulus - (_rng_modulus % count);
+        _draw <- _advance();
+        until _draw < _limit { _draw <- _advance(); }
+        -> _draw % count;
+    };
+
+    _next_int <- (lo, hi) ==> {
+        _rng_need_whole("rng.next_int", lo);
+        when hi == nil {
+            // One-argument form: next_int(count) is 0 <= x < count.
+            when lo < 1 or lo > _rng_modulus {
+                throw "rng.next_int: count must be from 1 to " +
+                      str(_rng_modulus) + ", got " + str(lo);
+            }
+            -> _below(lo);
+        }
+        _rng_need_whole("rng.next_int", hi);
+        when lo > hi {
+            throw "rng.next_int: bounds are backwards: lo (" + str(lo) +
+                  ") is greater than hi (" + str(hi) + ")";
+        }
+        _span := hi - lo + 1;
+        when _span > _rng_modulus {
+            throw "rng.next_int: span " + str(_span) +
+                  " is wider than this generator's 2^32 outcomes";
+        }
+        -> lo + _below(_span);
+    };
+
+    _between <- (lo, hi) ==> {
+        _rng_need_finite("rng.range", lo);
+        _rng_need_finite("rng.range", hi);
+        when lo > hi {
+            throw "rng.range: bounds are backwards: lo (" + str(lo) +
+                  ") is greater than hi (" + str(hi) + ")";
+        }
+        when lo == hi { -> lo; }
+        -> lo + _next_float() * (hi - lo);
+    };
+
+    _choice <- (xs) ==> {
+        when not (xs is arr) {
+            throw "rng.choice: expected an array, got " + type(xs);
+        }
+        when len(xs) == 0 {
+            throw "rng.choice: cannot choose from an empty array";
+        }
+        _picked := xs[_below(len(xs))];
+        -> _picked;
+    };
+
+    _shuffle <- (xs) ==> {
+        when not (xs is arr) {
+            throw "rng.shuffle: expected an array, got " + type(xs);
+        }
+        _out <- xs[0:len(xs)];
+        _i <- len(_out) - 1;
+        until _i <= 0 {
+            _j := _below(_i + 1);
+            _tmp := _out[_i];
+            _out[_i] <- _out[_j];
+            _out[_j] <- _tmp;
+            _i <- _i - 1;
+        }
+        -> _out;
+    };
+
+    _sample <- (xs, k) ==> {
+        when not (xs is arr) {
+            throw "rng.sample: expected an array, got " + type(xs);
+        }
+        _rng_need_whole("rng.sample", k);
+        when k < 0 or k > len(xs) {
+            throw "rng.sample: k must be from 0 to len(xs) (" +
+                  str(len(xs)) + "), got " + str(k);
+        }
+        // Partial Fisher-Yates on a copy: the first k slots end up
+        // a uniform sample without replacement; xs is untouched.
+        _pool <- xs[0:len(xs)];
+        _i <- 0;
+        until _i >= k {
+            _j := _i + _below(len(_pool) - _i);
+            _tmp := _pool[_i];
+            _pool[_i] <- _pool[_j];
+            _pool[_j] <- _tmp;
+            _i <- _i + 1;
+        }
+        -> _pool[0:k];
+    };
+
+    _gauss <- (mu, sigma) ==> {
+        _rng_need_finite("rng.gauss", mu);
+        _rng_need_finite("rng.gauss", sigma);
+        when sigma < 0 {
+            throw "rng.gauss: sigma must be >= 0, got " + str(sigma);
+        }
+        when sigma == 0 { -> mu; }
+        when _has_spare {
+            _has_spare <- false;
+            -> mu + sigma * _spare;
+        }
+        // Box-Muller: two uniform draws make two normal draws;
+        // the second is kept as the spare for the next call, and
+        // state()/restore() carry it so a replay stays exact even
+        // between the two halves of a pair.
+        _u1 <- _next_float();
+        until _u1 > 0 { _u1 <- _next_float(); }
+        _u2 := _next_float();
+        _radius := sqrt(-2 * log(_u1));
+        _angle := 2 * 3.141592653589793 * _u2;
+        _spare <- _radius * sin(_angle);
+        _has_spare <- true;
+        -> mu + sigma * _radius * cos(_angle);
+    };
+
+    _obj <- %{
+        "next": () ==> _next_float(),
+        "next_int": (lo, hi := nil) ==> _next_int(lo, hi),
+        "range": (lo, hi) ==> _between(lo, hi),
+        "between": (lo, hi) ==> _between(lo, hi),
+        "chance": (p) ==> {
+            when not (p is num) or p != p or p < 0 or p > 1 {
+                throw "rng.chance: p must be a probability from 0 to 1, got " +
+                      str(p);
+            }
+            -> _next_float() < p;
+        },
+        "choice": (xs) ==> _choice(xs),
+        "shuffle": (xs) ==> _shuffle(xs),
+        "sample": (xs, k) ==> _sample(xs, k),
+        "gauss": (mu := 0, sigma := 1) ==> _gauss(mu, sigma),
+        "state": () ==> %{
+            kind: "vela-rng-state",
+            version: 1,
+            state: _state,
+            has_spare: _has_spare,
+            spare: _spare
+        },
+        "restore": (saved) ==> {
+            _rng_check_state("rng.restore", saved);
+            _state <- saved.state;
+            _has_spare <- saved.has_spare;
+            when saved.has_spare { _spare <- saved.spare; }
+            else { _spare <- 0; }
+            -> _obj;
+        },
+        "reseed": (seed) ==> {
+            _state <- _rng_normalize_seed("rng.reseed", seed);
+            _spare <- 0;
+            _has_spare <- false;
+            -> _obj;
+        },
+        "clone": () ==> _rng_build(_state, _spare, _has_spare)
+    };
+    -> _obj;
+};
+
+// make_rng(seed) -> rng object
+//   A new generator determined entirely by seed (any whole number;
+//   it wraps modulo 2^32). Two rngs made with the same seed produce
+//   identical sequences and never share state with each other.
+make_rng(seed) ==> {
+    _seed := _rng_normalize_seed("rng.make_rng", seed);
+    -> _rng_build(_seed, 0, false);
+};
+
+// from_state(saved) -> rng object
+//   A new generator positioned exactly where a state() snapshot was
+//   taken, including a pending gauss spare. Throws when saved is
+//   not a snapshot this module produced.
+from_state(saved) ==> {
+    _rng_check_state("rng.from_state", saved);
+    _spare <- 0;
+    when saved.has_spare { _spare <- saved.spare; }
+    -> _rng_build(saved.state, _spare, saved.has_spare);
+};

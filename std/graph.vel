@@ -1,0 +1,407 @@
+// std/graph — directed, weighted graphs as adjacency maps.
+//
+// Import:  import "std/graph.vel" as Graph;
+//     g := Graph.empty();
+//     Graph.add_edge(g, "a", "b", 4);      // a -> b, weight 4
+//     Graph.add_edge(g, "b", "c", 1);
+//     Graph.add_edge(g, "a", "c", 10);
+//     Graph.shortest_path(g, "a", "c")
+//     // %{"distance": 5, "path": ["a", "b", "c"]}
+//
+// Representation: a graph IS a plain map of maps —
+//     %{"a": %{"b": 4, "c": 10}, "b": %{"c": 1}, "c": %{}}
+// so you can build one by hand, print it, or store it as JSON.
+// Node names are text (Vela map keys are text). A neighbour that
+// has no entry of its own is treated as a node with no outgoing
+// edges, so hand-built maps need no stub entries; add_edge always
+// creates both endpoint entries for you.
+//
+// Determinism: neighbours are always visited in sorted (text)
+// order, so bfs/dfs/toposort/components return the same answer on
+// every run for the same graph, whatever order edges were added.
+//
+// Mutation, precisely: add_node/add_edge/add_undirected change the
+// graph you pass in and return it for chaining. Every query below
+// leaves the graph untouched.
+//
+// Weights: any finite number for storage and traversal. Dijkstra
+// (distances/shortest_path) requires weights >= 0 and throws
+// naming the offending edge otherwise — with a negative edge its
+// answer would be quietly wrong, which is worse than an error.
+
+_graph_check(name, g) ==> {
+    when not (g is map) {
+        throw name + ": expected a graph (adjacency map), got " + type(g);
+    }
+    repeat _node in keys(g) {
+        when not (g[_node] is map) {
+            throw name + ": adjacency for node '" + _node +
+                  "' must be a map of neighbour -> weight, got " +
+                  type(g[_node]);
+        }
+        repeat _nbr in keys(g[_node]) {
+            _w := g[_node][_nbr];
+            when not (_w is num) or _w != _w or _w - _w != 0 {
+                throw name + ": weight of edge '" + _node + "' -> '" +
+                      _nbr + "' must be a finite number, got " + str(_w);
+            }
+        }
+    }
+    -> true;
+};
+
+_graph_need_node(name, node) ==> {
+    when not (node is str) {
+        throw name + ": node names must be text, got " + type(node);
+    }
+    -> true;
+};
+
+// Every node: keys of g plus neighbours that have no entry yet.
+_graph_all_nodes(g) ==> {
+    _seen <- %{};
+    repeat _node in keys(g) {
+        _seen[_node] <- true;
+        repeat _nbr in keys(g[_node]) { _seen[_nbr] <- true; }
+    }
+    _out := keys(_seen);
+    -> _out;
+};
+
+_graph_neighbours(g, node) ==> {
+    when not has(g, node) { -> []; }
+    _out := keys(g[node]);
+    -> _out;
+};
+
+_graph_need_known(name, g, node) ==> {
+    _graph_need_node(name, node);
+    _all := _graph_all_nodes(g);
+    when not contains(_all, node) {
+        throw name + ": unknown node '" + node + "' — add it with " +
+              "add_node/add_edge first";
+    }
+    -> true;
+};
+
+// empty() -> graph with no nodes. Each call is independent.
+empty() ==> %{};
+
+// add_node(g, node) -> the same graph g
+//   Adds node with no edges; adding an existing node is a no-op
+//   that keeps its edges.
+add_node(g, node) ==> {
+    _graph_check("graph.add_node", g);
+    _graph_need_node("graph.add_node", node);
+    when not has(g, node) { g[node] <- %{}; }
+    -> g;
+};
+
+// add_edge(g, src, dst, weight) -> the same graph g
+//   Adds the directed edge src -> dst (weight defaults to 1),
+//   creating either endpoint if needed. Adding an edge that
+//   already exists replaces its weight.
+add_edge(g, src, dst, weight := 1) ==> {
+    _graph_check("graph.add_edge", g);
+    _graph_need_node("graph.add_edge", src);
+    _graph_need_node("graph.add_edge", dst);
+    when not (weight is num) or weight != weight or weight - weight != 0 {
+        throw "graph.add_edge: weight must be a finite number, got " +
+              str(weight);
+    }
+    when not has(g, src) { g[src] <- %{}; }
+    when not has(g, dst) { g[dst] <- %{}; }
+    g[src][dst] <- weight;
+    -> g;
+};
+
+// add_undirected(g, a, b, weight) -> the same graph g
+//   Adds both a -> b and b -> a at the same weight (default 1).
+add_undirected(g, a, b, weight := 1) ==> {
+    add_edge(g, a, b, weight);
+    add_edge(g, b, a, weight);
+    -> g;
+};
+
+// has_node(g, node) -> bool (neighbours without entries count).
+has_node(g, node) ==> {
+    _graph_check("graph.has_node", g);
+    _graph_need_node("graph.has_node", node);
+    _all := _graph_all_nodes(g);
+    _found := contains(_all, node);
+    -> _found;
+};
+
+// nodes(g) -> arr of node names, sorted.
+nodes(g) ==> {
+    _graph_check("graph.nodes", g);
+    _out := _graph_all_nodes(g);
+    -> _out;
+};
+
+// neighbours(g, node) -> arr of dst names for edges out of node,
+//   sorted. Throws for an unknown node. (Spelled neighbours, and
+//   neighbors below is the same function under the other spelling.)
+neighbours(g, node) ==> {
+    _graph_check("graph.neighbours", g);
+    _graph_need_known("graph.neighbours", g, node);
+    _out := _graph_neighbours(g, node);
+    -> _out;
+};
+
+neighbors(g, node) ==> {
+    _out := neighbours(g, node);
+    -> _out;
+};
+
+// weight(g, src, dst) -> num, or nil when there is no such edge.
+//   Throws when src is not a known node; dst may be anything text.
+weight(g, src, dst) ==> {
+    _graph_check("graph.weight", g);
+    _graph_need_known("graph.weight", g, src);
+    _graph_need_node("graph.weight", dst);
+    when has(g, src) and has(g[src], dst) {
+        _w := g[src][dst];
+        -> _w;
+    }
+    -> nil;
+};
+
+// node_count(g) / edge_count(g) -> num
+node_count(g) ==> {
+    _graph_check("graph.node_count", g);
+    _all := _graph_all_nodes(g);
+    _n := len(_all);
+    -> _n;
+};
+
+edge_count(g) ==> {
+    _graph_check("graph.edge_count", g);
+    _total <- 0;
+    repeat _node in keys(g) { _total <- _total + len(keys(g[_node])); }
+    -> _total;
+};
+
+// bfs(g, start) -> arr of nodes in breadth-first visit order,
+//   start first, neighbours in sorted order. Only nodes reachable
+//   from start appear. Throws for an unknown start.
+bfs(g, start) ==> {
+    _graph_check("graph.bfs", g);
+    _graph_need_known("graph.bfs", g, start);
+    _seen <- %{};
+    _seen[start] <- true;
+    _order <- [start];
+    _frontier <- [start];
+    until len(_frontier) == 0 {
+        _next_frontier <- [];
+        repeat _node in _frontier {
+            repeat _nbr in _graph_neighbours(g, _node) {
+                when not has(_seen, _nbr) {
+                    _seen[_nbr] <- true;
+                    push(_order, _nbr);
+                    push(_next_frontier, _nbr);
+                }
+            }
+        }
+        _frontier <- _next_frontier;
+    }
+    -> _order;
+};
+
+// dfs(g, start) -> arr of nodes in depth-first preorder, start
+//   first, neighbours explored in sorted order. Iterative, so a
+//   deep graph cannot overflow any call stack.
+dfs(g, start) ==> {
+    _graph_check("graph.dfs", g);
+    _graph_need_known("graph.dfs", g, start);
+    _seen <- %{};
+    _order <- [];
+    _stack <- [start];
+    until len(_stack) == 0 {
+        _node := _stack[len(_stack) - 1];
+        pop(_stack);
+        when not has(_seen, _node) {
+            _seen[_node] <- true;
+            push(_order, _node);
+            // Push neighbours in reverse so the smallest pops first.
+            _nbrs := _graph_neighbours(g, _node);
+            _i <- len(_nbrs) - 1;
+            until _i < 0 {
+                when not has(_seen, _nbrs[_i]) { push(_stack, _nbrs[_i]); }
+                _i <- _i - 1;
+            }
+        }
+    }
+    -> _order;
+};
+
+// reachable(g, start) -> sorted arr of nodes reachable from start,
+//   start included.
+reachable(g, start) ==> {
+    _order := bfs(g, start);
+    _out := sorted(_order);
+    -> _out;
+};
+
+// dijkstra(g, start) -> %{"distances": map, "previous": map}
+//   Shortest distances from start to every reachable node, plus
+//   for each reached node (except start) the node before it on a
+//   shortest path. Unreachable nodes are absent from both maps —
+//   absence is the honest answer, not a fake infinity.
+//   Throws naming any negative edge, and for an unknown start.
+dijkstra(g, start) ==> {
+    _graph_check("graph.dijkstra", g);
+    _graph_need_known("graph.dijkstra", g, start);
+    repeat _node in keys(g) {
+        repeat _nbr in keys(g[_node]) {
+            when g[_node][_nbr] < 0 {
+                throw "graph.dijkstra: edge '" + _node + "' -> '" + _nbr +
+                      "' has negative weight " + str(g[_node][_nbr]) +
+                      " — Dijkstra needs weights >= 0";
+            }
+        }
+    }
+    _dist <- %{};
+    _prev <- %{};
+    _done <- %{};
+    _dist[start] <- 0;
+    loop {
+        // Pick the unfinished node with the smallest distance;
+        // sorted keys make ties resolve the same way every run.
+        _best <- nil;
+        _best_dist <- nil;
+        repeat _node in keys(_dist) {
+            when not has(_done, _node) {
+                when _best == nil or _dist[_node] < _best_dist {
+                    _best <- _node;
+                    _best_dist <- _dist[_node];
+                }
+            }
+        }
+        when _best == nil { stop; }
+        _done[_best] <- true;
+        repeat _nbr in _graph_neighbours(g, _best) {
+            _candidate := _best_dist + g[_best][_nbr];
+            when not has(_dist, _nbr) or _candidate < _dist[_nbr] {
+                _dist[_nbr] <- _candidate;
+                _prev[_nbr] <- _best;
+            }
+        }
+    }
+    _result := %{distances: _dist, previous: _prev};
+    -> _result;
+};
+
+// distances(g, start) -> map of node -> shortest distance from
+//   start (reachable nodes only). Same rules as dijkstra.
+distances(g, start) ==> {
+    _r := dijkstra(g, start);
+    _out := _r.distances;
+    -> _out;
+};
+
+// shortest_path(g, start, goal) -> %{"distance": num, "path": arr}
+//   One shortest path from start to goal, both ends included;
+//   start == goal gives distance 0 and path [start]. Returns nil
+//   when goal cannot be reached. Throws for unknown nodes and
+//   negative edges, like dijkstra.
+shortest_path(g, start, goal) ==> {
+    _graph_check("graph.shortest_path", g);
+    _graph_need_known("graph.shortest_path", g, start);
+    _graph_need_known("graph.shortest_path", g, goal);
+    _r := dijkstra(g, start);
+    when not has(_r.distances, goal) { -> nil; }
+    _path <- [goal];
+    _at <- goal;
+    until _at == start {
+        _at <- _r.previous[_at];
+        push(_path, _at);
+    }
+    _out_path := reverse(_path);
+    _result := %{distance: _r.distances[goal], path: _out_path};
+    -> _result;
+};
+
+// toposort(g) -> arr of all nodes, every edge pointing forward in
+//   the list (src before dst). Ties break by sorted node name, so
+//   the answer is deterministic. Throws naming the nodes trapped
+//   in a cycle when the graph is not a DAG.
+toposort(g) ==> {
+    _graph_check("graph.toposort", g);
+    _all := _graph_all_nodes(g);
+    _indegree <- %{};
+    repeat _node in _all { _indegree[_node] <- 0; }
+    repeat _node in keys(g) {
+        repeat _nbr in keys(g[_node]) {
+            _indegree[_nbr] <- _indegree[_nbr] + 1;
+        }
+    }
+    _ready <- [];
+    repeat _node in _all {
+        when _indegree[_node] == 0 { push(_ready, _node); }
+    }
+    _order <- [];
+    until len(_ready) == 0 {
+        _ready <- sorted(_ready);
+        _node := _ready[0];
+        _rest <- [];
+        _i <- 1;
+        until _i >= len(_ready) { push(_rest, _ready[_i]); _i <- _i + 1; }
+        _ready <- _rest;
+        push(_order, _node);
+        repeat _nbr in _graph_neighbours(g, _node) {
+            _indegree[_nbr] <- _indegree[_nbr] - 1;
+            when _indegree[_nbr] == 0 { push(_ready, _nbr); }
+        }
+    }
+    when len(_order) < len(_all) {
+        _stuck <- [];
+        repeat _node in _all {
+            when _indegree[_node] > 0 { push(_stuck, _node); }
+        }
+        throw "graph.toposort: the graph has a cycle involving " +
+              join(_stuck, ", ") + " — no topological order exists";
+    }
+    -> _order;
+};
+
+// has_cycle(g) -> bool: true when some directed cycle exists.
+has_cycle(g) ==> {
+    try {
+        toposort(g);
+        -> false;
+    } catch _err {
+        // Only the cycle error means "yes"; rethrow anything else
+        // (a malformed graph must not masquerade as a cycle).
+        when contains(str(_err), "has a cycle") { -> true; }
+        throw _err;
+    }
+};
+
+// components(g) -> arr of arr of node names: the weakly connected
+//   components (edge direction ignored). Each component is sorted,
+//   and components are ordered by their first node. An isolated
+//   node is its own component; an empty graph gives [].
+components(g) ==> {
+    _graph_check("graph.components", g);
+    _all := _graph_all_nodes(g);
+    // Build the undirected view once.
+    _undirected <- %{};
+    repeat _node in _all { _undirected[_node] <- %{}; }
+    repeat _node in keys(g) {
+        repeat _nbr in keys(g[_node]) {
+            _undirected[_node][_nbr] <- 1;
+            _undirected[_nbr][_node] <- 1;
+        }
+    }
+    _seen <- %{};
+    _out <- [];
+    repeat _node in _all {
+        when not has(_seen, _node) {
+            _members := bfs(_undirected, _node);
+            repeat _m in _members { _seen[_m] <- true; }
+            push(_out, sorted(_members));
+        }
+    }
+    -> _out;
+};

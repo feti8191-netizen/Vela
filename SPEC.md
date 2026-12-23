@@ -5,7 +5,7 @@ This document is the topical reference for the language as implemented by
 `vela.cpp` (version `Vela 1.1.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
-the 177 built-in functions, the 46-module standard library, and known
+the 191 built-in functions, the 58-module standard library, and known
 limits.
 
 Where implementation and this SPEC disagree, that is a bug in one of them.
@@ -846,9 +846,9 @@ expression results are echoed when non-`nil`. Commands: `.help`, `.vars`
 (hides natives, constants, and `__` names), `.type <expr>`,
 `.load <file>`, `.clear`, and `exit`/`quit`.
 
-## 13. Built-in functions (177)
+## 13. Built-in functions (191)
 
-All 177 natives, plus the constants `PI`, `E`, `TAU`, `INF`, are immutable
+All 191 natives, plus the constants `PI`, `E`, `TAU`, `INF`, are immutable
 globals. Natives validate their own arguments; arity checking is
 per-function and inconsistent — extra arguments to some zero-argument
 natives (e.g. `now(1)`, `args(1)`) and to `json_stringify` are silently
@@ -1096,7 +1096,7 @@ implemented; conv stride/padding/dilation, LSTM, and int8 quantized
 export (`export_quantized`/`load_quantized`) are implemented; GPU
 unverified (above).
 
-## 14. Standard library (46 modules, 471 public functions)
+## 14. Standard library (58 modules, 608 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`. Import
@@ -1135,7 +1135,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 471 exported names are exactly the public functions.
+leaked). The 608 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|

@@ -1,5 +1,5 @@
 // =====================================================================
-// Vela std smoke + behaviour suite — all 46 std modules, exercised.
+// Vela std smoke + behaviour suite — all 58 std modules, exercised.
 //
 // WHY THIS FILE EXISTS
 // This file used to only IMPORT each module and print how many names
@@ -577,6 +577,77 @@ check("http: https honest error", throws(() ==>
       HttpModule.get("https://example.com")));
 done("http", HttpModule);
 
-// Every one of the 46 modules must have been exercised above.
-check("std_all: all 46 modules exercised", modules_done == 46);
+
+// --- keep-working modules -------------------------------------------
+import "std/rng.vel" as RngModule;
+rng_a := RngModule.make_rng(42);
+rng_b := RngModule.make_rng(42);
+check("rng: same seed same sequence", rng_a.next_int(1, 1000000) == rng_b.next_int(1, 1000000));
+done("rng", RngModule);
+import "std/heap.vel" as HeapModule;
+jobs := HeapModule.make_min();
+HeapModule.push_h(jobs, 5, "email");
+HeapModule.push_h(jobs, 1, "fire");
+check("heap: urgent first", HeapModule.pop_h(jobs) == "fire");
+done("heap", HeapModule);
+import "std/deque.vel" as DequeModule;
+dq := DequeModule.from_list([2, 3]);
+DequeModule.push_front(dq, 1);
+DequeModule.push_back(dq, 4);
+check("deque: both ends", DequeModule.to_list(dq) == [1, 2, 3, 4] and DequeModule.pop_front(dq) == 1);
+done("deque", DequeModule);
+import "std/graph.vel" as GraphModule;
+g := GraphModule.empty();
+GraphModule.add_edge(g, "a", "b", 4);
+GraphModule.add_edge(g, "b", "c", 1);
+GraphModule.add_edge(g, "a", "c", 10);
+check("graph: dijkstra", GraphModule.shortest_path(g, "a", "c").distance == 5);
+done("graph", GraphModule);
+import "std/complex.vel" as ComplexModule;
+z := ComplexModule.mul(ComplexModule.make(1, 2), ComplexModule.make(3, 4));
+check("complex: mul", ComplexModule.re(z) == -5 and ComplexModule.im(z) == 10);
+done("complex", ComplexModule);
+import "std/fraction.vel" as FractionModule;
+half := FractionModule.add(FractionModule.make(1, 3), FractionModule.make(1, 6));
+check("fraction: exact add", FractionModule.to_string(half) == "1/2");
+done("fraction", FractionModule);
+import "std/ini.vel" as IniModule;
+ini := IniModule.parse("[app]\nname = vela\nport = 8080\n");
+check("ini: parse", IniModule.get(ini, "app", "name") == "vela" and IniModule.get_num(ini, "app", "port") == 8080);
+done("ini", IniModule);
+import "std/semver.vel" as SemverModule;
+check("semver: satisfies", SemverModule.satisfies("1.4.2", "^1.2.0") and SemverModule.compare("2.0.0", "1.9.9") > 0);
+done("semver", SemverModule);
+import "std/compress.vel" as CompressModule;
+packed := CompressModule.compress(Text.repeat_text("vela sail wind ", 200));
+check("compress: round trip + smaller", CompressModule.decompress(packed) == Text.repeat_text("vela sail wind ", 200) and len(packed) < 500);
+done("compress", CompressModule);
+import "std/store.vel" as StoreModule;
+store_path := "/tmp/vela-std-all-store.json";
+remove_file(store_path);
+store_db := StoreModule.open(store_path);
+StoreModule.put(store_db, "visits", 3);
+StoreModule.close(store_db);
+store_db2 := StoreModule.open(store_path);
+check("store: persists", StoreModule.get(store_db2, "visits") == 3);
+StoreModule.close(store_db2);
+remove_file(store_path);
+done("store", StoreModule);
+import "std/task.vel" as TaskModule;
+task_ch := TaskModule.channel(1);
+task_prod() ==> { TaskModule.send(task_ch, 7); -> "sent"; };
+task_id := TaskModule.spawn(task_prod);
+TaskModule.run();
+check("task: channel + result", TaskModule.recv(task_ch) == 7 and TaskModule.result(task_id) == "sent");
+done("task", TaskModule);
+import "std/sqlite.vel" as SqliteModule;
+sql_db := SqliteModule.open(":memory:");
+SqliteModule.exec(sql_db, "create table t (n real)");
+SqliteModule.exec(sql_db, "insert into t values (?)", [42]);
+check("sqlite: query", SqliteModule.query(sql_db, "select n from t")[0].n == 42);
+SqliteModule.close(sql_db);
+done("sqlite", SqliteModule);
+
+// Every one of the 58 modules must have been exercised above.
+check("std_all: all 58 modules exercised", modules_done == 58);
 print("std_all:", passed, "checks passed across", modules_done, "modules");

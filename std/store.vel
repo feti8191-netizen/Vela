@@ -1,0 +1,366 @@
+// std/store — a tiny embedded key/value + document store in one file.
+//
+// Import (from the repository root, or adjust the path to your file):
+//     import "std/store.vel" as Store;
+//     db := Store.open("app-data.json");       // created if missing
+//     Store.put(db, "user:ada", %{name: "Ada", tags: ["admin"]});
+//     Store.put(db, "visits", 3);
+//     print(Store.get(db, "user:ada").name);   // "Ada"
+//     print(Store.keys(db));                   // ["user:ada", "visits"]
+//     Store.delete(db, "visits");
+//     Store.close(db);
+// Reopening the same path — in this process or a later one — sees
+// exactly what was put. There is no server and no separate database
+// file format to learn: the file is plain JSON you can open and read.
+//
+// How it works, and its honest limits:
+//   - The whole store is one JSON envelope:
+//     {"data":{...},"format":"vela-store","generation":N,"version":1}
+//     Keys are strings; values are JSON data (nil, bool, finite
+//     number, string, list, map). A set is stored as a list and a
+//     record as a map of its fields, because JSON has neither type;
+//     functions, ranges, nan, and inf are rejected with a named error
+//     before anything is written.
+//   - Every put/delete/clear persists immediately and atomically-ish:
+//     the new envelope is written to "<path>.tmp" in the same folder
+//     and then renamed over "<path>", so a crash mid-write leaves
+//     either the old file or the new one, never a torn half. A stray
+//     "<path>.tmp" left by a crash is ignored and overwritten by the
+//     next write. If persisting fails, the in-memory store is left
+//     exactly as it was and the error names the operation.
+//   - The generation counter guards against lost updates: each write
+//     increments it, and a handle refuses to write when the file's
+//     generation no longer matches the one it opened (another handle
+//     or process wrote, or the file was replaced/deleted). Reopen to
+//     see the current data. There is no locking, so two processes
+//     writing in the same instant can still race; this store is for
+//     one program at a time, like a settings or save-game file.
+//   - Values are deep-copied on the way in and out (through JSON), so
+//     mutating a list you put, or one you got, never silently changes
+//     the store behind persistence's back.
+//   - Cost: each write rewrites the whole file, so this suits small
+//     embedded data (settings, documents, save state), not bulk rows.
+//   - A corrupt or foreign file is never silently wiped: open()
+//     throws a named error and leaves the file untouched.
+// This module is self-contained: it imports nothing. Local names carry
+// a _store_ prefix so they can never collide with, or overwrite, a
+// same-named global in your program. A handle is a map with __store,
+// path, generation, data, and closed fields; treat it as opaque and
+// use these functions rather than editing its fields.
+
+_store_has := has;      // captured before has() below shadows it
+_store_keys := keys;    // captured before keys() below shadows it
+_store_format := "vela-store";
+_store_version := 1;
+
+// ---- validation helpers ----------------------------------------------
+
+_store_check_handle(db, fn_name) ==> {
+    when type(db) != "map" or not _store_has(db, "__store") or
+         db["__store"] != true or not _store_has(db, "path") or
+         type(db["path"]) != "str" or not _store_has(db, "data") or
+         type(db["data"]) != "map" or not _store_has(db, "generation") or
+         type(db["generation"]) != "num" or not _store_has(db, "closed") or
+         type(db["closed"]) != "bool" {
+        throw fn_name + ": db must be a store handle from " +
+              "open(path), got " + type(db);
+    }
+    -> db;
+};
+
+_store_check_open(db, fn_name) ==> {
+    _store_check_handle(db, fn_name);
+    when db["closed"] {
+        throw fn_name + ": this store is closed — call open(\"" +
+              db["path"] + "\") again to use it";
+    }
+    -> db;
+};
+
+_store_check_key(key, fn_name) ==> {
+    when type(key) != "str" {
+        throw fn_name + ": key must be a string, got " + type(key) +
+              " — keys are text such as \"user:ada\"";
+    }
+    -> key;
+};
+
+// A deep copy through JSON, which is also the value validation: data
+// JSON cannot hold throws here, before any file is touched.
+_store_copy(value, fn_name) ==> {
+    try {
+        -> json_parse(json_stringify(value));
+    } catch e {
+        throw fn_name + ": value must be JSON data (nil, bool, finite " +
+              "number, string, list, or map) — " + str(e);
+    }
+};
+
+// ---- the file ----------------------------------------------------------
+
+// [generation, data] from an existing store file, nil when the file
+// does not exist, and a named throw when it exists but is not a
+// readable vela-store envelope. Never modifies the file.
+_store_read_envelope(path, fn_name) ==> {
+    _store_stat := fs_stat(path);
+    when _store_stat == nil { -> nil; }
+    when _store_stat.kind != "file" {
+        throw fn_name + ": \"" + path + "\" is a " + _store_stat.kind +
+              ", not a store file — pass a file path";
+    }
+    _store_text <- "";
+    try {
+        _store_text <- read_file(path);
+    } catch e {
+        throw fn_name + ": cannot read store file \"" + path +
+              "\" — " + str(e);
+    }
+    _store_doc <- nil;
+    try {
+        _store_doc <- json_parse(_store_text);
+    } catch e {
+        throw fn_name + ": store file \"" + path + "\" is corrupt " +
+              "(not valid JSON: " + str(e) + ") — the file was " +
+              "left untouched; fix it, move it aside, or delete it " +
+              "to start a fresh store";
+    }
+    when type(_store_doc) != "map" or not _store_has(_store_doc, "format") or
+         _store_doc["format"] != _store_format or
+         not _store_has(_store_doc, "version") or
+         _store_doc["version"] != _store_version or
+         not _store_has(_store_doc, "generation") or
+         type(_store_doc["generation"]) != "num" or
+         _store_doc["generation"] < 0 or
+         floor(_store_doc["generation"]) != _store_doc["generation"] or
+         not _store_has(_store_doc, "data") or
+         type(_store_doc["data"]) != "map" {
+        throw fn_name + ": store file \"" + path + "\" is corrupt " +
+              "or is not a vela-store file (expected a JSON envelope " +
+              "with format, version, generation, and data) — the " +
+              "file was left untouched; fix it, move it aside, or " +
+              "delete it to start a fresh store";
+    }
+    -> [_store_doc["generation"], _store_doc["data"]];
+};
+
+// Write one envelope atomically-ish: full text to "<path>.tmp" in the
+// same folder, then rename over "<path>" (rename replaces the old
+// file). On any failure the temp file is cleaned up best-effort and
+// the original file is left as it was.
+_store_write_envelope(path, generation, data, fn_name) ==> {
+    _store_text <- "";
+    try {
+        _store_text <- json_stringify(%{
+            format: _store_format,
+            version: _store_version,
+            generation: generation,
+            data: data
+        }) + "\n";
+    } catch e {
+        throw fn_name + ": the store data cannot be written as JSON " +
+              "— " + str(e);
+    }
+    _store_tmp := path + ".tmp";
+    try {
+        write_file(_store_tmp, _store_text);
+    } catch e {
+        try { remove_file(_store_tmp); } catch _store_ignored { }
+        throw fn_name + ": cannot write store file \"" + path +
+              "\" (writing \"" + _store_tmp + "\" failed: " + str(e) +
+              ") — check the folder exists and is writable";
+    }
+    try {
+        rename_file(_store_tmp, path);
+    } catch e {
+        try { remove_file(_store_tmp); } catch _store_ignored { }
+        throw fn_name + ": cannot replace store file \"" + path +
+              "\" with the new contents — " + str(e);
+    }
+    -> nil;
+};
+
+// Persist new_data as the store's next generation, but only when the
+// file on disk is still the generation this handle opened. The
+// handle is updated only after the write succeeds, so a failed
+// persist changes nothing in memory or on disk.
+_store_persist(db, new_data, fn_name) ==> {
+    _store_current := _store_read_envelope(db["path"], fn_name);
+    when _store_current == nil {
+        throw fn_name + ": store file \"" + db["path"] + "\" was " +
+              "deleted or moved since open() — nothing was written; " +
+              "call open(path) again to start from the file as it is";
+    }
+    when _store_current[0] != db["generation"] {
+        throw fn_name + ": store file \"" + db["path"] + "\" changed " +
+              "on disk since open() (another handle or process wrote " +
+              "to it) — nothing was written, so no update is lost; " +
+              "call open(path) again to see the current data";
+    }
+    _store_write_envelope(db["path"], db["generation"] + 1,
+                          new_data, fn_name);
+    db["data"] <- new_data;
+    db["generation"] <- db["generation"] + 1;
+    -> db;
+};
+
+// ---- public API --------------------------------------------------------
+
+// open(path) — open the store at path, creating it when missing.
+//   path:    string file path, e.g. "app-data.json". The folder must
+//            already exist. A missing file is created as an empty
+//            store (generation 0) so an unwritable path fails here,
+//            not at the first put.
+//   returns: a store handle for put/get/delete/keys and friends.
+//   throws:  when path is not a non-empty string, is a folder, cannot
+//            be created/read, or exists but is corrupt or not a
+//            vela-store file (the file is left untouched then).
+open(path) ==> {
+    when type(path) != "str" or path == "" {
+        throw "open(path): path must be a non-empty string file " +
+              "path, got " + type(path);
+    }
+    _store_existing := _store_read_envelope(path, "open(path)");
+    when _store_existing == nil {
+        _store_write_envelope(path, 0, %{}, "open(path)");
+        -> %{
+            __store: true, path: path, generation: 0,
+            data: %{}, closed: false
+        };
+    }
+    _store_data := _store_copy(_store_existing[1], "open(path)");
+    -> %{
+        __store: true, path: path,
+        generation: _store_existing[0],
+        data: _store_data,
+        closed: false
+    };
+};
+
+// put(db, key, value) — store value under key and persist at once.
+//   key:     string; any text, including "" and unicode.
+//   value:   JSON data: nil, bool, finite number, string, list, or
+//            map (a set stores as a list, a record as a map of its
+//            fields). It is deep-copied, so later changes to your
+//            list/map do not leak into the store.
+//   returns: db, for chaining.
+//   throws:  on a closed/invalid handle, a non-string key, a value
+//            JSON cannot hold, a file changed on disk since open(),
+//            or a write failure — in every case nothing is stored.
+put(db, key, value) ==> {
+    _store_check_open(db, "put(db, key, value)");
+    _store_check_key(key, "put(db, key, value)");
+    _store_value := _store_copy(value, "put(db, key, value)");
+    _store_new_data := _store_copy(db["data"], "put(db, key, value)");
+    _store_new_data[key] <- _store_value;
+    -> _store_persist(db, _store_new_data, "put(db, key, value)");
+};
+
+// get(db, key, fallback := nil) — the value stored under key.
+//   returns: a deep copy of the stored value, or fallback when the
+//            key was never stored (or was deleted). A stored nil
+//            also returns nil; use has() to tell the two apart.
+//   throws:  on a closed/invalid handle or a non-string key.
+get(db, key, fallback := nil) ==> {
+    _store_check_open(db, "get(db, key)");
+    _store_check_key(key, "get(db, key)");
+    when _store_has(db["data"], key) {
+        -> _store_copy(db["data"][key], "get(db, key)");
+    }
+    -> fallback;
+};
+
+// has(db, key) — true when key is stored, even when its value is nil.
+//   throws:  on a closed/invalid handle or a non-string key.
+has(db, key) ==> {
+    _store_check_open(db, "has(db, key)");
+    _store_check_key(key, "has(db, key)");
+    -> _store_has(db["data"], key);
+};
+
+// delete(db, key) — remove key and persist at once.
+//   returns: true when the key existed and was removed, false when
+//            it was not stored (nothing is written then).
+//   throws:  on a closed/invalid handle, a non-string key, a file
+//            changed on disk since open(), or a write failure.
+delete(db, key) ==> {
+    _store_check_open(db, "delete(db, key)");
+    _store_check_key(key, "delete(db, key)");
+    when not _store_has(db["data"], key) { -> false; }
+    _store_new_data <- %{};
+    repeat _store_k in _store_keys(db["data"]) {
+        when _store_k != key {
+            _store_new_data[_store_k] <-
+                _store_copy(db["data"][_store_k], "delete(db, key)");
+        }
+    }
+    _store_persist(db, _store_new_data, "delete(db, key)");
+    -> true;
+};
+
+// keys(db) — every stored key, in alphabetical order.
+//   throws:  on a closed/invalid handle.
+keys(db) ==> {
+    _store_check_open(db, "keys(db)");
+    -> sorted(_store_keys(db["data"]));
+};
+
+// size(db) — how many keys are stored; an empty store is 0.
+//   throws:  on a closed/invalid handle.
+size(db) ==> {
+    _store_check_open(db, "size(db)");
+    -> len(_store_keys(db["data"]));
+};
+
+// all(db) — the whole store as one map, deep-copied: changing the
+// result does not change the store. For reading everything at once;
+// put/delete remain the way to write.
+//   throws:  on a closed/invalid handle.
+all(db) ==> {
+    _store_check_open(db, "all(db)");
+    -> _store_copy(db["data"], "all(db)");
+};
+
+// clear(db) — remove every key and persist at once. Clearing an
+// already-empty store writes nothing.
+//   returns: db, for chaining.
+//   throws:  on a closed/invalid handle, a file changed on disk
+//            since open(), or a write failure.
+clear(db) ==> {
+    _store_check_open(db, "clear(db)");
+    when len(_store_keys(db["data"])) == 0 { -> db; }
+    -> _store_persist(db, %{}, "clear(db)");
+};
+
+// flush(db) — rewrite the file with the store's current contents.
+// put/delete/clear already persist immediately, so flush is only a
+// durability checkpoint (and a check that the file has not changed
+// on disk); it still advances the generation.
+//   returns: db, for chaining.
+//   throws:  on a closed/invalid handle, a file changed on disk
+//            since open(), or a write failure.
+flush(db) ==> {
+    _store_check_open(db, "flush(db)");
+    -> _store_persist(db, _store_copy(db["data"], "flush(db)"),
+                      "flush(db)");
+};
+
+// close(db) — mark the handle closed; further operations on it throw
+// a named error. Everything is already persisted, so close writes
+// nothing. Closing an already-closed handle is harmless.
+//   returns: true when this call closed it, false when it was
+//            already closed.
+//   throws:  on an invalid handle.
+close(db) ==> {
+    _store_check_handle(db, "close(db)");
+    when db["closed"] { -> false; }
+    db["closed"] <- true;
+    -> true;
+};
+
+// path(db) — the file path this handle was opened with. Works on a
+// closed handle too, for logging and reopening.
+//   throws:  on an invalid handle.
+path(db) ==> {
+    _store_check_handle(db, "path(db)");
+    -> db["path"];
+};

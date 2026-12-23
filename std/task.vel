@@ -1,0 +1,22 @@
+// std/task.vel — cooperative tasks and channels.
+// One task runs at a time; yield() and blocking channel operations hand
+// control to the next task, so there are no data races. spawn() only
+// registers a task — nothing runs until run(). result() throws if the
+// task failed or has not finished. Bad input throws naming the function.
+spawn(fn, a := nil, b := nil, c := nil) ==> {
+    when type(fn) != "fn" { throw "task.spawn expects a function"; }
+    // Arity is checked by the function itself when the task runs.
+    when c != nil { -> spawn_task(fn, a, b, c); }
+    when b != nil { -> spawn_task(fn, a, b); }
+    when a != nil { -> spawn_task(fn, a); }
+    -> spawn_task(fn);
+};
+run() ==> { run_tasks(); -> true; };
+done(id) ==> task_done(id);
+result(id) ==> task_result(id);
+yield() ==> { yield_task(); -> true; };
+_channel_native := channel;
+channel(capacity := 0) ==> _channel_native(capacity);
+send(ch, value) ==> { chan_send(ch, value); -> true; };
+recv(ch) ==> chan_recv(ch);
+pending(ch) ==> chan_len(ch);

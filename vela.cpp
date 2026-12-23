@@ -25,6 +25,10 @@
 #include <signal.h>
 #include <cerrno>
 #include <bitset>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
 #include <sys/socket.h>
 #include <netdb.h>
 #ifdef __APPLE__
@@ -528,6 +532,25 @@ Value Value::Tensor(std::shared_ptr<TensorData> t) {
     Value x; x.kind = Kind::Tensor; x.tensor = std::move(t); return x;
 }
 
+// Unguessable per-process proof that a set was really constructed as a
+// set: a user map %{"__set": true} must not spoof the set type.
+static const std::string& setToken() {
+    static std::string tok = [] {
+        std::random_device rd;
+        uint64_t h = ((uint64_t)rd() << 32) ^ rd();
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), "\x1fvela-set-%016llx", (unsigned long long)h);
+        return std::string(buf);
+    }();
+    return tok;
+}
+static bool isSetMap(const Value& v) {
+    if (v.kind != Value::Kind::Map) return false;
+    auto it = v.map->find("__set");
+    return it != v.map->end() && it->second.kind == Value::Kind::Str &&
+           it->second.s == setToken();
+}
+
 // Tensor helpers are defined after numToString (printing) below.
 static std::string tensorShapeText(const std::vector<long long>& shape);
 static std::string tensorToString(const TensorData& t);
@@ -630,6 +653,11 @@ struct Env {
         }
     };
     NameSet consts;
+    // Live import bindings: local name -> (module env, exported name).
+    // Reading the local name reads the module's current value, so a
+    // module variable changed by a module function is seen by importers
+    // (the old snapshot copy went stale forever).
+    std::vector<std::pair<std::string, std::pair<EnvPtr, std::string>>> aliases;
     // name -> "function"/"record"/"enum"/"trait" for declarations made
     // in this scope, so a declaration can replace an earlier declaration
     // of the same kind but never silently overwrite a := / <- variable.
@@ -638,6 +666,8 @@ struct Env {
     explicit Env(EnvPtr p = nullptr) : parent(std::move(p)) {}
 
     void define(const std::string& name, const Value& v, bool isConst) {
+        for (size_t i = 0; i < aliases.size(); i++)
+            if (aliases[i].first == name) { aliases.erase(aliases.begin() + (long)i); break; }
         vars[name] = v;
         declKinds.erase(name);
         if (isConst) consts.insert(name);
@@ -649,9 +679,31 @@ struct Env {
         while (e) {
             auto it = e->vars.find(name);
             if (it != e->vars.end()) return &it->second;
+            for (auto& al : e->aliases) {
+                if (al.first == name) {
+                    auto mit = al.second.first->vars.find(al.second.second);
+                    if (mit != al.second.first->vars.end()) return &mit->second;
+                    return nullptr;
+                }
+            }
             e = e->parent.get();
         }
         return nullptr;
+    }
+    bool isAlias(const std::string& name) {
+        Env* e = this;
+        while (e) {
+            if (e->vars.find(name) != e->vars.end()) return false;
+            for (auto& al : e->aliases) if (al.first == name) return true;
+            e = e->parent.get();
+        }
+        return false;
+    }
+    void defineAlias(const std::string& name, const EnvPtr& mod, const std::string& exported) {
+        for (size_t i = 0; i < aliases.size(); i++)
+            if (aliases[i].first == name) { aliases.erase(aliases.begin() + (long)i); break; }
+        aliases.push_back({name, {mod, exported}});
+        consts.insert(name);
     }
 
     Env* owner(const std::string& name) {
@@ -1071,6 +1123,7 @@ struct Function {
     std::string returnType = "any";
     std::shared_ptr<BlockStmt> body;
     EnvPtr closure;
+    bool checked = false; // param-shape validation done once, not per call
 };
 
 // ---------------------------------------------------------------------------
@@ -1079,6 +1132,7 @@ struct Function {
 struct RecordType {
     std::string name;
     long long id = 0; // unique per declaration; old instances keep theirs
+    std::string token; // unguessable per-declaration proof of construction
     std::vector<std::pair<std::string, std::string>> fields; // name, type
     // method name -> function value template (closure filled at construct)
     std::vector<std::pair<std::string, std::shared_ptr<Function>>> methods;
@@ -1103,6 +1157,7 @@ struct Interpreter {
     std::unordered_map<std::string,
         std::unordered_map<std::string, std::vector<std::string>>> enumTypes;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
+    std::unordered_map<std::string, std::string> enumTokens;
     // trait name -> record type names with a checked `impl Trait for Type`
     std::unordered_map<std::string, std::unordered_set<std::string>> traitImpls;
     std::unordered_map<std::string, EnvPtr> moduleCache;
@@ -1118,6 +1173,26 @@ struct Interpreter {
     std::vector<FrameInfo> callStack;
     std::vector<FrameInfo> errorStack; // snapshot for error reporting after unwind
     std::unordered_set<std::string> loadingModules;
+    bool tailArmed = false; // return position: next call reuses the frame
+    bool profiling = false;
+    std::map<std::string, std::pair<long long, double>> profile; // name -> calls, seconds
+    std::unordered_map<const Env*, std::string> modulePaths;
+    // Cooperative tasks: one Vela task executes at a time (turn token),
+    // so shared interpreter state needs no locks around evaluation.
+    struct TaskState {
+        Value fn; std::vector<Value> args; Value result;
+        std::string error; bool done = false; bool blocked = false;
+        std::thread th;
+    };
+    std::vector<std::shared_ptr<TaskState>> tasks;
+    std::shared_ptr<std::mutex> taskMutex = std::make_shared<std::mutex>();
+    std::shared_ptr<std::condition_variable> taskCv = std::make_shared<std::condition_variable>();
+    int taskTurn = -1; // -1 = main thread
+    struct ChannelState { std::deque<Value> q; size_t cap = 0; };
+    std::unordered_map<long long, std::shared_ptr<ChannelState>> channels;
+    long long nextChannelId = 1;
+    std::unordered_map<long long, void*> sqliteDbs;
+    long long nextSqliteId = 1;
     std::vector<std::string> fileStack; // module files being loaded
 
     Interpreter();
@@ -1129,6 +1204,7 @@ struct Interpreter {
 
 static thread_local Interpreter* g_activeInterp = nullptr;
 static std::vector<std::string> g_programArgs;
+static bool g_profile = false;
 
 
 // ---------------------------------------------------------------------------
@@ -1335,7 +1411,8 @@ static std::string valueToString(const Value& root, bool nested) {
             auto tit = v.map->find("__tag");
             auto eit = v.map->find("__enum");
             auto rit = v.map->find("__record");
-            if (tit != v.map->end() && tit->second.kind == Value::Kind::Str) {
+            if (tit != v.map->end() && tit->second.kind == Value::Kind::Str &&
+                v.map->count("__enum_token")) {
                 f.items.push_back(Item::Lit(tit->second.s + "("));
                 bool first = true;
                 for (size_t i = 0;; i++) {
@@ -1348,11 +1425,12 @@ static std::string valueToString(const Value& root, bool nested) {
                 f.items.push_back(Item::Lit(")"));
             } else if (eit != v.map->end() && eit->second.kind == Value::Kind::Str) {
                 f.items.push_back(Item::Lit("<enum " + eit->second.s + ">"));
-            } else if (rit != v.map->end() && rit->second.kind == Value::Kind::Str) {
+            } else if (rit != v.map->end() && rit->second.kind == Value::Kind::Str &&
+                       v.map->count("__record_token")) {
                 f.items.push_back(Item::Lit(rit->second.s + "{"));
                 bool first = true;
                 for (const auto& kv : *v.map) {
-                    if (kv.first == "__record" || kv.first == "__record_id") continue;
+                    if (kv.first == "__record" || kv.first == "__record_id" || kv.first == "__record_token") continue;
                     if (kv.second.kind == Value::Kind::Func || kv.second.kind == Value::Kind::Native) continue;
                     if (!first) f.items.push_back(Item::Lit(", "));
                     first = false;
@@ -1360,7 +1438,7 @@ static std::string valueToString(const Value& root, bool nested) {
                     f.items.push_back(Item::Val(kv.second));
                 }
                 f.items.push_back(Item::Lit("}"));
-            } else if (v.map->count("__set")) {
+            } else if (isSetMap(v)) {
                 f.items.push_back(Item::Lit("#{"));
                 bool first = true;
                 for (const auto& kv : *v.map) {
@@ -1370,10 +1448,15 @@ static std::string valueToString(const Value& root, bool nested) {
                     f.items.push_back(Item::Val(kv.second));
                 }
                 f.items.push_back(Item::Lit("}"));
+            } else if (v.map->count("__channel")) {
+                f.items.push_back(Item::Lit("<channel>"));
+            } else if (v.map->count("__sqlite")) {
+                f.items.push_back(Item::Lit("<sqlite db>"));
             } else {
                 f.items.push_back(Item::Lit("%{"));
                 bool first = true;
                 for (const auto& kv : *v.map) {
+                    if (kv.first == "__module") continue;
                     if (!first) f.items.push_back(Item::Lit(", "));
                     first = false;
                     f.items.push_back(Item::Lit(quoteString(kv.first) + ": "));
@@ -1456,7 +1539,7 @@ static bool valuesEqual(const Value& a0, const Value& b0) {
                 // Sets compare by member identity keys, so #{nan} ==
                 // #{nan} agrees with set_has/union (nan != nan as a
                 // number, but it is the same set member).
-                if (a.map->count("__set") && b.map->count("__set")) {
+                if (isSetMap(a) && isSetMap(b)) {
                     for (const auto& kv : *a.map)
                         if (!b.map->count(kv.first)) return false;
                     break;
@@ -1508,7 +1591,7 @@ static std::string typeName(const Value& v) {
         case Value::Kind::Bool: return "bool";
         case Value::Kind::Arr:  return "arr";
         case Value::Kind::Map:
-            if (v.map->count("__set")) return "set";
+            if (isSetMap(v)) return "set";
             if (v.map->count("__record")) {
                 auto it = v.map->find("__record");
                 if (it != v.map->end() && it->second.kind == Value::Kind::Str)
@@ -1624,8 +1707,8 @@ static void checkType(const Value& v, const std::string& type, int line, bool is
     else if (type == "str")  ok = v.kind == Value::Kind::Str;
     else if (type == "bool") ok = v.kind == Value::Kind::Bool;
     else if (type == "arr" || type == "array")  ok = v.kind == Value::Kind::Arr;
-    else if (type == "map")  ok = v.kind == Value::Kind::Map && !v.map->count("__set");
-    else if (type == "set")  ok = v.kind == Value::Kind::Map && v.map->count("__set");
+    else if (type == "map")  ok = v.kind == Value::Kind::Map && !isSetMap(v);
+    else if (type == "set")  ok = v.kind == Value::Kind::Map && isSetMap(v);
     else if (type == "range") ok = v.kind == Value::Kind::Range;
     else if (type == "fn" || type == "function")   ok = v.kind == Value::Kind::Func || v.kind == Value::Kind::Native;
     else if (type == "nil")  ok = v.kind == Value::Kind::Nil;
@@ -2520,7 +2603,7 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         if (b.kind == Value::Kind::Str && a.kind == Value::Kind::Str)
             return Value::Bool(b.s.find(a.s) != std::string::npos);
         if (b.kind == Value::Kind::Map) {
-            if (b.map->count("__set"))
+            if (isSetMap(b))
                 return Value::Bool(b.map->count(setKey(a)) > 0);
             if (a.kind == Value::Kind::Str)
                 return Value::Bool(b.map->count(a.s) > 0);
@@ -2666,7 +2749,7 @@ static Value indexGet(const Value& obj, const Value& idx, int line) {
         if (tit != obj.map->end() && tit->second.kind == Value::Kind::Str)
             throw RuntimeError(line, "enum value '" + tit->second.s + "' fields use dot access, e.g. value." +
                                          idx.s + " — not value[\"" + idx.s + "\"]");
-        if (obj.map->count("__set"))
+        if (isSetMap(obj))
             throw RuntimeError(line, "a set cannot be indexed — use contains(s, x) or repeat x in s");
         auto it = obj.map->find(idx.s);
         if (it == obj.map->end()) return Value::Nil();
@@ -2724,7 +2807,7 @@ static void indexSet(Value& obj, const Value& idx, const Value& val, int line) {
         auto tit = obj.map->find("__tag");
         if (tit != obj.map->end() && tit->second.kind == Value::Kind::Str)
             throw RuntimeError(line, "enum value '" + tit->second.s + "' cannot be changed — make a new one instead");
-        if (obj.map->count("__set"))
+        if (isSetMap(obj))
             throw RuntimeError(line, "a set cannot be index-assigned — use set_add(s, x) / set_remove(s, x)");
         (*obj.map)[idx.s] = val;
         return;
@@ -2746,6 +2829,8 @@ Value VarExpr::eval(const EnvPtr& env, Interpreter&) {
 Value AssignExpr::eval(const EnvPtr& env, Interpreter& I) {
     std::string bop = op.substr(0, op.size() - 1);
     if (auto ve = dynamic_cast<VarExpr*>(target.get())) {
+        if (env->isAlias(ve->name))
+            throw RuntimeError(line, "cannot assign to imported name '" + ve->name + "' — imports are fixed bindings; change it inside its module");
         Env* owner = env->owner(ve->name);
         if (!owner) throw RuntimeError(line, "undefined variable '" + ve->name + "' — create it first with := (fixed) or <- (changeable)");
         if (owner->consts.count(ve->name)) {
@@ -2790,10 +2875,15 @@ Value BinaryExpr::eval(const EnvPtr& env, Interpreter& I) {
         return Value::Bool(truthy(right->eval(env, I)));
     }
     if (op == "??") {
+        bool tail = I.tailArmed; I.tailArmed = false;
         Value l = left->eval(env, I);
         if (!l.isNil()) return l;
-        return right->eval(env, I);
+        I.tailArmed = tail;
+        Value r = right->eval(env, I);
+        I.tailArmed = false;
+        return r;
     }
+    I.tailArmed = false;
     Value l = left->eval(env, I);
     Value r = right->eval(env, I);
     return applyBinary(op, l, r, line);
@@ -2815,6 +2905,7 @@ Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     throw RuntimeError(line, "unknown unary operator '" + op + "'");
 }
 
+static void syncModuleMap(Value& obj, Interpreter& I);
 void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut) {
     Value calleeVal;
     Value methodSelf;
@@ -2822,6 +2913,7 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
     // Method sugar: only if first param is named "self" (so import namespaces still work)
     if (auto fe = dynamic_cast<FieldExpr*>(this->callee.get())) {
         methodSelf = fe->object->eval(env, I);
+        syncModuleMap(methodSelf, I);
         if (methodSelf.kind == Value::Kind::Map) {
             auto it = methodSelf.map->find(fe->field);
             if (it != methodSelf.map->end() && it->second.kind == Value::Kind::Func) {
@@ -2981,19 +3073,56 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
 }
 
 Value CallExpr::eval(const EnvPtr& env, Interpreter& I) {
+    bool tail = I.tailArmed;
+    I.tailArmed = false; // arguments/callee are not in tail position
     Value callee; std::vector<Value> vals;
     prepare(env, I, callee, vals);
+    if (tail && callee.kind == Value::Kind::Func)
+        throw TailCallSignal{callee, vals, line, {}};
     return I.call(callee, vals, line);
+}
+
+// Namespace maps are live views: refresh public entries from the
+// module env before reading, so module variables changed after import
+// are seen (selective/bare imports use Env aliases for the same job).
+static void syncModuleMap(Value& obj, Interpreter& I) {
+    if (obj.kind != Value::Kind::Map) return;
+    auto mit = obj.map->find("__module");
+    if (mit == obj.map->end() || mit->second.kind != Value::Kind::Str) return;
+    auto cit = I.moduleCache.find(mit->second.s);
+    if (cit == I.moduleCache.end()) return;
+    std::string path = mit->second.s;
+    obj.map->clear();
+    (*obj.map)["__module"] = Value::Str(path);
+    for (const auto& kv : cit->second->vars) {
+        if (!kv.first.empty() && kv.first[0] == '_') continue;
+        (*obj.map)[kv.first] = kv.second;
+    }
+}
+static bool isInternalKey(const std::string& k) {
+    return k == "__set" || k == "__record" || k == "__record_id" ||
+           k == "__record_token" || k == "__tag" || k == "__enum" ||
+           k == "__module" || k == "__channel" || k == "__sqlite" ||
+           k == "__enum_token";
+}
+static bool isShapedMap(const Value& v) {
+    if (v.kind != Value::Kind::Map) return false;
+    if (isSetMap(v)) return true;
+    for (const char* k : {"__record","__tag","__enum","__module","__channel","__sqlite"})
+        if (v.map->count(k)) return true;
+    return false;
 }
 
 Value IndexExpr::eval(const EnvPtr& env, Interpreter& I) {
     Value obj = object->eval(env, I);
+    syncModuleMap(obj, I);
     Value idx = index->eval(env, I);
     return indexGet(obj, idx, line);
 }
 
 Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
     Value obj = object->eval(env, I);
+    syncModuleMap(obj, I);
     if (obj.isNil()) {
         if (optional) return Value::Nil();
         throw RuntimeError(line, "cannot access field on nil");
@@ -3005,7 +3134,7 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
         // still returns nil for a missing key, and ?. still returns nil.)
         auto rit = obj.map->find("__record");
         auto tit = obj.map->find("__tag");
-        bool isSet = obj.map->count("__set") > 0;
+        bool isSet = isSetMap(obj) > 0;
         bool shaped = (rit != obj.map->end() && rit->second.kind == Value::Kind::Str) ||
                       (tit != obj.map->end() && tit->second.kind == Value::Kind::Str) || isSet;
         auto it = obj.map->find(field);
@@ -3253,6 +3382,13 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
         auto rit = v.map->find("__record");
         if (rit == v.map->end() || rit->second.kind != Value::Kind::Str)
             return Value::Bool(false);
+        {
+            auto rtIt3 = I.recordTypes.find(rit->second.s);
+            if (rtIt3 == I.recordTypes.end()) return Value::Bool(false);
+            auto tok = v.map->find("__record_token");
+            if (tok == v.map->end() || tok->second.kind != Value::Kind::Str ||
+                tok->second.s != rtIt3->second->token) return Value::Bool(false);
+        }
         auto implIt = I.traitImpls.find(this->typeName);
         if (implIt == I.traitImpls.end() || !implIt->second.count(rit->second.s))
             return Value::Bool(false);
@@ -3283,13 +3419,39 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
         }
     }
 
+    {
+        auto rtIt2 = I.recordTypes.find(this->typeName);
+        if (rtIt2 != I.recordTypes.end() && v.kind == Value::Kind::Map) {
+            auto rit2 = v.map->find("__record");
+            if (rit2 != v.map->end() && rit2->second.kind == Value::Kind::Str &&
+                rit2->second.s == this->typeName) {
+                auto tok = v.map->find("__record_token");
+                return Value::Bool(tok != v.map->end() &&
+                                   tok->second.kind == Value::Kind::Str &&
+                                   tok->second.s == rtIt2->second->token);
+            }
+        }
+    }
+    {
+        // Forged enum payload %{"__tag": "Shape.Circle", ...} is a map,
+        // not a Shape, unless it carries the declaration's token.
+        std::string base = this->typeName.substr(0, this->typeName.find('.'));
+        auto et = I.enumTokens.find(base);
+        if (et != I.enumTokens.end() && v.kind == Value::Kind::Map &&
+            v.map->count("__tag")) {
+            auto tok = v.map->find("__enum_token");
+            if (tok == v.map->end() || tok->second.kind != Value::Kind::Str ||
+                tok->second.s != et->second)
+                return Value::Bool(false);
+        }
+    }
     std::string actual = ::typeName(v);
     if (actual == this->typeName) return Value::Bool(true);
     if (this->typeName == "array" && actual == "arr") return Value::Bool(true);
     if (this->typeName == "function" && actual == "fn") return Value::Bool(true);
 
     if (v.kind == Value::Kind::Map) {
-        if (v.map->count("__set") && this->typeName == "set")
+        if (isSetMap(v) && this->typeName == "set")
             return Value::Bool(true);
         auto rit = v.map->find("__record");
         if (rit != v.map->end() && rit->second.kind == Value::Kind::Str) {
@@ -3373,6 +3535,7 @@ Value RangeExpr::eval(const EnvPtr& env, Interpreter& I) {
 }
 
 Value PipeExpr::eval(const EnvPtr& env, Interpreter& I) {
+    bool tail = I.tailArmed; I.tailArmed = false;
     Value leftVal = left->eval(env, I);
     // If right is a call, prepend leftVal to its arguments
     if (auto call = dynamic_cast<CallExpr*>(right.get())) {
@@ -3380,11 +3543,15 @@ Value PipeExpr::eval(const EnvPtr& env, Interpreter& I) {
         std::vector<Value> args;
         args.push_back(leftVal);
         for (const auto& a : call->args) args.push_back(a.expr->eval(env, I));
+        if (tail && callee.kind == Value::Kind::Func)
+            throw TailCallSignal{callee, args, line, {}};
         return I.call(callee, args, line);
     }
     // Otherwise treat right as a function and call it with leftVal
     Value fn = right->eval(env, I);
     std::vector<Value> args{leftVal};
+    if (tail && fn.kind == Value::Kind::Func)
+        throw TailCallSignal{fn, args, line, {}};
     return I.call(fn, args, line);
 }
 
@@ -3494,9 +3661,19 @@ static void validatePattern(const Pattern& p, Interpreter& I) {
 }
 
 Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
+    bool tail = I.tailArmed; I.tailArmed = false;
     for (const auto& arm : arms) validatePattern(arm.pat, I);
     Value subj = subject->eval(env, I);
     for (const auto& arm : arms) {
+        if (arm.pat.kind == Pattern::PKind::EnumData && subj.kind == Value::Kind::Map) {
+            std::string base = arm.pat.enumTag.substr(0, arm.pat.enumTag.find('.'));
+            auto et = I.enumTokens.find(base);
+            if (et != I.enumTokens.end()) {
+                auto tok = subj.map->find("__enum_token");
+                if (tok == subj.map->end() || tok->second.kind != Value::Kind::Str ||
+                    tok->second.s != et->second) continue; // forged enum payload
+            }
+        }
         EnvPtr binds = std::make_shared<Env>(env);
         if (!arm.pat.match(subj, binds)) continue;
         if (arm.guard) {
@@ -3521,13 +3698,19 @@ Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
             }
         }
         if (arm.blockBody) return arm.blockBody->exec(binds, I);
-        if (arm.body) return arm.body->eval(binds, I);
+        if (arm.body) {
+            I.tailArmed = tail;
+            Value r = arm.body->eval(binds, I);
+            I.tailArmed = false;
+            return r;
+        }
         return Value::Nil();
     }
     throw RuntimeError(line, "no matching arm in match — add a final _ => ... arm to cover remaining cases");
 }
 
 Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
+    I.tailArmed = false;
     auto v = std::make_shared<std::vector<Value>>();
     for (const auto& e : elems) {
         Value val = e.expr->eval(env, I);
@@ -3576,6 +3759,7 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
 }
 
 Value MapExpr::eval(const EnvPtr& env, Interpreter& I) {
+    I.tailArmed = false;
     auto m = std::make_shared<std::map<std::string, Value>>();
     for (const auto& p : pairs) {
         Value k = p.first->eval(env, I);
@@ -3597,8 +3781,12 @@ Value LambdaExpr::eval(const EnvPtr& env, Interpreter& I) {
 }
 
 Value TernaryExpr::eval(const EnvPtr& env, Interpreter& I) {
-    if (truthy(cond->eval(env, I))) return thenE->eval(env, I);
-    return elseE->eval(env, I);
+    bool tail = I.tailArmed; I.tailArmed = false;
+    bool c = truthy(cond->eval(env, I));
+    I.tailArmed = tail;
+    Value r = c ? thenE->eval(env, I) : elseE->eval(env, I);
+    I.tailArmed = false;
+    return r;
 }
 
 // ---------------------------------------------------------------------------
@@ -3674,6 +3862,49 @@ Value ExprStmt::exec(const EnvPtr& env, Interpreter& I) {
 }
 
 Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
+    // s <- s + text : append in place instead of copying the whole
+    // string each time (quadratic in a loop). Strings are values, so
+    // other names holding the old text keep their own copy.
+    if (op == "<-" && (type.empty() || type == "str" || type == "any")) {
+        if (auto ve0 = dynamic_cast<VarExpr*>(target.get())) {
+            if (auto be = dynamic_cast<BinaryExpr*>(value.get())) {
+                if (be->op == "+") {
+                    if (auto lv = dynamic_cast<VarExpr*>(be->left.get())) {
+                        if (lv->name == ve0->name && !env->isAlias(ve0->name)) {
+                            Env* owner0 = env->owner(ve0->name);
+                            // Only when the right side cannot run code
+                            // that mutates the slot mid-expression:
+                            // s <- s + f() must keep left-to-right
+                            // value semantics (f may change s).
+                            std::function<bool(Expr*)> simple = [&](Expr* e) -> bool {
+                                if (dynamic_cast<LiteralExpr*>(e) ||
+                                    dynamic_cast<VarExpr*>(e)) return true;
+                                if (auto b2 = dynamic_cast<BinaryExpr*>(e))
+                                    return simple(b2->left.get()) && simple(b2->right.get());
+                                if (auto ix = dynamic_cast<IndexExpr*>(e))
+                                    return simple(ix->object.get()) && simple(ix->index.get());
+                                if (auto fe = dynamic_cast<FieldExpr*>(e))
+                                    return simple(fe->object.get());
+                                return false;
+                            };
+                            if (owner0 && !owner0->consts.count(ve0->name) &&
+                                simple(be->right.get())) {
+                                Value& slot = owner0->vars[ve0->name];
+                                if (slot.kind == Value::Kind::Str) {
+                                    Value rhs = be->right->eval(env, I);
+                                    if (rhs.kind == Value::Kind::Str) {
+                                        owner0->vars[ve0->name].s += rhs.s;
+                                        return Value::Nil();
+                                    }
+                                    // fall through to normal error path
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     Value v = value->eval(env, I);
     checkType(v, type, line);
 
@@ -3689,6 +3920,8 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
             }
             env->define(ve->name, v, true);
         } else {
+            if (env->isAlias(ve->name))
+                throw RuntimeError(line, "cannot change '" + ve->name + "' — it is an imported name (fixed binding); change it inside its module");
             Env* owner = env->owner(ve->name);
             if (owner) {
                 if (owner->consts.count(ve->name)) {
@@ -3743,7 +3976,7 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
             auto tit = obj.map->find("__tag");
             if (tit != obj.map->end() && tit->second.kind == Value::Kind::Str)
                 throw RuntimeError(line, "enum value '" + tit->second.s + "' cannot be changed — make a new one instead");
-            if (obj.map->count("__set"))
+            if (isSetMap(obj))
                 throw RuntimeError(line, "a set has no fields to assign — use set_add(s, x) / set_remove(s, x)");
             auto eit = obj.map->find("__enum");
             if (eit != obj.map->end() && eit->second.kind == Value::Kind::Str)
@@ -3912,7 +4145,7 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
     // themselves (snapshot first, like arrays). Sets are stored as maps
     // with typed internal keys, so this branch must come before the map
     // branch or members leak out as [internalKey, value] pairs.
-    if (it.kind == Value::Kind::Map && it.map->count("__set")) {
+    if (it.kind == Value::Kind::Map && isSetMap(it)) {
         std::vector<Value> snapshot;
         for (const auto& kv : *it.map) {
             if (kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_') continue;
@@ -4096,13 +4329,19 @@ Value ReturnStmt::exec(const EnvPtr& env, Interpreter& I) {
     // frame (trampoline in Interpreter::call), so tail recursion runs in
     // constant stack. Skipped inside try, where catch must see errors.
     if (value && I.funcDepth > 0 && I.tryDepth == 0) {
-        if (auto ce = dynamic_cast<CallExpr*>(value.get())) {
-            Value callee; std::vector<Value> vals;
-            ce->prepare(env, I, callee, vals);
-            if (callee.kind == Value::Kind::Func)
-                throw TailCallSignal{callee, vals, ce->line, {}};
-            throw ReturnSignal{I.call(callee, vals, ce->line)};
-        }
+        // Tail position flows through match arms, ternary branches and
+        // the right side of ?? — not only a bare call.
+        bool tailCapable = dynamic_cast<CallExpr*>(value.get()) ||
+                           dynamic_cast<MatchExpr*>(value.get()) ||
+                           dynamic_cast<TernaryExpr*>(value.get()) ||
+                           dynamic_cast<PipeExpr*>(value.get()) ||
+                           (dynamic_cast<BinaryExpr*>(value.get()) &&
+                            dynamic_cast<BinaryExpr*>(value.get())->op == "??");
+        I.tailArmed = tailCapable;
+        Value v;
+        try { v = value->eval(env, I); } catch (...) { I.tailArmed = false; throw; }
+        I.tailArmed = false;
+        throw ReturnSignal{v};
     }
     Value v = value ? value->eval(env, I) : Value::Nil();
     throw ReturnSignal{v};
@@ -4159,6 +4398,13 @@ Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     auto rt = std::make_shared<RecordType>();
     rt->name = name;
     rt->id = I.nextRecordId++;
+    {
+        std::random_device rd;
+        uint64_t h = ((uint64_t)rd() << 32) ^ rd() ^
+                     (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+        char buf[32]; std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+        rt->token = buf;
+    }
     rt->fields = fields;
     for (auto& fn : methods) rt->methods.push_back({fn->name, fn});
     I.recordTypes[name] = rt;
@@ -4175,8 +4421,18 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     auto& registry = I.enumTypes[name];
     registry.clear();
     for (const auto& vd : variants) registry[vd.name] = vd.fields;
+    std::string enumToken;
+    {
+        std::random_device rd;
+        uint64_t h = ((uint64_t)rd() << 32) ^ rd() ^
+                     (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+        char buf[32]; std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+        enumToken = buf;
+    }
+    I.enumTokens[name] = enumToken;
     auto m = std::make_shared<std::map<std::string, Value>>();
     (*m)["__enum"] = Value::Str(name);
+    (*m)["__enum_token"] = Value::Str(enumToken);
     for (const auto& vd : variants) {
         std::string tag = name + "." + vd.name;
         if (vd.fields.empty()) {
@@ -4188,12 +4444,14 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
             nf->displayName = tag;
             auto fieldNames = vd.fields;
             auto tagCopy = tag;
-            nf->fn = [fieldNames, tagCopy](std::vector<Value>& args) -> Value {
+            auto tokenCopy = enumToken;
+            nf->fn = [fieldNames, tagCopy, tokenCopy](std::vector<Value>& args) -> Value {
                 if (args.size() != fieldNames.size())
                     throw RuntimeError(0, "enum variant '" + tagCopy + "' expects " +
                         std::to_string(fieldNames.size()) + " argument(s)");
                 auto mm = std::make_shared<std::map<std::string, Value>>();
                 (*mm)["__tag"] = Value::Str(tagCopy);
+                (*mm)["__enum_token"] = Value::Str(tokenCopy);
                 for (size_t i = 0; i < fieldNames.size(); i++) {
                     (*mm)[std::to_string(i)] = args[i];
                     (*mm)[fieldNames[i]] = args[i];
@@ -4263,7 +4521,7 @@ Value ImportStmt::exec(const EnvPtr& env, Interpreter& I) {
             Value* v = mod->lookup(n);
             if (!v)
                 throw RuntimeError(line, "module does not export '" + n + "'");
-            env->define(n, *v, true);
+            env->defineAlias(n, mod, n);
         }
     } else if (!asName.empty()) {
         auto m = std::make_shared<std::map<std::string, Value>>();
@@ -4271,11 +4529,13 @@ Value ImportStmt::exec(const EnvPtr& env, Interpreter& I) {
             if (!kv.first.empty() && kv.first[0] == '_') continue;
             (*m)[kv.first] = kv.second;
         }
+        auto pit = I.modulePaths.find(mod.get());
+        if (pit != I.modulePaths.end()) (*m)["__module"] = Value::Str(pit->second);
         env->define(asName, Value::Map(m), true);
     } else {
         for (const auto& kv : mod->vars) {
             if (!kv.first.empty() && kv.first[0] == '_') continue;
-            env->define(kv.first, kv.second, true);
+            env->defineAlias(kv.first, mod, kv.first);
         }
     }
     return Value::Nil();
@@ -4294,6 +4554,7 @@ Value RecordConstructExpr::eval(const EnvPtr& env, Interpreter& I) {
     auto m = std::make_shared<std::map<std::string, Value>>();
     (*m)["__record"] = Value::Str(typeName);
     (*m)["__record_id"] = Value::Num(static_cast<double>(it->second->id));
+    (*m)["__record_token"] = Value::Str(it->second->token);
     for (const auto& f : fields) {
         bool declared = false;
         for (const auto& df : it->second->fields) if (df.first == f.first) declared = true;
@@ -4368,6 +4629,7 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
     }
 
     auto fn = callee.func;
+    if (!fn->checked) {
     // A repeated parameter name would silently shadow the earlier one
     for (size_t i = 0; i < fn->params.size(); i++)
         for (size_t j = i + 1; j < fn->params.size(); j++)
@@ -4388,6 +4650,8 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
                     "' has parameter '" + p.name + "' without a default after a parameter " +
                     "with a default — defaults must come last");
         }
+    }
+    fn->checked = true;
     }
     // Count required (no default) params
     size_t required = 0;
@@ -4421,6 +4685,15 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
     callStack.push_back({fn->name.empty() ? std::string("<lambda>") : fn->name, line});
 
     Value result = Value::Nil();
+    struct ProfileGuard {
+        Interpreter& I; std::string name; std::chrono::steady_clock::time_point t0; bool on;
+        ~ProfileGuard() {
+            if (!on) return;
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            auto& e = I.profile[name]; e.first++; e.second += sec;
+        }
+    } pg{*this, profiling ? (fn->name.empty() ? std::string("<lambda>") : fn->name) : std::string(),
+         profiling ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}, profiling};
     funcDepth++;
     try {
         if (fn->body) fn->body->exec(callEnv, *this);
@@ -5159,11 +5432,17 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (v.kind == Value::Kind::Str) return Value::Num(static_cast<double>(utf8Len(v.s)));
         if (v.kind == Value::Kind::Arr) return Value::Num(static_cast<double>(v.arr->size()));
         if (v.kind == Value::Kind::Map) {
-            // Sets store a "__set" marker; records store "__record" — don't count markers
-            size_t n = v.map->size();
-            if (v.map->count("__set")) n--;
-            if (v.map->count("__record")) n--;
-            if (v.map->count("__record_id")) n--;
+            Value vv = v;
+            if (g_activeInterp) syncModuleMap(vv, *g_activeInterp);
+            bool shaped = isShapedMap(vv);
+            size_t n = 0;
+            for (const auto& kv : *vv.map) {
+                if (shaped && isInternalKey(kv.first)) continue;
+                // enum payloads store fields twice (number + name)
+                if (vv.map->count("__tag") && !kv.first.empty() &&
+                    kv.first[0] >= '0' && kv.first[0] <= '9') continue;
+                n++;
+            }
             return Value::Num(static_cast<double>(n));
         }
         if (v.kind == Value::Kind::Range) {
@@ -5181,16 +5460,37 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("type", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1) throw RuntimeError(0, "type expects 1 argument");
         const Value& v = args[0];
-        if (v.kind == Value::Kind::Map && v.map->count("__set")) return Value::Str("set");
+        if (v.kind == Value::Kind::Map && isSetMap(v)) return Value::Str("set");
         if (v.kind == Value::Kind::Map && v.map->count("__record")) {
             auto it = v.map->find("__record");
-            if (it != v.map->end() && it->second.kind == Value::Kind::Str)
+            if (it != v.map->end() && it->second.kind == Value::Kind::Str) {
+                if (g_activeInterp) {
+                    auto rt = g_activeInterp->recordTypes.find(it->second.s);
+                    if (rt != g_activeInterp->recordTypes.end()) {
+                        auto tok = v.map->find("__record_token");
+                        if (tok == v.map->end() || tok->second.kind != Value::Kind::Str ||
+                            tok->second.s != rt->second->token)
+                            return Value::Str("map"); // forged shape, not a record
+                    }
+                }
                 return Value::Str(it->second.s);
+            }
         }
         if (v.kind == Value::Kind::Map && v.map->count("__tag")) {
             auto it = v.map->find("__tag");
-            if (it != v.map->end() && it->second.kind == Value::Kind::Str)
+            if (it != v.map->end() && it->second.kind == Value::Kind::Str) {
+                if (g_activeInterp) {
+                    std::string base = it->second.s.substr(0, it->second.s.find('.'));
+                    auto et = g_activeInterp->enumTokens.find(base);
+                    if (et != g_activeInterp->enumTokens.end()) {
+                        auto tok = v.map->find("__enum_token");
+                        if (tok == v.map->end() || tok->second.kind != Value::Kind::Str ||
+                            tok->second.s != et->second)
+                            return Value::Str("map");
+                    }
+                }
                 return Value::Str(it->second.s);
+            }
         }
         return Value::Str(typeName(v));
     });
@@ -5317,23 +5617,43 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("keys", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Map)
             throw RuntimeError(0, "keys expects a map");
+        Value v = args[0];
+        if (g_activeInterp) syncModuleMap(v, *g_activeInterp);
+        bool shaped = isShapedMap(v);
         auto out = std::make_shared<std::vector<Value>>();
-        for (const auto& kv : *args[0].map) out->push_back(Value::Str(kv.first));
+        for (const auto& kv : *v.map) {
+            if (shaped && isInternalKey(kv.first)) continue;
+            if (v.map->count("__tag") && !kv.first.empty() &&
+                kv.first[0] >= '0' && kv.first[0] <= '9') continue;
+            // A set's keys are its members, never the internal encoding.
+            out->push_back(isSetMap(v) ? kv.second : Value::Str(kv.first));
+        }
         return Value::Arr(out);
     });
 
     def("values", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Map)
             throw RuntimeError(0, "values expects a map");
+        Value v = args[0];
+        if (g_activeInterp) syncModuleMap(v, *g_activeInterp);
+        bool shaped = isShapedMap(v);
         auto out = std::make_shared<std::vector<Value>>();
-        for (const auto& kv : *args[0].map) out->push_back(kv.second);
+        for (const auto& kv : *v.map) {
+            if (shaped && isInternalKey(kv.first)) continue;
+            if (v.map->count("__tag") && !kv.first.empty() &&
+                kv.first[0] >= '0' && kv.first[0] <= '9') continue;
+            out->push_back(kv.second);
+        }
         return Value::Arr(out);
     });
 
     def("has", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "has expects a map and a string key");
-        return Value::Bool(args[0].map->count(args[1].s) > 0);
+        Value v = args[0];
+        if (g_activeInterp) syncModuleMap(v, *g_activeInterp);
+        if (isShapedMap(v) && isInternalKey(args[1].s)) return Value::Bool(false);
+        return Value::Bool(v.map->count(args[1].s) > 0);
     });
 
     def("sum", [](std::vector<Value>& args) -> Value {
@@ -5554,7 +5874,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             return Value::Bool(args[0].s.find(args[1].s) != std::string::npos);
         }
         if (args[0].kind == Value::Kind::Map) {
-            if (args[0].map->count("__set")) {
+            if (isSetMap(args[0])) {
                 return Value::Bool(args[0].map->count(setKey(args[1])) > 0);
             }
             if (args[1].kind == Value::Kind::Str)
@@ -5785,7 +6105,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     // ---- Sets (represented as maps with __set marker) ----
     def("set", [](std::vector<Value>& args) -> Value {
         auto m = std::make_shared<std::map<std::string, Value>>();
-        (*m)["__set"] = Value::Bool(true);
+        (*m)["__set"] = Value::Str(setToken());
         for (auto& a : args) {
             (*m)[setKey(a)] = a;
         }
@@ -5815,19 +6135,19 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("union", [](std::vector<Value>& args) -> Value {
         // alias
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
-            !args[0].map->count("__set") || !args[1].map->count("__set"))
+            !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "union expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>(*args[0].map);
         for (const auto& kv : *args[1].map) (*m)[kv.first] = kv.second;
-        (*m)["__set"] = Value::Bool(true);
+        (*m)["__set"] = Value::Str(setToken());
         return Value::Map(m);
     });
     def("intersect", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
-            !args[0].map->count("__set") || !args[1].map->count("__set"))
+            !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "intersect expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>();
-        (*m)["__set"] = Value::Bool(true);
+        (*m)["__set"] = Value::Str(setToken());
         for (const auto& kv : *args[0].map) {
             if (kv.first == "__set") continue;
             if (args[1].map->count(kv.first)) (*m)[kv.first] = kv.second;
@@ -5836,10 +6156,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
     def("difference", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
-            !args[0].map->count("__set") || !args[1].map->count("__set"))
+            !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "difference expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>();
-        (*m)["__set"] = Value::Bool(true);
+        (*m)["__set"] = Value::Str(setToken());
         for (const auto& kv : *args[0].map) {
             if (kv.first == "__set") continue;
             if (!args[1].map->count(kv.first)) (*m)[kv.first] = kv.second;
@@ -5848,19 +6168,19 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
     def("set_union", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
-            !args[0].map->count("__set") || !args[1].map->count("__set"))
+            !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "set_union expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>(*args[0].map);
         for (const auto& kv : *args[1].map) (*m)[kv.first] = kv.second;
-        (*m)["__set"] = Value::Bool(true);
+        (*m)["__set"] = Value::Str(setToken());
         return Value::Map(m);
     });
     def("set_intersect", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
-            !args[0].map->count("__set") || !args[1].map->count("__set"))
+            !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "set_intersect expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>();
-        (*m)["__set"] = Value::Bool(true);
+        (*m)["__set"] = Value::Str(setToken());
         for (const auto& kv : *args[0].map) {
             if (kv.first == "__set") continue;
             if (args[1].map->count(kv.first)) (*m)[kv.first] = kv.second;
@@ -5869,10 +6189,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
     def("set_difference", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
-            !args[0].map->count("__set") || !args[1].map->count("__set"))
+            !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "set_difference expects two sets");
         auto m = std::make_shared<std::map<std::string, Value>>();
-        (*m)["__set"] = Value::Bool(true);
+        (*m)["__set"] = Value::Str(setToken());
         for (const auto& kv : *args[0].map) {
             if (kv.first == "__set") continue;
             if (!args[1].map->count(kv.first)) (*m)[kv.first] = kv.second;
@@ -6016,7 +6336,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     // enum payload as {"0":2,"r":2}. A set is a JSON array
                     // of its members; a record is an object of its fields
                     // (methods skipped); enum values have no JSON form.
-                    if (v.map->count("__set")) {
+                    if (isSetMap(v)) {
                         std::string r = "[";
                         bool first = true;
                         for (const auto& kv : *v.map) {
@@ -6039,7 +6359,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     std::string r = "{";
                     bool first = true;
                     for (const auto& kv : *v.map) {
-                        if (kv.first == "__record" || kv.first == "__record_id") continue;
+                        if (kv.first == "__record" || kv.first == "__record_id" || kv.first == "__record_token") continue;
+                        if (kv.first == "__module" || kv.first == "__channel" || kv.first == "__sqlite")
+                            throw RuntimeError(0, "json_stringify: a module/channel/database handle has no JSON form");
                         if (isRecord && (kv.second.kind == Value::Kind::Func ||
                                          kv.second.kind == Value::Kind::Native)) continue;
                         if (!first) r += ",";
@@ -7883,6 +8205,366 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Map(m);
     });
 
+
+    // ---- Cooperative tasks + channels ----
+    // One task executes Vela at a time (turn token), so there are no
+    // data races on interpreter state by construction. yield_task and
+    // blocking channel operations hand the turn to the next task.
+    def("spawn_task", [this](std::vector<Value>& args) -> Value {
+        if (args.empty() || (args[0].kind != Value::Kind::Func && args[0].kind != Value::Kind::Native))
+            throw RuntimeError(0, "spawn_task expects a function, then its arguments");
+        auto st = std::make_shared<TaskState>();
+        st->fn = args[0];
+        st->args.assign(args.begin() + 1, args.end());
+        int id = (int)tasks.size();
+        tasks.push_back(st);
+        Interpreter* self = this;
+        st->th = std::thread([self, st, id]() {
+            g_activeInterp = self;
+            {
+                std::unique_lock<std::mutex> lk(*self->taskMutex);
+                self->taskCv->wait(lk, [&] { return self->taskTurn == id; });
+            }
+            try {
+                std::vector<Value> a = st->args;
+                st->result = self->call(st->fn, a, 0);
+            } catch (const RuntimeError& e) { st->error = e.what(); }
+              catch (const ErrorSignal& e) { st->error = e.value.toString(false); }
+              catch (const std::exception& e) { st->error = e.what(); }
+              catch (...) { st->error = "unknown task error"; }
+            {
+                std::lock_guard<std::mutex> lk(*self->taskMutex);
+                st->done = true;
+                // hand turn to next runnable task, else main
+                int nxt = -1;
+                for (size_t k = 1; k <= self->tasks.size(); k++) {
+                    size_t j = (id + k) % self->tasks.size();
+                    if (!self->tasks[j]->done && !self->tasks[j]->blocked) { nxt = (int)j; break; }
+                }
+                self->taskTurn = nxt;
+            }
+            self->taskCv->notify_all();
+        });
+        st->th.detach();
+        return Value::Num(id);
+    });
+    def("yield_task", [this](std::vector<Value>&) -> Value {
+        // Find current task by turn token (only the turn holder runs).
+        int id = taskTurn;
+        if (id < 0) throw RuntimeError(0, "yield_task only works inside a spawned task");
+        {
+            std::lock_guard<std::mutex> lk(*taskMutex);
+            int nxt = -1;
+            for (size_t k = 1; k <= tasks.size(); k++) {
+                size_t j = (id + k) % tasks.size();
+                if ((int)j != id && !tasks[j]->done && !tasks[j]->blocked) { nxt = (int)j; break; }
+            }
+            if (nxt < 0) return Value::Nil(); // alone: keep running
+            taskTurn = nxt;
+        }
+        taskCv->notify_all();
+        std::unique_lock<std::mutex> lk(*taskMutex);
+        taskCv->wait(lk, [&] { return taskTurn == id; });
+        return Value::Nil();
+    });
+    def("run_tasks", [this](std::vector<Value>&) -> Value {
+        if (taskTurn >= 0) throw RuntimeError(0, "run_tasks cannot be called from inside a task");
+        {
+            std::lock_guard<std::mutex> lk(*taskMutex);
+            int first = -1;
+            for (size_t j = 0; j < tasks.size(); j++)
+                if (!tasks[j]->done && !tasks[j]->blocked) { first = (int)j; break; }
+            if (first < 0) {
+                bool anyLeft = false;
+                for (auto& t : tasks) if (!t->done) anyLeft = true;
+                if (anyLeft) throw RuntimeError(0, "tasks are deadlocked — every remaining task is blocked on a channel");
+                return Value::Nil();
+            }
+            taskTurn = first;
+        }
+        taskCv->notify_all();
+        std::unique_lock<std::mutex> lk(*taskMutex);
+        while (true) {
+            bool allDone = true, anyRunnable = false;
+            for (auto& t : tasks) {
+                if (!t->done) { allDone = false; if (!t->blocked) anyRunnable = true; }
+            }
+            if (allDone) break;
+            if (taskTurn == -1 && !anyRunnable)
+                throw RuntimeError(0, "tasks are deadlocked — every remaining task is blocked on a channel");
+            taskCv->wait(lk);
+        }
+        taskTurn = -1;
+        return Value::Nil();
+    });
+    def("task_done", [this](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Num)
+            throw RuntimeError(0, "task_done expects a task id from spawn_task");
+        long long id = (long long)args[0].n;
+        if (id < 0 || id >= (long long)tasks.size()) throw RuntimeError(0, "task_done: no such task");
+        return Value::Bool(tasks[(size_t)id]->done);
+    });
+    def("task_result", [this](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Num)
+            throw RuntimeError(0, "task_result expects a task id from spawn_task");
+        long long id = (long long)args[0].n;
+        if (id < 0 || id >= (long long)tasks.size()) throw RuntimeError(0, "task_result: no such task");
+        auto& t = tasks[(size_t)id];
+        if (!t->done) throw RuntimeError(0, "task_result: task is not done yet — call run_tasks() first");
+        if (!t->error.empty()) throw RuntimeError(0, "task failed: " + t->error);
+        return t->result;
+    });
+    def("channel", [this](std::vector<Value>& args) -> Value {
+        size_t cap = 0;
+        if (!args.empty()) {
+            if (args[0].kind != Value::Kind::Num || args[0].n < 0 || args[0].n != std::floor(args[0].n))
+                throw RuntimeError(0, "channel capacity must be a whole number >= 0 (0 = unbounded)");
+            cap = (size_t)args[0].n;
+        }
+        long long id = nextChannelId++;
+        auto cs = std::make_shared<ChannelState>(); cs->cap = cap;
+        channels[id] = cs;
+        auto m = std::make_shared<std::map<std::string, Value>>();
+        (*m)["__channel"] = Value::Num((double)id);
+        return Value::Map(m);
+    });
+    auto chanOf = [this](const Value& v, const char* what) -> std::shared_ptr<ChannelState> {
+        if (v.kind != Value::Kind::Map || !v.map->count("__channel") ||
+            v.map->at("__channel").kind != Value::Kind::Num)
+            throw RuntimeError(0, std::string(what) + " expects a channel from channel()");
+        auto it = channels.find((long long)v.map->at("__channel").n);
+        if (it == channels.end()) throw RuntimeError(0, std::string(what) + ": unknown channel");
+        return it->second;
+    };
+    // Wake one blocked task (called with taskMutex held by caller paths
+    // that then notify). Returns true if a task was unblocked.
+    def("chan_send", [this, chanOf](std::vector<Value>& args) -> Value {
+        if (args.size() != 2) throw RuntimeError(0, "chan_send expects a channel and a value");
+        auto cs = chanOf(args[0], "chan_send");
+        int id = taskTurn;
+        while (cs->cap > 0 && cs->q.size() >= cs->cap) {
+            if (id < 0) throw RuntimeError(0, "chan_send: channel is full and the main thread cannot block — send from a task or use a bigger capacity");
+            {
+                std::lock_guard<std::mutex> lk(*taskMutex);
+                tasks[(size_t)id]->blocked = true;
+                int nxt = -1;
+                for (size_t k = 1; k <= tasks.size(); k++) {
+                    size_t j = (id + k) % tasks.size();
+                    if ((int)j != id && !tasks[j]->done && !tasks[j]->blocked) { nxt = (int)j; break; }
+                }
+                taskTurn = nxt;
+            }
+            taskCv->notify_all();
+            std::unique_lock<std::mutex> lk(*taskMutex);
+            taskCv->wait(lk, [&] { return taskTurn == id; });
+            tasks[(size_t)id]->blocked = false;
+        }
+        cs->q.push_back(args[1]);
+        {
+            std::lock_guard<std::mutex> lk(*taskMutex);
+            for (auto& t : tasks) if (t->blocked && !t->done) { t->blocked = false; break; }
+        }
+        taskCv->notify_all();
+        return Value::Nil();
+    });
+    def("chan_recv", [this, chanOf](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "chan_recv expects a channel");
+        auto cs = chanOf(args[0], "chan_recv");
+        int id = taskTurn;
+        while (cs->q.empty()) {
+            if (id < 0) throw RuntimeError(0, "chan_recv: channel is empty and the main thread cannot block — receive from a task");
+            {
+                std::lock_guard<std::mutex> lk(*taskMutex);
+                tasks[(size_t)id]->blocked = true;
+                int nxt = -1;
+                for (size_t k = 1; k <= tasks.size(); k++) {
+                    size_t j = (id + k) % tasks.size();
+                    if ((int)j != id && !tasks[j]->done && !tasks[j]->blocked) { nxt = (int)j; break; }
+                }
+                taskTurn = nxt;
+            }
+            taskCv->notify_all();
+            std::unique_lock<std::mutex> lk(*taskMutex);
+            taskCv->wait(lk, [&] { return taskTurn == id; });
+            tasks[(size_t)id]->blocked = false;
+        }
+        Value v = cs->q.front(); cs->q.pop_front();
+        {
+            std::lock_guard<std::mutex> lk(*taskMutex);
+            for (auto& t : tasks) if (t->blocked && !t->done) { t->blocked = false; break; }
+        }
+        taskCv->notify_all();
+        return v;
+    });
+    def("chan_len", [this, chanOf](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "chan_len expects a channel");
+        return Value::Num((double)chanOf(args[0], "chan_len")->q.size());
+    });
+
+    // ---- Profiler ----
+    def("profile_start", [this](std::vector<Value>&) -> Value {
+        profiling = true; profile.clear(); return Value::Nil();
+    });
+    def("profile_stop", [this](std::vector<Value>&) -> Value {
+        profiling = false;
+        auto out = std::make_shared<std::vector<Value>>();
+        std::vector<std::pair<std::string, std::pair<long long, double>>> rows(profile.begin(), profile.end());
+        std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.second.second > b.second.second; });
+        for (auto& r : rows) {
+            auto m = std::make_shared<std::map<std::string, Value>>();
+            (*m)["name"] = Value::Str(r.first);
+            (*m)["calls"] = Value::Num((double)r.second.first);
+            (*m)["seconds"] = Value::Num(r.second.second);
+            out->push_back(Value::Map(m));
+        }
+        return Value::Arr(out);
+    });
+
+    // ---- SQLite via dlopen (no link dependency; honest error if absent) ----
+    def("sqlite_open", [this](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "sqlite_open expects a database file path (or \":memory:\")");
+#if defined(_WIN32) || defined(VELA_NO_GPU)
+        throw RuntimeError(0, "sqlite_open: SQLite is not available in this build");
+#else
+        static void* lib = nullptr;
+        static int (*p_open)(const char*, void**) = nullptr;
+        if (!lib) {
+            const char* names[] = {"libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib", nullptr};
+            for (int i = 0; names[i] && !lib; i++) lib = dlopen(names[i], RTLD_NOW);
+            if (!lib) throw RuntimeError(0, "sqlite_open: libsqlite3 was not found on this system — install SQLite or use std/store.vel");
+            p_open = (int (*)(const char*, void**))dlsym(lib, "sqlite3_open");
+            if (!p_open) throw RuntimeError(0, "sqlite_open: libsqlite3 is missing sqlite3_open");
+        }
+        void* db = nullptr;
+        int rc = p_open(args[0].s.c_str(), &db);
+        if (rc != 0 || !db) throw RuntimeError(0, "sqlite_open: cannot open '" + args[0].s + "'");
+        long long id = nextSqliteId++;
+        sqliteDbs[id] = db;
+        auto m = std::make_shared<std::map<std::string, Value>>();
+        (*m)["__sqlite"] = Value::Num((double)id);
+        (*m)["path"] = args[0];
+        return Value::Map(m);
+#endif
+    });
+    def("sqlite_exec", [this](std::vector<Value>& args) -> Value {
+        if (args.size() < 2 || args[0].kind != Value::Kind::Map || !args[0].map->count("__sqlite") ||
+            args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "sqlite_exec expects a database from sqlite_open, SQL text, and optional parameter array");
+#if defined(_WIN32) || defined(VELA_NO_GPU)
+        throw RuntimeError(0, "sqlite_exec: SQLite is not available in this build");
+#else
+        auto dit = sqliteDbs.find((long long)args[0].map->at("__sqlite").n);
+        if (dit == sqliteDbs.end()) throw RuntimeError(0, "sqlite_exec: database is closed or unknown");
+        void* db = dit->second;
+        static void* lib = nullptr;
+        if (!lib) {
+            const char* names[] = {"libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib", nullptr};
+            for (int i = 0; names[i] && !lib; i++) lib = dlopen(names[i], RTLD_NOW);
+            if (!lib) throw RuntimeError(0, "sqlite_exec: libsqlite3 was not found");
+        }
+        using Prepare = int (*)(void*, const char*, int, void**, const char**);
+        using BindText = int (*)(void*, int, const char*, int, void*);
+        using BindDouble = int (*)(void*, int, double);
+        using BindNull = int (*)(void*, int);
+        using Step = int (*)(void*);
+        using ColCount = int (*)(void*);
+        using ColName = const char* (*)(void*, int);
+        using ColType = int (*)(void*, int);
+        using ColDouble = double (*)(void*, int);
+        using ColText = const unsigned char* (*)(void*, int);
+        using Finalize = int (*)(void*);
+        using ErrMsg = const char* (*)(void*);
+        auto prepare = (Prepare)dlsym(lib, "sqlite3_prepare_v2");
+        auto bindText = (BindText)dlsym(lib, "sqlite3_bind_text");
+        auto bindDouble = (BindDouble)dlsym(lib, "sqlite3_bind_double");
+        auto bindNull = (BindNull)dlsym(lib, "sqlite3_bind_null");
+        auto step = (Step)dlsym(lib, "sqlite3_step");
+        auto colCount = (ColCount)dlsym(lib, "sqlite3_column_count");
+        auto colName = (ColName)dlsym(lib, "sqlite3_column_name");
+        auto colType = (ColType)dlsym(lib, "sqlite3_column_type");
+        auto colDouble = (ColDouble)dlsym(lib, "sqlite3_column_double");
+        auto colText = (ColText)dlsym(lib, "sqlite3_column_text");
+        auto finalize = (Finalize)dlsym(lib, "sqlite3_finalize");
+        auto errmsg = (ErrMsg)dlsym(lib, "sqlite3_errmsg");
+        if (!prepare || !step || !finalize) throw RuntimeError(0, "sqlite_exec: libsqlite3 is incomplete");
+        std::vector<Value> params;
+        if (args.size() >= 3) {
+            if (args[2].kind != Value::Kind::Arr)
+                throw RuntimeError(0, "sqlite_exec parameters must be an array, e.g. [1, \"ada\"] for ? placeholders");
+            params = *args[2].arr;
+        }
+        auto rows = std::make_shared<std::vector<Value>>();
+        const char* tail = args[1].s.c_str();
+        while (tail && *tail) {
+            void* stmt = nullptr;
+            const char* next = nullptr;
+            int rc = prepare(db, tail, -1, &stmt, &next);
+            if (rc != 0) {
+                std::string msg = errmsg ? errmsg(db) : "unknown error";
+                if (stmt) finalize(stmt);
+                throw RuntimeError(0, "sqlite_exec: " + msg + " (SQL: " + args[1].s + ")");
+            }
+            tail = next;
+            if (!stmt) continue; // whitespace/comment only
+            for (size_t i = 0; i < params.size(); i++) {
+                int idx = (int)i + 1;
+                const Value& pv = params[i];
+                if (pv.kind == Value::Kind::Num) bindDouble(stmt, idx, pv.n);
+                else if (pv.kind == Value::Kind::Str) bindText(stmt, idx, pv.s.c_str(), (int)pv.s.size(), (void*)-1);
+                else if (pv.kind == Value::Kind::Bool) bindDouble(stmt, idx, pv.b ? 1 : 0);
+                else if (pv.isNil()) bindNull(stmt, idx);
+                else { finalize(stmt); throw RuntimeError(0, "sqlite_exec parameters must be numbers, strings, bools or nil"); }
+            }
+            while (true) {
+                rc = step(stmt);
+                if (rc == 100) { // SQLITE_ROW
+                    auto row = std::make_shared<std::map<std::string, Value>>();
+                    int n = colCount(stmt);
+                    for (int c = 0; c < n; c++) {
+                        std::string name = colName(stmt, c) ? colName(stmt, c) : std::to_string(c);
+                        int t = colType(stmt, c);
+                        if (t == 5) (*row)[name] = Value::Nil();
+                        else if (t == 1 || t == 2) (*row)[name] = Value::Num(colDouble(stmt, c));
+                        else {
+                            const unsigned char* txt = colText(stmt, c);
+                            (*row)[name] = Value::Str(txt ? (const char*)txt : "");
+                        }
+                    }
+                    rows->push_back(Value::Map(row));
+                } else if (rc == 101) break; // SQLITE_DONE
+                else {
+                    std::string msg = errmsg ? errmsg(db) : "unknown error";
+                    finalize(stmt);
+                    throw RuntimeError(0, "sqlite_exec: " + msg);
+                }
+            }
+            finalize(stmt);
+            params.clear(); // parameters bind to the first statement only
+        }
+        return Value::Arr(rows);
+#endif
+    });
+    def("sqlite_close", [this](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Map || !args[0].map->count("__sqlite"))
+            throw RuntimeError(0, "sqlite_close expects a database from sqlite_open");
+#if defined(_WIN32) || defined(VELA_NO_GPU)
+        return Value::Bool(false);
+#else
+        auto dit = sqliteDbs.find((long long)args[0].map->at("__sqlite").n);
+        if (dit == sqliteDbs.end()) return Value::Bool(false);
+        void* lib = nullptr;
+        const char* names[] = {"libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib", nullptr};
+        for (int i = 0; names[i] && !lib; i++) lib = dlopen(names[i], RTLD_NOW);
+        if (lib) {
+            auto closeFn = (int (*)(void*))dlsym(lib, "sqlite3_close");
+            if (closeFn) closeFn(dit->second);
+        }
+        sqliteDbs.erase(dit);
+        return Value::Bool(true);
+#endif
+    });
+
     builtins->define("PI",  Value::Num(3.14159265358979323846), true);
     builtins->define("E",   Value::Num(2.71828182845904523536), true);
     builtins->define("TAU", Value::Num(6.28318530717958647692), true);
@@ -9294,6 +9976,41 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
             }
         }
         if (!g_exeDir.empty()) addCandidate(g_exeDir + "/" + path);
+        // Local packages: packages/<path>, plus vela.toml dependencies
+        // (name = "local/path" under [dependencies]).
+        addCandidate("packages/" + path);
+        {
+            std::vector<std::string> manifests = {"vela.toml"};
+            if (!dirStack.empty()) manifests.push_back(dirStack.back() + "/vela.toml");
+            for (const std::string& mf : manifests) {
+                std::ifstream in(mf);
+                if (!in) continue;
+                std::string base = mf == "vela.toml" ? "." : dirStack.back();
+                std::string line; bool inDeps = false;
+                while (std::getline(in, line)) {
+                    std::string t = line;
+                    size_t a = t.find_first_not_of(" \t\r");
+                    if (a == std::string::npos) continue;
+                    t = t.substr(a);
+                    if (!t.empty() && t[0] == '[') { inDeps = (t.rfind("[dependencies]", 0) == 0); continue; }
+                    if (!inDeps) continue;
+                    size_t eq = t.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string name = t.substr(0, eq);
+                    size_t ne = name.find_last_not_of(" \t");
+                    if (ne != std::string::npos) name = name.substr(0, ne + 1);
+                    size_t q1 = t.find('"', eq), q2 = q1 == std::string::npos ? q1 : t.find('"', q1 + 1);
+                    if (q1 == std::string::npos || q2 == std::string::npos) continue;
+                    std::string depPath = t.substr(q1 + 1, q2 - q1 - 1);
+                    std::string prefix = name + "/";
+                    if (path.rfind(prefix, 0) == 0) {
+                        addCandidate(base + "/" + depPath + "/" + path.substr(prefix.size()));
+                        addCandidate(base + "/" + depPath + "/" + path);
+                    }
+                    addCandidate(base + "/" + depPath + "/" + path);
+                }
+            }
+        }
     }
 
     std::string full;
@@ -9367,6 +10084,7 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
     dirStack.pop_back();
     fileStack.pop_back();
     moduleCache[full] = modEnv;
+    modulePaths[modEnv.get()] = full;
     return modEnv;
 }
 
@@ -9542,6 +10260,7 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
     }
     setSource(srcClean);
     Interpreter I;
+    I.profiling = g_profile;
     if (!mainPath.empty()) I.loadingModules.insert(mainPath);
     g_activeInterp = &I;
     try {
@@ -9558,6 +10277,13 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
             }
         } else {
             I.run(prog);
+        }
+        if (g_profile) {
+            std::vector<std::pair<std::string, std::pair<long long, double>>> rows(I.profile.begin(), I.profile.end());
+            std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.second.second > b.second.second; });
+            std::cerr << "\nprofile (function, calls, seconds):\n";
+            for (auto& r : rows)
+                std::cerr << "  " << r.first << "  " << r.second.first << "  " << r.second.second << "\n";
         }
         g_activeInterp = nullptr;
         return 0;
@@ -9692,6 +10418,74 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
 
 // =============================================================================
 
+
+// ---------------------------------------------------------------------------
+// Formatter: reindents by block depth, trims trailing space, collapses
+// blank-line runs, ensures a final newline. It never rewrites tokens,
+// strings or comments, so semantics are preserved by construction and
+// formatting twice gives the same text (idempotent).
+static std::string formatSource(const std::string& src) {
+    std::vector<std::string> lines;
+    std::string cur;
+    for (char c : src) {
+        if (c == '\n') { lines.push_back(cur); cur.clear(); }
+        else if (c != '\r') cur += c;
+    }
+    if (!cur.empty()) lines.push_back(cur);
+    std::string out;
+    int brace = 0, paren = 0, bracket = 0;
+    bool inString = false, inBlockComment = false;
+    int blankRun = 0;
+    for (std::string raw : lines) {
+        while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.pop_back();
+        size_t a = raw.find_first_not_of(" \t");
+        std::string t = a == std::string::npos ? "" : raw.substr(a);
+        if (t.empty() && !inString && !inBlockComment) {
+            if (++blankRun <= 1 && !out.empty()) out += "\n";
+            continue;
+        }
+        blankRun = 0;
+        if (inString || inBlockComment) {
+            out += raw + "\n"; // inside a literal/comment: untouched
+        } else {
+            int indent = brace + ((paren > 0 || bracket > 0) ? 1 : 0);
+            if (!t.empty() && (t[0] == '}' || t[0] == ')' || t[0] == ']')) indent--;
+            if (indent < 0) indent = 0;
+            out += std::string((size_t)indent * 4, ' ') + t + "\n";
+        }
+        // update depth/state scanning this line
+        for (size_t i = 0; i < raw.size(); i++) {
+            char c = raw[i];
+            if (inBlockComment) {
+                if (c == '*' && i + 1 < raw.size() && raw[i + 1] == '/') { inBlockComment = false; i++; }
+                continue;
+            }
+            if (inString) {
+                if (c == '\\') { i++; continue; }
+                if (c == '"') inString = false;
+                continue;
+            }
+            if (c == '/' && i + 1 < raw.size() && raw[i + 1] == '/') break;
+            if (c == '/' && i + 1 < raw.size() && raw[i + 1] == '*') { inBlockComment = true; i++; continue; }
+            if (c == '"') { inString = true; continue; }
+            if (c == '{') brace++;
+            else if (c == '}') brace--;
+            else if (c == '(') paren++;
+            else if (c == ')') paren--;
+            else if (c == '[') bracket++;
+            else if (c == ']') bracket--;
+        }
+        if (brace < 0) brace = 0;
+        if (paren < 0) paren = 0;
+        if (bracket < 0) bracket = 0;
+    }
+    while (!out.empty() && out.back() == '\n' &&
+           out.size() >= 2 && out[out.size() - 2] == '\n')
+        out.pop_back();
+    if (out.empty() || out.back() != '\n') out += "\n";
+    return out;
+}
+
 int main(int argc, char** argv) {
     {
         // Folder containing this executable, for the import fallback above.
@@ -9718,6 +10512,87 @@ int main(int argc, char** argv) {
             if (!in) return false;
             std::stringstream ss; ss << in.rdbuf(); out = ss.str(); return true;
         };
+        if (verb == "fmt") {
+            bool checkOnly = false;
+            std::vector<std::string> files;
+            for (int i = 2; i < argc; i++) {
+                std::string a = argv[i];
+                if (a == "--check") checkOnly = true;
+                else files.push_back(a);
+            }
+            if (files.empty()) { std::cerr << "error: vela fmt needs a file: vela fmt program.vel [--check]\n"; return 1; }
+            int bad = 0;
+            for (auto& f : files) {
+                std::string src;
+                if (f == "-") { std::stringstream ss; ss << std::cin.rdbuf(); src = ss.str(); }
+                else if (!readFile(f, src)) { std::cerr << "error: cannot open " << f << "\n"; bad++; continue; }
+                // Validate syntax first: never format a broken program.
+                std::string probe = src;
+                if (probe.rfind("#!", 0) == 0) {
+                    size_t nl = probe.find('\n');
+                    probe = nl == std::string::npos ? std::string() : "\n" + probe.substr(nl + 1);
+                }
+                try {
+                    Lexer lex(probe); Parser parser(lex.scan()); parser.parseProgram();
+                } catch (const ParseError& e) {
+                    std::cerr << f << ": "; setSource(probe); reportError("parse error", e.line, e.what());
+                    bad++; continue;
+                }
+                std::string formatted = formatSource(src);
+                if (f == "-") { std::cout << formatted; continue; }
+                if (checkOnly) {
+                    if (formatted != src) { std::cout << "needs formatting: " << f << "\n"; bad++; }
+                    else std::cout << "ok " << f << "\n";
+                } else if (formatted != src) {
+                    std::ofstream out(f, std::ios::binary);
+                    out << formatted;
+                    std::cout << "formatted " << f << "\n";
+                } else {
+                    std::cout << "ok " << f << "\n";
+                }
+            }
+            return bad ? 1 : 0;
+        }
+        if (verb == "pkg") {
+            std::string sub = argc >= 3 ? argv[2] : "";
+            if (sub == "init") {
+                std::string name = argc >= 4 ? argv[3] : "my-vela-project";
+                if (isRegularFile("vela.toml")) { std::cerr << "error: vela.toml already exists\n"; return 1; }
+                std::ofstream out("vela.toml");
+                out << "[package]\nname = \"" << name << "\"\nversion = \"0.1.0\"\n\n[dependencies]\n";
+                std::cout << "created vela.toml for " << name << "\n";
+                return 0;
+            }
+            if (sub == "add") {
+                if (argc < 5) { std::cerr << "error: vela pkg add <name> <local-path>\n"; return 1; }
+                std::string manifest;
+                if (!readFile("vela.toml", manifest)) {
+                    std::cerr << "error: no vela.toml here — run: vela pkg init\n"; return 1;
+                }
+                {
+                    struct stat st;
+                    if (::stat(argv[4], &st) != 0) {
+                        std::cerr << "error: dependency path does not exist: " << argv[4] << "\n"; return 1;
+                    }
+                }
+                if (manifest.find("[dependencies]") == std::string::npos)
+                    manifest += "\n[dependencies]\n";
+                manifest += std::string(argv[3]) + " = \"" + argv[4] + "\"\n";
+                std::ofstream out("vela.toml"); out << manifest;
+                std::cout << "added " << argv[3] << " = " << argv[4] << "\n";
+                return 0;
+            }
+            if (sub == "list") {
+                std::string manifest;
+                if (!readFile("vela.toml", manifest)) {
+                    std::cerr << "error: no vela.toml here — run: vela pkg init\n"; return 1;
+                }
+                std::cout << manifest;
+                return 0;
+            }
+            std::cerr << "error: vela pkg init [name] | vela pkg add <name> <local-path> | vela pkg list\n";
+            return 1;
+        }
         if (verb == "check") {
             if (argc < 3) { std::cerr << "error: vela check needs a file: vela check program.vel\n"; return 1; }
             int bad = 0;
@@ -9788,6 +10663,11 @@ int main(int argc, char** argv) {
                       << files.size() << " total\n";
             return failed ? 1 : 0;
         }
+        if (verb == "--profile" && argc >= 4 && std::string(argv[2]) == "-e") {
+            g_profile = true;
+            for (int i = 4; i < argc; i++) g_programArgs.push_back(argv[i]);
+            return runSource(argv[3], false, ".");
+        }
         if (verb == "-e") {
             if (argc < 3) { std::cerr << "error: vela -e needs code: vela -e \"print(1);\"\n"; return 1; }
             for (int i = 3; i < argc; i++) g_programArgs.push_back(argv[i]);
@@ -9809,6 +10689,8 @@ int main(int argc, char** argv) {
             g_programArgs.push_back(a);
         } else if (a == "--") {
             argsOnly = true;
+        } else if (a == "--profile") {
+            g_profile = true;
         } else if (a == "--tokens") {
             dumpTokens = true;
         } else if (a == "--version" || a == "-V") {
@@ -9822,6 +10704,9 @@ int main(int argc, char** argv) {
                       << "  vela test [dir]            run *_test.vel / test_*.vel files in dir\n"
                       << "  vela -e \"code\"             run code from the command line\n"
                       << "  vela -                     run a program read from stdin\n"
+                      << "  vela fmt <file.vel> [--check]  format in place (idempotent)\n"
+                      << "  vela pkg init|add|list     local package manifest (vela.toml)\n"
+                      << "  --profile                  print per-function calls/seconds after running\n"
                       << "  --tokens             dump lexer tokens and exit\n"
                       << "  --version            print version and exit\n"
                       << "  --help               show this help\n";
