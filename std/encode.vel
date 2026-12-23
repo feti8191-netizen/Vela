@@ -173,3 +173,42 @@ from_json(s) ==> {
         throw "from_json(s): invalid JSON — " + str(e);
     }
 };
+
+// to_base64(s) / from_base64(s) — base64 text, both directions.
+// from_base64 throws naming the bad character position.
+to_base64(s) ==> {
+    when type(s) != "str" {
+        throw "to_base64(s): s must be a string, got " + type(s);
+    }
+    -> base64_encode(s);
+};
+from_base64(s) ==> {
+    when type(s) != "str" {
+        throw "from_base64(s): s must be a string, got " + type(s);
+    }
+    -> base64_decode(s);
+};
+
+// escape_html(s) / unescape_html(s) — & < > " ' for HTML text
+escape_html(s) ==> {
+    when type(s) != "str" {
+        throw "escape_html(s): s must be a string, got " + type(s);
+    }
+    _out <- replace(s, "&", "&amp;");
+    _out <- replace(_out, "<", "&lt;");
+    _out <- replace(_out, ">", "&gt;");
+    _out <- replace(_out, "\"", "&quot;");
+    _out <- replace(_out, "'", "&#39;");
+    -> _out;
+};
+unescape_html(s) ==> {
+    when type(s) != "str" {
+        throw "unescape_html(s): s must be a string, got " + type(s);
+    }
+    _out <- replace(s, "&lt;", "<");
+    _out <- replace(_out, "&gt;", ">");
+    _out <- replace(_out, "&quot;", "\"");
+    _out <- replace(_out, "&#39;", "'");
+    _out <- replace(_out, "&amp;", "&");
+    -> _out;
+};

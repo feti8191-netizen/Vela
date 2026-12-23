@@ -11,10 +11,10 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **89/89 numbered examples pass** (01–65 language/std, 70–80 art,
-  81–93 tensors/AI, plus a helper module and examples/data/), including
+- **92/92 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–93 tensors/AI, 94–96 grand-sweep tools, plus a helper module), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **35 standard-library modules** in `std/` — 371 public functions,
+- **46 standard-library modules** in `std/` — 471 public functions,
   each module header documenting its contract (bad input throws a
   named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.
@@ -23,10 +23,10 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 - Tests today: the examples act as smoke tests, and the real
   regression gate is committed in `audit-tests/` with documented run
   commands (README Tests section): `audit_suite.vel` (203 checks in
-  31 sections), `std_all.vel` (88 behaviour checks over all 35 std
-  modules), and six `scenarios_*.vel` suites of whole small programs
+  31 sections), `std_all.vel` (99 behaviour checks over all 46 std
+  modules), and seven `scenarios_*.vel` suites of whole small programs
   with exact expected outputs (core 7 programs/46 checks, text 131,
-  collections 194, math 113, system 82, ai 136).
+  collections 194, math 113, system 82, ai 136, grand 77).
 
 ## Working today
 
@@ -43,15 +43,18 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   finite-difference checked (scenarios_ai 136 checks). Remaining
   honestly: GPU execution **unverified on GPU hardware** (deferred
   by the user; no GPU on the dev machine), float64-only tensors
-  (no dtypes/views/strides/mixed precision — native work), conv
-  stride/padding/dilation, LSTM, DataLoader workers/streaming,
-  distributed training, model export/quantization, double-backward,
-  native Windows build.
+  (no dtypes/views/strides/mixed precision — native work),
+  DataLoader workers/streaming, distributed training,
+  double-backward, native Windows build. Conv stride/padding/
+  dilation, LSTM, and int8 quantized export landed in the
+  2026-12-23 grand sweep.
 
 - **Interpreter + REPL** — `./vela file.vel [args...]`, `./vela` for the
-  REPL (`.help`, `.vars`, `.type`, `.load`, `.clear`), `--tokens`,
-  `--version`/`-V`, `--help`/`-h`, `--` argument separator, exit code
-  0/1.
+  REPL (`.help`, `.vars`, `.type`, `.load`, `.clear`), `vela check`,
+  `vela test [dir]`, `vela -e "code"`, `vela -` (stdin), shebangs,
+  `--tokens`, `--version`/`-V`, `--help`/`-h`, `--` separator, exit 0/1.
+  Tail calls reuse the frame (constant-stack tail recursion); regex is
+  a linear-time NFA that cannot hang.
 - **Distinct syntax** — `:=` fixed / `<-` changeable bindings,
   `name(params) ==> body` functions, `when`/`unless`/`until`/`loop`/
   `repeat`, pipe `|>`, maps `%{}`, sets `#{}`, string interpolation
@@ -71,8 +74,9 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   executable (so `std/` works from any project folder).
 - **Builtins** — collections, strings (UTF-8 aware), math, JSON, regex,
   hex/base64, files, environment, and process execution (`run(...)`).
-- **Standard library** — 33 modules in `std/` (list/map/set/str/text/
-  math/stats/json/io/path/time/art and more).
+- **Standard library** — 46 modules in `std/`, including csv, date,
+  hash, url, log, cli, test, stream, fs, regex, and http (plain
+  HTTP; https needs TLS and errors honestly).
 - **Visual art** — `draw W by H { … }` / `canvas`, shapes, gradients,
   deterministic `noise`, `save_art` → BMP/PPM.
 
@@ -182,7 +186,7 @@ checkable, and the examples staying green is a condition of every item.
 | Package manager | Not yet (revisit when the std surface stabilizes; until then `std/` plus relative imports is the whole story) |
 | Debugger / profiler | Not yet (revisit after the bytecode VM, which gives better hooks) |
 | Concurrency — async, channels, threads | Not yet (single-threaded today; revisit only with a design that keeps the readable syntax) |
-| Networking / HTTP | Not yet (no socket surface exists today) |
+| HTTPS / TLS | Not yet (plain HTTP client shipped 2026-12-23; TLS needs a dependency decision) |
 | FFI to native libraries | Not yet |
 | Full formal SPEC for every edge | In progress as a draft (`SPEC.md`); see Near item 5 |
 
@@ -191,10 +195,15 @@ checkable, and the examples staying green is a condition of every item.
 - Interpreted tree-walking: no compile-to-binary step, and performance is
   bounded accordingly until the bytecode VM lands.
 - Single-threaded; no async/channels/threads.
-- No package manager, networking, FFI, debugger, profiler, formatter, or
-  LSP yet.
+- No package manager, FFI, debugger, profiler, formatter, or LSP yet.
+  HTTP is plain `http://` only; no TLS.
 - Numbers are doubles (large integers lose precision); recursion is
-  capped at call depth 2000 with a clean error.
+  capped at call depth 2000 with a clean error, but tail calls run
+  in constant stack.
+- No cycle collector: cyclic values and closures bound in the scope
+  they capture leak until the program ends. Exported mutable module
+  variables are snapshots (functions see live values; `M.counter`
+  does not).
 - POSIX build only (Linux/macOS/WSL); no native Windows build.
 - Imports resolve beside the importing file, then the working
   directory, then `VELA_PATH`, then beside the executable; `std/` is

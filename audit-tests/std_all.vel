@@ -1,5 +1,5 @@
 // =====================================================================
-// Vela std smoke + behaviour suite — all 35 std modules, exercised.
+// Vela std smoke + behaviour suite — all 46 std modules, exercised.
 //
 // WHY THIS FILE EXISTS
 // This file used to only IMPORT each module and print how many names
@@ -518,6 +518,65 @@ check("ai: metrics and scheduler",
       AiModule.lr_scheduler(ai_opt, 10).step() > 0);
 done("ai", AiModule);
 
-// Every one of the 35 modules must have been exercised above.
-check("std_all: all 35 modules exercised", modules_done == 35);
+
+// --- grand sweep modules: csv/date/hash/url/log/cli/test/stream/fs/regex/http
+import "std/csv.vel" as CsvModule;
+check("csv: quoted parse + rows",
+      CsvModule.parse_rows("name,note\nAda,\"a,b\"")[0].note == "a,b");
+done("csv", CsvModule);
+import "std/date.vel" as DateModule;
+check("date: iso + add_days",
+      DateModule.iso(DateModule.add_days(
+          DateModule.parse_iso("2026-12-23"), 7)) == "2026-12-30T00:00:00");
+done("date", DateModule);
+import "std/hash.vel" as HashModule;
+check("hash: sha256 vector",
+      HashModule.sha256("abc") ==
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+done("hash", HashModule);
+import "std/url.vel" as UrlModule;
+check("url: parse + build",
+      UrlModule.build(UrlModule.parse("http://example.com/a?x=1")) ==
+      "http://example.com/a?x=1");
+done("url", UrlModule);
+import "std/log.vel" as LogModule;
+log_lines <- [];
+LogModule.set_sink((l) ==> push(log_lines, l));
+LogModule.info("hello");
+LogModule.set_sink(nil);
+check("log: sink captures", len(log_lines) == 1 and
+      contains(log_lines[0], "INFO hello"));
+done("log", LogModule);
+import "std/cli.vel" as CliModule;
+check("cli: parse flags",
+      CliModule.parse(["-v", "in.txt"],
+          [%{name: "verbose", short: "v", takes: false}]).values.verbose == true);
+done("cli", CliModule);
+import "std/test.vel" as TestModule;
+TestModule.clear();
+TestModule.it("works", () ==> { assert(1 == 1); });
+check("test: runner passes", TestModule.run().passed == 1);
+TestModule.clear();
+done("test", TestModule);
+import "std/stream.vel" as StreamModule;
+check("stream: lazy take",
+      StreamModule.to_list(StreamModule.take(
+          StreamModule.count_from(10), 3)) == [10, 11, 12]);
+done("stream", StreamModule);
+import "std/fs.vel" as FsModule;
+check("fs: is_file/is_dir", FsModule.is_file("vela.cpp") and
+      FsModule.is_dir("std"));
+done("fs", FsModule);
+import "std/regex.vel" as RegexModule;
+check("regex: groups + safe",
+      RegexModule.groups("(\\w+)@(\\w+)", "a@b") == ["a@b", "a", "b"] and
+      RegexModule.matches("^(a+)+$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab") == false);
+done("regex", RegexModule);
+import "std/http.vel" as HttpModule;
+check("http: https honest error", throws(() ==>
+      HttpModule.get("https://example.com")));
+done("http", HttpModule);
+
+// Every one of the 46 modules must have been exercised above.
+check("std_all: all 46 modules exercised", modules_done == 46);
 print("std_all:", passed, "checks passed across", modules_done, "modules");

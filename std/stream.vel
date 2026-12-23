@@ -1,0 +1,146 @@
+// std/stream — lazy sequences: infinite lists, pulled one at a time.
+//
+// Import:  import "std/stream.vel" as Stream;
+//     evens := Stream.filter(Stream.count_from(0), (n) ==> n % 2 == 0);
+//     print(Stream.to_list(Stream.take(evens, 5)));  // [0, 2, 4, 6, 8]
+//
+// A stream is a map with a pull() method returning the next value,
+// or nil when finished. Nothing is computed until you pull.
+
+_stream_make(next_fn) ==> {
+    _state <- %{next_fn: next_fn};
+    -> %{
+        _state: _state,
+        pull: (self) ==> self._state.next_fn()
+    };
+};
+
+// make(next_fn) — stream from your own pull function (nil = done)
+make(next_fn) ==> {
+    when not (next_fn is fn) {
+        throw "stream.make: next_fn must be a function, got " + type(next_fn);
+    }
+    -> _stream_make(next_fn);
+};
+
+// from_list(xs) — stream over a list
+from_list(xs) ==> {
+    when not (xs is arr) {
+        throw "stream.from_list: xs must be a list, got " + type(xs);
+    }
+    _i <- 0;
+    -> _stream_make(() ==> {
+        when _i >= len(xs) { -> nil; }
+        _v := xs[_i];
+        _i <- _i + 1;
+        -> _v;
+    });
+};
+
+// count_from(start, step := 1) — start, start+step, ... forever
+count_from(start, step := 1) ==> {
+    _n <- start;
+    -> _stream_make(() ==> {
+        _v := _n;
+        _n <- _n + step;
+        -> _v;
+    });
+};
+
+// cycle(xs) — repeat a non-empty list forever
+cycle(xs) ==> {
+    when not (xs is arr) or len(xs) == 0 {
+        throw "stream.cycle: xs must be a non-empty list";
+    }
+    _i <- 0;
+    -> _stream_make(() ==> {
+        _v := xs[_i % len(xs)];
+        _i <- _i + 1;
+        -> _v;
+    });
+};
+
+// map(s, f) / filter(s, pred) — lazy transform / keep matching
+map(s, f) ==> _stream_make(() ==> {
+    _v := s.pull();
+    when _v == nil { -> nil; }
+    -> f(_v);
+});
+filter(s, pred) ==> _stream_make(() ==> {
+    _v <- s.pull();
+    until _v == nil or pred(_v) { _v <- s.pull(); }
+    -> _v;
+});
+
+// take(s, n) — at most n values;  drop(s, n) — skip n first
+take(s, n) ==> {
+    _left <- n;
+    -> _stream_make(() ==> {
+        when _left <= 0 { -> nil; }
+        _left <- _left - 1;
+        -> s.pull();
+    });
+};
+drop(s, n) ==> {
+    _dropped <- false;
+    -> _stream_make(() ==> {
+        when not _dropped {
+            _dropped <- true;
+            _i <- 0;
+            until _i >= n { s.pull(); _i <- _i + 1; }
+        }
+        -> s.pull();
+    });
+};
+
+// zip(a, b) — pairs [x, y] until either stream ends
+zip(a, b) ==> _stream_make(() ==> {
+    _x := a.pull();
+    when _x == nil { -> nil; }
+    _y := b.pull();
+    when _y == nil { -> nil; }
+    -> [_x, _y];
+});
+
+// enumerate(s) — [index, value] pairs from 0
+enumerate(s) ==> {
+    _i <- 0;
+    -> _stream_make(() ==> {
+        _v := s.pull();
+        when _v == nil { -> nil; }
+        _pair := [_i, _v];
+        _i <- _i + 1;
+        -> _pair;
+    });
+};
+
+// to_list(s, limit := nil) — pull everything; limit caps infinite streams
+to_list(s, limit := nil) ==> {
+    _out <- [];
+    _v <- s.pull();
+    until _v == nil {
+        push(_out, _v);
+        when limit != nil and len(_out) >= limit { -> _out; }
+        _v <- s.pull();
+    }
+    -> _out;
+};
+
+// each(s, f) — run f on every value;  fold(s, init, f) — reduce
+each(s, f) ==> {
+    _v <- s.pull();
+    until _v == nil {
+        f(_v);
+        _v <- s.pull();
+    }
+    -> nil;
+};
+fold(s, init, f) ==> {
+    _acc <- init;
+    _v <- s.pull();
+    until _v == nil {
+        _acc <- f(_acc, _v);
+        _v <- s.pull();
+    }
+    -> _acc;
+};

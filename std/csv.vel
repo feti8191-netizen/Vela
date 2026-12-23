@@ -1,0 +1,175 @@
+// std/csv — comma-separated values, the spreadsheet text format.
+//
+// Import:  import "std/csv.vel" as Csv;
+//     rows := Csv.parse("name,age\nAda,36\nBo,4");
+//     people := Csv.parse_rows("name,age\nAda,36");
+//     print(people[0].name);            // "Ada"
+//     print(Csv.stringify(rows));
+//
+// Contract: quoted fields ("a,b", "" for a quote), CRLF and a UTF-8
+// BOM are handled. Ragged rows (different field counts) throw naming
+// the line — never silent padding. All values stay strings; convert
+// with num()/try_num() where you need numbers.
+
+_csv_need_text(name, text) ==> {
+    when type(text) != "str" {
+        throw name + ": text must be a string, got " + type(text);
+    }
+    -> true;
+};
+
+// parse(text, sep := ",") -> arr of arr of str
+parse(text, sep := ",") ==> {
+    _csv_need_text("csv.parse", text);
+    when type(sep) != "str" or len(sep) != 1 {
+        throw "csv.parse: sep must be a single character, got " + str(sep);
+    }
+    _t <- text;
+    when starts_with(_t, chr(65279)) { _t <- substr(_t, 3, len(_t) - 3); }
+    _rows <- [];
+    _row <- [];
+    _field <- "";
+    _quoted <- false;
+    _i <- 0;
+    _line <- 1;
+    _n := len(_t);
+    until _i >= _n {
+        _c := substr(_t, _i, 1);
+        when _quoted {
+            when _c == "\"" {
+                when _i + 1 < _n and substr(_t, _i + 1, 1) == "\"" {
+                    _field <- _field + "\"";
+                    _i <- _i + 2;
+                } else {
+                    _quoted <- false;
+                    _i <- _i + 1;
+                }
+            } else {
+                _field <- _field + _c;
+                when _c == "\n" { _line <- _line + 1; }
+                _i <- _i + 1;
+            }
+        } else {
+            when _c == "\"" and _field == "" {
+                _quoted <- true;
+                _i <- _i + 1;
+            } else when _c == sep {
+                push(_row, _field);
+                _field <- "";
+                _i <- _i + 1;
+            } else when _c == "\n" or _c == "\r" {
+                when _c == "\r" and _i + 1 < _n and substr(_t, _i + 1, 1) == "\n" {
+                    _i <- _i + 1;
+                }
+                push(_row, _field);
+                _field <- "";
+                push(_rows, _row);
+                _row <- [];
+                _line <- _line + 1;
+                _i <- _i + 1;
+            } else {
+                _field <- _field + _c;
+                _i <- _i + 1;
+            }
+        }
+    }
+    when _quoted {
+        throw "csv.parse: a quoted field is never closed (started before line " +
+              str(_line) + ") — add the missing closing quote";
+    }
+    when _field != "" or len(_row) > 0 {
+        push(_row, _field);
+        push(_rows, _row);
+    }
+    // Drop a single trailing empty row from a final newline already
+    // handled above; now enforce rectangular shape.
+    when len(_rows) > 0 {
+        _width := len(_rows[0]);
+        _r <- 0;
+        until _r >= len(_rows) {
+            when len(_rows[_r]) != _width {
+                throw "csv.parse: line " + str(_r + 1) + " has " +
+                      str(len(_rows[_r])) + " fields but line 1 has " +
+                      str(_width) + " — every row must have the same count";
+            }
+            _r <- _r + 1;
+        }
+    }
+    -> _rows;
+};
+
+// parse_rows(text, sep := ",") -> arr of maps keyed by the header row
+parse_rows(text, sep := ",") ==> {
+    _rows := parse(text, sep);
+    when len(_rows) == 0 { -> []; }
+    _head := _rows[0];
+    _out <- [];
+    _r <- 1;
+    until _r >= len(_rows) {
+        _m <- %{};
+        _c <- 0;
+        until _c >= len(_head) {
+            _m[_head[_c]] <- _rows[_r][_c];
+            _c <- _c + 1;
+        }
+        push(_out, _m);
+        _r <- _r + 1;
+    }
+    -> _out;
+};
+
+_csv_quote(field, sep) ==> {
+    _s := str(field);
+    when contains(_s, sep) or contains(_s, "\"") or contains(_s, "\n") or contains(_s, "\r") {
+        -> "\"" + replace(_s, "\"", "\"\"") + "\"";
+    }
+    -> _s;
+};
+
+// stringify(rows, sep := ",") -> text, one row per line
+stringify(rows, sep := ",") ==> {
+    when not (rows is arr) {
+        throw "csv.stringify: rows must be a list of lists, got " + type(rows);
+    }
+    _lines <- [];
+    repeat _row in rows {
+        when not (_row is arr) {
+            throw "csv.stringify: every row must be a list, got " + type(_row);
+        }
+        _parts <- [];
+        repeat _f in _row { push(_parts, _csv_quote(_f, sep)); }
+        push(_lines, join(_parts, sep));
+    }
+    when len(_lines) == 0 { -> ""; }
+    -> join(_lines, "\n") + "\n";
+};
+
+// stringify_rows(rows, fields, sep := ",") -> text with a header line
+stringify_rows(rows, fields, sep := ",") ==> {
+    when not (rows is arr) or not (fields is arr) {
+        throw "csv.stringify_rows: rows and fields must both be lists";
+    }
+    _all <- [fields];
+    repeat _row in rows {
+        when not (_row is map) {
+            throw "csv.stringify_rows: every row must be a map, got " + type(_row);
+        }
+        _vals <- [];
+        repeat _f in fields {
+            when not has(_row, _f) {
+                throw "csv.stringify_rows: a row is missing field '" + str(_f) + "'";
+            }
+            push(_vals, _row[_f]);
+        }
+        push(_all, _vals);
+    }
+    -> stringify(_all, sep);
+};
+
+// read(path) -> arr of arr of str;  read_rows(path) -> arr of maps
+read(path) ==> parse(read_file(path));
+read_rows(path) ==> parse_rows(read_file(path));
+
+// write(path, rows) / write_rows(path, rows, fields) -> nil
+write(path, rows) ==> write_file(path, stringify(rows));
+write_rows(path, rows, fields) ==> write_file(path, stringify_rows(rows, fields));

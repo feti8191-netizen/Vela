@@ -82,3 +82,45 @@ assert_near(a, b, tolerance := 0.000001, msg := "assert_near failed") ==> {
     }
     -> true;
 };
+
+// assert_throws(body, part := "", msg) — pass when body() throws;
+// when part is given, the error text must contain it.
+assert_throws(body, part := "", msg := "assert_throws failed") ==> {
+    when not (body is fn) {
+        throw "assert_throws expects a function, got " + type(body);
+    }
+    _threw <- false;
+    _err <- "";
+    try {
+        body();
+    } catch _e {
+        _threw <- true;
+        _err <- str(_e);
+    }
+    when not _threw {
+        throw msg + " (nothing was thrown)";
+    }
+    when part != "" and not contains(_err, part) {
+        throw msg + " (error '" + _err + "' does not contain '" + part + "')";
+    }
+    -> true;
+};
+
+// assert_contains(text, part, msg) — pass when text contains part
+assert_contains(text, part, msg := "assert_contains failed") ==> {
+    when type(text) != "str" or type(part) != "str" {
+        throw "assert_contains expects two strings";
+    }
+    when not contains(text, part) {
+        throw msg + " ('" + text + "' does not contain '" + part + "')";
+    }
+    -> true;
+};
+
+// assert_not_eq(a, b, msg) — pass when a != b
+assert_not_eq(a, b, msg := "assert_not_eq failed") ==> {
+    when a == b {
+        throw msg + " (both are " + str(a) + ")";
+    }
+    -> true;
+};

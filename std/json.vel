@@ -13,10 +13,8 @@
 //   - stringify/stringify_pretty take data and throw when a value has no
 //     JSON form (function, range, enum value, nan, inf, cycle) instead of
 //     silently writing null in its place.
-//   - Numbers are written with 15 significant digits (Vela's printed
-//     form), so a number needing more precision does not round-trip
-//     exactly: parse(stringify(0.123456789012345678)) differs from the
-//     original in the last digits. Ordinary values round-trip fine.
+//   - Numbers are written with 17 significant digits, so they
+//     round-trip exactly: parse(stringify(x)) == x for finite x.
 //   - std/encode to_json/from_json are the same format under other names.
 // This module is self-contained: it imports nothing. Local names carry
 // a _json_ prefix so they can never collide with, or overwrite, a
@@ -51,9 +49,8 @@ parse(s) ==> {
 //            in alphabetical order, so the same data always produces the
 //            same text: stringify(%{b: 2, a: 1}) is "{\"a\":1,\"b\":2}".
 //   returns: the JSON text; parse of it gives the same data back (sets
-//            and records come back as plain lists/maps), except that
-//            numbers are written with 15 significant digits, so a
-//            number needing more precision comes back rounded.
+//            and records come back as plain lists/maps); numbers
+//            round-trip exactly.
 //   throws:  when v holds something JSON cannot represent — a function,
 //            a range, an enum value, nan, inf, a cycle, or nesting
 //            deeper than 200 levels.

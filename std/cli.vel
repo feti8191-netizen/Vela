@@ -1,0 +1,138 @@
+// std/cli — command-line argument parsing with help text.
+//
+// Import:  import "std/cli.vel" as Cli;
+//     spec := [
+//         %{name: "out", short: "o", takes: true, help: "output file"},
+//         %{name: "verbose", short: "v", takes: false, help: "chatty"}
+//     ];
+//     parsed := Cli.parse(args(), spec);
+//     print(parsed.values.out, parsed.rest);
+//
+// Supports --out=x, --out x, -o x, -ox, combined -abc flags, and
+// -- to stop option parsing. Unknown options throw naming the flag.
+
+_cli_find(spec, name, isShort) ==> {
+    repeat _s in spec {
+        when isShort and has(_s, "short") and _s.short == name { -> _s; }
+        when not isShort and _s.name == name { -> _s; }
+    }
+    -> nil;
+};
+
+// parse(argv, spec) -> %{values: map, rest: list}
+parse(argv, spec) ==> {
+    when not (argv is arr) or not (spec is arr) {
+        throw "cli.parse: argv and spec must both be lists";
+    }
+    _values <- %{};
+    repeat _s in spec {
+        when has(_s, "default") { _values[_s.name] <- _s.default; }
+        else when not _s.takes { _values[_s.name] <- false; }
+        else { _values[_s.name] <- nil; }
+    }
+    _rest <- [];
+    _i <- 0;
+    _onlyRest <- false;
+    until _i >= len(argv) {
+        _a := argv[_i];
+        when _onlyRest or type(_a) != "str" or not starts_with(_a, "-") or _a == "-" {
+            push(_rest, _a);
+            _i <- _i + 1;
+        } else when _a == "--" {
+            _onlyRest <- true;
+            _i <- _i + 1;
+        } else when starts_with(_a, "--") {
+            _body := substr(_a, 2, len(_a) - 2);
+            _eq := index_of(_body, "=");
+            _name <- _body;
+            _inline <- nil;
+            when _eq >= 0 {
+                _name <- substr(_body, 0, _eq);
+                _inline <- substr(_body, _eq + 1, len(_body) - _eq - 1);
+            }
+            _s := _cli_find(spec, _name, false);
+            when _s == nil {
+                throw "cli.parse: unknown option --" + _name +
+                      " — run with --help to see the options";
+            }
+            when _s.takes {
+                when _inline != nil {
+                    _values[_s.name] <- _inline;
+                    _i <- _i + 1;
+                } else {
+                    when _i + 1 >= len(argv) {
+                        throw "cli.parse: option --" + _name + " needs a value";
+                    }
+                    _values[_s.name] <- argv[_i + 1];
+                    _i <- _i + 2;
+                }
+            } else {
+                when _inline != nil {
+                    throw "cli.parse: option --" + _name + " is a flag and takes no value";
+                }
+                _values[_s.name] <- true;
+                _i <- _i + 1;
+            }
+        } else {
+            // short options, possibly combined: -v, -o file, -ofile, -abc
+            _chars := substr(_a, 1, len(_a) - 1);
+            _j <- 0;
+            _consumedNext <- false;
+            until _j >= len(_chars) {
+                _ch := substr(_chars, _j, 1);
+                _s := _cli_find(spec, _ch, true);
+                when _s == nil {
+                    throw "cli.parse: unknown option -" + _ch +
+                          " — run with --help to see the options";
+                }
+                when _s.takes {
+                    _restOfArg := substr(_chars, _j + 1, len(_chars) - _j - 1);
+                    when _restOfArg != "" {
+                        _values[_s.name] <- _restOfArg;
+                    } else {
+                        when _i + 1 >= len(argv) {
+                            throw "cli.parse: option -" + _ch + " needs a value";
+                        }
+                        _values[_s.name] <- argv[_i + 1];
+                        _consumedNext <- true;
+                    }
+                    _j <- len(_chars);
+                } else {
+                    _values[_s.name] <- true;
+                    _j <- _j + 1;
+                }
+            }
+            _i <- _i + 1;
+            when _consumedNext { _i <- _i + 1; }
+        }
+    }
+    -> %{values: _values, rest: _rest};
+};
+
+// help_text(spec, prog, about := "") -> usage text
+help_text(spec, prog, about := "") ==> {
+    _lines <- ["Usage: " + prog + " [options]"];
+    when about != "" { push(_lines, ""); push(_lines, about); }
+    push(_lines, "");
+    push(_lines, "Options:");
+    repeat _s in spec {
+        _left <- "  ";
+        when has(_s, "short") { _left <- _left + "-" + _s.short + ", "; }
+        else { _left <- _left + "    "; }
+        _left <- _left + "--" + _s.name;
+        when _s.takes { _left <- _left + " <value>"; }
+        until len(_left) >= 24 { _left <- _left + " "; }
+        _help <- "";
+        when has(_s, "help") { _help <- _s.help; }
+        push(_lines, _left + _help);
+    }
+    -> join(_lines, "\n");
+};
+
+// require(values, name) -> the value, or throw naming the option
+require(values, name) ==> {
+    when not has(values, name) or values[name] == nil {
+        throw "cli: missing required option --" + name;
+    }
+    -> values[name];
+};

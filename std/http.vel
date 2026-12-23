@@ -1,0 +1,54 @@
+// std/http — HTTP client (plain http://; https needs TLS, see below).
+//
+// Import:  import "std/http.vel" as Http;
+//     r := Http.get("http://127.0.0.1:8000/data");
+//     print(r.status, r.body);
+//     r2 := Http.post_json(url, %{name: "Ada"});
+//
+// Returns %{status, headers, body}; an HTTP error status (404, 500)
+// is a normal result, not a throw. Transport failure throws naming
+// the URL. https:// throws with guidance: Vela does not bundle TLS
+// yet, so use http:// or run_argv(["curl", ...]) for https.
+
+_http_req := http_request;
+
+// request(method, url, opts := %{}) — opts: body, headers, timeout_ms
+request(method, url, opts := %{}) ==> {
+    when type(method) != "str" or type(url) != "str" {
+        throw "http.request: method and url must be strings";
+    }
+    _body <- nil;
+    _headers <- nil;
+    _timeout <- 10000;
+    when has(opts, "body") { _body <- opts.body; }
+    when has(opts, "headers") { _headers <- opts.headers; }
+    when has(opts, "timeout_ms") { _timeout <- opts.timeout_ms; }
+    -> _http_req(method, url, _body, _headers, _timeout);
+};
+
+// get(url, opts := %{}) / post(url, body, opts := %{})
+get(url, opts := %{}) ==> request("GET", url, opts);
+post(url, body, opts := %{}) ==> {
+    _o <- opts;
+    _o["body"] <- body;
+    -> request("POST", url, _o);
+};
+
+// get_json(url, opts := %{}) -> parsed JSON body (throws on bad JSON)
+get_json(url, opts := %{}) ==> {
+    _r := get(url, opts);
+    when _r.status < 200 or _r.status >= 300 {
+        throw "http.get_json: " + url + " answered status " + str(_r.status);
+    }
+    -> json_parse(_r.body);
+};
+
+// post_json(url, value, opts := %{}) -> response map
+post_json(url, value, opts := %{}) ==> {
+    _o <- opts;
+    _h <- %{};
+    when has(_o, "headers") { _h <- _o.headers; }
+    _h["Content-Type"] <- "application/json";
+    _o["headers"] <- _h;
+    -> post(url, json_stringify(value), _o);
+};

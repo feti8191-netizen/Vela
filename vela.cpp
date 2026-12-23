@@ -20,6 +20,13 @@
 #include <limits.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <cerrno>
+#include <bitset>
+#include <sys/socket.h>
+#include <netdb.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -536,14 +543,97 @@ struct NativeFunction {
 // ---------------------------------------------------------------------------
 // Environment
 // ---------------------------------------------------------------------------
+// Variable storage: most scopes hold a handful of names, so a small
+// vector with linear search beats a hash map (which allocates a bucket
+// array plus a node per name on every function call). Past 32 names an
+// index map is built so module/global scopes stay fast.
+struct Vars {
+    std::vector<std::pair<std::string, Value>> entries;
+    std::unordered_map<std::string, size_t> index;
+    using iterator = std::vector<std::pair<std::string, Value>>::iterator;
+    using const_iterator = std::vector<std::pair<std::string, Value>>::const_iterator;
+    iterator begin() { return entries.begin(); }
+    iterator end() { return entries.end(); }
+    const_iterator begin() const { return entries.begin(); }
+    const_iterator end() const { return entries.end(); }
+    size_t size() const { return entries.size(); }
+    bool empty() const { return entries.empty(); }
+    iterator find(const std::string& name) {
+        if (!index.empty()) {
+            auto it = index.find(name);
+            return it == index.end() ? entries.end() : entries.begin() + (long)it->second;
+        }
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+            if (it->first == name) return it;
+        return entries.end();
+    }
+    const_iterator find(const std::string& name) const {
+        if (!index.empty()) {
+            auto it = index.find(name);
+            return it == index.end() ? entries.end() : entries.begin() + (long)it->second;
+        }
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+            if (it->first == name) return it;
+        return entries.end();
+    }
+    size_t count(const std::string& name) const {
+        return find(name) == entries.end() ? 0 : 1;
+    }
+    Value& at(const std::string& name) { return find(name)->second; }
+    Value& operator[](const std::string& name) {
+        auto it = find(name);
+        if (it != entries.end()) return it->second;
+        entries.push_back({name, Value::Nil()});
+        if (entries.size() == 33) {
+            for (size_t i = 0; i < entries.size(); i++) index[entries[i].first] = i;
+        } else if (!index.empty()) {
+            index[name] = entries.size() - 1;
+        }
+        return entries.back().second;
+    }
+};
+
 struct Env {
     EnvPtr parent;
-    std::unordered_map<std::string, Value> vars;
-    std::unordered_set<std::string> consts;
+    Vars vars;
+    struct NameSet {
+        std::vector<std::string> names;
+        size_t count(const std::string& n) const {
+            for (auto& x : names) if (x == n) return 1;
+            return 0;
+        }
+        void insert(const std::string& n) { if (!count(n)) names.push_back(n); }
+        void erase(const std::string& n) {
+            for (size_t i = 0; i < names.size(); i++)
+                if (names[i] == n) { names.erase(names.begin() + (long)i); return; }
+        }
+    };
+    struct DeclKinds {
+        std::vector<std::pair<std::string, std::string>> entries;
+        using iterator = std::vector<std::pair<std::string, std::string>>::iterator;
+        iterator begin() { return entries.begin(); }
+        iterator end() { return entries.end(); }
+        iterator find(const std::string& n) {
+            for (auto it = entries.begin(); it != entries.end(); ++it)
+                if (it->first == n) return it;
+            return entries.end();
+        }
+        void erase(const std::string& n) {
+            auto it = find(n);
+            if (it != entries.end()) entries.erase(it);
+        }
+        std::string& operator[](const std::string& n) {
+            auto it = find(n);
+            if (it != entries.end()) return it->second;
+            entries.push_back({n, ""});
+            return entries.back().second;
+        }
+    };
+    NameSet consts;
     // name -> "function"/"record"/"enum"/"trait" for declarations made
     // in this scope, so a declaration can replace an earlier declaration
     // of the same kind but never silently overwrite a := / <- variable.
-    std::unordered_map<std::string, std::string> declKinds;
+    DeclKinds declKinds;
 
     explicit Env(EnvPtr p = nullptr) : parent(std::move(p)) {}
 
@@ -578,6 +668,7 @@ struct Env {
 // Control-flow signals
 // ---------------------------------------------------------------------------
 struct ReturnSignal   { Value value; };
+struct TailCallSignal { Value callee; std::vector<Value> args; int line = 0; std::vector<std::string> returnTypes; };
 struct BreakSignal    {};
 struct ContinueSignal {};
 struct ErrorSignal    { Value value; int line = 0; };
@@ -644,6 +735,7 @@ struct CallExpr : Expr {
         for (auto& e : a) args.push_back({"", std::move(e)});
     }
     Value eval(const EnvPtr& env, Interpreter& I) override;
+    void prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut);
 };
 
 struct IndexExpr : Expr {
@@ -962,6 +1054,7 @@ struct ImportStmt : Stmt {
 
 struct RecordConstructExpr : Expr {
     std::string typeName;
+    std::string qualifier; // namespace for new T.Point{...}, empty if plain
     std::vector<std::pair<std::string, ExprPtr>> fields;
     RecordConstructExpr(std::string t, std::vector<std::pair<std::string, ExprPtr>> f, int l)
         : typeName(std::move(t)), fields(std::move(f)) { line = l; }
@@ -1000,6 +1093,8 @@ struct Interpreter {
     EnvPtr global;
     int depth = 0;
     int maxDepth = 2000;
+    int tryDepth = 0;   // >0 inside try: tail calls must not skip catch
+    int funcDepth = 0;  // >0 inside a user function body
     std::mt19937_64 rng;
     std::unordered_map<std::string, std::shared_ptr<RecordType>> recordTypes;
     long long nextRecordId = 1;
@@ -1014,14 +1109,21 @@ struct Interpreter {
     std::vector<std::string> dirStack;
     std::vector<std::pair<EnvPtr, StmtPtr>> defers;
     size_t deferScope = 0;
-    std::vector<std::string> callStack;
-    std::vector<std::string> errorStack; // snapshot for error reporting after unwind
+    struct FrameInfo {
+        std::string name; int line = 0;
+        std::string format() const {
+            return name + " (line " + std::to_string(line) + ")";
+        }
+    };
+    std::vector<FrameInfo> callStack;
+    std::vector<FrameInfo> errorStack; // snapshot for error reporting after unwind
     std::unordered_set<std::string> loadingModules;
     std::vector<std::string> fileStack; // module files being loaded
 
     Interpreter();
     void run(const std::vector<StmtPtr>& program);
     Value call(const Value& callee, std::vector<Value>& args, int line);
+    Value callOnce(const Value& callee, std::vector<Value>& args, int line);
     EnvPtr loadModule(const std::string& path, int line);
 };
 
@@ -1351,6 +1453,14 @@ static bool valuesEqual(const Value& a0, const Value& b0) {
             case Value::Kind::Map: {
                 if (a.map == b.map) break;
                 if (a.map->size() != b.map->size()) return false;
+                // Sets compare by member identity keys, so #{nan} ==
+                // #{nan} agrees with set_has/union (nan != nan as a
+                // number, but it is the same set member).
+                if (a.map->count("__set") && b.map->count("__set")) {
+                    for (const auto& kv : *a.map)
+                        if (!b.map->count(kv.first)) return false;
+                    break;
+                }
                 if (!seenPairs.insert(pairKey(a.map.get(), b.map.get())).second) break;
                 for (const auto& kv : *a.map) {
                     auto it = b.map->find(kv.first);
@@ -2705,7 +2815,7 @@ Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     throw RuntimeError(line, "unknown unary operator '" + op + "'");
 }
 
-Value CallExpr::eval(const EnvPtr& env, Interpreter& I) {
+void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut) {
     Value calleeVal;
     Value methodSelf;
     bool hasSelf = false;
@@ -2776,7 +2886,7 @@ Value CallExpr::eval(const EnvPtr& env, Interpreter& I) {
             if (!filled[i])
                 throw RuntimeError(line, "missing argument '" + names[i] +
                                    "' for '" + callee.native->displayName + "'");
-        return I.call(callee, vals, line);
+        calleeOut = callee; argsOut = vals; return;
     }
 
     if (anyNamed && callee.kind == Value::Kind::Func) {
@@ -2860,13 +2970,19 @@ Value CallExpr::eval(const EnvPtr& env, Interpreter& I) {
                 throw RuntimeError(line, "missing argument '" + fn->params[i].name + "'");
             }
         }
-        return I.call(callee, ordered, line);
+        calleeOut = callee; argsOut = ordered; return;
     }
 
     std::vector<Value> vals;
     if (hasSelf) vals.push_back(methodSelf);
     vals.reserve(vals.size() + args.size());
     for (const auto& a : args) vals.push_back(a.expr->eval(env, I));
+    calleeOut = callee; argsOut = vals;
+}
+
+Value CallExpr::eval(const EnvPtr& env, Interpreter& I) {
+    Value callee; std::vector<Value> vals;
+    prepare(env, I, callee, vals);
     return I.call(callee, vals, line);
 }
 
@@ -3424,6 +3540,10 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
                 double step = val.rangeStep == 0 ? 1.0 : val.rangeStep;
                 double count = rangeCount(val.rangeStart, val.rangeEnd,
                                           step, val.rangeIncl);
+                if (count > 10000000)
+                    throw RuntimeError(line, "range spread would build " +
+                        std::to_string(static_cast<long long>(count)) +
+                        " values — too many to hold in memory; repeat over the range instead of spreading it");
                 for (double k = 0; k < count; k += 1)
                     v->push_back(Value::Num(val.rangeStart + k * step));
             } else if (val.kind == Value::Kind::Tensor) {
@@ -3528,6 +3648,17 @@ Value BlockStmt::exec(const EnvPtr& env, Interpreter& I) {
             catch (...) { extra = "unknown error"; }
             throw RuntimeError(orig.line, std::string(orig.what()) +
                                " (also, a defer failed: " + extra + ")");
+        }
+        throw;
+    } catch (const ErrorSignal& orig) {
+        if (auto e = runDefers()) {
+            std::string extra;
+            try { std::rethrow_exception(e); }
+            catch (const RuntimeError& de) { extra = de.what(); }
+            catch (const ErrorSignal& de) { extra = de.value.toString(false); }
+            catch (...) { extra = "unknown error"; }
+            throw ErrorSignal{Value::Str(orig.value.toString(false) +
+                               " (also, a defer failed: " + extra + ")"), orig.line};
         }
         throw;
     } catch (...) {
@@ -3753,10 +3884,12 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
             EnvPtr iter = std::make_shared<Env>(env);
             if (!destructure.empty()) {
                 if (v.kind == Value::Kind::Arr) {
-                    for (size_t i = 0; i < destructure.size(); i++) {
-                        Value el = (i < v.arr->size()) ? (*v.arr)[i] : Value::Nil();
-                        iter->define(destructure[i], el, false);
-                    }
+                    if (v.arr->size() < destructure.size())
+                        throw RuntimeError(line, "cannot destructure " +
+                            std::to_string(v.arr->size()) + " values into " +
+                            std::to_string(destructure.size()) + " names in repeat");
+                    for (size_t i = 0; i < destructure.size(); i++)
+                        iter->define(destructure[i], (*v.arr)[i], false);
                 } else if (v.kind == Value::Kind::Map) {
                     // pair-like map: prefer [k,v] from keys "0","1" or first two entries
                     for (size_t i = 0; i < destructure.size(); i++) {
@@ -3789,10 +3922,12 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
             EnvPtr iter = std::make_shared<Env>(env);
             if (!destructure.empty()) {
                 if (v.kind == Value::Kind::Arr) {
-                    for (size_t i = 0; i < destructure.size(); i++) {
-                        Value el = (i < v.arr->size()) ? (*v.arr)[i] : Value::Nil();
-                        iter->define(destructure[i], el, false);
-                    }
+                    if (v.arr->size() < destructure.size())
+                        throw RuntimeError(line, "cannot destructure " +
+                            std::to_string(v.arr->size()) + " values into " +
+                            std::to_string(destructure.size()) + " names in repeat");
+                    for (size_t i = 0; i < destructure.size(); i++)
+                        iter->define(destructure[i], (*v.arr)[i], false);
                 } else if (v.kind == Value::Kind::Map) {
                     for (size_t i = 0; i < destructure.size(); i++) {
                         auto kit = v.map->find(std::to_string(i));
@@ -3957,6 +4092,18 @@ Value FuncDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
 }
 
 Value ReturnStmt::exec(const EnvPtr& env, Interpreter& I) {
+    // Tail call: `-> f(args);` as the last act of a function reuses the
+    // frame (trampoline in Interpreter::call), so tail recursion runs in
+    // constant stack. Skipped inside try, where catch must see errors.
+    if (value && I.funcDepth > 0 && I.tryDepth == 0) {
+        if (auto ce = dynamic_cast<CallExpr*>(value.get())) {
+            Value callee; std::vector<Value> vals;
+            ce->prepare(env, I, callee, vals);
+            if (callee.kind == Value::Kind::Func)
+                throw TailCallSignal{callee, vals, ce->line, {}};
+            throw ReturnSignal{I.call(callee, vals, ce->line)};
+        }
+    }
     Value v = value ? value->eval(env, I) : Value::Nil();
     throw ReturnSignal{v};
 }
@@ -3989,7 +4136,11 @@ Value ThrowStmt::exec(const EnvPtr& env, Interpreter& I) {
 
 Value TryCatchStmt::exec(const EnvPtr& env, Interpreter& I) {
     try {
-        return tryBlock->exec(env, I);
+        I.tryDepth++;
+        Value r;
+        try { r = tryBlock->exec(env, I); } catch (...) { I.tryDepth--; throw; }
+        I.tryDepth--;
+        return r;
     } catch (const ErrorSignal& e) {
         I.errorStack.clear();
         auto local = std::make_shared<Env>(env);
@@ -4131,6 +4282,11 @@ Value ImportStmt::exec(const EnvPtr& env, Interpreter& I) {
 }
 
 Value RecordConstructExpr::eval(const EnvPtr& env, Interpreter& I) {
+    if (!qualifier.empty()) {
+        Value* ns = env->lookup(qualifier);
+        if (!ns || ns->kind != Value::Kind::Map || !ns->map->count(typeName))
+            throw RuntimeError(line, "namespace '" + qualifier + "' has no record '" + typeName + "'");
+    }
     auto it = I.recordTypes.find(typeName);
     if (it == I.recordTypes.end()) {
         throw RuntimeError(line, "unknown record type '" + typeName + "'");
@@ -4173,8 +4329,31 @@ struct DepthGuard {
 };
 } // namespace
 
-Value Interpreter::call(const Value& callee, std::vector<Value>& args, int line) {
+Value Interpreter::call(const Value& calleeIn, std::vector<Value>& argsIn, int lineIn) {
+    Value callee = calleeIn;
+    std::vector<Value> args = argsIn;
+    int line = lineIn;
+    std::vector<std::pair<std::string,int>> pendingReturnTypes;
+    while (true) {
+        try {
+            Value result = callOnce(callee, args, line);
+            for (auto& rt : pendingReturnTypes) checkType(result, rt.first, rt.second, true);
+            return result;
+        } catch (TailCallSignal& t) {
+            for (auto& rt : t.returnTypes) pendingReturnTypes.push_back({rt, t.line});
+            callee = t.callee; args = t.args; line = t.line;
+        }
+    }
+}
+
+Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int line) {
     if (callee.kind == Value::Kind::Native) {
+        // A native that calls back into user code (map/filter/reduce/...)
+        // uses several C++ stack frames per Vela level. Charge extra
+        // depth so callback-routed recursion hits the clean limit
+        // instead of overflowing the real stack (segfault at ~1800).
+        depth += 2;
+        struct NativeDepthGuard { int& d; ~NativeDepthGuard() { d -= 2; } } ndg{depth};
         try {
             return callee.native->fn(args);
         } catch (const RuntimeError& e) {
@@ -4239,21 +4418,30 @@ Value Interpreter::call(const Value& callee, std::vector<Value>& args, int line)
 
     DepthGuard guard(depth);
     if (depth > maxDepth) throw RuntimeError(line, "maximum call depth exceeded (limit " + std::to_string(maxDepth) + ")");
-    callStack.push_back((fn->name.empty() ? std::string("<lambda>") : fn->name) + " (line " + std::to_string(line) + ")");
+    callStack.push_back({fn->name.empty() ? std::string("<lambda>") : fn->name, line});
 
     Value result = Value::Nil();
+    funcDepth++;
     try {
         if (fn->body) fn->body->exec(callEnv, *this);
+    } catch (TailCallSignal& t) {
+        funcDepth--;
+        callStack.pop_back();
+        if (!fn->returnType.empty()) t.returnTypes.push_back(fn->returnType);
+        throw;
     } catch (const ReturnSignal& r) {
         result = r.value;
     } catch (const BreakSignal&) {
+        funcDepth--;
         callStack.pop_back();
         throw RuntimeError(line, "'stop'/'bail' only works inside a loop or repeat");
     } catch (const ContinueSignal&) {
+        funcDepth--;
         callStack.pop_back();
         throw RuntimeError(line, "'next'/'skip' only works inside a loop or repeat");
     } catch (const RuntimeError& e) {
         if (errorStack.empty()) errorStack = callStack;
+        funcDepth--;
         callStack.pop_back();
         // An error inside a module function used to be reported against
         // the import line in the main file. Keep the call-site line and
@@ -4266,10 +4454,12 @@ Value Interpreter::call(const Value& callee, std::vector<Value>& args, int line)
         throw;
     } catch (...) {
         if (errorStack.empty()) errorStack = callStack;
+        funcDepth--;
         callStack.pop_back();
         throw;
     }
 
+    funcDepth--;
     callStack.pop_back();
     checkType(result, fn->returnType, line, true);
     return result;
@@ -4541,6 +4731,408 @@ static bool savePPM(const std::string& path) {
 }
 } // namespace vela_art
 
+// ---------------------------------------------------------------------------
+// Safe regex engine (Thompson NFA / Pike VM).
+//
+// std::regex backtracks: re_match("^(a+)+$", "aaaa...b") hangs for
+// minutes on a 30-char string (measured 2026-12-23). This engine runs
+// in time linear in the text length for every pattern, so no pattern
+// can hang a Vela program. Supported: literals, ., ^, $, character
+// classes [a-z] [^...], escapes \d \D \w \W \s \S \n \t \r and
+// escaped punctuation, capturing groups (...), non-capturing (?:...),
+// alternation |, quantifiers * + ? {m} {m,} {m,n} with lazy forms
+// (*? +? ?? {m,n}?). Backreferences and lookaround are rejected with
+// a clear error: they are exactly what makes backtracking explode.
+// Matching is byte-based (UTF-8 text matches byte by byte), as before.
+// ---------------------------------------------------------------------------
+namespace vela_re {
+struct ReError { std::string msg; };
+struct Node {
+    enum Kind { Empty, CharClass, AssertStart, AssertEnd, Concat, Alt, Repeat, Group } kind = Empty;
+    std::bitset<256> cls;
+    std::vector<std::shared_ptr<Node>> kids;
+    std::shared_ptr<Node> child;
+    int mn = 0, mx = 0; bool greedy = true; int group = 0;
+};
+using NodePtr = std::shared_ptr<Node>;
+static NodePtr mk(Node::Kind k) { auto n = std::make_shared<Node>(); n->kind = k; return n; }
+static std::bitset<256> classFor(char c) {
+    std::bitset<256> b;
+    auto range = [&](int lo, int hi) { for (int i = lo; i <= hi; i++) b.set(i); };
+    switch (c) {
+        case 'd': case 'D': range('0','9'); break;
+        case 'w': case 'W': range('a','z'); range('A','Z'); range('0','9'); b.set('_'); break;
+        case 's': case 'S': for (char s : {' ','\t','\n','\r','\f','\v'}) b.set((unsigned char)s); break;
+    }
+    if (c=='D'||c=='W'||c=='S') b.flip();
+    return b;
+}
+struct Parser {
+    std::string p; size_t i = 0; int groups = 0;
+    explicit Parser(std::string pat) : p(std::move(pat)) {}
+    [[noreturn]] void fail(const std::string& m) { throw ReError{m}; }
+    char peek() { return i < p.size() ? p[i] : '\0'; }
+    char get() { return i < p.size() ? p[i++] : '\0'; }
+    NodePtr parseAlt() {
+        auto first = parseConcat();
+        if (peek() != '|') return first;
+        auto alt = mk(Node::Alt); alt->kids.push_back(first);
+        while (peek() == '|') { i++; alt->kids.push_back(parseConcat()); }
+        return alt;
+    }
+    NodePtr parseConcat() {
+        auto cat = mk(Node::Concat);
+        while (i < p.size() && peek() != '|' && peek() != ')')
+            cat->kids.push_back(parseRepeat());
+        if (cat->kids.empty()) return mk(Node::Empty);
+        if (cat->kids.size() == 1) return cat->kids[0];
+        return cat;
+    }
+    NodePtr parseRepeat() {
+        auto atom = parseAtom();
+        while (true) {
+            char c = peek();
+            int mn, mx;
+            if (c == '*') { i++; mn = 0; mx = -1; }
+            else if (c == '+') { i++; mn = 1; mx = -1; }
+            else if (c == '?') { i++; mn = 0; mx = 1; }
+            else if (c == '{') {
+                size_t save = i; i++;
+                std::string a, b; bool comma = false;
+                while (isdigit((unsigned char)peek())) a += get();
+                if (peek() == ',') { comma = true; i++; while (isdigit((unsigned char)peek())) b += get(); }
+                if (peek() != '}' || a.empty()) { i = save; break; } // literal '{'
+                i++;
+                mn = std::stoi(a);
+                mx = comma ? (b.empty() ? -1 : std::stoi(b)) : mn;
+                if (mx >= 0 && mx < mn) fail("regex repeat {" + a + "," + b + "} has max smaller than min");
+                if (mn > 1000 || mx > 1000) fail("regex repeat count over 1000 is not supported");
+            } else break;
+            if (atom->kind == Node::AssertStart || atom->kind == Node::AssertEnd)
+                fail("regex quantifier cannot follow ^ or $");
+            auto rep = mk(Node::Repeat);
+            rep->child = atom; rep->mn = mn; rep->mx = mx;
+            if (peek() == '?') { i++; rep->greedy = false; }
+            atom = rep;
+        }
+        return atom;
+    }
+    NodePtr charNode(std::bitset<256> cls) { auto n = mk(Node::CharClass); n->cls = cls; return n; }
+    NodePtr parseAtom() {
+        char c = get();
+        if (c == '(') {
+            bool capturing = true;
+            if (peek() == '?') {
+                i++;
+                if (peek() == ':') { i++; capturing = false; }
+                else fail("regex lookaround / (?...) constructs are not supported — Vela regex is linear-time and has no backtracking; rewrite without lookahead");
+            }
+            int g = capturing ? ++groups : 0;
+            auto inner = parseAlt();
+            if (get() != ')') fail("regex is missing a closing )");
+            if (!capturing) return inner;
+            auto n = mk(Node::Group); n->group = g; n->child = inner; return n;
+        }
+        if (c == '[') return parseClass();
+        if (c == '.') { std::bitset<256> b; b.set(); b.reset('\n'); return charNode(b); }
+        if (c == '^') return mk(Node::AssertStart);
+        if (c == '$') return mk(Node::AssertEnd);
+        if (c == '\\') return parseEscape(false);
+        if (c == '*' || c == '+' || c == '?')
+            fail(std::string("regex quantifier '") + c + "' has nothing before it");
+        if (c == '\0') fail("regex ended unexpectedly");
+        std::bitset<256> b; b.set((unsigned char)c); return charNode(b);
+    }
+    NodePtr parseEscape(bool inClass) {
+        char c = get();
+        if (c == '\0') fail("regex ends with a lone backslash");
+        if (c=='d'||c=='D'||c=='w'||c=='W'||c=='s'||c=='S') return charNode(classFor(c));
+        if (c >= '1' && c <= '9')
+            fail("regex backreferences (\\" + std::string(1,c) + ") are not supported — Vela regex is linear-time; match the text directly instead");
+        std::bitset<256> b;
+        switch (c) {
+            case 'n': b.set('\n'); break;
+            case 't': b.set('\t'); break;
+            case 'r': b.set('\r'); break;
+            case 'f': b.set('\f'); break;
+            case 'v': b.set('\v'); break;
+            case '0': b.set(0); break;
+            case 'b': case 'B':
+                if (!inClass) fail("regex word-boundary \\b is not supported yet");
+                b.set('\b'); break;
+            default:
+                if (isalnum((unsigned char)c)) fail(std::string("unknown regex escape \\") + c);
+                b.set((unsigned char)c); break;
+        }
+        return charNode(b);
+    }
+    NodePtr parseClass() {
+        bool neg = false;
+        if (peek() == '^') { neg = true; i++; }
+        std::bitset<256> b;
+        bool first = true;
+        while (true) {
+            if (i >= p.size()) fail("regex character class [ is missing a closing ]");
+            if (peek() == ']' && !first) { i++; break; }
+            first = false;
+            std::bitset<256> lo;
+            int loCh = -1;
+            if (peek() == '\\') {
+                i++;
+                char e = peek();
+                if (e=='d'||e=='D'||e=='w'||e=='W'||e=='s'||e=='S') { lo = classFor(get()); }
+                else { auto n = parseEscape(true); lo = n->cls;
+                       for (int k = 0; k < 256; k++) if (lo.test(k)) loCh = k; }
+            } else {
+                loCh = (unsigned char)get(); lo.set(loCh);
+            }
+            if (loCh >= 0 && peek() == '-' && i + 1 < p.size() && p[i+1] != ']') {
+                i++; // '-'
+                int hiCh;
+                if (peek() == '\\') { i++; auto n = parseEscape(true); hiCh = -1;
+                    for (int k = 0; k < 256; k++) if (n->cls.test(k)) hiCh = k;
+                    if (hiCh < 0) fail("regex class range needs single characters on both sides of -");
+                } else hiCh = (unsigned char)get();
+                if (hiCh < loCh) fail("regex class range is backwards (start after end)");
+                for (int k = loCh; k <= hiCh; k++) b.set(k);
+            } else b |= lo;
+        }
+        if (neg) b.flip();
+        return charNode(b);
+    }
+};
+struct Inst {
+    enum Op { CharClass, Split, Jmp, Save, AssertStart, AssertEnd, Match } op;
+    std::bitset<256> cls{}; int x = -1, y = -1; int slot = 0;
+};
+struct Frag { int start; std::vector<std::pair<int,int>> outs; }; // (inst, 0=x 1=y)
+struct Compiler {
+    std::vector<Inst> prog;
+    int emit(Inst in) {
+        if (prog.size() > 20000) throw ReError{"regex is too large (over 20000 states)"};
+        prog.push_back(in); return (int)prog.size() - 1;
+    }
+    void patch(const std::vector<std::pair<int,int>>& outs, int target) {
+        for (auto& o : outs) (o.second == 0 ? prog[o.first].x : prog[o.first].y) = target;
+    }
+    Frag compile(const NodePtr& n) {
+        switch (n->kind) {
+            case Node::Empty: { Inst in{Inst::Jmp}; int id = emit(in); return {id, {{id,0}}}; }
+            case Node::CharClass: { Inst in{Inst::CharClass}; in.cls = n->cls; int id = emit(in); return {id, {{id,0}}}; }
+            case Node::AssertStart: { Inst in{Inst::AssertStart}; int id = emit(in); return {id, {{id,0}}}; }
+            case Node::AssertEnd: { Inst in{Inst::AssertEnd}; int id = emit(in); return {id, {{id,0}}}; }
+            case Node::Concat: {
+                Frag cur = compile(n->kids[0]);
+                int start = cur.start;
+                for (size_t k = 1; k < n->kids.size(); k++) {
+                    Frag nxt = compile(n->kids[k]);
+                    patch(cur.outs, nxt.start); cur = nxt;
+                }
+                return {start, cur.outs};
+            }
+            case Node::Alt: {
+                Frag acc = compile(n->kids[0]);
+                for (size_t k = 1; k < n->kids.size(); k++) {
+                    Frag nxt = compile(n->kids[k]);
+                    Inst sp{Inst::Split}; sp.x = acc.start; sp.y = nxt.start;
+                    int id = emit(sp);
+                    std::vector<std::pair<int,int>> outs = acc.outs;
+                    outs.insert(outs.end(), nxt.outs.begin(), nxt.outs.end());
+                    acc = {id, outs};
+                }
+                return acc;
+            }
+            case Node::Group: {
+                Inst s1{Inst::Save}; s1.slot = 2 * n->group; int a = emit(s1);
+                Frag inner = compile(n->child);
+                prog[a].x = inner.start;
+                Inst s2{Inst::Save}; s2.slot = 2 * n->group + 1; int b = emit(s2);
+                patch(inner.outs, b);
+                return {a, {{b,0}}};
+            }
+            case Node::Repeat: return compileRepeat(n);
+        }
+        return {0, {}};
+    }
+    Frag star(const NodePtr& child, bool greedy) {
+        Frag inner = compile(child);
+        Inst sp{Inst::Split};
+        sp.x = greedy ? inner.start : -1;
+        sp.y = greedy ? -1 : inner.start;
+        int id = emit(sp);
+        patch(inner.outs, id);
+        return {id, {{id, greedy ? 1 : 0}}};
+    }
+    Frag quest(const NodePtr& child, bool greedy) {
+        Frag inner = compile(child);
+        Inst sp{Inst::Split};
+        sp.x = greedy ? inner.start : -1;
+        sp.y = greedy ? -1 : inner.start;
+        int id = emit(sp);
+        auto outs = inner.outs; outs.push_back({id, greedy ? 1 : 0});
+        return {id, outs};
+    }
+    Frag compileRepeat(const NodePtr& n) {
+        // Expand {m,n}: m copies, then star (n=-1) or (n-m) optional copies.
+        std::vector<Frag> parts;
+        for (int k = 0; k < n->mn; k++) parts.push_back(compile(n->child));
+        if (n->mx < 0) {
+            if (n->mn == 0) return star(n->child, n->greedy);
+            parts.push_back(star(n->child, n->greedy));
+        } else {
+            for (int k = n->mn; k < n->mx; k++) parts.push_back(quest(n->child, n->greedy));
+        }
+        if (parts.empty()) { Inst in{Inst::Jmp}; int id = emit(in); return {id, {{id,0}}}; }
+        int start = parts[0].start;
+        for (size_t k = 1; k < parts.size(); k++) patch(parts[k-1].outs, parts[k].start);
+        return {start, parts.back().outs};
+    }
+};
+struct Regex {
+    std::vector<Inst> prog; int groups = 0;
+    explicit Regex(const std::string& pattern) {
+        Parser parser(pattern);
+        NodePtr ast = parser.parseAlt();
+        if (parser.i < pattern.size())
+            throw ReError{"regex has an unmatched ) — check the parentheses"};
+        groups = parser.groups;
+        Compiler c;
+        Inst s0{Inst::Save}; s0.slot = 0; int a = c.emit(s0);
+        Frag body = c.compile(ast);
+        c.prog[a].x = body.start;
+        Inst s1{Inst::Save}; s1.slot = 1; int b = c.emit(s1);
+        c.patch(body.outs, b);
+        Inst m{Inst::Match}; int mid = c.emit(m);
+        c.prog[b].x = mid;
+        prog = std::move(c.prog);
+    }
+    struct Thread { int pc; std::vector<int> caps; };
+    void addThread(std::vector<Thread>& list, std::vector<char>& seen,
+                   int pc, std::vector<int> caps, int pos, int textLen) const {
+        if (pc < 0 || seen[pc]) return;
+        seen[pc] = 1;
+        const Inst& in = prog[pc];
+        switch (in.op) {
+            case Inst::Jmp: addThread(list, seen, in.x, caps, pos, textLen); break;
+            case Inst::Split:
+                addThread(list, seen, in.x, caps, pos, textLen);
+                addThread(list, seen, in.y, caps, pos, textLen);
+                break;
+            case Inst::Save: {
+                caps[in.slot] = pos;
+                addThread(list, seen, in.x, caps, pos, textLen);
+                break;
+            }
+            case Inst::AssertStart:
+                if (pos == 0) addThread(list, seen, in.x, caps, pos, textLen);
+                break;
+            case Inst::AssertEnd:
+                if (pos == textLen) addThread(list, seen, in.x, caps, pos, textLen);
+                break;
+            default: list.push_back({pc, std::move(caps)}); break;
+        }
+    }
+    // Leftmost-first search starting at or after `from`.
+    // Returns caps (2*(groups+1) slots, -1 = unset) or empty if no match.
+    std::vector<int> search(const std::string& text, int from = 0) const {
+        int n = (int)text.size();
+        std::vector<Thread> clist, nlist;
+        std::vector<int> matched;
+        for (int pos = from; pos <= n; pos++) {
+            if (matched.empty()) {
+                std::vector<char> seen(prog.size(), 0);
+                for (auto& t : clist) seen[t.pc] = 1;
+                std::vector<int> caps(2 * (groups + 1), -1);
+                addThread(clist, seen, 0, caps, pos, n);
+            }
+            // Check match in priority order; a match cuts lower threads.
+            for (size_t ti = 0; ti < clist.size(); ti++) {
+                if (prog[clist[ti].pc].op == Inst::Match) {
+                    matched = clist[ti].caps;
+                    clist.resize(ti);
+                    break;
+                }
+            }
+            if (pos == n) break;
+            unsigned char ch = (unsigned char)text[pos];
+            nlist.clear();
+            std::vector<char> seen(prog.size(), 0);
+            for (auto& t : clist) {
+                const Inst& in = prog[t.pc];
+                if (in.op == Inst::CharClass && in.cls.test(ch))
+                    addThread(nlist, seen, in.x, t.caps, pos + 1, n);
+            }
+            clist.swap(nlist);
+            if (clist.empty() && !matched.empty()) break;
+        }
+        return matched;
+    }
+};
+} // namespace vela_re
+
+// ---------------------------------------------------------------------------
+// SHA-256 (FIPS 180-4), self-contained — no external crypto dependency.
+// ---------------------------------------------------------------------------
+namespace vela_sha {
+static inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+static std::string digest(const std::string& data) {
+    static const uint32_t K[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+    uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    std::string msg = data;
+    uint64_t bits = (uint64_t)data.size() * 8;
+    msg += (char)0x80;
+    while (msg.size() % 64 != 56) msg += (char)0;
+    for (int i = 7; i >= 0; i--) msg += (char)((bits >> (i * 8)) & 0xff);
+    for (size_t off = 0; off < msg.size(); off += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++)
+            w[i] = ((uint32_t)(unsigned char)msg[off+4*i] << 24) | ((uint32_t)(unsigned char)msg[off+4*i+1] << 16) |
+                   ((uint32_t)(unsigned char)msg[off+4*i+2] << 8) | (uint32_t)(unsigned char)msg[off+4*i+3];
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >> 3);
+            uint32_t s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint32_t S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    std::string out;
+    for (int i = 0; i < 8; i++)
+        for (int j = 3; j >= 0; j--) out += (char)((h[i] >> (j * 8)) & 0xff);
+    return out;
+}
+static std::string hex(const std::string& raw) {
+    static const char* H = "0123456789abcdef";
+    std::string out;
+    for (unsigned char c : raw) { out += H[c >> 4]; out += H[c & 15]; }
+    return out;
+}
+static std::string hmac(const std::string& key, const std::string& data) {
+    std::string k = key.size() > 64 ? digest(key) : key;
+    k.resize(64, 0);
+    std::string ipad, opad;
+    for (char c : k) { ipad += (char)(c ^ 0x36); opad += (char)(c ^ 0x5c); }
+    return digest(opad + digest(ipad + data));
+}
+} // namespace vela_sha
+
 Interpreter::Interpreter() : rng(std::random_device{}()) {
     builtins = std::make_shared<Env>();
     global = std::make_shared<Env>(builtins);
@@ -4672,8 +5264,13 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (args.size() != 1 || args[0].kind != Value::Kind::Num)
             throw RuntimeError(0, "set_max_depth expects a number");
         if (!g_activeInterp) return Value::Nil();
-        int d = static_cast<int>(args[0].n);
-        if (d < 8) d = 8;
+        if (!std::isfinite(args[0].n))
+            throw RuntimeError(0, "set_max_depth expects a finite number");
+        // Clamp to a stack-safe maximum: each Vela frame is several
+        // C++ frames, so an unbounded limit segfaults instead of
+        // erroring. 2000 is the proven-safe ceiling.
+        long long want = static_cast<long long>(args[0].n);
+        int d = want < 8 ? 8 : (want > 2000 ? 2000 : static_cast<int>(want));
         g_activeInterp->maxDepth = d;
         return Value::Num(static_cast<double>(d));
     });
@@ -4693,7 +5290,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         auto arr = std::make_shared<std::vector<Value>>();
         if (g_activeInterp)
             for (const auto& f : g_activeInterp->callStack)
-                arr->push_back(Value::Str(f));
+                arr->push_back(Value::Str(f.format()));
         return Value::Arr(arr);
     });
     def("bool", [](std::vector<Value>& args) -> Value {
@@ -5373,11 +5970,24 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     if (!std::isfinite(v.n))
                         throw RuntimeError(0, "json_stringify: " + numToString(v.n) +
                                                   " has no JSON form — replace it with a finite number or nil first");
-                    std::ostringstream o; o << std::setprecision(15) << v.n; return o.str();
+                    std::ostringstream o; o << std::setprecision(17) << v.n; return o.str();
                 }
                 case Value::Kind::Str: {
                     std::string r = "\"";
-                    for (char c : v.s) {
+                    // Invalid UTF-8 bytes would emit invalid JSON;
+                    // replace each bad byte with U+FFFD.
+                    std::string clean;
+                    for (size_t i = 0; i < v.s.size();) {
+                        unsigned char c = static_cast<unsigned char>(v.s[i]);
+                        size_t n = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 :
+                                   (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+                        bool ok = n > 0 && i + n <= v.s.size();
+                        if (ok) for (size_t j = 1; j < n; j++)
+                            if ((static_cast<unsigned char>(v.s[i + j]) & 0xC0) != 0x80) ok = false;
+                        if (ok) { clean.append(v.s, i, n); i += n; }
+                        else { clean += "\xef\xbf\xbd"; i++; }
+                    }
+                    for (char c : clean) {
                         if (c == '"') r += "\\\"";
                         else if (c == '\\') r += "\\\\";
                         else if (c == '\n') r += "\\n";
@@ -6294,42 +6904,513 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Map(m);
     });
 
-    def("re_match", [](std::vector<Value>& args) -> Value {
+    // --- Text codes, hashing, secure random (grand sweep) -------------
+    def("chr", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Num)
+            throw RuntimeError(0, "chr expects a code point number, e.g. chr(65) is \"A\"");
+        double d = args[0].n;
+        if (d != std::floor(d) || d < 0 || d > 0x10FFFF || (d >= 0xD800 && d <= 0xDFFF))
+            throw RuntimeError(0, "chr code point must be a whole number from 0 to 1114111 (not a surrogate)");
+        uint32_t cp = (uint32_t)d;
+        std::string out;
+        if (cp < 0x80) out += (char)cp;
+        else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+        else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+        return Value::Str(out);
+    });
+    def("ord", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str || args[0].s.empty())
+            throw RuntimeError(0, "ord expects a non-empty string, e.g. ord(\"A\") is 65");
+        const unsigned char* s = (const unsigned char*)args[0].s.data();
+        uint32_t cp; int len;
+        if (s[0] < 0x80) { cp = s[0]; len = 1; }
+        else if ((s[0] & 0xE0) == 0xC0) { cp = s[0] & 0x1F; len = 2; }
+        else if ((s[0] & 0xF0) == 0xE0) { cp = s[0] & 0x0F; len = 3; }
+        else if ((s[0] & 0xF8) == 0xF0) { cp = s[0] & 0x07; len = 4; }
+        else throw RuntimeError(0, "ord: string does not start with valid UTF-8");
+        if ((int)args[0].s.size() < len)
+            throw RuntimeError(0, "ord: string does not start with valid UTF-8");
+        for (int i = 1; i < len; i++) {
+            if ((s[i] & 0xC0) != 0x80)
+                throw RuntimeError(0, "ord: string does not start with valid UTF-8");
+            cp = (cp << 6) | (s[i] & 0x3F);
+        }
+        return Value::Num(cp);
+    });
+    def("base64_decode", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "base64_decode expects a string");
+        auto val = [](char c) -> int {
+            if (c >= 'A' && c <= 'Z') return c - 'A';
+            if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+            if (c >= '0' && c <= '9') return c - '0' + 52;
+            if (c == '+') return 62;
+            if (c == '/') return 63;
+            return -1;
+        };
+        const std::string& in = args[0].s;
+        std::string clean;
+        for (size_t i = 0; i < in.size(); i++) {
+            char c = in[i];
+            if (c==' '||c=='\n'||c=='\r'||c=='\t') continue;
+            if (c == '=') {
+                for (size_t j = i; j < in.size(); j++)
+                    if (in[j] != '=' && in[j]!=' ' && in[j]!='\n' && in[j]!='\r' && in[j]!='\t')
+                        throw RuntimeError(0, "base64_decode: data after = padding at position " + std::to_string(j));
+                break;
+            }
+            if (val(c) < 0)
+                throw RuntimeError(0, std::string("base64_decode: invalid character '") + c +
+                                      "' at position " + std::to_string(i));
+            clean += c;
+        }
+        if (clean.size() % 4 == 1)
+            throw RuntimeError(0, "base64_decode: length cannot be 1 mod 4 — the text is truncated");
+        std::string out;
+        int acc = 0, accBits = 0;
+        for (char c : clean) {
+            acc = (acc << 6) | val(c); accBits += 6;
+            if (accBits >= 8) { accBits -= 8; out += (char)((acc >> accBits) & 0xFF); }
+        }
+        return Value::Str(out);
+    });
+    def("sha256", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "sha256 expects a string");
+        return Value::Str(vela_sha::hex(vela_sha::digest(args[0].s)));
+    });
+    def("hmac_sha256", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "hmac_sha256 expects (key, message) strings");
+        return Value::Str(vela_sha::hex(vela_sha::hmac(args[0].s, args[1].s)));
+    });
+    def("pbkdf2_sha256", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 3 || args[0].kind != Value::Kind::Str ||
+            args[1].kind != Value::Kind::Str || args[2].kind != Value::Kind::Num ||
+            args[2].n < 1 || args[2].n != std::floor(args[2].n) || args[2].n > 10000000)
+            throw RuntimeError(0, "pbkdf2_sha256 expects (password, salt, rounds 1..10000000)");
+        std::string u = vela_sha::hmac(args[0].s, args[1].s + std::string("\0\0\0\x01", 4));
+        std::string acc = u;
+        for (long i = 1; i < (long)args[2].n; i++) {
+            u = vela_sha::hmac(args[0].s, u);
+            for (size_t j = 0; j < acc.size(); j++) acc[j] = (char)(acc[j] ^ u[j]);
+        }
+        return Value::Str(vela_sha::hex(acc));
+    });
+    def("random_bytes", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Num ||
+            args[0].n != std::floor(args[0].n) || args[0].n < 0 || args[0].n > 1048576)
+            throw RuntimeError(0, "random_bytes expects a whole count from 0 to 1048576");
+        std::string raw;
+        std::random_device rd;
+        for (int i = 0; i < (int)args[0].n; i++) raw += (char)(rd() & 0xFF);
+        return Value::Str(vela_sha::hex(raw));
+    });
+    def("uuid", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "uuid expects no arguments");
+        unsigned char b[16];
+        std::random_device rd;
+        for (int i = 0; i < 16; i++) b[i] = rd() & 0xFF;
+        b[6] = (b[6] & 0x0F) | 0x40;
+        b[8] = (b[8] & 0x3F) | 0x80;
+        std::string raw((const char*)b, 16), h = vela_sha::hex(raw);
+        return Value::Str(h.substr(0,8)+"-"+h.substr(8,4)+"-"+h.substr(12,4)+"-"+
+                          h.substr(16,4)+"-"+h.substr(20,12));
+    });
+    def("utc_offset_min", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "utc_offset_min expects no arguments");
+        std::time_t t = std::time(nullptr);
+        std::tm local{}, utc{};
+        localtime_r(&t, &local); gmtime_r(&t, &utc);
+        long diff = (long)std::difftime(std::mktime(&local), std::mktime(&utc));
+        // mktime treats both as local; correct using tm_gmtoff when present.
+#if defined(__linux__) || defined(__APPLE__)
+        diff = (long)local.tm_gmtoff;
+#endif
+        return Value::Num(diff / 60.0);
+    });
+    def("is_terminal", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "is_terminal expects no arguments");
+        return Value::Bool(isatty(1) != 0);
+    });
+    // --- Filesystem depth ----------------------------------------------
+    def("fs_stat", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "fs_stat expects a path string");
+        struct stat st;
+        if (stat(args[0].s.c_str(), &st) != 0) return Value::Nil();
+        auto m = std::make_shared<std::map<std::string, Value>>();
+        (*m)["kind"] = Value::Str(S_ISDIR(st.st_mode) ? "dir" : S_ISREG(st.st_mode) ? "file" : "other");
+        (*m)["size"] = Value::Num((double)st.st_size);
+        (*m)["modified_sec"] = Value::Num((double)st.st_mtime);
+        return Value::Map(m);
+    });
+    def("make_dir", [](std::vector<Value>& args) -> Value {
+        if (args.empty() || args.size() > 2 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "make_dir expects (path) or (path, parents_bool)");
+        bool parents = args.size() == 2 && args[1].kind == Value::Kind::Bool && args[1].b;
+        if (!parents) {
+            if (mkdir(args[0].s.c_str(), 0777) == 0) return Value::Bool(true);
+            struct stat st;
+            if (stat(args[0].s.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return Value::Bool(false);
+            throw RuntimeError(0, "make_dir could not create '" + args[0].s + "': " + std::strerror(errno));
+        }
+        std::string path = args[0].s, cur;
+        bool made = false;
+        for (size_t i = 0; i <= path.size(); i++) {
+            if (i == path.size() || path[i] == '/') {
+                if (!cur.empty() && cur != "." && cur != "/") {
+                    if (mkdir(cur.c_str(), 0777) == 0) made = true;
+                    else {
+                        struct stat st;
+                        if (stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+                            throw RuntimeError(0, "make_dir could not create '" + cur + "': " + std::strerror(errno));
+                    }
+                }
+                if (i < path.size()) cur += '/';
+            } else cur += path[i];
+        }
+        return Value::Bool(made);
+    });
+    def("rename_file", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "rename_file expects (from, to) path strings");
+        if (std::rename(args[0].s.c_str(), args[1].s.c_str()) != 0)
+            throw RuntimeError(0, "rename_file '" + args[0].s + "' -> '" + args[1].s +
+                                  "' failed: " + std::strerror(errno));
+        return Value::Nil();
+    });
+    def("copy_file", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "copy_file expects (from, to) path strings");
+        std::ifstream in(args[0].s, std::ios::binary);
+        if (!in) throw RuntimeError(0, "copy_file cannot open '" + args[0].s + "' for reading");
+        std::ofstream out(args[1].s, std::ios::binary | std::ios::trunc);
+        if (!out) throw RuntimeError(0, "copy_file cannot open '" + args[1].s + "' for writing");
+        out << in.rdbuf();
+        if (!out) throw RuntimeError(0, "copy_file failed while writing '" + args[1].s + "'");
+        return Value::Nil();
+    });
+    // --- Subprocess without a shell ------------------------------------
+    def("run_argv", [](std::vector<Value>& args) -> Value {
+        // run_argv([\"prog\", \"arg\", ...]) or run_argv(argv, input, timeout_ms)
+        // -> %{status, stdout, stderr, timed_out}; no shell, no injection.
+        if (args.empty() || args.size() > 3 || args[0].kind != Value::Kind::Arr ||
+            args[0].arr->empty())
+            throw RuntimeError(0, "run_argv expects a non-empty array like [\"ls\", \"-la\"]");
+        std::vector<std::string> argv;
+        for (auto& v : *args[0].arr) {
+            if (v.kind != Value::Kind::Str)
+                throw RuntimeError(0, "run_argv arguments must all be strings");
+            argv.push_back(v.s);
+        }
+        std::string input;
+        if (args.size() >= 2 && args[1].kind != Value::Kind::Nil) {
+            if (args[1].kind != Value::Kind::Str)
+                throw RuntimeError(0, "run_argv input must be a string or nil");
+            input = args[1].s;
+        }
+        long timeoutMs = 0;
+        if (args.size() >= 3 && args[2].kind != Value::Kind::Nil) {
+            if (args[2].kind != Value::Kind::Num || args[2].n < 0)
+                throw RuntimeError(0, "run_argv timeout_ms must be a non-negative number or nil");
+            timeoutMs = (long)args[2].n;
+        }
+        int inPipe[2], outPipe[2], errPipe[2];
+        if (pipe(inPipe) || pipe(outPipe) || pipe(errPipe))
+            throw RuntimeError(0, "run_argv could not create pipes");
+        pid_t pid = fork();
+        if (pid < 0) throw RuntimeError(0, "run_argv could not start the process");
+        if (pid == 0) {
+            dup2(inPipe[0], 0); dup2(outPipe[1], 1); dup2(errPipe[1], 2);
+            close(inPipe[0]); close(inPipe[1]);
+            close(outPipe[0]); close(outPipe[1]);
+            close(errPipe[0]); close(errPipe[1]);
+            std::vector<char*> cargv;
+            for (auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
+            cargv.push_back(nullptr);
+            execvp(cargv[0], cargv.data());
+            _exit(127);
+        }
+        close(inPipe[0]); close(outPipe[1]); close(errPipe[1]);
+        // Feed stdin, drain stdout+stderr with poll so neither pipe blocks.
+        int flags = fcntl(inPipe[1], F_GETFL, 0);
+        fcntl(inPipe[1], F_SETFL, flags | O_NONBLOCK);
+        fcntl(outPipe[0], F_SETFL, fcntl(outPipe[0], F_GETFL, 0) | O_NONBLOCK);
+        fcntl(errPipe[0], F_SETFL, fcntl(errPipe[0], F_GETFL, 0) | O_NONBLOCK);
+        std::string out, err;
+        size_t written = 0;
+        bool inOpen = true, outOpen = true, errOpen = true, timedOut = false;
+        auto start = std::chrono::steady_clock::now();
+        char buf[8192];
+        while (outOpen || errOpen) {
+            if (timeoutMs > 0 && std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start).count() > timeoutMs) {
+                kill(pid, SIGKILL); timedOut = true; break;
+            }
+            struct pollfd pfds[3];
+            int nfds = 0;
+            if (inOpen) { pfds[nfds] = {inPipe[1], POLLOUT, 0}; nfds++; }
+            int outIdx = -1, errIdx = -1;
+            if (outOpen) { outIdx = nfds; pfds[nfds] = {outPipe[0], POLLIN, 0}; nfds++; }
+            if (errOpen) { errIdx = nfds; pfds[nfds] = {errPipe[0], POLLIN, 0}; nfds++; }
+            int ready = poll(pfds, nfds, 50);
+            if (ready < 0) break;
+            if (inOpen) {
+                if (written < input.size()) {
+                    ssize_t w = write(inPipe[1], input.data() + written, input.size() - written);
+                    if (w > 0) written += (size_t)w;
+                    else if (w < 0 && errno != EAGAIN) { close(inPipe[1]); inOpen = false; }
+                }
+                if (inOpen && written >= input.size()) { close(inPipe[1]); inOpen = false; }
+            }
+            auto drain = [&](int fd, std::string& dst, bool& open) {
+                ssize_t r;
+                while ((r = read(fd, buf, sizeof(buf))) > 0) dst.append(buf, (size_t)r);
+                if (r == 0) { close(fd); open = false; }
+            };
+            if (outOpen && outIdx >= 0 && (pfds[outIdx].revents & (POLLIN|POLLHUP))) drain(outPipe[0], out, outOpen);
+            if (errOpen && errIdx >= 0 && (pfds[errIdx].revents & (POLLIN|POLLHUP))) drain(errPipe[0], err, errOpen);
+        }
+        if (inOpen) close(inPipe[1]);
+        if (outOpen) close(outPipe[0]);
+        if (errOpen) close(errPipe[0]);
+        int status = 0;
+        waitpid(pid, &status, 0);
+        auto m = std::make_shared<std::map<std::string, Value>>();
+        (*m)["status"] = timedOut ? Value::Nil()
+                                  : Value::Num(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        (*m)["stdout"] = Value::Str(out);
+        (*m)["stderr"] = Value::Str(err);
+        (*m)["timed_out"] = Value::Bool(timedOut);
+        return Value::Map(m);
+    });
+    // --- HTTP client (plain http; https needs TLS, honest error) -------
+    def("http_request", [](std::vector<Value>& args) -> Value {
+        // http_request(method, url, body_or_nil, headers_map_or_nil, timeout_ms)
+        if (args.size() < 2 || args.size() > 5 ||
+            args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "http_request expects (method, url, body, headers, timeout_ms)");
+        std::string method = args[0].s, url = args[1].s;
+        std::string body;
+        bool hasBody = args.size() >= 3 && args[2].kind == Value::Kind::Str;
+        if (hasBody) body = args[2].s;
+        long timeoutMs = 10000;
+        if (args.size() >= 5 && args[4].kind == Value::Kind::Num) timeoutMs = (long)args[4].n;
+        if (url.rfind("https://", 0) == 0)
+            throw RuntimeError(0, "http_request: https:// needs TLS, which Vela does not bundle yet — "
+                                  "use an http:// URL, or fetch with an external tool via run_argv([\"curl\", ...])");
+        if (url.rfind("http://", 0) != 0)
+            throw RuntimeError(0, "http_request: url must start with http:// (got '" + url + "')");
+        std::string rest = url.substr(7);
+        size_t slash = rest.find('/');
+        std::string hostport = slash == std::string::npos ? rest : rest.substr(0, slash);
+        std::string path = slash == std::string::npos ? "/" : rest.substr(slash);
+        std::string host = hostport; int port = 80;
+        size_t colon = hostport.rfind(':');
+        if (colon != std::string::npos) {
+            host = hostport.substr(0, colon);
+            port = std::atoi(hostport.substr(colon + 1).c_str());
+            if (port <= 0 || port > 65535)
+                throw RuntimeError(0, "http_request: bad port in url '" + url + "'");
+        }
+        if (host.empty()) throw RuntimeError(0, "http_request: url has no host");
+        struct addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0)
+            throw RuntimeError(0, "http_request: could not resolve host '" + host + "'");
+        int sock = -1;
+        for (auto* rp = res; rp; rp = rp->ai_next) {
+            sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (sock < 0) continue;
+            struct timeval tv{(long)(timeoutMs / 1000), (long)((timeoutMs % 1000) * 1000)};
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (connect(sock, rp->ai_addr, rp->ai_addrlen) == 0) break;
+            close(sock); sock = -1;
+        }
+        freeaddrinfo(res);
+        if (sock < 0)
+            throw RuntimeError(0, "http_request: could not connect to " + host + ":" +
+                                  std::to_string(port) + " — is the server running?");
+        std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + hostport +
+                          "\r\nConnection: close\r\nAccept: */*\r\n";
+        if (args.size() >= 4 && args[3].kind == Value::Kind::Map) {
+            for (auto& kv : *args[3].map)
+                if (kv.second.kind == Value::Kind::Str)
+                    req += kv.first + ": " + kv.second.s + "\r\n";
+        }
+        if (hasBody) req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        req += "\r\n" + body;
+        size_t sent = 0;
+        while (sent < req.size()) {
+            ssize_t w = send(sock, req.data() + sent, req.size() - sent, 0);
+            if (w <= 0) { close(sock); throw RuntimeError(0, "http_request: failed sending to " + host); }
+            sent += (size_t)w;
+        }
+        std::string raw; char buf[8192]; ssize_t r;
+        while ((r = recv(sock, buf, sizeof(buf), 0)) > 0) raw.append(buf, (size_t)r);
+        close(sock);
+        if (raw.empty())
+            throw RuntimeError(0, "http_request: empty response from " + host +
+                                  " (timed out after " + std::to_string(timeoutMs) + " ms?)");
+        size_t headEnd = raw.find("\r\n\r\n");
+        std::string head = headEnd == std::string::npos ? raw : raw.substr(0, headEnd);
+        std::string respBody = headEnd == std::string::npos ? "" : raw.substr(headEnd + 4);
+        int status = 0;
+        {
+            std::istringstream hs(head); std::string ver; hs >> ver >> status;
+        }
+        auto headers = std::make_shared<std::map<std::string, Value>>();
+        bool chunked = false;
+        {
+            std::istringstream hs(head); std::string line; std::getline(hs, line);
+            while (std::getline(hs, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                size_t c = line.find(':');
+                if (c == std::string::npos) continue;
+                std::string name = line.substr(0, c), value = line.substr(c + 1);
+                size_t b = value.find_first_not_of(" \t");
+                if (b != std::string::npos) value = value.substr(b);
+                for (auto& ch : name) ch = std::tolower((unsigned char)ch);
+                (*headers)[name] = Value::Str(value);
+                if (name == "transfer-encoding" && value.find("chunked") != std::string::npos)
+                    chunked = true;
+            }
+        }
+        if (chunked) {
+            std::string decoded; size_t p = 0;
+            while (p < respBody.size()) {
+                size_t eol = respBody.find("\r\n", p);
+                if (eol == std::string::npos) break;
+                long sz = std::strtol(respBody.substr(p, eol - p).c_str(), nullptr, 16);
+                if (sz <= 0) break;
+                decoded += respBody.substr(eol + 2, (size_t)sz);
+                p = eol + 2 + (size_t)sz + 2;
+            }
+            respBody = decoded;
+        }
+        auto m = std::make_shared<std::map<std::string, Value>>();
+        (*m)["status"] = Value::Num(status);
+        (*m)["headers"] = Value::Map(headers);
+        (*m)["body"] = Value::Str(respBody);
+        return Value::Map(m);
+    });
+
+    // Regex: linear-time Pike VM (vela_re above) — no pattern can hang.
+    auto reCompile = [](const std::string& pat) -> vela_re::Regex {
+        try { return vela_re::Regex(pat); }
+        catch (const vela_re::ReError& e) {
+            throw RuntimeError(0, "invalid regex: " + e.msg);
+        }
+    };
+    def("re_match", [reCompile](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "re_match expects (pattern, string)");
-        try {
-            std::regex re(args[0].s);
-            return Value::Bool(std::regex_search(args[1].s, re));
-        } catch (const std::regex_error& e) {
-            throw RuntimeError(0, std::string("invalid regex: ") + e.what());
-        }
+        auto re = reCompile(args[0].s);
+        return Value::Bool(!re.search(args[1].s).empty());
     });
-
-    def("re_find_all", [](std::vector<Value>& args) -> Value {
+    def("re_find", [reCompile](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "re_find expects (pattern, string)");
+        auto re = reCompile(args[0].s);
+        auto caps = re.search(args[1].s);
+        if (caps.empty()) return Value::Nil();
+        auto m = std::make_shared<std::map<std::string, Value>>();
+        (*m)["text"] = Value::Str(args[1].s.substr(caps[0], caps[1] - caps[0]));
+        (*m)["start"] = Value::Num(caps[0]);
+        (*m)["end"] = Value::Num(caps[1]);
+        auto gs = std::make_shared<std::vector<Value>>();
+        for (int g = 1; g <= re.groups; g++) {
+            int a = caps[2*g], b = caps[2*g+1];
+            gs->push_back(a < 0 ? Value::Nil()
+                                : Value::Str(args[1].s.substr(a, b - a)));
+        }
+        (*m)["groups"] = Value::Arr(gs);
+        return Value::Map(m);
+    });
+    def("re_groups", [reCompile](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "re_groups expects (pattern, string)");
+        auto re = reCompile(args[0].s);
+        auto caps = re.search(args[1].s);
+        if (caps.empty()) return Value::Nil();
+        auto out = std::make_shared<std::vector<Value>>();
+        for (int g = 0; g <= re.groups; g++) {
+            int a = caps[2*g], b = caps[2*g+1];
+            out->push_back(a < 0 ? Value::Nil()
+                                 : Value::Str(args[1].s.substr(a, b - a)));
+        }
+        return Value::Arr(out);
+    });
+    def("re_find_all", [reCompile](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "re_find_all expects (pattern, string)");
-        try {
-            std::regex re(args[0].s);
-            auto out = std::make_shared<std::vector<Value>>();
-            auto begin = std::sregex_iterator(args[1].s.begin(), args[1].s.end(), re);
-            auto end = std::sregex_iterator();
-            for (auto it = begin; it != end; ++it) out->push_back(Value::Str(it->str()));
-            return Value::Arr(out);
-        } catch (const std::regex_error& e) {
-            throw RuntimeError(0, std::string("invalid regex: ") + e.what());
+        auto re = reCompile(args[0].s);
+        auto out = std::make_shared<std::vector<Value>>();
+        int pos = 0, n = (int)args[1].s.size();
+        while (pos <= n) {
+            auto caps = re.search(args[1].s, pos);
+            if (caps.empty()) break;
+            out->push_back(Value::Str(args[1].s.substr(caps[0], caps[1] - caps[0])));
+            pos = caps[1] > caps[0] ? caps[1] : caps[1] + 1;
         }
+        return Value::Arr(out);
     });
-
-    def("re_replace", [](std::vector<Value>& args) -> Value {
+    def("re_split", [reCompile](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "re_split expects (pattern, string)");
+        auto re = reCompile(args[0].s);
+        auto out = std::make_shared<std::vector<Value>>();
+        int pos = 0, n = (int)args[1].s.size();
+        while (pos <= n) {
+            auto caps = re.search(args[1].s, pos);
+            if (caps.empty()) break;
+            if (caps[1] == caps[0]) { // empty match: skip one char, no split
+                if (caps[0] >= n) break;
+                pos = caps[0] + 1; continue;
+            }
+            out->push_back(Value::Str(args[1].s.substr(pos, caps[0] - pos)));
+            pos = caps[1];
+        }
+        out->push_back(Value::Str(args[1].s.substr(pos)));
+        return Value::Arr(out);
+    });
+    def("re_replace", [reCompile](std::vector<Value>& args) -> Value {
         if (args.size() != 3 || args[0].kind != Value::Kind::Str ||
             args[1].kind != Value::Kind::Str || args[2].kind != Value::Kind::Str)
             throw RuntimeError(0, "re_replace expects (pattern, string, replacement)");
-        try {
-            std::regex re(args[0].s);
-            return Value::Str(std::regex_replace(args[1].s, re, args[2].s));
-        } catch (const std::regex_error& e) {
-            throw RuntimeError(0, std::string("invalid regex: ") + e.what());
+        auto re = reCompile(args[0].s);
+        const std::string& text = args[1].s;
+        const std::string& rep = args[2].s;
+        std::string out;
+        int pos = 0, n = (int)text.size();
+        while (pos <= n) {
+            auto caps = re.search(text, pos);
+            if (caps.empty()) break;
+            out += text.substr(pos, caps[0] - pos);
+            for (size_t i = 0; i < rep.size(); i++) {
+                if (rep[i] == '$' && i + 1 < rep.size()) {
+                    char c = rep[i+1];
+                    if (c == '$') { out += '$'; i++; continue; }
+                    if (c == '&') { out += text.substr(caps[0], caps[1]-caps[0]); i++; continue; }
+                    if (c >= '0' && c <= '9') {
+                        int g = c - '0'; i++;
+                        if (g <= re.groups && caps[2*g] >= 0)
+                            out += text.substr(caps[2*g], caps[2*g+1]-caps[2*g]);
+                        continue;
+                    }
+                }
+                out += rep[i];
+            }
+            if (caps[1] == caps[0]) {
+                if (caps[0] < n) { out += text[caps[0]]; pos = caps[0] + 1; }
+                else break;
+            } else pos = caps[1];
         }
+        out += text.substr(pos);
+        return Value::Str(out);
     });
 
     // --- Tensors / AI ---------------------------------------------------
@@ -6844,6 +7925,13 @@ private:
         }
         ~DepthGuard() { --depth; }
     };
+    // Left-associative chains (1+1+1+... x20000) build a deep left
+    // tree without recursing in the parser, then overflow the stack
+    // in evaluation/destruction. Cap chain length cleanly.
+    void checkChain(int& n, int line) {
+        if (++n > 1000)
+            throw ParseError(line, "expression chain is too long — split it into smaller pieces with names, example: part := a + b + c; then use part");
+    }
 
     const Token& peek(size_t off = 0) const {
         size_t p = pos + off;
@@ -7520,7 +8608,9 @@ private:
 
     ExprPtr nullCoal() {
         ExprPtr e = rangeOp();
+        int chain = 0;
         while (match(Tok::NullCoal)) {
+            checkChain(chain, peek().line);
             int l = prevLine();
             ExprPtr r = rangeOp();
             e = std::make_shared<BinaryExpr>("??", e, r, l);
@@ -7543,7 +8633,9 @@ private:
 
     ExprPtr logicOr() {
         ExprPtr e = logicAnd();
+        int chain = 0;
         while (match(Tok::OrOr)) {
+            checkChain(chain, peek().line);
             int l = prevLine();
             ExprPtr r = logicAnd();
             e = std::make_shared<BinaryExpr>("||", e, r, l);
@@ -7553,7 +8645,9 @@ private:
 
     ExprPtr logicAnd() {
         ExprPtr e = bitOr();
+        int chain = 0;
         while (match(Tok::AndAnd)) {
+            checkChain(chain, peek().line);
             int l = prevLine();
             ExprPtr r = bitOr();
             e = std::make_shared<BinaryExpr>("&&", e, r, l);
@@ -7563,7 +8657,9 @@ private:
 
     ExprPtr bitOr() {
         ExprPtr e = bitXor();
+        int chain = 0;
         while (match(Tok::Pipe)) {
+            checkChain(chain, peek().line);
             int l = prevLine();
             ExprPtr r = bitXor();
             e = std::make_shared<BinaryExpr>("|", e, r, l);
@@ -7573,7 +8669,9 @@ private:
 
     ExprPtr bitXor() {
         ExprPtr e = bitAnd();
+        int chain = 0;
         while (match(Tok::Caret)) {
+            checkChain(chain, peek().line);
             int l = prevLine();
             ExprPtr r = bitAnd();
             e = std::make_shared<BinaryExpr>("^", e, r, l);
@@ -7583,7 +8681,9 @@ private:
 
     ExprPtr bitAnd() {
         ExprPtr e = equality();
+        int chain = 0;
         while (match(Tok::Amp)) {
+            checkChain(chain, peek().line);
             int l = prevLine();
             ExprPtr r = equality();
             e = std::make_shared<BinaryExpr>("&", e, r, l);
@@ -7593,7 +8693,9 @@ private:
 
     ExprPtr equality() {
         ExprPtr e = pipeOp();
+        int chain = 0;
         while (check(Tok::EqEq) || check(Tok::BangEq)) {
+            checkChain(chain, peek().line);
             Token op = advance();
             ExprPtr r = pipeOp();
             e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);
@@ -7604,7 +8706,9 @@ private:
     // Pipe binds tighter than == so:  x |> f == y  =>  (x |> f) == y
     ExprPtr pipeOp() {
         ExprPtr e = comparison();
+        int chain = 0;
         while (match(Tok::PipeOp)) {
+            checkChain(chain, peek().line);
             int l = prevLine();
             ExprPtr r = comparison();
             e = std::make_shared<PipeExpr>(e, r, l);
@@ -7614,7 +8718,9 @@ private:
 
     ExprPtr comparison() {
         ExprPtr e = isLevel();
+        int chain = 0;
         while (check(Tok::Lt) || check(Tok::LtEq) || check(Tok::Gt) || check(Tok::GtEq)) {
+            checkChain(chain, peek().line);
             Token op = advance();
             ExprPtr r = isLevel();
             e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);
@@ -7663,7 +8769,9 @@ private:
 
     ExprPtr shift() {
         ExprPtr e = additive();
+        int chain = 0;
         while (check(Tok::Shl) || check(Tok::Shr)) {
+            checkChain(chain, peek().line);
             Token op = advance();
             ExprPtr r = additive();
             e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);
@@ -7673,7 +8781,9 @@ private:
 
     ExprPtr additive() {
         ExprPtr e = multiplicative();
+        int chain = 0;
         while (check(Tok::Plus) || check(Tok::Minus)) {
+            checkChain(chain, peek().line);
             Token op = advance();
             ExprPtr r = multiplicative();
             e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);
@@ -7683,7 +8793,9 @@ private:
 
     ExprPtr multiplicative() {
         ExprPtr e = unary();
+        int chain = 0;
         while (check(Tok::Star) || check(Tok::Slash) || check(Tok::Percent) || check(Tok::At)) {
+            checkChain(chain, peek().line);
             Token op = advance();
             ExprPtr r = unary();
             e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);
@@ -7845,6 +8957,11 @@ private:
         if (check(Tok::New)) {
             int l = advance().line;
             Token tname = expect(Tok::Ident, "expected type name after 'new'");
+            std::string qualifier;
+            if (match(Tok::Dot)) {
+                qualifier = tname.lexeme;
+                tname = expect(Tok::Ident, "expected record name after '.' in new Namespace.Record{...}");
+            }
             expect(Tok::LBrace, "expected '{' in record construction");
             std::vector<std::pair<std::string, ExprPtr>> fields;
             while (!check(Tok::RBrace) && !check(Tok::Eof)) {
@@ -7855,7 +8972,9 @@ private:
                 if (!match(Tok::Comma)) break;
             }
             expect(Tok::RBrace, "expected '}' after record fields");
-            return std::make_shared<RecordConstructExpr>(tname.lexeme, std::move(fields), l);
+            auto rc = std::make_shared<RecordConstructExpr>(tname.lexeme, std::move(fields), l);
+            rc->qualifier = qualifier;
+            return rc;
         }
         if (check(Tok::Ident)) {
             Token t = advance();
@@ -8395,7 +9514,7 @@ static void reportError(const std::string& kind, int line, const std::string& ms
                     i = show - 6;
                     continue;
                 }
-                std::cerr << "    in " << frames[i] << "\n";
+                std::cerr << "    in " << frames[i].format() << "\n";
             }
         }
         g_activeInterp->errorStack.clear();
@@ -8415,12 +9534,18 @@ static void setSource(const std::string& src) {
 
 int runSource(const std::string& src, bool replMode, const std::string& baseDir,
               const std::string& mainPath) {
-    setSource(src);
+    std::string srcClean = src;
+    if (srcClean.rfind("#!", 0) == 0) { // shebang line: keep line numbers
+        size_t nl = srcClean.find('\n');
+        srcClean = nl == std::string::npos ? std::string() : srcClean.substr(nl);
+        srcClean = "\n" + srcClean.substr(1);
+    }
+    setSource(srcClean);
     Interpreter I;
     if (!mainPath.empty()) I.loadingModules.insert(mainPath);
     g_activeInterp = &I;
     try {
-        Lexer lex(src);
+        Lexer lex(srcClean);
         std::vector<Token> toks = lex.scan();
         Parser parser(std::move(toks));
         std::vector<StmtPtr> prog = parser.parseProgram();
@@ -8585,6 +9710,95 @@ int main(int argc, char** argv) {
         if (slash != std::string::npos)
             g_exeDir = slash == 0 ? "/" : exe.substr(0, slash);
     }
+    // Verbs: check / test / -e / - (stdin)
+    if (argc >= 2) {
+        std::string verb = argv[1];
+        auto readFile = [](const std::string& p, std::string& out) -> bool {
+            std::ifstream in(p);
+            if (!in) return false;
+            std::stringstream ss; ss << in.rdbuf(); out = ss.str(); return true;
+        };
+        if (verb == "check") {
+            if (argc < 3) { std::cerr << "error: vela check needs a file: vela check program.vel\n"; return 1; }
+            int bad = 0;
+            for (int i = 2; i < argc; i++) {
+                std::string src;
+                if (!readFile(argv[i], src)) {
+                    std::cerr << "error: cannot open " << argv[i] << "\n"; bad++; continue;
+                }
+                if (src.rfind("#!", 0) == 0) {
+                    size_t nl = src.find('\n');
+                    src = nl == std::string::npos ? std::string() : "\n" + src.substr(nl + 1);
+                }
+                setSource(src);
+                try {
+                    Lexer lex(src);
+                    Parser parser(lex.scan());
+                    parser.parseProgram();
+                    std::cout << "ok " << argv[i] << "\n";
+                } catch (const ParseError& e) {
+                    std::cerr << argv[i] << ": ";
+                    reportError("parse error", e.line, e.what());
+                    bad++;
+                } catch (const std::exception& e) {
+                    std::cerr << argv[i] << ": error: " << e.what() << "\n"; bad++;
+                }
+            }
+            return bad ? 1 : 0;
+        }
+        if (verb == "test") {
+            std::string dir = argc >= 3 ? argv[2] : ".";
+            std::vector<std::string> files;
+            if (DIR* d = opendir(dir.c_str())) {
+                while (auto* e = readdir(d)) {
+                    std::string name = e->d_name;
+                    bool isTest = (name.size() > 9 && name.substr(name.size() - 9) == "_test.vel") ||
+                                  (name.rfind("test_", 0) == 0 && name.size() > 4 &&
+                                   name.substr(name.size() - 4) == ".vel");
+                    if (isTest) files.push_back(dir + "/" + name);
+                }
+                closedir(d);
+            } else {
+                std::cerr << "error: cannot open directory " << dir << "\n"; return 1;
+            }
+            std::sort(files.begin(), files.end());
+            if (files.empty()) {
+                std::cout << "no tests found in " << dir
+                          << " (looking for *_test.vel and test_*.vel)\n";
+                return 1;
+            }
+            std::string self = argc > 0 && argv[0] ? argv[0] : "vela";
+#if defined(__linux__)
+            { char buf[4096]; ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf)-1);
+              if (n > 0) { buf[n] = '\0'; self = buf; } }
+#endif
+            int passed = 0, failed = 0;
+            for (auto& f : files) {
+                pid_t pid = fork();
+                if (pid == 0) {
+                    execl(self.c_str(), self.c_str(), f.c_str(), (char*)nullptr);
+                    _exit(127);
+                }
+                int status = 0; waitpid(pid, &status, 0);
+                bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                std::cout << (ok ? "PASS " : "FAIL ") << f << "\n";
+                ok ? passed++ : failed++;
+            }
+            std::cout << passed << " passed, " << failed << " failed, "
+                      << files.size() << " total\n";
+            return failed ? 1 : 0;
+        }
+        if (verb == "-e") {
+            if (argc < 3) { std::cerr << "error: vela -e needs code: vela -e \"print(1);\"\n"; return 1; }
+            for (int i = 3; i < argc; i++) g_programArgs.push_back(argv[i]);
+            return runSource(argv[2], false, ".");
+        }
+        if (verb == "-") {
+            for (int i = 2; i < argc; i++) g_programArgs.push_back(argv[i]);
+            std::stringstream ss; ss << std::cin.rdbuf();
+            return runSource(ss.str(), false, ".");
+        }
+    }
     std::string path;
     bool dumpTokens = false;
 
@@ -8604,6 +9818,10 @@ int main(int argc, char** argv) {
             std::cout << "Vela — interpreted programming language\n"
                       << "  vela                 start the REPL\n"
                       << "  vela <file.vel> [args...]  run a Vela program (args() reads the rest)\n"
+                      << "  vela check <file.vel>      parse only, report errors, do not run\n"
+                      << "  vela test [dir]            run *_test.vel / test_*.vel files in dir\n"
+                      << "  vela -e \"code\"             run code from the command line\n"
+                      << "  vela -                     run a program read from stdin\n"
                       << "  --tokens             dump lexer tokens and exit\n"
                       << "  --version            print version and exit\n"
                       << "  --help               show this help\n";

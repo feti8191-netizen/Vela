@@ -1,0 +1,89 @@
+// std/log — leveled logging with timestamps.
+//
+// Import:  import "std/log.vel" as Log;
+//     Log.info("server started");
+//     Log.set_level("warn");          // hide info/debug
+//     Log.error("disk full");
+//     log := Log.make("debug");       // own logger
+//     log.debug("details");
+//
+// Lines look like: 2026-12-23T14:03:05 INFO server started
+// Default sink is stderr, so logs never pollute program output.
+
+import "date.vel" as _Date;
+
+_log_levels := %{"debug": 0, "info": 1, "warn": 2, "error": 3};
+_log_level <- "info";
+_log_sink <- nil; // nil = stderr
+
+_log_check_level(name, level) ==> {
+    when not has(_log_levels, level) {
+        throw name + ": level must be debug, info, warn or error, got '" +
+              str(level) + "'";
+    }
+    -> true;
+};
+
+_log_line(level, message) ==> {
+    -> _Date.iso(_Date.now_parts()) + " " + upper(level) + " " + str(message);
+};
+
+_log_emit(level, message) ==> {
+    when _log_levels[level] < _log_levels[_log_level] { -> nil; }
+    _line := _log_line(level, message);
+    when _log_sink == nil { eprint(_line); }
+    else { _log_sink(_line); }
+    -> nil;
+};
+
+// set_level(level) / level() — module-wide minimum level
+set_level(level) ==> {
+    _log_check_level("log.set_level", level);
+    _log_level <- level;
+    -> level;
+};
+level() ==> _log_level;
+
+// set_sink(fn_or_nil) — fn(line) receives each formatted line;
+// nil restores stderr. Tests use this to capture logs.
+set_sink(fn) ==> {
+    when fn != nil and not (fn is fn) {
+        throw "log.set_sink: expected a function or nil, got " + type(fn);
+    }
+    _log_sink <- fn;
+    -> nil;
+};
+
+// to_file(path) — append log lines to a file instead of stderr
+to_file(path) ==> {
+    _p := path;
+    set_sink((_line) ==> append_file(_p, _line + "\n"));
+    -> nil;
+};
+
+// debug/info/warn/error(message)
+debug(message) ==> _log_emit("debug", message);
+info(message) ==> _log_emit("info", message);
+warn(message) ==> _log_emit("warn", message);
+error(message) ==> _log_emit("error", message);
+
+// make(level := "info", sink := nil) -> logger map with methods:
+// logger.debug/info/warn/error(message), logger.set_level(level)
+make(level := "info", sink := nil) ==> {
+    _log_check_level("log.make", level);
+    _state <- %{level: level, sink: sink};
+    _emit(self, lvl, message) ==> {
+        when _log_levels[lvl] < _log_levels[self._state.level] { -> nil; }
+        _line := _log_line(lvl, message);
+        when self._state.sink == nil { eprint(_line); }
+        else { self._state.sink(_line); }
+        -> nil;
+    };
+    -> %{
+        _state: _state,
+        debug: (self, message) ==> _emit(self, "debug", message),
+        info: (self, message) ==> _emit(self, "info", message),
+        warn: (self, message) ==> _emit(self, "warn", message),
+        error: (self, message) ==> _emit(self, "error", message)
+    };
+};

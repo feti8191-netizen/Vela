@@ -6,6 +6,51 @@ the scenario suites pass before a change is recorded here).
 
 ## Unreleased
 
+Grand sweep (2026-12-23): Vela compared against Python/Rust/Go/JS/
+Lua/Ruby/Elixir/Zig/Kotlin/Swift; gaps filled, holes closed.
+
+### Added
+
+- **Tail calls**: `-> f(args);` as a function's last act reuses the
+  frame — tail recursion (including mutual) runs in constant stack.
+  Defers run per frame; `try` still catches.
+- **Safe regex**: replaced backtracking `std::regex` (a 30-char evil
+  pattern hung for minutes) with a linear-time Thompson NFA/Pike VM.
+  Capture groups now exposed: `re_find`, `re_groups`, `re_split`;
+  `re_replace` supports `$1`..`$9`. Backreferences/lookaround throw
+  a clear error instead of hanging.
+- **New builtins**: `chr`/`ord`, `base64_decode`, `sha256`,
+  `hmac_sha256`, `pbkdf2_sha256`, `random_bytes`, `uuid`,
+  `run_argv` (subprocess without a shell, split stdout/stderr,
+  stdin, timeout), `http_request` (plain HTTP; https errors
+  honestly), `fs_stat`, `make_dir`, `rename_file`, `copy_file`,
+  `utc_offset_min`, `is_terminal`.
+- **CLI**: `vela check file.vel` (parse only), `vela test [dir]`
+  (discovers `*_test.vel`/`test_*.vel`), `vela -e "code"`,
+  `vela -` (stdin), shebang lines ignored.
+- **11 new std modules** (46 total, 471 public functions):
+  `csv`, `date`, `hash`, `url`, `log`, `cli`, `test`, `stream`
+  (lazy sequences), `fs`, `regex`, `http`. `std/encode` gained
+  base64 + HTML escape; `std/check` gained `assert_throws`,
+  `assert_contains`, `assert_not_eq`.
+- **AI leftovers**: conv2d stride/padding/dilation with a real
+  backward (gradients now flow to the input — previously only
+  weight/bias, so stacked convs silently stopped learning below
+  the top layer), `lstm_layer`, int8 `export_quantized` /
+  `load_quantized`.
+- **Crash fixes from adversarial probing** (~180 programs):
+  callback-routed recursion (`map`/`reduce`/`group_by`) segfaulted
+  near the depth limit — natives now charge extra stack depth;
+  `set_max_depth` clamps to the stack-safe 2000 and rejects nan/inf;
+  20,000-term operator chains are a clean parse error. Also:
+  `new Namespace.Record{...}` works, JSON floats round-trip exactly
+  (17 digits) and invalid UTF-8 becomes U+FFFD, defer failures are
+  named during `throw` unwinding, short destructure rows in
+  `repeat` throw, huge range spreads error instead of OOM, and
+  `#{nan} == #{nan}` agrees with set membership.
+- Examples 94–96; `audit-tests/scenarios_grand.vel` (77 checks);
+  std_all 99 checks across 46 modules; 92/92 examples pass.
+
 Story AI (2026-12-23): `projects/story-ai/` — a tiny GPT story
 chatbot in pure Vela, trained on a 250-story TinyStories subset
 (CDLA-Sharing-1.0, Eldan & Li). Building it found and fixed two

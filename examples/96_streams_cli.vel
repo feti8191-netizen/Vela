@@ -1,0 +1,17 @@
+// Lazy streams and CLI parsing.
+import "std/stream.vel" as Stream;
+import "std/cli.vel" as Cli;
+
+evens := Stream.filter(Stream.count_from(0), (n) ==> n % 2 == 0);
+print("first evens:", Stream.to_list(Stream.take(evens, 5)));
+print("sum 1..100:", Stream.fold(
+    Stream.take(Stream.count_from(1), 100), 0, (a, b) ==> a + b));
+
+spec := [
+    %{name: "out", short: "o", takes: true, help: "output file"},
+    %{name: "verbose", short: "v", takes: false, help: "chatty"}
+];
+parsed := Cli.parse(["-v", "-o", "result.txt", "input.txt"], spec);
+print("out:", parsed.values.out, "verbose:", parsed.values.verbose,
+      "rest:", parsed.rest);
+print(Cli.help_text(spec, "mytool"));

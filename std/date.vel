@@ -1,0 +1,241 @@
+// std/date — calendar dates and times, UTC plus explicit offsets.
+//
+// Import:  import "std/date.vel" as Date;
+//     p := Date.from_epoch(1798000000);
+//     print(Date.iso(p));                 // "2026-12-23T..."
+//     print(Date.today());                // local date parts
+//     print(Date.add_days(p, 7).day);
+//
+// A "parts" value is a map: %{year, month, day, hour, minute,
+// second, weekday} with weekday 0 = Sunday. Invalid dates
+// (February 30) throw instead of silently rolling over.
+
+_date_floor_div(a, b) ==> floor(a / b);
+
+// days_from_civil / civil_from_days: Howard Hinnant's algorithms.
+_date_days_from_civil(y, m, d) ==> {
+    _y <- y;
+    when m <= 2 { _y <- _y - 1; }
+    _era := _date_floor_div(_y, 400);
+    _yoe := _y - _era * 400;
+    _mp := (m + 9) % 12;
+    _doy := floor((153 * _mp + 2) / 5) + d - 1;
+    _doe := _yoe * 365 + floor(_yoe / 4) - floor(_yoe / 100) + _doy;
+    -> _era * 146097 + _doe - 719468;
+};
+
+_date_civil_from_days(z) ==> {
+    _z := z + 719468;
+    _era := _date_floor_div(_z, 146097);
+    _doe := _z - _era * 146097;
+    _yoe := floor((_doe - floor(_doe / 1460) + floor(_doe / 36524) -
+                   floor(_doe / 146096)) / 365);
+    _y <- _yoe + _era * 400;
+    _doy := _doe - (365 * _yoe + floor(_yoe / 4) - floor(_yoe / 100));
+    _mp := floor((5 * _doy + 2) / 153);
+    _d := _doy - floor((153 * _mp + 2) / 5) + 1;
+    _m <- _mp + 3;
+    when _mp >= 10 { _m <- _mp - 9; }
+    when _m <= 2 { _y <- _y + 1; }
+    -> [_y, _m, _d];
+};
+
+// is_leap(year) -> bool
+is_leap(year) ==> {
+    when type(year) != "num" { throw "date.is_leap: year must be a number"; }
+    -> (year % 4 == 0 and year % 100 != 0) or year % 400 == 0;
+};
+
+// days_in_month(year, month) -> num; throws on month outside 1..12
+days_in_month(year, month) ==> {
+    when month < 1 or month > 12 {
+        throw "date.days_in_month: month must be 1..12, got " + str(month);
+    }
+    _lens := [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    when month == 2 and is_leap(year) { -> 29; }
+    -> _lens[month - 1];
+};
+
+_date_check_parts(name, p) ==> {
+    when not (p is map) {
+        throw name + ": expected date parts map from from_epoch/parse_iso, got " + type(p);
+    }
+    repeat _f in ["year", "month", "day"] {
+        when not has(p, _f) or type(p[_f]) != "num" {
+            throw name + ": parts is missing a numeric '" + _f + "'";
+        }
+    }
+    when p.month < 1 or p.month > 12 {
+        throw name + ": month must be 1..12, got " + str(p.month);
+    }
+    when p.day < 1 or p.day > days_in_month(p.year, p.month) {
+        throw name + ": day " + str(p.day) + " does not exist in " +
+              str(p.year) + "-" + str(p.month);
+    }
+    -> true;
+};
+
+_date_with_weekday(p) ==> {
+    _days := _date_days_from_civil(p.year, p.month, p.day);
+    p["weekday"] <- ((_days + 4) % 7 + 7) % 7; // 1970-01-01 was Thursday
+    -> p;
+};
+
+// from_epoch(sec, offset_min := 0) -> parts (UTC unless offset given)
+from_epoch(sec, offset_min := 0) ==> {
+    when type(sec) != "num" {
+        throw "date.from_epoch: sec must be a number, got " + type(sec);
+    }
+    _t := floor(sec) + offset_min * 60;
+    _days := _date_floor_div(_t, 86400);
+    _rem := _t - _days * 86400;
+    _ymd := _date_civil_from_days(_days);
+    -> _date_with_weekday(%{
+        year: _ymd[0], month: _ymd[1], day: _ymd[2],
+        hour: floor(_rem / 3600),
+        minute: floor((_rem % 3600) / 60),
+        second: _rem % 60
+    });
+};
+
+// to_epoch(parts, offset_min := 0) -> seconds since 1970-01-01 UTC
+to_epoch(parts, offset_min := 0) ==> {
+    _date_check_parts("date.to_epoch", parts);
+    _h <- 0; _mi <- 0; _s <- 0;
+    when has(parts, "hour") { _h <- parts.hour; }
+    when has(parts, "minute") { _mi <- parts.minute; }
+    when has(parts, "second") { _s <- parts.second; }
+    when _h < 0 or _h > 23 or _mi < 0 or _mi > 59 or _s < 0 or _s > 60 {
+        throw "date.to_epoch: time must be 00:00:00..23:59:60, got " +
+              str(_h) + ":" + str(_mi) + ":" + str(_s);
+    }
+    -> _date_days_from_civil(parts.year, parts.month, parts.day) * 86400 +
+       _h * 3600 + _mi * 60 + _s - offset_min * 60;
+};
+
+// now_parts() -> local parts;  today() -> local parts at midnight
+now_parts() ==> from_epoch(now() / 1000, utc_offset_min());
+today() ==> {
+    _p := now_parts();
+    _p["hour"] <- 0; _p["minute"] <- 0; _p["second"] <- 0;
+    -> _p;
+};
+
+_date_pad(n, w) ==> {
+    _s <- str(floor(n));
+    until len(_s) >= w { _s <- "0" + _s; }
+    -> _s;
+};
+
+// iso(parts) -> "2026-12-23T14:03:05"
+iso(parts) ==> {
+    _date_check_parts("date.iso", parts);
+    _h <- 0; _mi <- 0; _s <- 0;
+    when has(parts, "hour") { _h <- parts.hour; }
+    when has(parts, "minute") { _mi <- parts.minute; }
+    when has(parts, "second") { _s <- parts.second; }
+    -> _date_pad(parts.year, 4) + "-" + _date_pad(parts.month, 2) + "-" +
+       _date_pad(parts.day, 2) + "T" + _date_pad(_h, 2) + ":" +
+       _date_pad(_mi, 2) + ":" + _date_pad(_s, 2);
+};
+
+// parse_iso(text) -> parts; accepts "2026-12-23" or with T/space time
+parse_iso(text) ==> {
+    when type(text) != "str" {
+        throw "date.parse_iso: text must be a string, got " + type(text);
+    }
+    _g := re_groups("^(\\d{4})-(\\d{2})-(\\d{2})(?:[T ](\\d{2}):(\\d{2})(?::(\\d{2}))?)?$", text);
+    when _g == nil {
+        throw "date.parse_iso: '" + text + "' is not an ISO date — " +
+              "expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS";
+    }
+    _p <- %{
+        year: num(_g[1]), month: num(_g[2]), day: num(_g[3]),
+        hour: 0, minute: 0, second: 0
+    };
+    when _g[4] != nil { _p["hour"] <- num(_g[4]); }
+    when _g[5] != nil { _p["minute"] <- num(_g[5]); }
+    when _g[6] != nil { _p["second"] <- num(_g[6]); }
+    _date_check_parts("date.parse_iso", _p);
+    -> _date_with_weekday(_p);
+};
+
+// format(parts, pattern) — tokens %Y %m %d %H %M %S %a %b %%
+format(parts, pattern) ==> {
+    _date_check_parts("date.format", parts);
+    _p := _date_with_weekday(parts);
+    _days := ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    _mons := ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    _h <- 0; _mi <- 0; _s <- 0;
+    when has(_p, "hour") { _h <- _p.hour; }
+    when has(_p, "minute") { _mi <- _p.minute; }
+    when has(_p, "second") { _s <- _p.second; }
+    _out <- "";
+    _i <- 0;
+    until _i >= len(pattern) {
+        _c := substr(pattern, _i, 1);
+        when _c == "%" and _i + 1 < len(pattern) {
+            _t := substr(pattern, _i + 1, 1);
+            _i <- _i + 2;
+            when _t == "Y" { _out <- _out + _date_pad(_p.year, 4); }
+            else when _t == "m" { _out <- _out + _date_pad(_p.month, 2); }
+            else when _t == "d" { _out <- _out + _date_pad(_p.day, 2); }
+            else when _t == "H" { _out <- _out + _date_pad(_h, 2); }
+            else when _t == "M" { _out <- _out + _date_pad(_mi, 2); }
+            else when _t == "S" { _out <- _out + _date_pad(_s, 2); }
+            else when _t == "a" { _out <- _out + _days[_p.weekday]; }
+            else when _t == "b" { _out <- _out + _mons[_p.month - 1]; }
+            else when _t == "%" { _out <- _out + "%"; }
+            else { throw "date.format: unknown token %" + _t +
+                         " — use %Y %m %d %H %M %S %a %b %%"; }
+        } else {
+            _out <- _out + _c;
+            _i <- _i + 1;
+        }
+    }
+    -> _out;
+};
+
+// add_days(parts, n) / add_months(parts, n) -> new parts (input kept)
+add_days(parts, n) ==> {
+    _date_check_parts("date.add_days", parts);
+    -> from_epoch(to_epoch(parts) + n * 86400);
+};
+add_months(parts, n) ==> {
+    _date_check_parts("date.add_months", parts);
+    _total := parts.year * 12 + (parts.month - 1) + n;
+    _y := _date_floor_div(_total, 12);
+    _m := _total - _y * 12 + 1;
+    _d <- parts.day;
+    _max := days_in_month(_y, _m);
+    when _d > _max { _d <- _max; } // Jan 31 + 1 month = Feb 28/29
+    _p <- %{
+        year: _y, month: _m, day: _d,
+        hour: 0, minute: 0, second: 0
+    };
+    when has(parts, "hour") { _p["hour"] <- parts.hour; }
+    when has(parts, "minute") { _p["minute"] <- parts.minute; }
+    when has(parts, "second") { _p["second"] <- parts.second; }
+    -> _date_with_weekday(_p);
+};
+
+// diff_days(a, b) -> whole days from b to a (a - b)
+diff_days(a, b) ==> {
+    _date_check_parts("date.diff_days", a);
+    _date_check_parts("date.diff_days", b);
+    -> _date_days_from_civil(a.year, a.month, a.day) -
+       _date_days_from_civil(b.year, b.month, b.day);
+};
+
+// weekday(parts) -> 0 Sunday .. 6 Saturday
+weekday(parts) ==> {
+    _date_check_parts("date.weekday", parts);
+    -> _date_with_weekday(parts).weekday;
+};
+
+// day_of_year(parts) -> 1..366
+day_of_year(parts) ==> {
+    _date_check_parts("date.day_of_year", parts);
+    -> _date_days_from_civil(parts.year, parts.month, parts.day) -
+       _date_days_from_civil(parts.year, 1, 1) + 1;
+};

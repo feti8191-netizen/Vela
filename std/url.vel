@@ -1,0 +1,139 @@
+// std/url — parse and build URLs, encode query text.
+//
+// Import:  import "std/url.vel" as Url;
+//     u := Url.parse("http://example.com:8080/a/b?x=1#top");
+//     print(u.host, u.port, u.path);       // example.com 8080 /a/b
+//     print(Url.encode_component("a b&c")); // a%20b%26c
+
+// encode_component(text) -> percent-encoded text
+encode_component(text) ==> {
+    when type(text) != "str" {
+        throw "url.encode_component: text must be a string, got " + type(text);
+    }
+    _safe := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
+    _out <- "";
+    _i <- 0;
+    until _i >= len(text) {
+        _c := substr(text, _i, 1);
+        when contains(_safe, _c) {
+            _out <- _out + _c;
+        } else {
+            _hex := hex_encode(_c);
+            _out <- _out + "%" + upper(_hex);
+        }
+        _i <- _i + 1;
+    }
+    -> _out;
+};
+
+// decode_component(text) -> decoded text; + means space, %XX is a byte
+decode_component(text) ==> {
+    when type(text) != "str" {
+        throw "url.decode_component: text must be a string, got " + type(text);
+    }
+    _out <- "";
+    _i <- 0;
+    until _i >= len(text) {
+        _c := substr(text, _i, 1);
+        when _c == "+" {
+            _out <- _out + " ";
+            _i <- _i + 1;
+        } else when _c == "%" {
+            when _i + 2 >= len(text) {
+                throw "url.decode_component: truncated % escape at position " + str(_i);
+            }
+            _hex := lower(substr(text, _i + 1, 2));
+            _hi := index_of("0123456789abcdef", substr(_hex, 0, 1));
+            _lo := index_of("0123456789abcdef", substr(_hex, 1, 1));
+            when _hi < 0 or _lo < 0 {
+                throw "url.decode_component: bad % escape '%" + _hex +
+                      "' at position " + str(_i);
+            }
+            _out <- _out + chr(_hi * 16 + _lo);
+            _i <- _i + 3;
+        } else {
+            _out <- _out + _c;
+            _i <- _i + 1;
+        }
+    }
+    -> _out;
+};
+
+// parse(url) -> %{scheme, host, port, path, query, fragment}
+// port is nil when absent; path defaults to "/".
+parse(url) ==> {
+    when type(url) != "str" {
+        throw "url.parse: url must be a string, got " + type(url);
+    }
+    _g := re_groups("^([a-zA-Z][a-zA-Z0-9+.-]*)://([^/?#]*)([^?#]*)(?:\\?([^#]*))?(?:#(.*))?$", url);
+    when _g == nil {
+        throw "url.parse: '" + url + "' is not a URL — expected scheme://host/path";
+    }
+    _hostport := _g[2];
+    _host <- _hostport;
+    _port <- nil;
+    _colon := index_of(_hostport, ":");
+    when _colon >= 0 {
+        _host <- substr(_hostport, 0, _colon);
+        _portText := substr(_hostport, _colon + 1, len(_hostport) - _colon - 1);
+        _port <- try_num(_portText);
+        when _port == nil {
+            throw "url.parse: bad port '" + _portText + "' in '" + url + "'";
+        }
+    }
+    _path <- _g[3];
+    when _path == "" { _path <- "/"; }
+    -> %{
+        scheme: lower(_g[1]), host: _host, port: _port, path: _path,
+        query: _g[4], fragment: _g[5]
+    };
+};
+
+// query_map(query) -> map of decoded key -> value (last value wins)
+query_map(query) ==> {
+    _out <- %{};
+    when query == nil or query == "" { -> _out; }
+    repeat _pair in split(query, "&") {
+        _eq := index_of(_pair, "=");
+        when _eq < 0 {
+            _out[decode_component(_pair)] <- "";
+        } else {
+            _out[decode_component(substr(_pair, 0, _eq))] <-
+                decode_component(substr(_pair, _eq + 1, len(_pair) - _eq - 1));
+        }
+    }
+    -> _out;
+};
+
+// query_text(map) -> "a=1&b=2" with both sides encoded, keys sorted
+query_text(map) ==> {
+    when not (map is map) {
+        throw "url.query_text: expected a map, got " + type(map);
+    }
+    _parts <- [];
+    repeat _k in sorted(keys(map)) {
+        push(_parts, encode_component(_k) + "=" + encode_component(str(map[_k])));
+    }
+    -> join(_parts, "&");
+};
+
+// build(parts) -> URL text from a parse() map
+build(parts) ==> {
+    when not (parts is map) or not has(parts, "scheme") or not has(parts, "host") {
+        throw "url.build: expected parts from url.parse";
+    }
+    _out <- parts.scheme + "://" + parts.host;
+    when has(parts, "port") and parts.port != nil {
+        _out <- _out + ":" + str(parts.port);
+    }
+    _path <- "/";
+    when has(parts, "path") and parts.path != "" { _path <- parts.path; }
+    _out <- _out + _path;
+    when has(parts, "query") and parts.query != nil and parts.query != "" {
+        _out <- _out + "?" + parts.query;
+    }
+    when has(parts, "fragment") and parts.fragment != nil and parts.fragment != "" {
+        _out <- _out + "#" + parts.fragment;
+    }
+    -> _out;
+};

@@ -715,7 +715,7 @@ _ai_params_raw(model) ==> {
         }
         -> _ai_params;
     }
-    when model.kind == "rnn" or model.kind == "gru" {
+    when model.kind == "rnn" or model.kind == "gru" or model.kind == "lstm" {
         -> [model.wx, model.wh, model.b];
     }
     when model.kind == "layer_norm" { -> [model.gamma, model.beta]; }
@@ -1198,7 +1198,7 @@ _ai_layers_of(model) ==> {
     when model is map and model.kind == "linear" { -> [model]; }
     when model is map and model.kind == "sequential" { -> model.layers; }
     when model is map and contains(["linear", "batch_norm", "layer_norm",
-        "embedding", "conv2d", "attention", "transformer", "rnn", "gru",
+        "embedding", "conv2d", "attention", "transformer", "rnn", "gru", "lstm",
         "custom", "dropout", "max_pool2d"], model.kind) { -> [model]; }
     throw "save: model must come from AI.linear, AI.mlp, or AI.sequential — got " +
           type(model);
@@ -1232,14 +1232,17 @@ _ai_arch_of(model) ==> {
         } else when _ai_layer.kind == "conv2d" {
             push(_ai_arch, %{"kind": "conv2d", "in_channels": _ai_layer.in_channels,
                              "out_channels": _ai_layer.out_channels,
-                             "kernel": _ai_layer.kernel});
+                             "kernel": _ai_layer.kernel,
+                             "stride": _ai_layer.stride,
+                             "padding": _ai_layer.padding,
+                             "dilation": _ai_layer.dilation});
         } else when _ai_layer.kind == "max_pool2d" {
             push(_ai_arch, %{"kind": "max_pool2d", "size": _ai_layer.size});
         } else when _ai_layer.kind == "attention" {
             push(_ai_arch, %{"kind": "attention", "dim": _ai_layer.dim,
                              "heads": _ai_layer.heads,
                              "causal": _ai_layer.causal});
-        } else when _ai_layer.kind == "rnn" or _ai_layer.kind == "gru" {
+        } else when _ai_layer.kind == "rnn" or _ai_layer.kind == "gru" or _ai_layer.kind == "lstm" {
             push(_ai_arch, %{"kind": _ai_layer.kind,
                              "input_size": _ai_layer.input_size,
                              "hidden_size": _ai_layer.hidden_size});
@@ -1355,6 +1358,88 @@ save(model, path, optimizer := nil, metadata := nil) ==> {
 // into a model you already built.
 save_weights(model, path) ==> save(model, path);
 
+// export_quantized(model, path) — write an int8-quantized copy of
+// the model: each weight tensor becomes 8-bit integers plus one
+// scale, roughly 4x smaller than the exact checkpoint. Predictions
+// shift slightly (that is the trade); load_quantized reads it back
+// into a normal model. Returns %{path, bytes, max_error}.
+export_quantized(model, path) ==> {
+    when not (path is str) or len(path) == 0 {
+        throw "export_quantized: path must be a file name";
+    }
+    _ai_arch := _ai_arch_of(model);
+    _ai_qweights <- [];
+    _ai_max_err <- 0;
+    repeat _ai_p in params_of(model) {
+        _ai_flat := flatten(_ai_p.value);
+        _ai_peak <- 0;
+        repeat _ai_v in _ai_flat {
+            when abs(_ai_v) > _ai_peak { _ai_peak <- abs(_ai_v); }
+        }
+        _ai_scale <- 1;
+        when _ai_peak > 0 { _ai_scale <- _ai_peak / 127; }
+        _ai_ints <- [];
+        repeat _ai_v in _ai_flat {
+            _ai_q <- round(_ai_v / _ai_scale);
+            when _ai_q > 127 { _ai_q <- 127; }
+            when _ai_q < -127 { _ai_q <- -127; }
+            push(_ai_ints, _ai_q);
+            _ai_err := abs(_ai_q * _ai_scale - _ai_v);
+            when _ai_err > _ai_max_err { _ai_max_err <- _ai_err; }
+        }
+        push(_ai_qweights, %{"shape": shape(_ai_p.value),
+                             "scale": _ai_scale, "ints": _ai_ints});
+    }
+    _ai_doc := %{"format": "vela-model-quantized", "version": 1,
+                 "architecture": _ai_arch, "weights": _ai_qweights};
+    _ai_text := json_stringify(_ai_doc);
+    try {
+        write_file(path, _ai_text + "\n");
+    } catch _ai_err {
+        throw "export_quantized: cannot write '" + path + "' — " +
+              str(_ai_err) + "; check the folder exists";
+    }
+    -> %{"path": path, "bytes": len(_ai_text), "max_error": _ai_max_err};
+};
+
+// load_quantized(path, device := nil) -> model with dequantized weights
+load_quantized(path, device_name := nil) ==> {
+    _ai_text <- "";
+    try { _ai_text <- read_file(path); } catch _ai_err {
+        throw "load_quantized: cannot read '" + str(path) + "'";
+    }
+    _ai_doc <- nil;
+    try { _ai_doc <- json_parse(_ai_text); } catch _ai_err {
+        throw "load_quantized: '" + str(path) + "' is not a quantized model file";
+    }
+    when not (_ai_doc is map) or _ai_doc.format != "vela-model-quantized" {
+        throw "load_quantized: '" + str(path) +
+              "' is not a quantized model — use AI.load for .vela-model files";
+    }
+    _ai_model := _ai_build_from_arch(_ai_doc.architecture, device_name);
+    _ai_params := params_of(_ai_model);
+    when len(_ai_params) != len(_ai_doc.weights) {
+        throw "load_quantized: file holds " + str(len(_ai_doc.weights)) +
+              " weight tensors but its architecture needs " +
+              str(len(_ai_params)) + " — the file is corrupted";
+    }
+    _ai_i <- 0;
+    repeat _ai_p in _ai_params {
+        _ai_qw := _ai_doc.weights[_ai_i];
+        when shape(_ai_p.value) != _ai_qw.shape {
+            throw "load_quantized: weight " + str(_ai_i) +
+                  " shape mismatch — the file is corrupted";
+        }
+        _ai_flat <- [];
+        repeat _ai_q in _ai_qw.ints { push(_ai_flat, _ai_q * _ai_qw.scale); }
+        _ai_p["value"] <- _ai_reshape_tensor(
+            tensor(_ai_flat, device(_ai_p.value)), _ai_qw.shape);
+        _ai_p["grad"] <- nil;
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_model;
+};
+
 _ai_read_checkpoint(path) ==> {
     when not (path is str) or len(path) == 0 {
         throw "load: path must be a file name — example: AI.load(\"brain.vela-model\")";
@@ -1441,8 +1526,13 @@ _ai_build_from_arch(arch, device_name) ==> {
             push(_ai_layers, embedding(_ai_spec.vocab, _ai_spec.dim, device_name));
         }
         else when _ai_spec.kind == "conv2d" {
+            _ai_stride := 1; _ai_pad := 0; _ai_dil := 1;
+            when has(_ai_spec, "stride") { _ai_stride <- _ai_spec.stride; }
+            when has(_ai_spec, "padding") { _ai_pad <- _ai_spec.padding; }
+            when has(_ai_spec, "dilation") { _ai_dil <- _ai_spec.dilation; }
             push(_ai_layers, conv2d(_ai_spec.in_channels, _ai_spec.out_channels,
-                                    _ai_spec.kernel, device_name));
+                                    _ai_spec.kernel, device_name,
+                                    _ai_stride, _ai_pad, _ai_dil));
         }
         else when _ai_spec.kind == "max_pool2d" { push(_ai_layers, max_pool2d(_ai_spec.size)); }
         else when _ai_spec.kind == "attention" {
@@ -1453,6 +1543,9 @@ _ai_build_from_arch(arch, device_name) ==> {
         }
         else when _ai_spec.kind == "gru" {
             push(_ai_layers, gru_layer(_ai_spec.input_size, _ai_spec.hidden_size, device_name));
+        }
+        else when _ai_spec.kind == "lstm" {
+            push(_ai_layers, lstm_layer(_ai_spec.input_size, _ai_spec.hidden_size, device_name));
         }
         else when _ai_spec.kind == "flatten" {
             push(_ai_layers, flatten_layer());
@@ -2730,14 +2823,25 @@ embedding_lookup(emb, ids) ==> {
     });
 };
 
-// conv2d(in_channels, out_channels, kernel, device := nil) —
-// 2-D convolution, stride 1, no padding: forward takes
-// [batch, height, width, in_channels]. Implemented as im2col +
-// matmul, so gradients flow through the same autograd.
-conv2d(in_channels, out_channels, kernel, device_name := nil) ==> {
+// conv2d(in_channels, out_channels, kernel, device := nil,
+//        stride := 1, padding := 0, dilation := 1) —
+// 2-D convolution: forward takes [batch, height, width, in_channels]
+// and returns [batch, out_h, out_w, out_channels] where
+// out = floor((in + 2*padding - dilation*(kernel-1) - 1) / stride) + 1.
+// Implemented as im2col + matmul with a real backward: gradients
+// flow to the input as well as weight and bias, so conv layers stack.
+conv2d(in_channels, out_channels, kernel, device_name := nil,
+       stride := 1, padding := 0, dilation := 1) ==> {
+    when stride < 1 or padding < 0 or dilation < 1 {
+        throw "conv2d: stride and dilation must be >= 1 and padding >= 0, got stride " +
+              str(stride) + ", padding " + str(padding) +
+              ", dilation " + str(dilation);
+    }
     _ai_fan := kernel * kernel * in_channels;
     _ai_layer := %{"kind": "conv2d", "in_channels": in_channels,
                    "out_channels": out_channels, "kernel": kernel,
+                   "stride": stride, "padding": padding,
+                   "dilation": dilation,
                    "weight": variable(he(_ai_fan, out_channels, device_name),
                                       device_name),
                    "bias": variable(zeros([out_channels]), device_name)};
@@ -2752,12 +2856,15 @@ conv2d(in_channels, out_channels, kernel, device_name := nil) ==> {
             throw "conv2d: input has " + str(_ai_shape[3]) +
                   " channels, layer was built for " + str(in_channels);
         }
-        _ai_oh := _ai_shape[1] - kernel + 1;
-        _ai_ow := _ai_shape[2] - kernel + 1;
+        _ai_span := dilation * (kernel - 1) + 1;
+        _ai_oh := floor((_ai_shape[1] + 2 * padding - _ai_span) / stride) + 1;
+        _ai_ow := floor((_ai_shape[2] + 2 * padding - _ai_span) / stride) + 1;
         when _ai_oh < 1 or _ai_ow < 1 {
-            throw "conv2d: kernel " + str(kernel) + " is bigger than the image " +
-                  _T.shape_text(x.value);
+            throw "conv2d: kernel " + str(kernel) + " (dilation " +
+                  str(dilation) + ", padding " + str(padding) +
+                  ") does not fit the image " + _T.shape_text(x.value);
         }
+        // im2col: one row per output pixel, zeros where padding falls.
         _ai_patches <- [];
         _ai_n <- 0;
         until _ai_n >= _ai_shape[0] {
@@ -2770,10 +2877,17 @@ conv2d(in_channels, out_channels, kernel, device_name := nil) ==> {
                     until _ai_ki >= kernel {
                         _ai_kj <- 0;
                         until _ai_kj >= kernel {
+                            _ai_hi := _ai_i * stride + _ai_ki * dilation - padding;
+                            _ai_wj := _ai_j * stride + _ai_kj * dilation - padding;
                             _ai_c <- 0;
                             until _ai_c >= in_channels {
-                                push(_ai_patch,
-                                     x.value[_ai_n][_ai_i + _ai_ki][_ai_j + _ai_kj][_ai_c]);
+                                when _ai_hi < 0 or _ai_hi >= _ai_shape[1] or
+                                     _ai_wj < 0 or _ai_wj >= _ai_shape[2] {
+                                    push(_ai_patch, 0);
+                                } else {
+                                    push(_ai_patch,
+                                         x.value[_ai_n][_ai_hi][_ai_wj][_ai_c]);
+                                }
                                 _ai_c <- _ai_c + 1;
                             }
                             _ai_kj <- _ai_kj + 1;
@@ -2787,10 +2901,78 @@ conv2d(in_channels, out_channels, kernel, device_name := nil) ==> {
             }
             _ai_n <- _ai_n + 1;
         }
-        _ai_out := add(matmul(constant(tensor(_ai_patches, device(x.value))),
-                              _ai_layer.weight),
-                       _ai_layer.bias);
-        -> reshape(_ai_out, [_ai_shape[0], _ai_oh, _ai_ow, out_channels]);
+        _ai_cols := tensor(_ai_patches, device(x.value));
+        _ai_out2d := _ai_cols @ _ai_layer.weight.value + _ai_layer.bias.value;
+        _ai_out := _ai_reshape_tensor(_ai_out2d,
+                           [_ai_shape[0], _ai_oh, _ai_ow, out_channels]);
+        _ai_w := _ai_layer.weight;
+        _ai_b := _ai_layer.bias;
+        -> _ai_node(_ai_out, [x, _ai_w, _ai_b], (g) ==> {
+            _ai_g2d := _ai_reshape_tensor(g, [_ai_shape[0] * _ai_oh * _ai_ow,
+                                   out_channels]);
+            // grad weight = cols^T @ grad_out; grad bias = column sums
+            _ai_accumulate(_ai_w, _ai_transpose_tensor(_ai_cols) @ _ai_g2d);
+            _ai_bias_grad <- [];
+            _ai_oc <- 0;
+            until _ai_oc >= out_channels {
+                _ai_sum <- 0;
+                _ai_r <- 0;
+                until _ai_r >= _ai_shape[0] * _ai_oh * _ai_ow {
+                    _ai_sum <- _ai_sum + _ai_g2d[_ai_r][_ai_oc];
+                    _ai_r <- _ai_r + 1;
+                }
+                push(_ai_bias_grad, _ai_sum);
+                _ai_oc <- _ai_oc + 1;
+            }
+            _ai_accumulate(_ai_b, tensor(_ai_bias_grad, device(x.value)));
+            // grad input: col2im scatter of grad_out @ weight^T
+            _ai_gcols := _ai_g2d @ _ai_transpose_tensor(_ai_w.value);
+            _ai_gx <- [];
+            _ai_total := numel(x.value);
+            _ai_t <- 0;
+            until _ai_t >= _ai_total { push(_ai_gx, 0); _ai_t <- _ai_t + 1; }
+            _ai_row <- 0;
+            _ai_n2 <- 0;
+            until _ai_n2 >= _ai_shape[0] {
+                _ai_i2 <- 0;
+                until _ai_i2 >= _ai_oh {
+                    _ai_j2 <- 0;
+                    until _ai_j2 >= _ai_ow {
+                        _ai_col <- 0;
+                        _ai_ki2 <- 0;
+                        until _ai_ki2 >= kernel {
+                            _ai_kj2 <- 0;
+                            until _ai_kj2 >= kernel {
+                                _ai_hi2 := _ai_i2 * stride + _ai_ki2 * dilation - padding;
+                                _ai_wj2 := _ai_j2 * stride + _ai_kj2 * dilation - padding;
+                                _ai_c2 <- 0;
+                                until _ai_c2 >= in_channels {
+                                    when _ai_hi2 >= 0 and _ai_hi2 < _ai_shape[1] and
+                                         _ai_wj2 >= 0 and _ai_wj2 < _ai_shape[2] {
+                                        _ai_idx := ((_ai_n2 * _ai_shape[1] + _ai_hi2) *
+                                                    _ai_shape[2] + _ai_wj2) *
+                                                   in_channels + _ai_c2;
+                                        _ai_gx[_ai_idx] <- _ai_gx[_ai_idx] +
+                                            _ai_gcols[_ai_row][_ai_col];
+                                    }
+                                    _ai_col <- _ai_col + 1;
+                                    _ai_c2 <- _ai_c2 + 1;
+                                }
+                                _ai_kj2 <- _ai_kj2 + 1;
+                            }
+                            _ai_ki2 <- _ai_ki2 + 1;
+                        }
+                        _ai_row <- _ai_row + 1;
+                        _ai_j2 <- _ai_j2 + 1;
+                    }
+                    _ai_i2 <- _ai_i2 + 1;
+                }
+                _ai_n2 <- _ai_n2 + 1;
+            }
+            _ai_accumulate(x, _ai_reshape_tensor(tensor(_ai_gx, device(x.value)),
+                                      _ai_shape));
+            -> true;
+        });
     };
     -> _ai_layer;
 };
@@ -3264,6 +3446,48 @@ gru_layer(input_size, hidden_size, device_name := nil) ==> {
                                   slice_axis(_ai_layer.b, 0, hidden_size * 2, hidden_size * 3)));
             _ai_h <- add(mul(sub(constant(tensor(1)), _ai_z), _ai_n),
                          mul(_ai_z, _ai_h));
+            _ai_t <- _ai_t + 1;
+        }
+        -> _ai_h;
+    };
+    -> _ai_layer;
+};
+
+
+// lstm_layer(input_size, hidden_size, device := nil) — long
+// short-term memory: input/forget/output gates plus a cell state
+// that carries information across long sequences. Forward takes
+// [batch, sequence, input] and returns the final hidden state
+// [batch, hidden], like rnn_layer/gru_layer.
+lstm_layer(input_size, hidden_size, device_name := nil) ==> {
+    _ai_layer := %{"kind": "lstm", "input_size": input_size,
+                   "hidden_size": hidden_size, "training": true,
+                   "wx": variable(he(input_size, hidden_size * 4, device_name), device_name),
+                   "wh": variable(he(hidden_size, hidden_size * 4, device_name), device_name),
+                   "b": variable(zeros([hidden_size * 4]), device_name)};
+    _ai_layer["forward"] <- (x) ==> {
+        _ai_need("lstm", x);
+        when ndim(x.value) != 3 {
+            throw "lstm expects [batch, sequence, input], got " +
+                  _T.shape_text(x.value);
+        }
+        _ai_batch := shape(x.value)[0];
+        _ai_seq := shape(x.value)[1];
+        _ai_h <- constant(zeros([_ai_batch, hidden_size], device(x.value)));
+        _ai_c <- constant(zeros([_ai_batch, hidden_size], device(x.value)));
+        _ai_t <- 0;
+        until _ai_t >= _ai_seq {
+            _ai_step := reshape(slice_axis(x, 1, _ai_t, _ai_t + 1),
+                                [_ai_batch, input_size]);
+            _ai_gates := add(add(matmul(_ai_step, _ai_layer.wx),
+                                 matmul(_ai_h, _ai_layer.wh)),
+                             _ai_layer.b);
+            _ai_i := sigmoid(slice_axis(_ai_gates, 1, 0, hidden_size));
+            _ai_f := sigmoid(slice_axis(_ai_gates, 1, hidden_size, hidden_size * 2));
+            _ai_g := tanh_act(slice_axis(_ai_gates, 1, hidden_size * 2, hidden_size * 3));
+            _ai_o := sigmoid(slice_axis(_ai_gates, 1, hidden_size * 3, hidden_size * 4));
+            _ai_c <- add(mul(_ai_f, _ai_c), mul(_ai_i, _ai_g));
+            _ai_h <- mul(_ai_o, tanh_act(_ai_c));
             _ai_t <- _ai_t + 1;
         }
         -> _ai_h;

@@ -1,0 +1,277 @@
+// Vela grand-sweep scenarios (2026-12-23): tail calls, safe regex,
+// chr/ord, base64, hashing, subprocess, filesystem, and the new
+// std modules (csv, date, hash, url, log, cli, test, stream, fs,
+// regex, http) used as real small programs.
+//
+// Run from the repo root:  ./vela audit-tests/scenarios_grand.vel
+
+import "../std/check.vel" as C;
+import "../std/csv.vel" as Csv;
+import "../std/date.vel" as Date;
+import "../std/hash.vel" as Hash;
+import "../std/url.vel" as Url;
+import "../std/log.vel" as Log;
+import "../std/cli.vel" as Cli;
+import "../std/test.vel" as Test;
+import "../std/stream.vel" as Stream;
+import "../std/fs.vel" as Fs;
+import "../std/regex.vel" as Re;
+import "../std/encode.vel" as Enc;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> {
+    try { f(); } catch e { -> true; }
+    -> false;
+};
+
+// --- Tail calls: constant stack, mutual recursion, defer, try ------
+count_down(n, acc) ==> {
+    when n == 0 { -> acc; }
+    -> count_down(n - 1, acc + 1);
+};
+check("tail recursion 500k", count_down(500000, 0) == 500000);
+is_even(n) ==> { when n == 0 { -> true; } -> is_odd(n - 1); };
+is_odd(n) ==> { when n == 0 { -> false; } -> is_even(n - 1); };
+check("mutual tail recursion", is_even(100001) == false and is_odd(100001) == true);
+defer_log <- [];
+with_defer(n) ==> {
+    defer push(defer_log, n);
+    when n == 0 { -> "done"; }
+    -> with_defer(n - 1);
+};
+check("defer runs per tail frame", with_defer(3) == "done" and
+      defer_log == [3, 2, 1, 0]);
+typed_tail(n) : num ==> {
+    when n == 0 { -> "not a number"; }
+    -> typed_tail(n - 1);
+};
+check("tail return type still checked", throws(() ==> typed_tail(5)));
+
+// --- Safe regex ------------------------------------------------------
+check("catastrophic pattern answers instantly",
+      Re.matches("^(a+)+$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab") == false);
+check("regex groups", Re.groups("(\\w+)@(\\w+)\\.(\\w+)", "bob@example.com") ==
+      ["bob@example.com", "bob", "example", "com"]);
+check("regex find", Re.find("\\d+", "abc123").start == 3);
+check("regex split", Re.split(",\\s*", "a, b,c") == ["a", "b", "c"]);
+check("regex replace groups",
+      Re.replace("(\\w+)@(\\w+)", "bob@example", "$2/$1") == "example/bob");
+check("regex lazy", Re.find_all("\\w+?", "one two") ==
+      ["o", "n", "e", "t", "w", "o"]);
+check("regex {m,n}", Re.matches("^a{2,3}b$", "aab") and
+      not Re.matches("^a{2,3}b$", "ab"));
+check("regex class + negation",
+      Re.matches("^[a-c]+$", "abcba") and not Re.matches("^[^a-c]+$", "abc"));
+check("regex alternation priority",
+      Re.groups("(a|ab)(c|bcd)", "abcd") == ["abcd", "a", "bcd"]);
+check("regex escape", Re.matches(Re.escape("a.b"), "a.b") and
+      not Re.matches(Re.escape("a.b"), "axb"));
+check("backreference rejected clearly",
+      throws(() ==> Re.matches("(a)\\1", "aa")));
+check("lookahead rejected clearly",
+      throws(() ==> Re.matches("a(?=b)", "ab")));
+check("bad regex rejected", throws(() ==> Re.matches("(", "x")));
+
+// --- chr/ord/base64 ---------------------------------------------------
+check("chr/ord ascii", chr(65) == "A" and ord("A") == 65);
+check("chr/ord unicode", ord("é") == 233 and chr(128512) == "😀" and
+      ord("😀") == 128512);
+check("chr rejects surrogate", throws(() ==> chr(55296)));
+check("base64 round trip", Enc.from_base64(Enc.to_base64("hello, Vela!")) ==
+      "hello, Vela!");
+check("base64 bad char throws", throws(() ==> Enc.from_base64("a!b=")));
+check("html escape round trip",
+      Enc.unescape_html(Enc.escape_html("<b>&\"x\"</b>")) == "<b>&\"x\"</b>");
+
+// --- Hashing ----------------------------------------------------------
+check("sha256 known vector", Hash.sha256("abc") ==
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+check("hmac known vector",
+      Hash.hmac_sha256("key", "The quick brown fox jumps over the lazy dog") ==
+      "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+check("pbkdf2 known vector", Hash.pbkdf2_sha256("password", "salt", 2) ==
+      "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+check("matches constant-time compare",
+      Hash.matches("abc", "abc") and not Hash.matches("abc", "abd") and
+      not Hash.matches("abc", "abcd"));
+check("token length + uuid shape",
+      len(Hash.token()) == 32 and len(Hash.uuid()) == 36 and
+      substr(Hash.uuid(), 14, 1) == "4");
+
+// --- CSV --------------------------------------------------------------
+people := Csv.parse_rows("name,age,note\nAda,36,\"likes, commas\"\nBo,4,\"say \"\"hi\"\"\"");
+check("csv quoted fields", people[0].note == "likes, commas" and
+      people[1].note == "say \"hi\"");
+check("csv round trip",
+      Csv.parse(Csv.stringify([["x,y", "z"], ["1", "2"]])) ==
+      [["x,y", "z"], ["1", "2"]]);
+check("csv ragged throws",
+      throws(() ==> Csv.parse("a,b\n1\n")));
+check("csv stringify_rows",
+      Csv.stringify_rows([%{name: "Ada", age: 36}], ["name", "age"]) ==
+      "name,age\nAda,36\n");
+
+// --- Date -------------------------------------------------------------
+p := Date.parse_iso("2026-12-23T14:03:05");
+check("date iso round trip", Date.iso(p) == "2026-12-23T14:03:05");
+check("date weekday", p.weekday == 3); // Wednesday
+check("date epoch round trip",
+      Date.iso(Date.from_epoch(Date.to_epoch(p))) == Date.iso(p));
+check("date epoch zero", Date.iso(Date.from_epoch(0)) == "1970-01-01T00:00:00");
+check("date add_days crosses year",
+      Date.iso(Date.add_days(p, 10)) == "2027-01-02T14:03:05");
+check("date add_months clamps",
+      Date.iso(Date.add_months(Date.parse_iso("2026-01-31"), 1)) ==
+      "2026-02-28T00:00:00");
+check("date leap", Date.is_leap(2028) and not Date.is_leap(2026) and
+      Date.days_in_month(2028, 2) == 29);
+check("date invalid throws",
+      throws(() ==> Date.parse_iso("2026-02-30")));
+check("date format", Date.format(p, "%a %d %b %Y") == "Wed 23 Dec 2026");
+
+// --- URL --------------------------------------------------------------
+u := Url.parse("http://example.com:8080/a/b?x=1&y=a+b#top");
+check("url parse", u.host == "example.com" and u.port == 8080 and
+      u.path == "/a/b" and u.fragment == "top");
+check("url build round trip",
+      Url.build(u) == "http://example.com:8080/a/b?x=1&y=a+b#top");
+check("url query", Url.query_map(u.query) == %{x: "1", y: "a b"});
+check("url encode/decode",
+      Url.decode_component(Url.encode_component("a b&c=d")) == "a b&c=d");
+
+// --- Log --------------------------------------------------------------
+lines <- [];
+Log.set_sink((l) ==> push(lines, l));
+Log.set_level("info");
+Log.debug("hidden");
+Log.info("hello");
+Log.set_level("debug");
+Log.debug("shown");
+check("log levels + sink", len(lines) == 2 and
+      contains(lines[0], "INFO hello") and contains(lines[1], "DEBUG shown"));
+check("log bad level throws", throws(() ==> Log.set_level("loud")));
+Log.set_sink(nil);
+Log.set_level("info");
+
+// --- CLI --------------------------------------------------------------
+spec := [
+    %{name: "out", short: "o", takes: true, help: "output file"},
+    %{name: "verbose", short: "v", takes: false, help: "chatty"},
+    %{name: "level", takes: true, default: "3", help: "level"}
+];
+parsed := Cli.parse(["-v", "--out=result.txt", "in.txt", "--", "--weird"], spec);
+check("cli parse", parsed.values.out == "result.txt" and
+      parsed.values.verbose == true and parsed.values.level == "3" and
+      parsed.rest == ["in.txt", "--weird"]);
+check("cli short combined + attached",
+      Cli.parse(["-vo", "x"], spec).values.out == "x" and
+      Cli.parse(["-ox"], spec).values.out == "x");
+check("cli unknown throws",
+      throws(() ==> Cli.parse(["--nope"], spec)));
+check("cli help mentions options",
+      contains(Cli.help_text(spec, "prog"), "--out"));
+
+// --- Test runner ------------------------------------------------------
+Test.clear();
+Test.it("passes", () ==> { assert(1 == 1); });
+Test.it("fails", () ==> { assert(1 == 2, "math broke"); });
+Test.pending("later", "soon");
+result := Test.run();
+check("test runner counts", result.passed == 1 and result.failed == 1 and
+      result.skipped == 1 and result.failures[0].message == "math broke");
+Test.clear();
+check("check assert_throws",
+      C.assert_throws(() ==> { throw "boom here"; }, "boom"));
+
+// --- Streams ----------------------------------------------------------
+evens := Stream.filter(Stream.count_from(0), (n) ==> n % 2 == 0);
+check("stream lazy evens",
+      Stream.to_list(Stream.take(evens, 5)) == [0, 2, 4, 6, 8]);
+check("stream fold sum",
+      Stream.fold(Stream.take(Stream.count_from(1), 100), 0,
+                  (a, b) ==> a + b) == 5050);
+check("stream zip + cycle",
+      Stream.to_list(Stream.take(
+          Stream.zip(Stream.cycle(["a", "b"]), Stream.count_from(1)), 3)) ==
+      [["a", 1], ["b", 2], ["a", 3]]);
+
+// --- Subprocess + filesystem ------------------------------------------
+r := run_argv(["sh", "-c", "echo out; echo err >&2; exit 3"]);
+check("run_argv splits streams + status",
+      r.status == 3 and contains(r.stdout, "out") and contains(r.stderr, "err"));
+r2 := run_argv(["cat"], "hello stdin");
+check("run_argv stdin", r2.stdout == "hello stdin");
+r3 := run_argv(["sleep", "5"], nil, 100);
+check("run_argv timeout", r3.timed_out == true and r3.status == nil);
+check("fs stat/is_file", Fs.is_file("vela.cpp") and Fs.is_dir("std") and
+      Fs.stat("no-such-file-xyz") == nil);
+tmpdir := "/tmp/vela-grand-test";
+when Fs.exists(tmpdir) { Fs.remove_tree(tmpdir); }
+Fs.make_dir(tmpdir + "/a/b", true);
+Fs.write_lines(tmpdir + "/a/b/note.txt", ["one", "two"]);
+check("fs write/read lines + walk",
+      Fs.read_lines(tmpdir + "/a/b/note.txt") == ["one", "two"] and
+      Fs.walk(tmpdir) == [tmpdir + "/a/b/note.txt"]);
+Fs.copy(tmpdir + "/a/b/note.txt", tmpdir + "/copy.txt");
+Fs.rename(tmpdir + "/copy.txt", tmpdir + "/moved.txt");
+check("fs copy + rename", Fs.exists(tmpdir + "/moved.txt"));
+Fs.remove_tree(tmpdir);
+check("fs remove_tree", not Fs.exists(tmpdir));
+check("fs remove_tree refuses root",
+      throws(() ==> Fs.remove_tree("/")));
+
+
+// --- AI leftovers: conv stride/pad/dilation, LSTM, quantization -----
+import "../std/ai.vel" as AI;
+set_seed(1);
+conv := AI.conv2d(2, 3, 3, nil, 2, 1, 2);
+cx := AI.variable(randn([2, 7, 7, 2]));
+check("conv stride/pad/dilation shape",
+      shape(conv.forward(cx).value) == [2, 3, 3, 3]);
+conv_loss() ==> AI.mse(conv.forward(cx), zeros([2, 3, 3, 3]));
+check("conv gradcheck weight + input",
+      AI.gradcheck(conv_loss, AI.params_of(conv)[0]) < 0.000001 and
+      AI.gradcheck(conv_loss, cx) < 0.000001);
+lstm := AI.lstm_layer(3, 5);
+lx := AI.variable(randn([2, 4, 3]));
+check("lstm shape", shape(lstm.forward(lx).value) == [2, 5]);
+lstm_loss() ==> AI.mse(lstm.forward(lx), zeros([2, 5]));
+check("lstm gradcheck",
+      AI.gradcheck(lstm_loss, AI.params_of(lstm)[0]) < 0.000001);
+qmodel := AI.mlp([4, 16, 3]);
+qx := AI.constant(randn([5, 4]));
+qbefore := qmodel.forward(qx).value;
+qinfo := AI.export_quantized(qmodel, "/tmp/vela-grand-quant.vela-model");
+qloaded := AI.load_quantized("/tmp/vela-grand-quant.vela-model");
+qmse := flatten(AI.mse(qloaded.forward(qx), qbefore).value)[0];
+check("quantized export/load close", qmse < 0.001 and qinfo.max_error > 0);
+remove_file("/tmp/vela-grand-quant.vela-model");
+
+
+// --- adversarial sweep regressions ----------------------------------
+check("json float round-trips exactly",
+      json_parse(json_stringify(1/3)) == 1/3);
+check("nan set equality agrees with membership",
+      #{sqrt(-1)} == #{sqrt(-1)} and set_has(#{sqrt(-1)}, sqrt(-1)));
+check("set_max_depth clamps to stack-safe max",
+      set_max_depth(1000000) == 2000 and set_max_depth(2000) == 2000);
+check("set_max_depth rejects nan", throws(() ==> set_max_depth(sqrt(-1))));
+grand_fail() ==> { throw "deferfail"; };
+grand_f() ==> { defer grand_fail(); throw "orig"; };
+defer_msg <- "";
+try { grand_f(); } catch e { defer_msg <- e; }
+check("defer failure named during throw unwinding",
+      contains(defer_msg, "orig") and contains(defer_msg, "deferfail"));
+check("repeat destructure short row throws",
+      throws(() ==> { repeat [a, b] in [[1]] { print(a, b); } }));
+check("huge range spread errors instead of OOM",
+      throws(() ==> [...(0 to 100000000)]));
+deep_map(n) ==> { when n == 0 { -> 0; } -> map([n], (x) ==> deep_map(x - 1))[0] + 1; };
+check("callback-routed recursion errors cleanly, no crash",
+      throws(() ==> deep_map(1800)));
+
+print("scenarios_grand_ok", passed, "checks");

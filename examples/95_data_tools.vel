@@ -1,0 +1,19 @@
+// CSV, dates, hashing, URLs — the daily-driver layer.
+import "std/csv.vel" as Csv;
+import "std/date.vel" as Date;
+import "std/hash.vel" as Hash;
+import "std/url.vel" as Url;
+
+people := Csv.parse_rows("name,age\nAda,36\nBo,4");
+print(people[0].name, "is", people[0].age);
+print(Csv.stringify([["a,b", "c"], ["d", "e"]]));
+
+day := Date.parse_iso("2026-12-23");
+print(Date.format(day, "%a %d %b %Y"), "plus a week:",
+      Date.format(Date.add_days(day, 7), "%Y-%m-%d"));
+
+print("sha256(abc) =", Hash.sha256("abc"));
+print("token looks like:", substr(Hash.token(), 0, 8) + "...");
+
+u := Url.parse("http://example.com:8080/a/b?x=1");
+print(u.host, u.port, u.path, Url.query_map(u.query));

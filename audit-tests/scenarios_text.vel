@@ -363,12 +363,12 @@ check_eq("stringify_pretty nested record fields only",
 check_eq("stringify record fields only", J.stringify(_sc_point),
          "{\"x\":3,\"y\":4}");
 
-// Numbers are written with 15 significant digits, so this one does
-// not round-trip exactly — pinned here so the header stays honest.
-check_eq("stringify 15 significant digits",
-         J.stringify(0.123456789012345678), "0.123456789012346");
-check("stringify precision loss is real",
-      J.parse(J.stringify(0.123456789012345678)) != 0.123456789012345678);
+// Numbers are written with 17 significant digits (grand sweep), so
+// they round-trip exactly through JSON.
+check_eq("stringify 17 significant digits",
+         J.stringify(0.123456789012345678), "0.12345678901234568");
+check("stringify round-trips exactly",
+      J.parse(J.stringify(0.123456789012345678)) == 0.123456789012345678);
 
 // The colliding caller globals survived every call above, untouched.
 check_eq("caller out untouched", out, "caller-out");

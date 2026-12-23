@@ -1665,21 +1665,32 @@ print(Lib.double(21));
 
 Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single paste-and-run block like the others.)
 
-## E2. What ships in `std/` — all 35 modules
+## E2. What ships in `std/` — all 46 modules
 
 Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. There
-are 371 public functions across the 35 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
+are 471 public functions across the 46 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
 list:
 
 | Module | Functions |
 |--------|-----------|
+| `std/cli.vel` | parse, help_text, require |
+| `std/csv.vel` | parse, parse_rows, stringify, stringify_rows, read, read_rows, write, write_rows |
+| `std/date.vel` | is_leap, days_in_month, from_epoch, to_epoch, now_parts, today, iso, parse_iso, format, add_days, add_months, diff_days, weekday, day_of_year |
+| `std/fs.vel` | stat, is_file, is_dir, exists, make_dir, rename, copy, read_lines, write_lines, walk, remove_tree |
+| `std/hash.vel` | sha256, sha256_file, hmac_sha256, pbkdf2_sha256, matches, random_bytes, token, uuid |
+| `std/http.vel` | request, get, post, get_json, post_json |
+| `std/log.vel` | set_level, level, set_sink, to_file, debug, info, warn, error, make |
+| `std/regex.vel` | matches, find, groups, find_all, split, replace, escape |
+| `std/stream.vel` | make, from_list, count_from, cycle, map, filter, take, drop, zip, enumerate, to_list, each, fold |
+| `std/test.vel` | it, pending, group, run, run_and_exit, clear |
+| `std/url.vel` | encode_component, decode_component, parse, query_map, query_text, build |
 | `std/art.vel` | pick_ink, blob, ring, ngon, star, checker, bar |
 | `std/bag.vel` | empty, add, count_of, to_list, size |
-| `std/check.vel` | assert_true, assert_false, assert_eq, assert_nil, assert_near |
+| `std/check.vel` | assert_true, assert_false, assert_eq, assert_nil, assert_near, assert_throws, assert_contains, assert_not_eq |
 | `std/chunk.vel` | of, slide |
 | `std/convert.vel` | to_num, to_str, to_bool, to_int |
 | `std/counter.vel` | empty, inc, get_count, total, most_common |
-| `std/encode.vel` | to_hex, from_hex, to_json, from_json |
+| `std/encode.vel` | to_hex, from_hex, to_json, from_json, to_base64, from_base64, escape_html, unescape_html |
 | `std/env.vel` | get, set, platform_name, argv, working_dir |
 | `std/find.vel` | index_of, includes, find_first, find_first_or |
 | `std/fmt.vel` | num_pad, map_line, bracket, repeat_str |
@@ -2672,7 +2683,7 @@ true
 
 `json_parse`, `json_stringify`, `re_match`, `re_find_all`, `re_replace`
 
-- Regex functions take the **pattern first**: `re_match(pattern, text)` → bool, `re_find_all(pattern, text)` → list of matches, `re_replace(pattern, text, replacement)` → new string.
+- Regex functions take the **pattern first**: `re_match(pattern, text)` → bool, `re_find_all(pattern, text)` → list of matches, `re_replace(pattern, text, replacement)` → new string. The engine is linear-time (it can never hang, even on evil patterns), and `re_groups(pattern, text)` returns capture groups. See `std/regex.vel` and example 94.
 
 ```vela
 print(json_stringify(%{a: 1}));
@@ -3074,6 +3085,6 @@ scoped.
 | `SPEC.md` | Working behavior specification |
 | `ROADMAP.md` | What is done vs later |
 | `examples/` | Runnable programs (01–65, art 70–80, AI 81–93, plus `utils_mod.vel`) |
-| `std/` | The 35 standard modules (E2) |
+| `std/` | The 46 standard modules (E2) |
 
 Vela is large; you do not need every builtin on day one. Master **names, control flow, functions, collections, and errors** first — then art and `std/` become tools on top of the same rules.

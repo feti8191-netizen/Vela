@@ -148,3 +148,11 @@ These write `.bmp` files into the current directory.
 | [91_ai_conv.vel](91_ai_conv.vel) | CNN: conv + pool + batch-norm + dropout learns shapes |
 | [92_ai_tiny_gpt.vel](92_ai_tiny_gpt.vel) | Tiny GPT (attention/transformer) learns and generates text |
 | [93_ai_training_tools.vel](93_ai_training_tools.vel) | Stratified split, loader, scheduler, clipping, metrics, freeze, transform |
+
+## Grand-sweep tools (94–96)
+
+| File | Shows |
+|------|-------|
+| [94_tail_regex.vel](94_tail_regex.vel) | Tail-call recursion to 1,000,000 + safe regex with capture groups |
+| [95_data_tools.vel](95_data_tools.vel) | CSV, dates, SHA-256/password hashing, URL, logging |
+| [96_streams_cli.vel](96_streams_cli.vel) | Lazy streams, CLI parsing, test runner |

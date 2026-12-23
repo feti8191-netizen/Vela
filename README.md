@@ -6,8 +6,8 @@
 language with its own readable syntax — not a Python clone. Fixed names are
 created with `:=`, changeable names with `<-`, functions are declared with
 `==>`, and conditionals read as `when … { … } else { … }`. It ships as a
-single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 81
-numbered example programs, 35 standard-library modules written in Vela
+single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 92
+numbered example programs, 46 standard-library modules written in Vela
 itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
 training neural nets.
@@ -383,14 +383,14 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 35 modules in `std/`, written in Vela — 371 public functions (table below) |
-| AI | Native tensors + `std/ai.vel` (166 functions): autograd, MLP/CNN/embedding/attention/transformer/tiny-GPT/RNN/GRU, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, schedulers/clipping/metrics |
+| Standard library | 46 modules in `std/`, written in Vela — 471 public functions (table below) |
+| AI | Native tensors + `std/ai.vel` (169 functions): autograd, MLP/CNN (stride/padding/dilation)/embedding/attention/transformer/tiny-GPT/RNN/GRU/LSTM, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, int8 quantized export, schedulers/clipping/metrics |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
-### Standard library — all 35 modules
+### Standard library — all 46 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively. 371 public functions in total;
+import single functions selectively. 471 public functions in total;
 each module file opens with a header that is the detailed contract
 for its functions. The shared rule: **bad input throws a message
 naming the function** — wrong types, negative/fractional counts, and
@@ -407,18 +407,25 @@ stored value. Most functions return new values; the mutating ones
 | `ai` | Build/train neural nets: autograd variables, `mlp`/`linear`/`sequential`, losses, `adam`/`sgd`, `blobs`/`moons`/`circles`, `split_data`, `batches`, `accuracy`, `confusion`, `gradcheck`, `train` |
 | `art` | Drawing helpers: `pick_ink`, `blob`, `ring`, `ngon`, `star`, `checker`, `bar` (`checker` cell must be positive) |
 | `bag` | Multiset counts; typed keys — `1` and `"1"` are different items |
-| `check` | Test assertions: `assert_true`, `assert_false`, `assert_eq`, `assert_nil`, `assert_near` |
+| `cli` | Command-line parsing: `--out=x`, `-o x`, combined flags, `--`, help text |
+| `check` | Test assertions: `assert_true`, `assert_false`, `assert_eq`, `assert_nil`, `assert_near`, `assert_throws`, `assert_contains`, `assert_not_eq` |
 | `chunk` | Split lists into fixed-size pieces (`of`) / sliding windows (`slide`); bad size throws |
 | `convert` | Safe conversions: `to_num`, `to_str`, `to_bool`, `to_int` (`to_bool` throws on unrecognized words) |
 | `counter` | Counting maps, including `most_common` |
-| `encode` | Hex both ways (`to_hex`/`from_hex`) and JSON-as-text helpers, with validation |
+| `csv` | CSV parse/stringify with quoted fields; ragged rows throw naming the line |
+| `date` | Calendar dates: ISO parse/format, add days/months, weekday, epoch conversion |
+| `encode` | Hex and base64 both ways, HTML escape/unescape, JSON-as-text helpers, with validation |
 | `env` | Environment, platform, argv, working directory |
 | `find` | Search lists: `index_of`, `includes`, `find_first`, `find_first_or` |
+| `fs` | Filesystem depth: stat, make_dir, rename/copy, walk, guarded remove_tree |
 | `fmt` | Formatting: sign-aware `num_pad` (`-7` → `"-0007"`), `map_line`, `bracket`, `repeat_str` |
+| `hash` | SHA-256, HMAC, PBKDF2 password hashing, secure tokens, UUIDs |
+| `http` | HTTP client (`get`/`post`/`get_json`/`post_json`); plain http, https errors honestly |
 | `io` | File read/write/append/exists/remove/list (`read` on a directory throws) |
 | `iter` | `foreach`, `filter_map`, `fold`, `enumerate_list` |
 | `json` | `parse` / `stringify` / `stringify_pretty` (indented, for files humans read) |
 | `list` | List helpers: `head`/`head_or`, `last`/`last_or`, take/drop, uniq, flatten, chunks, … |
+| `log` | Leveled logging with timestamps and sinks (stderr/file/function) |
 | `logic` | Boolean helpers over lists: `all_true`, `any_true`, `none_true`, `if_then` |
 | `map` | Map get/put/merge/pick/omit/`invert` (invert throws on duplicate values), … |
 | `math` | `clamp`, `lerp`, `in_range`, `even`, `odd`, `round_to`, … (reversed bounds throw) |
@@ -428,24 +435,29 @@ stored value. Most functions return new values; the mutating ones
 | `queue` | FIFO queue (`enqueue` mutates; `take_front` returns `[value, new_queue]`) |
 | `rand` | `unit`, `int_between` (inclusive; reversed/fractional bounds throw), `pick`, `chance`, `shuffle` |
 | `range` | Inclusive integer range lists (`ints_by` step 0 throws) |
+| `regex` | Linear-time regex that can never hang: matches/find/groups/split/replace/escape |
 | `result` | Lightweight ok/err values: `unwrap`, `unwrap_or`, `map_ok`, `and_then`; forged shapes throw |
 | `set` | Set helpers: `from_list`/`to_list`, add/remove, unite/common/without |
 | `sort` | Stable ascending/descending sorts, plus `by_key`/`by_key_desc` for records and maps |
 | `stack` | LIFO stack |
 | `stats` | `mean`, `median`, population `variance`, `stdev`, min, max, sum of squares |
 | `str` | String helpers: upper/lower, pad, strip, replace, join, … |
+| `stream` | Lazy sequences: count_from, cycle, map/filter/take/zip, fold |
 | `table` | List-of-maps rows: column extraction, filtering |
 | `tensor` | Tensor helpers: `describe`, `normalize`, `standardize`, `diag`/`trace`, `cosine`, `distance`, `one_hot`, `all_close` |
 | `text` | Lines (CRLF-safe), words, title case, exact-width text padding/repeats |
+| `test` | Test runner that continues past failures (`it`/`pending`/`group`/`run`) |
 | `time` | `now_sec` (true seconds since the epoch), `sleep_ms`, `sleep_sec` |
+| `url` | URL parse/build, percent-encoding, query maps |
 | `util` | Identity, defaults, coalesce, repeat values |
 
 ## Examples
 
-`examples/` holds 82 `.vel` files: 81 numbered programs plus
+`examples/` holds 93 `.vel` files: 92 numbered programs plus
 `utils_mod.vel`, a helper module used by the module examples. Numbering
 runs 01–65 for language and standard library (there are no 66–69),
-70–80 for visual art, and 81–85 for tensors/AI. Highlights:
+70–80 for visual art, 81–93 for tensors/AI, and 94–96 for the
+grand-sweep tools. Highlights:
 
 - `01_hello.vel` — first program · `02_bindings.vel` — `:=` vs `<-`
 - `03_functions.vel` / `04_lambdas_pipe.vel` — functions, defaults, pipe
@@ -459,7 +471,7 @@ runs 01–65 for language and standard library (there are no 66–69),
   `85_ai_digits.vel` — train real neural nets (XOR, moons, regression,
   noisy digit pictures)
 
-All 81 numbered examples currently pass. The broad self-check is:
+All 92 numbered examples currently pass. The broad self-check is:
 
 ```bash
 ./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
@@ -472,13 +484,14 @@ root so `std/...` imports resolve:
 
 ```bash
 ./vela audit-tests/audit_suite.vel            # 203 checks in 31 sections
-./vela audit-tests/std_all.vel                # 84 behaviour checks, all 35 std modules
+./vela audit-tests/std_all.vel                # 99 behaviour checks, all 46 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
 ./vela audit-tests/scenarios_math.vel         # 113 checks
 ./vela audit-tests/scenarios_system.vel       # 82 checks
 ./vela audit-tests/scenarios_ai.vel           # 136 checks: tensors, autograd, training, checkpoints, layers
+./vela audit-tests/scenarios_grand.vel        # 77 checks: tail calls, safe regex, csv/date/hash/cli/stream/fs, conv/LSTM/quantize
 ```
 
 `audit_suite.vel` pins individual promises that once broke (crashes,
@@ -519,13 +532,16 @@ match what you just read.
   (`vela build` was removed). A tree-walking interpreter is the current
   performance ceiling; a bytecode VM is a roadmap milestone, not a feature.
 - **Single-threaded.** No async, channels, or threads.
-- **No package manager, networking, FFI, debugger, or profiler** yet, and
-  no editor/LSP support. The standard library is the 33 modules in `std/`.
+- **No package manager, FFI, debugger, or profiler** yet, and no
+  editor/LSP support. HTTP is plain `http://` only (`std/http`);
+  `https://` needs TLS, which is not bundled — it errors with guidance
+  instead of pretending.
 - **Numbers are doubles.** `type(1)` and `type(1.5)` are both `num`, and
   very large integers lose precision (`9007199254740993` prints as
   `9.00719925474099e+15`).
 - **Recursion is capped** at call depth 2000, with a clean error rather
-  than a crash.
+  than a crash — but **tail calls reuse the frame**, so tail recursion
+  (`-> f(...)` as a function's last act) runs in constant stack.
 - **POSIX build only** (Linux/macOS/WSL); no native Windows build yet.
 - **Imports** resolve beside the importing file, then the current
   folder, then `VELA_PATH`, then beside the `vela` binary (how `std/`
@@ -545,8 +561,8 @@ match what you just read.
 | `explain.md` | Narrative explanation of behavior |
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
-| `examples/` | 77 example programs (01–65 language/std, 70–80 art, plus a helper module) |
-| `std/` | 35 standard-library modules written in Vela (371 public functions) |
+| `examples/` | 92 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–96 tools, plus a helper module) |
+| `std/` | 46 standard-library modules written in Vela (471 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |

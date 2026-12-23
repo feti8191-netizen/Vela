@@ -1,0 +1,78 @@
+// std/test — a tiny test runner that continues past failures.
+//
+// Import:  import "std/test.vel" as Test;
+//     Test.it("adds", () ==> { assert(1 + 1 == 2); });
+//     Test.pending("later", "not built yet");
+//     Test.run_and_exit();
+//
+// Or run files from the shell:  vela test [dir]
+// which discovers *_test.vel and test_*.vel files.
+
+_test_cases <- [];
+_test_prefix <- "";
+
+// it(name, body) — register a test; body throws to fail
+it(name, body) ==> {
+    when not (body is fn) {
+        throw "test.it: body must be a function, got " + type(body);
+    }
+    push(_test_cases, %{name: _test_prefix + name, body: body, skipped: nil});
+    -> nil;
+};
+
+// pending(name, why) — register a skipped test with its reason
+pending(name, why := "") ==> {
+    push(_test_cases, %{name: _test_prefix + name, body: nil, skipped: why});
+    -> nil;
+};
+
+// group(name, body) — register tests under a "name > " prefix
+group(name, body) ==> {
+    _old := _test_prefix;
+    _test_prefix <- _old + name + " > ";
+    body();
+    _test_prefix <- _old;
+    -> nil;
+};
+
+// run() -> %{passed, failed, skipped, failures: [%{name, message}]}
+run() ==> {
+    _passed <- 0;
+    _skipped <- 0;
+    _failures <- [];
+    repeat _case in _test_cases {
+        when _case.skipped != nil {
+            _skipped <- _skipped + 1;
+            print("SKIP " + _case.name + " (" + _case.skipped + ")");
+        } else {
+            try {
+                _case.body();
+                _passed <- _passed + 1;
+                print("PASS " + _case.name);
+            } catch _e {
+                push(_failures, %{name: _case.name, message: str(_e)});
+                print("FAIL " + _case.name + ": " + str(_e));
+            }
+        }
+    }
+    print(str(_passed) + " passed, " + str(len(_failures)) +
+          " failed, " + str(_skipped) + " skipped");
+    -> %{
+        passed: _passed, failed: len(_failures),
+        skipped: _skipped, failures: _failures
+    };
+};
+
+// run_and_exit() — run, then exit 0 when all pass, 1 otherwise
+run_and_exit() ==> {
+    _r := run();
+    when _r.failed > 0 { exit(1); }
+    exit(0);
+};
+
+// clear() — forget registered tests (mainly for testing the runner)
+clear() ==> {
+    _test_cases <- [];
+    _test_prefix <- "";
+    -> nil;
+};

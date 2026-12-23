@@ -5,7 +5,7 @@ This document is the topical reference for the language as implemented by
 `vela.cpp` (version `Vela 1.1.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
-the 177 built-in functions, the 35-module standard library, and known
+the 177 built-in functions, the 46-module standard library, and known
 limits.
 
 Where implementation and this SPEC disagree, that is a bug in one of them.
@@ -500,7 +500,11 @@ piped call are treated positionally.
 ### 6.5 Recursion limit
 
 The default maximum call depth is **2000 user-function calls**; native
-calls do not count, but each `map`/`filter` callback does. Exceeding it is
+calls do not count, but each `map`/`filter` callback does. **Tail calls
+reuse the frame**: `-> f(args);` as a function's last act (including
+mutual recursion and expression bodies) runs in constant stack and does
+not count against the limit. Defers run as each tail frame leaves;
+inside `try`, tail calls are not taken, so `catch` still sees errors. Exceeding it is
 a catchable runtime error ("maximum call depth exceeded (limit 2000)")
 with a bounded stack print. `set_max_depth(n)` changes the limit at
 runtime, clamped to a minimum of 8 (`set_max_depth(5)` yields limit 8; it
@@ -921,12 +925,27 @@ All indexes/lengths are in characters (§2.3).
 | `trim(s)` | Strip surrounding whitespace |
 | `chars(s)` | Array of one-character strings |
 | `pad_left(s, width[, fill])` / `pad_right(s, width[, fill])` | Character width (fraction truncates); multi-char fill is truncated |
-| `re_match(s, pattern)` | ECMAScript regex **search** (not full match); returns bool only, no capture groups |
-| `re_find_all(s, pattern)` | All matches |
-| `re_replace(s, pattern, replacement)` | `$0` in the replacement is the whole match |
-| `base64_encode(s)` / `hex_encode(s)` | Encoding only; no decode counterparts |
+| `re_match(pattern, text)` | Linear-time regex **search** (not full match); bool. No pattern can hang: the engine is a Thompson NFA, not backtracking |
+| `re_find(pattern, text)` | `%{text, start, end, groups}` or `nil` (byte offsets) |
+| `re_groups(pattern, text)` | `[whole, g1, ...]` or `nil`; unmatched groups are `nil` |
+| `re_find_all(pattern, text)` | All match strings |
+| `re_split(pattern, text)` | Pieces split on matches |
+| `re_replace(pattern, text, replacement)` | `$0`/`$&` whole match, `$1`..`$9` groups, `$$` literal |
+| `base64_encode(s)` / `base64_decode(s)` | Base64 both ways; decode throws naming the bad character |
+| `hex_encode(s)` | Lowercase hex of UTF-8 bytes |
+| `chr(n)` / `ord(s)` | Code point <-> one-character string (UTF-8) |
+| `sha256(s)` / `hmac_sha256(key, msg)` / `pbkdf2_sha256(pw, salt, rounds)` | Hex digests; PBKDF2 for password storage |
+| `random_bytes(n)` / `uuid()` | OS-random hex / version-4 UUID |
+| `run_argv(argv[, input[, timeout_ms]])` | Subprocess without a shell: `%{status, stdout, stderr, timed_out}` |
+| `http_request(method, url[, body[, headers[, timeout_ms]]])` | Plain-HTTP client: `%{status, headers, body}`; `https://` throws (no bundled TLS) |
+| `fs_stat(path)` / `make_dir(path[, parents])` / `rename_file(a, b)` / `copy_file(a, b)` | Filesystem depth; `fs_stat` is `nil` when missing |
+| `utc_offset_min()` / `is_terminal()` | Local UTC offset minutes; stdout is a terminal |
 
-Regex is byte-based, not Unicode-aware (§15).
+Regex is byte-based, not Unicode-aware (§15). Supported: literals,
+`.`, `^`, `$`, classes, `\d\w\s` (and negations), groups `(...)`,
+`(?:...)`, alternation, `* + ? {m,n}` with lazy forms. Backreferences
+and lookaround are rejected with a clear error — they are what makes
+backtracking engines hang.
 
 ### 13.5 Arrays and collections
 
@@ -1072,11 +1091,12 @@ Gradients are verified against finite differences in
 XOR, moons, regression, digits, CSV flowers, text, a simulation
 controller, a CNN, a tiny GPT, and the training ecosystem to
 measured accuracy. Known limits: float64 tensors only (no
-dtypes/views/mixed precision), conv stride/padding, LSTM,
-distributed training, and model export are not implemented; GPU
+dtypes/views/mixed precision), distributed training are not
+implemented; conv stride/padding/dilation, LSTM, and int8 quantized
+export (`export_quantized`/`load_quantized`) are implemented; GPU
 unverified (above).
 
-## 14. Standard library (35 modules, 371 public functions)
+## 14. Standard library (46 modules, 471 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`. Import
@@ -1115,19 +1135,30 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 371 exported names are exactly the public functions.
+leaked). The 471 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
-| `std/ai.vel` | abs_act accuracy adam add add_noise apply_minmax apply_recipe apply_standardizer attention_layer backward bag_of_words batch_norm batches best_threshold binary_cross_entropy blobs build_vocab check_finite checkpoint_info circles class_weights classification_metrics clip_act clip_grad_norm clip_grads clone concat_vars confusion constant conv2d cosine_schedule count_params cross_entropy cross_validate data_loader dataset_from_function dataset_from_lists dataset_from_records decode_ids describe_data detach div dropout early_stopper embedding embedding_lookup encode_tokens eval_mode exp_act find_lr fit_minmax fit_recipe fit_standardizer flatten_layer flip_images folds forward_no_grad freeze gather_rows gelu gelu_layer generate_gpt generate_text grad gradcheck gru_layer he huber is_variable knn_predict l2_penalty layer layer_norm leaky_relu linear load load_csv load_json load_jsonl load_optimizer load_pgm load_ppm load_state load_text load_weights log_act log_loss log_softmax lr_scheduler mae matmul max_pool2d mean_all mean_axis mlp moons mse mul neg oversample pad_sequences params_of parse_csv parse_csv_records permute power predict predict_model probabilities read_table regression_metrics relu relu_layer report reshape resume rnn_layer roc_auc sample save save_weights scaled_dot_product_attention sequential sgd sigmoid sigmoid_layer silu slice_axis slice_rows softmax split_by_group split_by_time split_data split_rows sqrt_act state_of std_axis stratified_split sub sum_all sum_axis summary tanh_act tanh_layer text_dataset tfidf tiny_gpt tokenize_words train train_batches train_mode train_model trainable_params transform_csv transform_records transformer_block transpose unfreeze value var_axis variable warmup_schedule where_var without_grad xavier zero_grad | Autograd + neural nets (§13.10). Variables are maps with `value`/`grad`; bad shapes/labels/loss inputs throw named errors |
+| `std/ai.vel` | abs_act accuracy adam add add_noise apply_minmax apply_recipe apply_standardizer attention_layer backward bag_of_words batch_norm batches best_threshold binary_cross_entropy blobs build_vocab check_finite checkpoint_info circles class_weights classification_metrics clip_act clip_grad_norm clip_grads clone concat_vars confusion constant conv2d cosine_schedule count_params cross_entropy cross_validate data_loader dataset_from_function dataset_from_lists dataset_from_records decode_ids describe_data detach div dropout early_stopper embedding embedding_lookup export_quantized encode_tokens eval_mode exp_act find_lr fit_minmax fit_recipe fit_standardizer flatten_layer flip_images folds forward_no_grad freeze gather_rows gelu gelu_layer generate_gpt generate_text grad gradcheck gru_layer he huber is_variable knn_predict l2_penalty layer layer_norm leaky_relu linear load load_csv load_json load_jsonl load_optimizer load_pgm load_ppm load_state load_text load_weights load_quantized log_act log_loss log_softmax lr_scheduler lstm_layer mae matmul max_pool2d mean_all mean_axis mlp moons mse mul neg oversample pad_sequences params_of parse_csv parse_csv_records permute power predict predict_model probabilities read_table regression_metrics relu relu_layer report reshape resume rnn_layer roc_auc sample save save_weights scaled_dot_product_attention sequential sgd sigmoid sigmoid_layer silu slice_axis slice_rows softmax split_by_group split_by_time split_data split_rows sqrt_act state_of std_axis stratified_split sub sum_all sum_axis summary tanh_act tanh_layer text_dataset tfidf tiny_gpt tokenize_words train train_batches train_mode train_model trainable_params transform_csv transform_records transformer_block transpose unfreeze value var_axis variable warmup_schedule where_var without_grad xavier zero_grad | Autograd + neural nets (§13.10). Variables are maps with `value`/`grad`; bad shapes/labels/loss inputs throw named errors |
 | `std/tensor.vel` | `shape_text describe is_square diag trace normalize normalize_rows standardize cosine distance column one_hot all_close` | Friendly tensor helpers; inputs never changed |
+| `std/csv.vel` | `parse parse_rows stringify stringify_rows read read_rows write write_rows` | Quoted fields, CRLF, BOM; ragged rows throw naming the line |
+| `std/date.vel` | `is_leap days_in_month from_epoch to_epoch now_parts today iso parse_iso format add_days add_months diff_days weekday day_of_year` | Civil-date math, UTC + explicit offset; invalid dates throw |
+| `std/hash.vel` | `sha256 sha256_file hmac_sha256 pbkdf2_sha256 matches random_bytes token uuid` | Digests, constant-time compare, secure tokens |
+| `std/url.vel` | `encode_component decode_component parse query_map query_text build` | URL parse/build and percent-encoding |
+| `std/log.vel` | `set_level level set_sink to_file debug info warn error make` | Leveled timestamped logging |
+| `std/cli.vel` | `parse help_text require` | Spec-driven argument parsing |
+| `std/test.vel` | `it pending group run run_and_exit clear` | Test runner continuing past failures |
+| `std/stream.vel` | `make from_list count_from cycle map filter take drop zip enumerate to_list each fold` | Lazy sequences pulled one at a time |
+| `std/fs.vel` | `stat is_file is_dir exists make_dir rename copy read_lines write_lines walk remove_tree` | Filesystem depth; remove_tree refuses roots |
+| `std/regex.vel` | `matches find groups find_all split replace escape` | Linear-time regex wrappers |
+| `std/http.vel` | `request get post get_json post_json` | Plain-HTTP client; https throws with guidance |
 | `std/art.vel` | `pick_ink blob ring ngon star checker bar` | Drawing helpers on the global canvas (§11); canvas state they set stays set. `checker(cell, c0, c1)` draws exactly `ceil(w/cell)` × `ceil(h/cell)` squares (partial at the edges) and throws when `cell` is not positive — `cell` 0 used to loop forever. `star` points must be a whole number ≥ 2; fractional `ngon` sides throw |
 | `std/bag.vel` | `empty add count_of to_list size` | Multiset; `add` mutates. Keys are typed: `1` and `"1"` are different items with different counts, and `to_list` returns items in their original kind (numbers stay numbers). Items must be text/number/bool/nil; amount must be a positive whole number |
-| `std/check.vel` | `assert_true assert_false assert_eq assert_nil assert_near` | Return `true` on pass, throw the message (a string) on failure. `assert_near(a, b, tolerance)` is for computed decimals; negative tolerance or non-numbers throw |
+| `std/check.vel` | `assert_true assert_false assert_eq assert_nil assert_near assert_throws assert_contains assert_not_eq` | Return `true` on pass, throw the message (a string) on failure. `assert_near(a, b, tolerance)` is for computed decimals; negative tolerance or non-numbers throw |
 | `std/chunk.vel` | `of slide` | `of` = consecutive pieces, `slide` = overlapping windows; neither mutates. A size that is not a positive whole number **throws** (it used to quietly give `[]`) |
 | `std/convert.vel` | `to_num to_str to_bool to_int` | `to_num`/`to_int` answer `nil` for no numeric meaning and never throw; `to_num(true)` is `1`, `to_num(false)` is `0`; `to_int` truncates toward zero and answers `nil` for inf/nan. `to_bool` accepts only recognized forms — `"true"/"1"/"yes"/"on"`, `"false"/"0"/"no"/"off"/""` (case/space-insensitive), bools, numbers (0 false, nan throws), `nil` false — and **throws** on anything else (`"maybe"`, `"2"`, `[]`) instead of calling it true |
 | `std/counter.vel` | `empty inc get_count total most_common` | Text-keyed counting map; `inc` mutates (amount may be fractional/negative). `most_common` is `[key, count]`, `nil` when empty, ties broken by sorted key order. Non-number stored values throw |
-| `std/encode.vel` | `to_hex from_hex to_json from_json` | `from_hex` is the inverse of `to_hex` (UTF-8 bytes, two digits per byte); odd length, non-hex digits, and invalid UTF-8 throw with the position named. `to_json`/`from_json` are the `std/json` format under other names; validation failures throw messages naming the function |
+| `std/encode.vel` | `to_hex from_hex to_json from_json to_base64 from_base64 escape_html unescape_html` | `from_hex` is the inverse of `to_hex` (UTF-8 bytes, two digits per byte); odd length, non-hex digits, and invalid UTF-8 throw with the position named. `to_json`/`from_json` are the `std/json` format under other names; validation failures throw messages naming the function |
 | `std/env.vel` | `get set platform_name argv working_dir` | `get(name, fallback)` returns the fallback only when unset (set-to-`""` returns `""`); empty names and names containing `=` throw in both `get` and `set`. `set` stores `str(value)` for this process only; there is no unset |
 | `std/find.vel` | `index_of includes find_first find_first_or` | Exact typed equality (`1` does not match `"1"`); `index_of` shadows the built-in inside the module. `find_first` answers `nil` on no match; `find_first_or(xs, pred, fallback)` when `nil` could be a real match |
 | `std/fmt.vel` | `num_pad map_line bracket repeat_str` | `num_pad(-7, 5)` is `"-0007"` — sign-aware zero padding (other fills pad the sign as ordinary text). `repeat_str` throws on negative/fractional counts and builds by doubling. `map_line` rejects non-maps (a set no longer prints its internal markers) |
@@ -1194,7 +1225,7 @@ the broken behaviour.
 | Bitwise | Whole numbers in signed 64-bit range; shifts 0..62; `<<` rejects negative base and overflow; `>>` arithmetic (§4.2) |
 | Strings | UTF-8 by code point for `len`/index/slice/`chars`/`substr`/`reverse`/iteration; invalid bytes are single characters; identifiers ASCII only; case mapping limited to ASCII/Latin-1/Greek/Cyrillic (§7.3) |
 | Canvas | 1..8192 per side, one global canvas, BMP/PPM export (§11) |
-| Regex | ECMAScript syntax via the host regex engine, byte-based, not Unicode-aware |
+| Regex | Linear-time Thompson NFA (no backtracking hang), byte-based, not Unicode-aware; no backreferences/lookaround |
 | Random | `random()` in [0, 1), seeded from OS entropy, no seed API |
 | Time | Built-in `now()` is milliseconds since the epoch; std/time `now_sec()` is true seconds; `cpu_time()` is process seconds |
 | Memory | No language-level limit; `mem_usage()` reports RSS |

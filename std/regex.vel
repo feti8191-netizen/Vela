@@ -1,0 +1,49 @@
+// std/regex — pattern matching that can never hang.
+//
+// Import:  import "std/regex.vel" as Re;
+//     print(Re.matches("\\d+", "abc123"));        // true
+//     print(Re.groups("(\\w+)@(\\w+)", "a@b"));   // ["a@b", "a", "b"]
+//     print(Re.replace("\\s+", "a  b", "-"));     // "a-b"
+//
+// The engine is a linear-time NFA: no pattern, however evil, can
+// backtrack and hang your program. Backreferences and lookaround
+// are rejected with a clear error for exactly that reason.
+// Matching is byte-based. Pattern always comes first.
+
+_re_match := re_match;
+_re_find := re_find;
+_re_groups := re_groups;
+_re_find_all := re_find_all;
+_re_split := re_split;
+_re_replace := re_replace;
+
+// matches(pattern, text) -> bool (search, not full match)
+matches(pattern, text) ==> _re_match(pattern, text);
+
+// find(pattern, text) -> %{text, start, end, groups} or nil
+find(pattern, text) ==> _re_find(pattern, text);
+
+// groups(pattern, text) -> [whole, g1, ...] or nil
+groups(pattern, text) ==> _re_groups(pattern, text);
+
+// find_all(pattern, text) -> arr of match strings
+find_all(pattern, text) ==> _re_find_all(pattern, text);
+
+// split(pattern, text) -> arr of pieces
+split(pattern, text) ==> _re_split(pattern, text);
+
+// replace(pattern, text, replacement) — $0 whole, $1..$9 groups, $$ literal
+replace(pattern, text, replacement) ==> _re_replace(pattern, text, replacement);
+
+// escape(text) -> text with regex specials escaped, for literal search
+escape(text) ==> {
+    when type(text) != "str" {
+        throw "regex.escape: text must be a string, got " + type(text);
+    }
+    _out <- "";
+    repeat _c in chars(text) {
+        when contains(".+*?()|[]{}^$\\", _c) { _out <- _out + "\\"; }
+        _out <- _out + _c;
+    }
+    -> _out;
+};

@@ -1,0 +1,12 @@
+// Tail recursion runs in constant stack; regex can never hang.
+count(n, acc) ==> {
+    when n == 0 { -> acc; }
+    -> count(n - 1, acc + 1);
+};
+print("counted to", count(200000, 0));
+
+import "std/regex.vel" as Re;
+print("evil pattern, instant answer:", Re.matches("^(a+)+$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab"));
+print("groups:", Re.groups("(\\w+)@(\\w+)\\.(\\w+)", "mail bob@example.com"));
+print("split:", Re.split(",\\s*", "a, b,c"));
+print("replace:", Re.replace("(\\w+)@(\\w+)", "bob@example", "$2/$1"));

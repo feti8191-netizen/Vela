@@ -1,0 +1,90 @@
+// std/fs — filesystem depth beyond read/write whole files.
+//
+// Import:  import "std/fs.vel" as Fs;
+//     print(Fs.is_file("data.csv"), Fs.stat("data.csv").size);
+//     Fs.make_dir("out/nested", true);
+//     repeat p in Fs.walk("src") { print(p); }
+
+_fs_stat := fs_stat;
+_fs_make_dir := make_dir;
+_fs_rename := rename_file;
+_fs_copy := copy_file;
+
+// stat(path) -> %{kind, size, modified_sec} or nil when missing
+stat(path) ==> _fs_stat(path);
+
+// is_file(path) / is_dir(path) / exists(path) -> bool
+is_file(path) ==> {
+    _s := _fs_stat(path);
+    -> _s != nil and _s.kind == "file";
+};
+is_dir(path) ==> {
+    _s := _fs_stat(path);
+    -> _s != nil and _s.kind == "dir";
+};
+exists(path) ==> _fs_stat(path) != nil;
+
+// make_dir(path, parents := false) -> true if created, false if existed
+make_dir(path, parents := false) ==> _fs_make_dir(path, parents);
+
+// rename(src, dst) / copy(src, dst) -> nil, throw on failure
+rename(src, dst) ==> _fs_rename(src, dst);
+copy(src, dst) ==> _fs_copy(src, dst);
+
+// read_lines(path) -> arr of str (no trailing empty line)
+// write_lines(path, lines) -> nil
+read_lines(path) ==> {
+    _text := read_file(path);
+    when _text == "" { -> []; }
+    _lines := split(_text, "\n");
+    when len(_lines) > 0 and _lines[len(_lines) - 1] == "" {
+        _out <- [];
+        _i <- 0;
+        until _i >= len(_lines) - 1 { push(_out, _lines[_i]); _i <- _i + 1; }
+        -> _out;
+    }
+    -> _lines;
+};
+write_lines(path, lines) ==> {
+    when not (lines is arr) {
+        throw "fs.write_lines: lines must be a list, got " + type(lines);
+    }
+    when len(lines) == 0 { -> write_file(path, ""); }
+    -> write_file(path, join(lines, "\n") + "\n");
+};
+
+// walk(dir) -> sorted arr of every file path under dir, recursively
+walk(dir) ==> {
+    when not is_dir(dir) {
+        throw "fs.walk: '" + str(dir) + "' is not a directory";
+    }
+    _out <- [];
+    _stack <- [dir];
+    until len(_stack) == 0 {
+        _cur := pop(_stack);
+        repeat _name in list_dir(_cur) {
+            _p := _cur + "/" + _name;
+            when is_dir(_p) { push(_stack, _p); }
+            else when is_file(_p) { push(_out, _p); }
+        }
+    }
+    -> sorted(_out);
+};
+
+// remove_tree(path) — delete a file or a whole directory tree.
+// Refuses "", ".", "/" and ".." so a typo cannot wipe a project.
+remove_tree(path) ==> {
+    when type(path) != "str" or path == "" or path == "." or
+         path == "/" or path == ".." {
+        throw "fs.remove_tree: refusing to delete '" + str(path) +
+              "' — pass a real file or folder path";
+    }
+    when is_file(path) { -> remove_file(path); }
+    when not is_dir(path) {
+        throw "fs.remove_tree: '" + path + "' does not exist";
+    }
+    repeat _name in list_dir(path) {
+        remove_tree(path + "/" + _name);
+    }
+    -> remove_file(path);
+};
