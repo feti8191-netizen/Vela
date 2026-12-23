@@ -77,10 +77,18 @@ download(url, path, opts := %{}) ==> {
     _total <- nil;
     _hops <- 0;
     _at <- url;
+    _plain <- false;
     loop {
-        _headers <- %{"Range": "bytes=" + str(_done) + "-" +
+        _headers <- _plain ? %{} : %{"Range": "bytes=" + str(_done) + "-" +
                       str(_done + 262143)};
         _r := request("GET", _at, %{headers: _headers, timeout_ms: 60000});
+        when not _plain and _done == 0 and _r.status != 200 and
+             _r.status != 206 and _r.status != 301 and _r.status != 302 and
+             _r.status != 303 and _r.status != 307 and _r.status != 308 {
+            // Some servers refuse piece requests outright; ask plainly.
+            _plain <- true;
+            skip;
+        }
         when _r.status == 301 or _r.status == 302 or _r.status == 303 or
              _r.status == 307 or _r.status == 308 {
             _hops <- _hops + 1;
@@ -124,7 +132,7 @@ download(url, path, opts := %{}) ==> {
         _done <- _done + len(_r.body);
         when _progress != nil { _progress(_done, _total); }
         when _total != nil and _done >= _total { bail; }
-        when len(_r.body) == 0 { bail; }
+        when len(_r.body) < 262144 { bail; }
     }
     when _sha != nil {
         _actual := sha256_file(path);
