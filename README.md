@@ -6,9 +6,11 @@
 language with its own readable syntax — not a Python clone. Fixed names are
 created with `:=`, changeable names with `<-`, functions are declared with
 `==>`, and conditionals read as `when … { … } else { … }`. It ships as a
-single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 77
-example programs, 33 standard-library modules written in Vela itself, and a
-built-in drawing system that saves pictures as BMP/PPM files.
+single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 81
+numbered example programs, 35 standard-library modules written in Vela
+itself, a built-in drawing system that saves pictures as BMP/PPM files,
+and native tensors with an AI library (`std/ai.vel`) for building and
+training neural nets.
 
 Version **1.1.0** means the language below is implemented and exercised by
 the examples; it does not mean a frozen spec or a package ecosystem — see
@@ -249,6 +251,42 @@ PPM chosen by extension — any other extension (for example `.png`)
 silently writes and returns a `.bmp` file instead. Art files land in the
 current working directory.
 
+
+### AI: tensors and training neural nets
+
+Vela has a native **tensor** type (like NumPy arrays / PyTorch
+tensors) and an AI library in `std/ai.vel`: autograd, layers,
+losses, optimizers, datasets — so you can build and train real
+neural nets in Vela's own syntax. This trains XOR, the classic
+problem a straight line cannot solve:
+
+```vela
+import "std/ai.vel" as AI;
+
+set_seed(42);
+model := AI.mlp([2, 16, 2]);
+x := tensor([[0, 0], [0, 1], [1, 0], [1, 1]]);
+y := [0, 1, 1, 0];
+params := AI.params_of(model);
+opt := AI.adam(params, 0.05);
+loss_fn() ==> AI.cross_entropy(model.forward(AI.constant(x)), y);
+history := AI.train(300, loss_fn, opt, params, 0);
+print("loss fell:", history[0] > history[len(history) - 1]);   // true
+logits := model.forward(AI.constant(x)).value;
+print("predictions:", AI.predict(logits));                      // [0, 1, 1, 0]
+print("accuracy:", AI.accuracy(logits, y));                     // 1
+```
+
+Tensors do broadcasting math and `@` matmul natively
+(`tensor([[1, 2]]) @ tensor([[3], [4]])`), with shape errors that
+show both shapes and how to fix the call. Tensors live on a
+**device**: `"cpu"` always works; `"gpu"` runs through an OpenCL
+backend when a GPU driver answers (`gpu_info()` reports honestly;
+with no GPU it throws instead of pretending). GPU execution is
+implemented but not yet verified on GPU hardware — see Honest
+limits. Examples `81_tensors.vel` … `85_ai_digits.vel` tour the
+whole stack, and TUTORIAL Part N teaches it step by step.
+
 ## Running Vela
 
 | Command | Meaning |
@@ -314,13 +352,14 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 33 modules in `std/`, written in Vela — 191 public functions (table below) |
+| Standard library | 35 modules in `std/`, written in Vela — 257 public functions (table below) |
+| AI | Native tensors (`tensor`, `@` matmul, broadcasting, devices cpu/gpu) + `std/ai.vel`: autograd, MLP/linear/sequential layers, MSE/cross-entropy, SGD/Adam, datasets, train/test split, accuracy/confusion |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
-### Standard library — all 33 modules
+### Standard library — all 35 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively. 191 public functions in total;
+import single functions selectively. 257 public functions in total;
 each module file opens with a header that is the detailed contract
 for its functions. The shared rule: **bad input throws a message
 naming the function** — wrong types, negative/fractional counts, and
@@ -334,6 +373,7 @@ stored value. Most functions return new values; the mutating ones
 
 | Module | Purpose |
 |--------|---------|
+| `ai` | Build/train neural nets: autograd variables, `mlp`/`linear`/`sequential`, losses, `adam`/`sgd`, `blobs`/`moons`/`circles`, `split_data`, `batches`, `accuracy`, `confusion`, `gradcheck`, `train` |
 | `art` | Drawing helpers: `pick_ink`, `blob`, `ring`, `ngon`, `star`, `checker`, `bar` (`checker` cell must be positive) |
 | `bag` | Multiset counts; typed keys — `1` and `"1"` are different items |
 | `check` | Test assertions: `assert_true`, `assert_false`, `assert_eq`, `assert_nil`, `assert_near` |
@@ -364,16 +404,17 @@ stored value. Most functions return new values; the mutating ones
 | `stats` | `mean`, `median`, population `variance`, `stdev`, min, max, sum of squares |
 | `str` | String helpers: upper/lower, pad, strip, replace, join, … |
 | `table` | List-of-maps rows: column extraction, filtering |
+| `tensor` | Tensor helpers: `describe`, `normalize`, `standardize`, `diag`/`trace`, `cosine`, `distance`, `one_hot`, `all_close` |
 | `text` | Lines (CRLF-safe), words, title case, exact-width text padding/repeats |
 | `time` | `now_sec` (true seconds since the epoch), `sleep_ms`, `sleep_sec` |
 | `util` | Identity, defaults, coalesce, repeat values |
 
 ## Examples
 
-`examples/` holds 77 `.vel` files: 76 numbered programs plus
+`examples/` holds 82 `.vel` files: 81 numbered programs plus
 `utils_mod.vel`, a helper module used by the module examples. Numbering
-runs 01–65 for language and standard library (there are no 66–69) and
-70–80 for visual art. Highlights:
+runs 01–65 for language and standard library (there are no 66–69),
+70–80 for visual art, and 81–85 for tensors/AI. Highlights:
 
 - `01_hello.vel` — first program · `02_bindings.vel` — `:=` vs `<-`
 - `03_functions.vel` / `04_lambdas_pipe.vel` — functions, defaults, pipe
@@ -382,8 +423,12 @@ runs 01–65 for language and standard library (there are no 66–69) and
 - `42_ask_say.vel`, `43_readable_syntax.vel` — input and readable aliases
 - `70_art_hello.vel` … `80_art_clean_style.vel` — drawing (these write
   `.bmp` files into the current folder)
+- `81_tensors.vel` — tensors, matmul, broadcasting, devices
+- `82_ai_xor.vel` · `83_ai_moons.vel` · `84_ai_regression.vel` ·
+  `85_ai_digits.vel` — train real neural nets (XOR, moons, regression,
+  noisy digit pictures)
 
-All 77 currently pass. The broad self-check is:
+All 81 numbered examples currently pass. The broad self-check is:
 
 ```bash
 ./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
@@ -395,13 +440,14 @@ The regression suites live in `audit-tests/`; run them from the repo
 root so `std/...` imports resolve:
 
 ```bash
-./vela audit-tests/audit_suite.vel            # 195 checks in 30 sections
-./vela audit-tests/std_all.vel                # 80 behaviour checks, all 33 std modules
+./vela audit-tests/audit_suite.vel            # 203 checks in 31 sections
+./vela audit-tests/std_all.vel                # 84 behaviour checks, all 35 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
 ./vela audit-tests/scenarios_math.vel         # 113 checks
 ./vela audit-tests/scenarios_system.vel       # 82 checks
+./vela audit-tests/scenarios_ai.vel           # 64 checks: tensors, autograd, training
 ```
 
 `audit_suite.vel` pins individual promises that once broke (crashes,
@@ -430,6 +476,13 @@ New here? Quickstart above → TUTORIAL Parts A–D → run the examples that
 match what you just read.
 
 ## Honest limits
+
+- **GPU training is implemented but unverified.** Tensors accept a
+  `"gpu"` device backed by OpenCL kernels loaded at runtime, and
+  `gpu_info()` reports what answered. The development machine has no
+  GPU, so GPU kernel execution has not been verified on hardware yet;
+  asking for `"gpu"` with no GPU driver is a clean error, never a
+  silent CPU pretend. CPU training is fully verified.
 
 - **Interpreted, by design.** There is no compile-to-binary step
   (`vela build` was removed). A tree-walking interpreter is the current
@@ -462,7 +515,7 @@ match what you just read.
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
 | `examples/` | 77 example programs (01–65 language/std, 70–80 art, plus a helper module) |
-| `std/` | 33 standard-library modules written in Vela (191 public functions) |
+| `std/` | 35 standard-library modules written in Vela (257 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |

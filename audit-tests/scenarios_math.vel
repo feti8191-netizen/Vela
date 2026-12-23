@@ -387,9 +387,8 @@ check("pick of empty is nil, of one is that one",
       Rand.pick([]) == nil and Rand.pick(["only"]) == "only");
 check("chance(0) never, chance(1) always",
       Rand.chance(0) == false and Rand.chance(1) == true);
-check("_trunc0 truncates toward zero",
-      Rand._trunc0(3.9) == 3 and Rand._trunc0(-3.9) == -3 and
-      Rand._trunc0(4) == 4);
+check("private _ helpers are not exported",
+      not contains(keys(Rand), "_trunc0"));
 deck := [1, 2, 3, 4, 5, 6];
 shuffled := Rand.shuffle(deck);
 check("shuffle keeps every card exactly once",

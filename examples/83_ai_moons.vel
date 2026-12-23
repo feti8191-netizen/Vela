@@ -1,0 +1,32 @@
+// 83_ai_moons — classify two interleaving moons, judged on data
+// the model never trained on. Mini-batches, train/test split,
+// confusion matrix: the real training workflow, in Vela.
+// Run from the repo root: ./vela examples/83_ai_moons.vel
+
+import "std/ai.vel" as AI;
+
+set_seed(7);
+data := AI.moons(400, 0.1);
+split := AI.split_data(data.x, data.y, 0.8);
+print("train rows:", shape(split.x_train)[0],
+      "test rows:", shape(split.x_test)[0]);
+
+model := AI.mlp([2, 32, 2]);
+params := AI.params_of(model);
+opt := AI.adam(params, 0.01);
+
+epoch <- 0;
+until epoch >= 60 {
+    repeat batch in AI.batches(split.x_train, split.y_train, 32) {
+        AI.zero_grad(params);
+        loss := AI.cross_entropy(model.forward(AI.constant(batch.x)), batch.y);
+        AI.backward(loss);
+        opt.step();
+    }
+    epoch <- epoch + 1;
+}
+
+logits := model.forward(AI.constant(split.x_test)).value;
+print("test accuracy:", AI.accuracy(logits, split.y_test));
+print("confusion (rows = true class):");
+print(AI.confusion(logits, split.y_test, 2));

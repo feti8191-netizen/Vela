@@ -1,0 +1,52 @@
+// 85_ai_digits — read noisy 5x5 digit pictures.
+//
+// Four digit templates (0, 1, 2, 3) are copied with random pixel
+// noise, flattened to 25 numbers, and an MLP learns to read them.
+// This is the same shape as real image classification, small
+// enough to see whole. Run from the repo root:
+//   ./vela examples/85_ai_digits.vel
+
+import "std/ai.vel" as AI;
+
+templates := [
+    [0,1,1,1,0, 1,0,0,0,1, 1,0,0,0,1, 1,0,0,0,1, 0,1,1,1,0],
+    [0,0,1,0,0, 0,1,1,0,0, 0,0,1,0,0, 0,0,1,0,0, 0,1,1,1,0],
+    [0,1,1,1,0, 1,0,0,0,1, 0,0,0,1,0, 0,0,1,0,0, 1,1,1,1,1],
+    [0,1,1,1,0, 1,0,0,0,1, 0,0,1,1,0, 1,0,0,0,1, 0,1,1,1,0],
+];
+
+set_seed(99);
+rows <- [];
+labels <- [];
+repeat 600 times {
+    digit := floor(random() * 4);
+    picture <- [];
+    repeat pixel in templates[digit] {
+        noisy := pixel + (random() - 0.5) * 0.6;
+        push(picture, noisy);
+    }
+    push(rows, picture);
+    push(labels, digit);
+}
+
+split := AI.split_data(tensor(rows), labels, 0.8);
+model := AI.mlp([25, 32, 4]);
+params := AI.params_of(model);
+opt := AI.adam(params, 0.01);
+print("model parameters:", AI.count_params(model));
+
+epoch <- 0;
+until epoch >= 40 {
+    repeat batch in AI.batches(split.x_train, split.y_train, 32) {
+        AI.zero_grad(params);
+        loss := AI.cross_entropy(model.forward(AI.constant(batch.x)), batch.y);
+        AI.backward(loss);
+        opt.step();
+    }
+    epoch <- epoch + 1;
+}
+
+logits := model.forward(AI.constant(split.x_test)).value;
+print("test accuracy:", AI.accuracy(logits, split.y_test));
+print("confusion (rows = true digit):");
+print(AI.confusion(logits, split.y_test, 4));

@@ -4,8 +4,9 @@ Vela is an **interpreted**, dynamically typed language with its own syntax.
 This document is the topical reference for the language as implemented by
 `vela.cpp` (version `Vela 1.1.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
-modules, errors, drawing, the command line and REPL, the 139 built-in
-functions, the 33-module standard library, and known limits.
+modules, errors, drawing, tensors and AI, the command line and REPL,
+the 177 built-in functions, the 35-module standard library, and known
+limits.
 
 Where implementation and this SPEC disagree, that is a bug in one of them.
 Where current behaviour is known to be broken or surprising, this SPEC says
@@ -709,7 +710,7 @@ import { head, tail } from "std/list.vel"; // selective; missing export throws
   module loads names the module and its line (`in module 'x.vel' line
   3: ...`) and is catchable with `try`/`catch`; an error inside a
   module function reports the call-site line and names the module file
-  and line in the message. Selective import cannot take `__`-private
+  and line in the message. Selective import cannot take `_`-private
   names.
 - A module's scope is a child of the globals: built-ins are visible, the
   importer's locals are not. There is no export keyword; every top-level
@@ -841,9 +842,9 @@ expression results are echoed when non-`nil`. Commands: `.help`, `.vars`
 (hides natives, constants, and `__` names), `.type <expr>`,
 `.load <file>`, `.clear`, and `exit`/`quit`.
 
-## 13. Built-in functions (139)
+## 13. Built-in functions (177)
 
-All 139 natives, plus the constants `PI`, `E`, `TAU`, `INF`, are immutable
+All 177 natives, plus the constants `PI`, `E`, `TAU`, `INF`, are immutable
 globals. Natives validate their own arguments; arity checking is
 per-function and inconsistent — extra arguments to some zero-argument
 natives (e.g. `now(1)`, `args(1)`) and to `json_stringify` are silently
@@ -996,7 +997,58 @@ deterministic [0, 1); `art_pixel` / `art_get_pixel` access pixels;
 by extension; `rgb(r, g, b)` / `rgba(r, g, b, a)` build colours (components
 clamp).
 
-## 14. Standard library (33 modules, 191 public functions)
+### 13.10 Tensors and AI
+
+A **tensor** is a value kind (`type(t)` is `"tensor"`, `t is tensor`):
+a shape (list of dimension sizes; `[]` is a scalar tensor), contiguous
+double data, and a device (`"cpu"` or `"gpu"`). `tensor([[1, 2], [3, 4]])`
+builds one from nested rectangular number arrays (ragged or non-number
+input throws); `tensor(5)` is scalar; `tensor([])` is empty (falsy,
+`is empty`, `len` 0). Tensors compare by shape+values, work as set
+members by value, print as `tensor([[1, 2], [3, 4]])`, and
+`json_stringify` emits nested arrays. Indexing takes the first axis
+(`t[0]` row, `t[1][0]` number, negative from the end, slices `t[0:2]`);
+there is no `t[i, j]` form. Iteration and spread `[...t]` yield rows
+(numbers for 1-D). Row assignment `t[0] <- tensor([9, 9])` mutates in
+place — tensors alias like arrays/maps, so another name sees the edit.
+
+Arithmetic `+ - * / **` and unary `-` broadcast (dimensions match or
+are 1; scalars stretch); `@` / `matmul(a, b)` is matrix multiply,
+including batched. Shape mismatches throw showing both shapes and a
+fix. Constructors: `zeros`, `ones`, `full`, `eye`, `arange`,
+`linspace`, `rand_tensor`, `randn` (seeded by `set_seed(n)`).
+Shape tools: `shape`, `ndim`, `numel`, `reshape` (one `-1` infers),
+`transpose`, `squeeze`, `unsqueeze`, `concat([a, b], axis)` (the
+two-tensor form throws with guidance), `broadcast_to`, `flatten`,
+`to_list`, `item` (scalar to number). Reductions: `sum`, `mean`,
+`tensor_min`, `tensor_max`, `argmin`, `argmax` (optional axis).
+Activations: `relu`, `sigmoid`, `tanh` (tensor form), `softmax`
+(stable, last axis). `dot`/`outer` for vectors. Allocation is capped
+(268M numbers) with a clean error instead of OOM.
+
+**Devices.** `device(t)`, `to_device(t, "cpu"|"gpu")`, constructors
+take a device name. `"gpu"` runs through an OpenCL backend loaded
+dynamically at runtime (broadcast/unary/matmul/transpose/axis-sum
+kernels; FP64 when the device exposes it, else FP32).
+`gpu_available()` / `gpu_info()` report what answered. **Known
+limit:** GPU execution is implemented but unverified — the
+development machine has no GPU; with no OpenCL driver, requesting
+`"gpu"` throws What happened / How to fix guidance and never
+silently computes on CPU. Mixing devices in one operation throws.
+
+**AI (`std/ai.vel`).** Reverse-mode autograd over variables
+(`AI.variable`, `AI.constant`, `.value`, `.grad`, `AI.backward` on a
+scalar loss), layers (`AI.linear`, `AI.sequential`, `AI.mlp`, activation
+layers), losses (`AI.mse`, `AI.cross_entropy`), optimizers
+(`AI.sgd` with momentum, `AI.adam`), `AI.gradcheck` (finite
+differences), data (`AI.blobs`, `AI.moons`, `AI.circles`,
+`AI.split_data`, `AI.batches`), judging (`AI.predict`, `AI.accuracy`,
+`AI.confusion`), and `AI.train(epochs, loss_fn, opt, params, report)`.
+Gradients are verified against finite differences in
+`audit-tests/scenarios_ai.vel`; examples 82–85 train XOR, moons,
+regression, and digit pictures to measured accuracy.
+
+## 14. Standard library (35 modules, 257 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`. Import
@@ -1032,16 +1084,15 @@ returns `[value, new_queue]` and you must keep the new queue.
 Returned lists/maps share their nested items with the input (shallow
 copies), so editing a nested list is visible through both.
 
-**Internal helpers.** Vela modules export every top-level name, so
-six internal helpers are technically reachable even though they are
-not public API and may change without notice: `check._check_need_num`,
-`counter._counter_need_num`, `logic._logic_need_list`,
-`result._result_need`, `stats._stats_need_list`, and `rand._trunc0`.
-That makes 197 exported names in total: 191 public functions plus
-these 6 helpers. Do not call the `_`-prefixed ones.
+**Internal helpers.** Top-level names starting with `_` are private
+to their module: namespace, selective, and bare imports all skip
+them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
+leaked). The 257 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
+| `std/ai.vel` | `variable constant value grad is_variable add sub mul div neg matmul transpose reshape relu sigmoid tanh_act gelu exp_act log_act sqrt_act softmax mean_all mean_axis sum_all sum_axis linear sequential mlp relu_layer sigmoid_layer tanh_layer gelu_layer params_of count_params mse cross_entropy backward zero_grad sgd adam gradcheck he xavier blobs moons circles split_data batches predict accuracy confusion train` | Autograd + neural nets (§13.10). Variables are maps with `value`/`grad`; bad shapes/labels/loss inputs throw named errors |
+| `std/tensor.vel` | `shape_text describe is_square diag trace normalize normalize_rows standardize cosine distance column one_hot all_close` | Friendly tensor helpers; inputs never changed |
 | `std/art.vel` | `pick_ink blob ring ngon star checker bar` | Drawing helpers on the global canvas (§11); canvas state they set stays set. `checker(cell, c0, c1)` draws exactly `ceil(w/cell)` × `ceil(h/cell)` squares (partial at the edges) and throws when `cell` is not positive — `cell` 0 used to loop forever. `star` points must be a whole number ≥ 2; fractional `ngon` sides throw |
 | `std/bag.vel` | `empty add count_of to_list size` | Multiset; `add` mutates. Keys are typed: `1` and `"1"` are different items with different counts, and `to_list` returns items in their original kind (numbers stay numbers). Items must be text/number/bool/nil; amount must be a positive whole number |
 | `std/check.vel` | `assert_true assert_false assert_eq assert_nil assert_near` | Return `true` on pass, throw the message (a string) on failure. `assert_near(a, b, tolerance)` is for computed decimals; negative tolerance or non-numbers throw |

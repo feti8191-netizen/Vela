@@ -39,6 +39,9 @@
 #include <unordered_set>
 #include <vector>
 #include <utility>
+#if !defined(_WIN32) && !defined(VELA_NO_GPU)
+#include <dlfcn.h>
+#endif
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -83,7 +86,7 @@ enum class Tok {
     When, Else, Loop, Repeat, From, To, Through, In, Bail, Skip,
     Assert, Is, Throw, Try, Catch, Record, New, Match, Import, As, Enum, Defer, By, Until, Unless, Trait, Impl, For, Draw,
     True, False, Nil,
-    Plus, Minus, Star, Slash, Percent, StarStar,
+    Plus, Minus, Star, Slash, Percent, StarStar, At,
     Amp, Pipe, Caret, Tilde, Shl, Shr,
     Bang, EqEq, BangEq, Lt, LtEq, Gt, GtEq,
     AndAnd, OrOr, NullCoal,
@@ -199,6 +202,7 @@ public:
                     else emit(Tok::Pipe, "|");
                     break;
                 case '^': emit(Tok::Caret, "^"); break;
+                case '@': emit(Tok::At, "@"); break;
                 case '~': emit(Tok::Tilde, "~"); break;
                 case ':':
                     if (pos < src.size() && src[pos] == '=') { pos++; emit(Tok::Define, ":="); }
@@ -447,8 +451,23 @@ private:
 // ---------------------------------------------------------------------------
 // Values
 // ---------------------------------------------------------------------------
+// A tensor is Vela's AI number block: a shape (for example [32, 784]
+// for 32 rows of 784 numbers) plus every number stored flat, row by
+// row, in one contiguous block of doubles. That flat block is what
+// makes matmul and training fast, and what a GPU backend can copy
+// in one piece. Tensors are values: operations make new tensors and
+// never change their inputs (index assignment t[i] <- ... is the one
+// explicit exception, like arrays). device is "cpu" or "gpu"; a gpu
+// tensor only exists when a real GPU backend answered (see the
+// OpenCL section below) — Vela never fakes a device.
+struct TensorData {
+    std::vector<long long> shape;
+    std::vector<double> data;
+    std::string device = "cpu";
+};
+
 struct Value {
-    enum class Kind { Nil, Num, Str, Bool, Arr, Map, Range, Func, Native };
+    enum class Kind { Nil, Num, Str, Bool, Arr, Map, Range, Func, Native, Tensor };
 
     Kind kind = Kind::Nil;
     double n = 0.0;
@@ -460,6 +479,7 @@ struct Value {
     bool rangeIncl = false;
     std::shared_ptr<Function> func;
     std::shared_ptr<NativeFunction> native;
+    std::shared_ptr<TensorData> tensor;
 
     Value() = default;
 
@@ -472,6 +492,7 @@ struct Value {
     static Value Range(double a, double b, bool inc, double step = 1.0);
     static Value Func(std::shared_ptr<Function> f);
     static Value Native(std::shared_ptr<NativeFunction> f);
+    static Value Tensor(std::shared_ptr<TensorData> t);
 
     bool isNil() const { return kind == Kind::Nil; }
     std::string toString(bool nested = false) const;
@@ -496,6 +517,13 @@ Value Value::Func(std::shared_ptr<Function> f) {
 Value Value::Native(std::shared_ptr<NativeFunction> f) {
     Value x; x.kind = Kind::Native; x.native = std::move(f); return x;
 }
+Value Value::Tensor(std::shared_ptr<TensorData> t) {
+    Value x; x.kind = Kind::Tensor; x.tensor = std::move(t); return x;
+}
+
+// Tensor helpers are defined after numToString (printing) below.
+static std::string tensorShapeText(const std::vector<long long>& shape);
+static std::string tensorToString(const TensorData& t);
 
 struct NativeFunction {
     std::function<Value(std::vector<Value>&)> fn;
@@ -1177,6 +1205,7 @@ static std::string valueToString(const Value& root, bool nested) {
                           ? ("<fn " + v.func->name + ">") : "<fn>";
                 return true;
             case Value::Kind::Native: out = "<native fn>"; return true;
+            case Value::Kind::Tensor: out = tensorToString(*v.tensor); return true;
             default: return false; // Arr / Map expand into frames
         }
     };
@@ -1337,6 +1366,12 @@ static bool valuesEqual(const Value& a0, const Value& b0) {
                 break;
             case Value::Kind::Func:   if (a.func != b.func) return false; break;
             case Value::Kind::Native: if (a.native != b.native) return false; break;
+            case Value::Kind::Tensor:
+                if (a.tensor->shape != b.tensor->shape) return false;
+                if (a.tensor->data.size() != b.tensor->data.size()) return false;
+                for (size_t i = 0; i < a.tensor->data.size(); i++)
+                    if (a.tensor->data[i] != b.tensor->data[i]) return false;
+                break;
         }
     }
     return true;
@@ -1350,6 +1385,7 @@ static bool truthy(const Value& v) {
         case Value::Kind::Str:  return !v.s.empty();
         case Value::Kind::Arr:  return !v.arr->empty();
         case Value::Kind::Map:  return !v.map->empty();
+        case Value::Kind::Tensor: return !v.tensor->data.empty();
         default: return true;
     }
 }
@@ -1377,6 +1413,7 @@ static std::string typeName(const Value& v) {
         case Value::Kind::Range: return "range";
         case Value::Kind::Func: return "fn";
         case Value::Kind::Native: return "fn";
+        case Value::Kind::Tensor: return "tensor";
     }
     return "?";
 }
@@ -1440,6 +1477,18 @@ static std::string setKey(const Value& v, int depth = 0) {
         case Value::Kind::Func:
         case Value::Kind::Native:
             return typeName(v) + "\x1f" + v.toString(true);
+        case Value::Kind::Tensor: {
+            std::string out = "tensor\x1f" + tensorShapeText(v.tensor->shape) + "\x1f";
+            for (double d : v.tensor->data) {
+                if (d == 0) { out += "0\x1e"; continue; }
+                uint64_t bits; std::memcpy(&bits, &d, sizeof(bits));
+                char buf[24];
+                std::snprintf(buf, sizeof(buf), "%016llx\x1e",
+                              static_cast<unsigned long long>(bits));
+                out += buf;
+            }
+            return out;
+        }
     }
     return typeName(v);
 }
@@ -1470,6 +1519,7 @@ static void checkType(const Value& v, const std::string& type, int line, bool is
     else if (type == "range") ok = v.kind == Value::Kind::Range;
     else if (type == "fn" || type == "function")   ok = v.kind == Value::Kind::Func || v.kind == Value::Kind::Native;
     else if (type == "nil")  ok = v.kind == Value::Kind::Nil;
+    else if (type == "tensor") ok = v.kind == Value::Kind::Tensor;
     else ok = (typeName(v) == type); // record / enum type names
 
     if (!ok) {
@@ -1497,8 +1547,860 @@ static long long toBitwiseInt(double d, int line, const std::string& op) {
     return static_cast<long long>(d);
 }
 
+// ---------------------------------------------------------------------------
+// Tensors + AI math (native core)
+//
+// Why native? Training a neural net is millions of multiply-adds.
+// In interpreted Vela loops that is far too slow to be real; in one
+// contiguous block of doubles with C++ loops it is fast on CPU, and
+// the same flat block can be handed to a GPU. So the tensor value,
+// broadcasting arithmetic, matmul, reductions and activations live
+// here, while autograd / layers / optimizers / data live in readable
+// Vela in std/ai.vel — the part a learner should be able to read.
+//
+// Devices are honest: "cpu" always works. "gpu" only works when a
+// real OpenCL GPU device answered at runtime (loaded with dlopen,
+// no headers and no link dependency, so the one-file build is
+// unchanged). Asking for gpu without one is a clean error that says
+// what happened and how to fix it — never a silent CPU fake.
+// ---------------------------------------------------------------------------
+
+static std::string tensorShapeText(const std::vector<long long>& shape) {
+    std::string out = "[";
+    for (size_t i = 0; i < shape.size(); i++) {
+        if (i) out += ", ";
+        out += std::to_string(shape[i]);
+    }
+    return out + "]";
+}
+
+static long long tensorNumel(const std::vector<long long>& shape) {
+    long long n = 1;
+    for (long long d : shape) n *= d;
+    return shape.empty() ? 1 : n;
+}
+
+static std::vector<long long> tensorStrides(const std::vector<long long>& shape) {
+    std::vector<long long> st(shape.size(), 1);
+    for (long long i = static_cast<long long>(shape.size()) - 2; i >= 0; i--)
+        st[static_cast<size_t>(i)] = st[static_cast<size_t>(i) + 1] * shape[static_cast<size_t>(i) + 1];
+    return st;
+}
+
+static Value makeTensor(std::vector<long long> shape, std::vector<double> data,
+                        const std::string& device = "cpu") {
+    auto t = std::make_shared<TensorData>();
+    t->shape = std::move(shape);
+    t->data = std::move(data);
+    t->device = device;
+    return Value::Tensor(t);
+}
+
+static std::string tensorToString(const TensorData& t) {
+    long long total = tensorNumel(t.shape);
+    if (total > 64 || t.shape.size() > 3) {
+        return "tensor(shape=" + tensorShapeText(t.shape) +
+               ", device=\"" + t.device + "\")";
+    }
+    std::function<std::string(size_t, long long)> render =
+        [&](size_t dim, long long offset) -> std::string {
+        if (dim == t.shape.size()) return numToString(t.data[static_cast<size_t>(offset)]);
+        long long stride = 1;
+        for (size_t i = dim + 1; i < t.shape.size(); i++) stride *= t.shape[i];
+        std::string out = "[";
+        for (long long i = 0; i < t.shape[dim]; i++) {
+            if (i) out += ", ";
+            out += render(dim + 1, offset + i * stride);
+        }
+        return out + "]";
+    };
+    std::string body = t.shape.empty() ? numToString(t.data.empty() ? 0 : t.data[0])
+                                       : render(0, 0);
+    if (t.device != "cpu") return "tensor(" + body + ", device=\"" + t.device + "\")";
+    return "tensor(" + body + ")";
+}
+
+// --- OpenCL GPU backend (dlopen, zero build dependencies) -----------------
+namespace vela_gpu {
+
+struct Info {
+    bool available = false;
+    std::string backend = "cpu";
+    std::string name;
+    std::string vendor;
+    bool fp64 = false;
+    long long maxWorkGroup = 0;
+    std::string reason;
+};
+
+#if defined(VELA_NO_GPU) || defined(_WIN32)
+// Windows-native Vela does not build yet (POSIX only, ROADMAP item 11),
+// so there is no LoadLibrary path to test; say so plainly.
+inline Info& info() {
+    static Info i;
+    i.reason = "this Vela was built without the GPU backend (VELA_NO_GPU) or for a platform without one yet";
+    return i;
+}
+inline bool tryInit() { return false; }
+inline bool binary(const std::string&, const TensorData&, const TensorData&,
+                   const std::vector<long long>&, std::vector<double>&) { return false; }
+inline bool unary(int, const TensorData&, std::vector<double>&) { return false; }
+inline bool matmul(const TensorData&, const TensorData&, long long, long long, long long,
+                   std::vector<double>&) { return false; }
+inline bool transpose2d(const TensorData&, std::vector<double>&) { return false; }
+inline bool reduceSum(const TensorData&, long long, const std::vector<long long>&,
+                      std::vector<double>&) { return false; }
+
+#else
+using cl_int = int32_t;
+using cl_uint = uint32_t;
+using cl_ulong = uint64_t;
+using cl_bool = uint32_t;
+using Handle = void*;
+struct Int4 { int32_t x, y, z, w; };
+
+struct Api {
+    void* lib = nullptr;
+    cl_int (*getPlatformIDs)(cl_uint, Handle*, cl_uint*) = nullptr;
+    cl_int (*getDeviceIDs)(Handle, cl_ulong, cl_uint, Handle*, cl_uint*) = nullptr;
+    cl_int (*getDeviceInfo)(Handle, cl_uint, size_t, void*, size_t*) = nullptr;
+    Handle (*createContext)(const void*, cl_uint, const Handle*, void*, void*, cl_int*) = nullptr;
+    Handle (*createQueue)(Handle, Handle, cl_ulong, cl_int*) = nullptr;
+    Handle (*createProgram)(Handle, cl_uint, const char**, const size_t*, cl_int*) = nullptr;
+    cl_int (*buildProgram)(Handle, cl_uint, const Handle*, const char*, void*, void*) = nullptr;
+    cl_int (*getProgramBuildInfo)(Handle, Handle, cl_uint, size_t, void*, size_t*) = nullptr;
+    Handle (*createKernel)(Handle, const char*, cl_int*) = nullptr;
+    cl_int (*setKernelArg)(Handle, cl_uint, size_t, const void*) = nullptr;
+    Handle (*createBuffer)(Handle, cl_ulong, size_t, void*, cl_int*) = nullptr;
+    cl_int (*enqueueWrite)(Handle, Handle, cl_bool, size_t, size_t, const void*, cl_uint, const Handle*, Handle*) = nullptr;
+    cl_int (*enqueueRead)(Handle, Handle, cl_bool, size_t, size_t, void*, cl_uint, const Handle*, Handle*) = nullptr;
+    cl_int (*enqueueNDRange)(Handle, Handle, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const Handle*, Handle*) = nullptr;
+    cl_int (*finish)(Handle) = nullptr;
+    cl_int (*releaseMem)(Handle) = nullptr;
+    cl_int (*releaseKernel)(Handle) = nullptr;
+};
+
+struct Runtime {
+    Api api;
+    Info info;
+    bool tried = false;
+    Handle device = nullptr, context = nullptr, queue = nullptr, program = nullptr;
+};
+
+inline Runtime& rt() { static Runtime r; return r; }
+inline Info& info() { return rt().info; }
+
+inline const char* kernelSource(bool fp64) {
+    static const std::string src64 =
+        "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n"
+        "typedef double real;\n";
+    static const std::string src32 = "typedef float real;\n";
+    static const char* body = R"CL(
+__kernel void vela_binary(__global const real* a, __global const real* b,
+                          __global real* out, int4 oshape, int4 astride,
+                          int4 bstride, int op, int n) {
+    int gid = get_global_id(0);
+    if (gid >= n) return;
+    int tmp = gid;
+    int ia = 0, ib = 0;
+    int os[4] = {oshape.x, oshape.y, oshape.z, oshape.w};
+    int as[4] = {astride.x, astride.y, astride.z, astride.w};
+    int bs[4] = {bstride.x, bstride.y, bstride.z, bstride.w};
+    int coord[4];
+    for (int d = 3; d >= 0; d--) { coord[d] = tmp % os[d]; tmp /= os[d]; }
+    for (int d = 0; d < 4; d++) { ia += coord[d] * as[d]; ib += coord[d] * bs[d]; }
+    real x = a[ia], y = b[ib], r = 0;
+    if (op == 0) r = x + y;
+    else if (op == 1) r = x - y;
+    else if (op == 2) r = x * y;
+    else if (op == 3) r = x / y;
+    else if (op == 4) r = fmod(x, y);
+    else r = pow(x, y);
+    out[gid] = r;
+}
+__kernel void vela_unary(__global const real* a, __global real* out,
+                         int op, int n) {
+    int gid = get_global_id(0);
+    if (gid >= n) return;
+    real x = a[gid], r = 0;
+    if (op == 0) r = -x;
+    else if (op == 1) r = x > 0 ? x : 0;
+    else if (op == 2) r = 1 / (1 + exp(-x));
+    else if (op == 3) r = tanh(x);
+    else if (op == 4) r = exp(x);
+    else if (op == 5) r = log(x);
+    else if (op == 6) r = sqrt(x);
+    else if (op == 7) r = fabs(x);
+    else if (op == 8) r = floor(x);
+    else if (op == 9) r = ceil(x);
+    else if (op == 10) r = round(x);
+    else r = (real)((x > 0) - (x < 0));
+    out[gid] = r;
+}
+__kernel void vela_matmul(__global const real* a, __global const real* b,
+                          __global real* out, int M, int N, int K) {
+    int gid = get_global_id(0);
+    if (gid >= M * N) return;
+    int row = gid / N, col = gid % N;
+    real acc = 0;
+    for (int k = 0; k < K; k++) acc += a[row * K + k] * b[k * N + col];
+    out[gid] = acc;
+}
+__kernel void vela_transpose(__global const real* a, __global real* out,
+                             int rows, int cols) {
+    int gid = get_global_id(0);
+    if (gid >= rows * cols) return;
+    int r = gid / cols, c = gid % cols;
+    out[c * rows + r] = a[gid];
+}
+__kernel void vela_reduce_sum(__global const real* a, __global real* out,
+                              int4 oshape, int4 istride, int axis,
+                              int axisDim, int n) {
+    int gid = get_global_id(0);
+    if (gid >= n) return;
+    int tmp = gid;
+    int os[4] = {oshape.x, oshape.y, oshape.z, oshape.w};
+    int is[4] = {istride.x, istride.y, istride.z, istride.w};
+    int coord[4];
+    for (int d = 3; d >= 0; d--) { coord[d] = tmp % os[d]; tmp /= os[d]; }
+    int base = 0;
+    for (int d = 0; d < 4; d++) if (d != axis) base += coord[d] * is[d];
+    real acc = 0;
+    for (int i = 0; i < axisDim; i++) acc += a[base + i * is[axis]];
+    out[gid] = acc;
+}
+)CL";
+    static std::string full64, full32;
+    if (full64.empty()) { full64 = src64 + body; full32 = src32 + body; }
+    return fp64 ? full64.c_str() : full32.c_str();
+}
+
+inline bool loadApi(std::string& reason) {
+    Runtime& r = rt();
+    const char* names[] = {"libOpenCL.so.1", "libOpenCL.so",
+                           "/System/Library/Frameworks/OpenCL.framework/OpenCL"};
+    for (const char* n : names) {
+        r.api.lib = dlopen(n, RTLD_NOW);
+        if (r.api.lib) break;
+    }
+    if (!r.api.lib) {
+        reason = "the OpenCL library (libOpenCL) was not found on this machine";
+        return false;
+    }
+    auto sym = [&](const char* name) -> void* { return dlsym(r.api.lib, name); };
+    r.api.getPlatformIDs = reinterpret_cast<decltype(r.api.getPlatformIDs)>(sym("clGetPlatformIDs"));
+    r.api.getDeviceIDs = reinterpret_cast<decltype(r.api.getDeviceIDs)>(sym("clGetDeviceIDs"));
+    r.api.getDeviceInfo = reinterpret_cast<decltype(r.api.getDeviceInfo)>(sym("clGetDeviceInfo"));
+    r.api.createContext = reinterpret_cast<decltype(r.api.createContext)>(sym("clCreateContext"));
+    r.api.createQueue = reinterpret_cast<decltype(r.api.createQueue)>(sym("clCreateCommandQueue"));
+    r.api.createProgram = reinterpret_cast<decltype(r.api.createProgram)>(sym("clCreateProgramWithSource"));
+    r.api.buildProgram = reinterpret_cast<decltype(r.api.buildProgram)>(sym("clBuildProgram"));
+    r.api.getProgramBuildInfo = reinterpret_cast<decltype(r.api.getProgramBuildInfo)>(sym("clGetProgramBuildInfo"));
+    r.api.createKernel = reinterpret_cast<decltype(r.api.createKernel)>(sym("clCreateKernel"));
+    r.api.setKernelArg = reinterpret_cast<decltype(r.api.setKernelArg)>(sym("clSetKernelArg"));
+    r.api.createBuffer = reinterpret_cast<decltype(r.api.createBuffer)>(sym("clCreateBuffer"));
+    r.api.enqueueWrite = reinterpret_cast<decltype(r.api.enqueueWrite)>(sym("clEnqueueWriteBuffer"));
+    r.api.enqueueRead = reinterpret_cast<decltype(r.api.enqueueRead)>(sym("clEnqueueReadBuffer"));
+    r.api.enqueueNDRange = reinterpret_cast<decltype(r.api.enqueueNDRange)>(sym("clEnqueueNDRangeKernel"));
+    r.api.finish = reinterpret_cast<decltype(r.api.finish)>(sym("clFinish"));
+    r.api.releaseMem = reinterpret_cast<decltype(r.api.releaseMem)>(sym("clReleaseMemObject"));
+    r.api.releaseKernel = reinterpret_cast<decltype(r.api.releaseKernel)>(sym("clReleaseKernel"));
+    if (!r.api.getPlatformIDs || !r.api.getDeviceIDs || !r.api.createContext ||
+        !r.api.createQueue || !r.api.createProgram || !r.api.buildProgram ||
+        !r.api.createKernel || !r.api.setKernelArg || !r.api.createBuffer ||
+        !r.api.enqueueWrite || !r.api.enqueueRead || !r.api.enqueueNDRange) {
+        reason = "the OpenCL library is missing functions Vela needs";
+        return false;
+    }
+    return true;
+}
+
+inline std::string deviceString(Handle dev, cl_uint what) {
+    char buf[1024] = {0};
+    size_t got = 0;
+    if (rt().api.getDeviceInfo(dev, what, sizeof(buf) - 1, buf, &got) != 0) return "";
+    return std::string(buf);
+}
+
+inline bool tryInit() {
+    Runtime& r = rt();
+    if (r.tried) return r.info.available;
+    r.tried = true;
+    std::string reason;
+    if (!loadApi(reason)) { r.info.reason = reason; return false; }
+    cl_uint nPlat = 0;
+    if (r.api.getPlatformIDs(0, nullptr, &nPlat) != 0 || nPlat == 0) {
+        r.info.reason = "no OpenCL platforms were found (no GPU driver answered)";
+        return false;
+    }
+    std::vector<Handle> plats(nPlat);
+    r.api.getPlatformIDs(nPlat, plats.data(), nullptr);
+    const cl_ulong CL_DEVICE_TYPE_GPU = 1ull << 2;
+    Handle dev = nullptr;
+    for (Handle p : plats) {
+        cl_uint nDev = 0;
+        if (r.api.getDeviceIDs(p, CL_DEVICE_TYPE_GPU, 0, nullptr, &nDev) == 0 && nDev > 0) {
+            std::vector<Handle> devs(nDev);
+            r.api.getDeviceIDs(p, CL_DEVICE_TYPE_GPU, nDev, devs.data(), nullptr);
+            dev = devs[0];
+            break;
+        }
+    }
+    if (!dev) {
+        r.info.reason = "OpenCL is present but no GPU device was found";
+        return false;
+    }
+    r.device = dev;
+    r.info.name = deviceString(dev, 0x102B);    // CL_DEVICE_NAME
+    r.info.vendor = deviceString(dev, 0x102C);  // CL_DEVICE_VENDOR
+    std::string ext = deviceString(dev, 0x1030); // CL_DEVICE_EXTENSIONS
+    r.info.fp64 = ext.find("cl_khr_fp64") != std::string::npos;
+    size_t wg = 0;
+    if (r.api.getDeviceInfo(dev, 0x1004, sizeof(wg), &wg, nullptr) == 0)
+        r.info.maxWorkGroup = static_cast<long long>(wg);
+    cl_int err = 0;
+    r.context = r.api.createContext(nullptr, 1, &dev, nullptr, nullptr, &err);
+    if (!r.context) { r.info.reason = "could not create an OpenCL context"; return false; }
+    r.queue = r.api.createQueue(r.context, dev, 0, &err);
+    if (!r.queue) { r.info.reason = "could not create an OpenCL command queue"; return false; }
+    const char* src = kernelSource(r.info.fp64);
+    r.program = r.api.createProgram(r.context, 1, &src, nullptr, &err);
+    if (!r.program) { r.info.reason = "could not create the OpenCL kernel program"; return false; }
+    if (r.api.buildProgram(r.program, 1, &dev, nullptr, nullptr, nullptr) != 0) {
+        char log[2048] = {0};
+        if (r.api.getProgramBuildInfo)
+            r.api.getProgramBuildInfo(r.program, dev, 0x1183, sizeof(log) - 1, log, nullptr);
+        r.info.reason = std::string("the GPU kernels did not compile on this device: ") + log;
+        return false;
+    }
+    r.info.available = true;
+    r.info.backend = "opencl";
+    r.info.reason = "";
+    return true;
+}
+
+// Run one kernel: inputs are host double blocks, output is one host
+// double block. Conversion to float happens only when the device has
+// no fp64, and gpu_info() reports that honestly.
+struct GpuRun {
+    std::vector<Handle> bufs;
+    Handle kernel = nullptr;
+    ~GpuRun() {
+        Runtime& r = rt();
+        for (Handle b : bufs) if (b && r.api.releaseMem) r.api.releaseMem(b);
+        if (kernel && r.api.releaseKernel) r.api.releaseKernel(kernel);
+    }
+    Handle upload(const std::vector<double>& data) {
+        Runtime& r = rt();
+        cl_int err = 0;
+        size_t bytes = (r.info.fp64 ? sizeof(double) : sizeof(float)) *
+                       (data.empty() ? 1 : data.size());
+        Handle buf = r.api.createBuffer(r.context, 1 /*READ_WRITE*/, bytes, nullptr, &err);
+        if (!buf) throw RuntimeError(0, "GPU buffer allocation failed");
+        bufs.push_back(buf);
+        if (!data.empty()) {
+            if (r.info.fp64) {
+                if (r.api.enqueueWrite(r.queue, buf, 1, 0, bytes, data.data(), 0, nullptr, nullptr) != 0)
+                    throw RuntimeError(0, "GPU upload failed");
+            } else {
+                std::vector<float> f(data.begin(), data.end());
+                if (r.api.enqueueWrite(r.queue, buf, 1, 0, bytes, f.data(), 0, nullptr, nullptr) != 0)
+                    throw RuntimeError(0, "GPU upload failed");
+            }
+        }
+        return buf;
+    }
+    Handle output(size_t n) {
+        Runtime& r = rt();
+        cl_int err = 0;
+        size_t bytes = (r.info.fp64 ? sizeof(double) : sizeof(float)) * (n ? n : 1);
+        Handle buf = r.api.createBuffer(r.context, 1, bytes, nullptr, &err);
+        if (!buf) throw RuntimeError(0, "GPU buffer allocation failed");
+        bufs.push_back(buf);
+        return buf;
+    }
+    void arg(cl_uint i, size_t size, const void* p) {
+        if (rt().api.setKernelArg(kernel, i, size, p) != 0)
+            throw RuntimeError(0, "GPU kernel argument failed");
+    }
+    void launch(const char* name) {
+        Runtime& r = rt();
+        cl_int err = 0;
+        kernel = r.api.createKernel(r.program, name, &err);
+        if (!kernel) throw RuntimeError(0, std::string("GPU kernel '") + name + "' not found");
+    }
+    void run(size_t n, Handle outBuf, std::vector<double>& out) {
+        Runtime& r = rt();
+        size_t global = n ? n : 1;
+        if (r.api.enqueueNDRange(r.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr) != 0)
+            throw RuntimeError(0, "GPU kernel launch failed");
+        if (r.api.finish) r.api.finish(r.queue);
+        out.assign(n, 0.0);
+        if (n == 0) return;
+        if (r.info.fp64) {
+            if (r.api.enqueueRead(r.queue, outBuf, 1, 0, n * sizeof(double), out.data(), 0, nullptr, nullptr) != 0)
+                throw RuntimeError(0, "GPU download failed");
+        } else {
+            std::vector<float> f(n);
+            if (r.api.enqueueRead(r.queue, outBuf, 1, 0, n * sizeof(float), f.data(), 0, nullptr, nullptr) != 0)
+                throw RuntimeError(0, "GPU download failed");
+            for (size_t i = 0; i < n; i++) out[i] = f[i];
+        }
+    }
+};
+
+inline Int4 pad4(const std::vector<long long>& v, long long fill) {
+    Int4 r{static_cast<int32_t>(fill), static_cast<int32_t>(fill),
+           static_cast<int32_t>(fill), static_cast<int32_t>(fill)};
+    int32_t* slots[4] = {&r.x, &r.y, &r.z, &r.w};
+    size_t off = 4 - std::min<size_t>(v.size(), 4);
+    for (size_t i = 0; i < v.size() && i < 4; i++)
+        *slots[off + i] = static_cast<int32_t>(v[i]);
+    return r;
+}
+
+inline bool binary(const std::string& op, const TensorData& a, const TensorData& b,
+                   const std::vector<long long>& oshape, std::vector<double>& out) {
+    if (!tryInit() || oshape.size() > 4) return false;
+    auto bstrides = [](const std::vector<long long>& s, size_t nd) {
+        std::vector<long long> st(nd, 0);
+        auto real = tensorStrides(s);
+        size_t off = nd - s.size();
+        for (size_t i = 0; i < s.size(); i++)
+            st[off + i] = (s[i] == 1) ? 0 : real[i];
+        return st;
+    };
+    size_t nd = oshape.size();
+    Int4 os = pad4(oshape, 1);
+    Int4 as = pad4(bstrides(a.shape, nd), 0);
+    Int4 bs = pad4(bstrides(b.shape, nd), 0);
+    int code = op == "+" ? 0 : op == "-" ? 1 : op == "*" ? 2 : op == "/" ? 3 : op == "%" ? 4 : 5;
+    int n = static_cast<int>(tensorNumel(oshape));
+    GpuRun g;
+    Handle ba = g.upload(a.data), bb = g.upload(b.data);
+    Handle bo = g.output(static_cast<size_t>(n));
+    g.launch("vela_binary");
+    g.arg(0, sizeof(Handle), &ba); g.arg(1, sizeof(Handle), &bb);
+    g.arg(2, sizeof(Handle), &bo); g.arg(3, sizeof(Int4), &os);
+    g.arg(4, sizeof(Int4), &as);   g.arg(5, sizeof(Int4), &bs);
+    g.arg(6, sizeof(int), &code);  g.arg(7, sizeof(int), &n);
+    g.run(static_cast<size_t>(n), bo, out);
+    return true;
+}
+
+inline bool unary(int code, const TensorData& a, std::vector<double>& out) {
+    if (!tryInit()) return false;
+    int n = static_cast<int>(a.data.size());
+    GpuRun g;
+    Handle ba = g.upload(a.data);
+    Handle bo = g.output(a.data.size());
+    g.launch("vela_unary");
+    g.arg(0, sizeof(Handle), &ba); g.arg(1, sizeof(Handle), &bo);
+    g.arg(2, sizeof(int), &code);  g.arg(3, sizeof(int), &n);
+    g.run(a.data.size(), bo, out);
+    return true;
+}
+
+inline bool matmul(const TensorData& a, const TensorData& b,
+                   long long M, long long N, long long K, std::vector<double>& out) {
+    if (!tryInit()) return false;
+    int m = static_cast<int>(M), n = static_cast<int>(N), k = static_cast<int>(K);
+    GpuRun g;
+    Handle ba = g.upload(a.data), bb = g.upload(b.data);
+    Handle bo = g.output(static_cast<size_t>(M * N));
+    g.launch("vela_matmul");
+    g.arg(0, sizeof(Handle), &ba); g.arg(1, sizeof(Handle), &bb);
+    g.arg(2, sizeof(Handle), &bo); g.arg(3, sizeof(int), &m);
+    g.arg(4, sizeof(int), &n);     g.arg(5, sizeof(int), &k);
+    g.run(static_cast<size_t>(M * N), bo, out);
+    return true;
+}
+
+inline bool transpose2d(const TensorData& a, std::vector<double>& out) {
+    if (!tryInit() || a.shape.size() != 2) return false;
+    int rows = static_cast<int>(a.shape[0]), cols = static_cast<int>(a.shape[1]);
+    GpuRun g;
+    Handle ba = g.upload(a.data);
+    Handle bo = g.output(a.data.size());
+    g.launch("vela_transpose");
+    g.arg(0, sizeof(Handle), &ba); g.arg(1, sizeof(Handle), &bo);
+    g.arg(2, sizeof(int), &rows);  g.arg(3, sizeof(int), &cols);
+    g.run(a.data.size(), bo, out);
+    return true;
+}
+
+inline bool reduceSum(const TensorData& a, long long axis,
+                      const std::vector<long long>& oshape, std::vector<double>& out) {
+    if (!tryInit() || a.shape.size() > 4) return false;
+    Int4 os = pad4(oshape, 1);
+    Int4 is = pad4(tensorStrides(a.shape), 0);
+    int ax = static_cast<int>(axis + (4 - static_cast<long long>(a.shape.size())));
+    int axisDim = static_cast<int>(a.shape[static_cast<size_t>(axis)]);
+    int n = static_cast<int>(tensorNumel(oshape));
+    GpuRun g;
+    Handle ba = g.upload(a.data);
+    Handle bo = g.output(static_cast<size_t>(n));
+    g.launch("vela_reduce_sum");
+    g.arg(0, sizeof(Handle), &ba); g.arg(1, sizeof(Handle), &bo);
+    g.arg(2, sizeof(Int4), &os);   g.arg(3, sizeof(Int4), &is);
+    g.arg(4, sizeof(int), &ax);    g.arg(5, sizeof(int), &axisDim);
+    g.arg(6, sizeof(int), &n);
+    g.run(static_cast<size_t>(n), bo, out);
+    return true;
+}
+#endif
+} // namespace vela_gpu
+
+static void requireDevice(const std::string& device, int line) {
+    if (device == "cpu") return;
+    if (device == "gpu") {
+        if (vela_gpu::tryInit()) return;
+        throw RuntimeError(line,
+            "GPU training was asked for, but no GPU backend answered: " +
+            vela_gpu::info().reason +
+            ". How to fix: use device \"cpu\" (it always works), or run on a machine "
+            "whose GPU driver provides OpenCL (for example the AMD driver on Windows, "
+            "or a Linux OpenCL ICD) and check gpu_info() — Vela will not pretend the "
+            "CPU is a GPU");
+    }
+    throw RuntimeError(line, "unknown device \"" + device +
+                             "\" — devices are \"cpu\" and \"gpu\"");
+}
+
+static const TensorData& needTensor(const Value& v, const char* what, int line) {
+    if (v.kind != Value::Kind::Tensor)
+        throw RuntimeError(line, std::string(what) + " expects a tensor, got " + typeName(v) +
+                                     " — make one with tensor([...])");
+    return *v.tensor;
+}
+
+static std::vector<long long> broadcastShape(const std::vector<long long>& a,
+                                             const std::vector<long long>& b,
+                                             const std::string& op, int line) {
+    size_t nd = std::max(a.size(), b.size());
+    std::vector<long long> out(nd, 1);
+    for (size_t i = 0; i < nd; i++) {
+        long long da = i + a.size() >= nd ? a[i + a.size() - nd] : 1;
+        long long db = i + b.size() >= nd ? b[i + b.size() - nd] : 1;
+        if (da == db || da == 1 || db == 1) out[i] = std::max(da, db);
+        else
+            throw RuntimeError(line,
+                "tensor shapes " + tensorShapeText(a) + " and " + tensorShapeText(b) +
+                " cannot broadcast for '" + op + "' — dimensions must match or be 1 "
+                "(example: [32, 10] + [10] works, [32, 10] + [32] does not; "
+                "reshape the second to [32, 1])");
+    }
+    return out;
+}
+
+static double applyScalarOp(const std::string& op, double x, double y) {
+    if (op == "+") return x + y;
+    if (op == "-") return x - y;
+    if (op == "*") return x * y;
+    if (op == "/") return x / y;   // tensor math follows float rules: x/0 is inf
+    if (op == "%") return std::fmod(x, y);
+    return std::pow(x, y);         // **
+}
+
+static Value tensorBinary(const std::string& op, const Value& a, const Value& b, int line) {
+    // One side may be a plain number (scalar broadcast).
+    TensorData scalarA, scalarB;
+    const TensorData* ta = nullptr;
+    const TensorData* tb = nullptr;
+    if (a.kind == Value::Kind::Tensor) ta = a.tensor.get();
+    else if (a.kind == Value::Kind::Num) { scalarA.data = {a.n}; ta = &scalarA; }
+    if (b.kind == Value::Kind::Tensor) tb = b.tensor.get();
+    else if (b.kind == Value::Kind::Num) { scalarB.data = {b.n}; tb = &scalarB; }
+    if (!ta || !tb)
+        throw RuntimeError(line, "operator '" + op + "' with a tensor expects a tensor "
+                                     "or a number on the other side (got " +
+                                     typeName(a) + " and " + typeName(b) + ")");
+    std::string device = "cpu";
+    bool aGpu = ta->device == "gpu", bGpu = tb->device == "gpu";
+    if (aGpu && bGpu) device = "gpu";
+    else if (aGpu || bGpu) {
+        const TensorData& other = aGpu ? *tb : *ta;
+        bool otherScalar = other.shape.empty();
+        if (!otherScalar)
+            throw RuntimeError(line,
+                "tensor device mismatch for '" + op + "': one tensor is on \"gpu\" and "
+                "the other is on \"cpu\" — move one with to_device(t, \"gpu\") or "
+                "to_device(t, \"cpu\") so both live in the same place");
+        device = "gpu";
+    }
+    auto oshape = broadcastShape(ta->shape, tb->shape, op, line);
+    long long total = tensorNumel(oshape);
+    std::vector<double> out(static_cast<size_t>(total));
+    if (device == "gpu" &&
+        vela_gpu::binary(op, *ta, *tb, oshape, out))
+        return makeTensor(oshape, std::move(out), device);
+    if (device == "gpu")
+        throw RuntimeError(line, "GPU tensor operation '" + op +
+                                     "' could not run on the GPU backend");
+    auto stridesFor = [&](const std::vector<long long>& s) {
+        std::vector<long long> st(oshape.size(), 0);
+        auto real = tensorStrides(s);
+        size_t off = oshape.size() - s.size();
+        for (size_t i = 0; i < s.size(); i++)
+            st[off + i] = (s[i] == 1) ? 0 : real[i];
+        return st;
+    };
+    auto sa = stridesFor(ta->shape), sb = stridesFor(tb->shape);
+    std::vector<long long> coord(oshape.size(), 0);
+    for (long long flat = 0; flat < total; flat++) {
+        long long tmp = flat, ia = 0, ib = 0;
+        for (long long d = static_cast<long long>(oshape.size()) - 1; d >= 0; d--) {
+            coord[static_cast<size_t>(d)] = oshape[static_cast<size_t>(d)] == 0
+                ? 0 : tmp % oshape[static_cast<size_t>(d)];
+            if (oshape[static_cast<size_t>(d)] != 0) tmp /= oshape[static_cast<size_t>(d)];
+        }
+        for (size_t d = 0; d < oshape.size(); d++) {
+            ia += coord[d] * sa[d];
+            ib += coord[d] * sb[d];
+        }
+        out[static_cast<size_t>(flat)] = applyScalarOp(
+            op, ta->data[static_cast<size_t>(ia)], tb->data[static_cast<size_t>(ib)]);
+    }
+    return makeTensor(oshape, std::move(out), device);
+}
+
+static Value tensorUnary(const TensorData& t, int gpuCode,
+                         const std::function<double(double)>& fn) {
+    std::vector<double> out(t.data.size());
+    if (t.device == "gpu") {
+        if (!vela_gpu::unary(gpuCode, t, out))
+            throw RuntimeError(0, "GPU tensor operation could not run on the GPU backend");
+        return makeTensor(t.shape, std::move(out), t.device);
+    }
+    for (size_t i = 0; i < t.data.size(); i++) out[i] = fn(t.data[i]);
+    return makeTensor(t.shape, std::move(out), t.device);
+}
+
+static Value tensorMatmul(const Value& av, const Value& bv, int line) {
+    const TensorData& a = needTensor(av, "matmul", line);
+    const TensorData& b = needTensor(bv, "matmul", line);
+    if (a.device != b.device)
+        throw RuntimeError(line,
+            "matmul device mismatch: left tensor is on \"" + a.device +
+            "\" and right tensor is on \"" + b.device +
+            "\" — move one with to_device(...) so both live in the same place");
+    if (a.shape.empty() || b.shape.empty())
+        throw RuntimeError(line, "matmul needs at least 1-D tensors, got shapes " +
+                                     tensorShapeText(a.shape) + " and " +
+                                     tensorShapeText(b.shape));
+    bool aVec = a.shape.size() == 1, bVec = b.shape.size() == 1;
+    std::vector<long long> as = aVec ? std::vector<long long>{1, a.shape[0]} : a.shape;
+    std::vector<long long> bs = bVec ? std::vector<long long>{b.shape[0], 1} : b.shape;
+    long long M = as[as.size() - 2], K = as[as.size() - 1];
+    long long K2 = bs[bs.size() - 2], N = bs[bs.size() - 1];
+    if (K != K2)
+        throw RuntimeError(line,
+            "matmul shape mismatch: " + tensorShapeText(a.shape) + " @ " +
+            tensorShapeText(b.shape) + " — the inner dimensions must match (" +
+            std::to_string(K) + " vs " + std::to_string(K2) +
+            "). How to fix: transpose one side, for example a @ transpose(b)");
+    std::vector<long long> abatch(as.begin(), as.end() - 2);
+    std::vector<long long> bbatch(bs.begin(), bs.end() - 2);
+    auto batch = broadcastShape(abatch, bbatch, "@", line);
+    std::vector<long long> oshape = batch;
+    oshape.push_back(M); oshape.push_back(N);
+    long long batches = tensorNumel(batch);
+    std::vector<double> out(static_cast<size_t>(batches * M * N), 0.0);
+    auto batchOffset = [&](const std::vector<long long>& s, long long batchIdx,
+                           long long block) {
+        // Offset of this batch block inside a possibly-broadcast tensor.
+        std::vector<long long> coord(batch.size(), 0);
+        long long tmp = batchIdx;
+        for (long long d = static_cast<long long>(batch.size()) - 1; d >= 0; d--) {
+            coord[static_cast<size_t>(d)] = batch[static_cast<size_t>(d)] == 0
+                ? 0 : tmp % batch[static_cast<size_t>(d)];
+            if (batch[static_cast<size_t>(d)] != 0) tmp /= batch[static_cast<size_t>(d)];
+        }
+        long long off = 0, stride = block;
+        for (long long d = static_cast<long long>(s.size()) - 1; d >= 0; d--) {
+            size_t bd = batch.size() - s.size() + static_cast<size_t>(d);
+            long long c = (s[static_cast<size_t>(d)] == 1) ? 0 : coord[bd];
+            off += c * stride;
+            stride *= s[static_cast<size_t>(d)];
+        }
+        return off;
+    };
+    if (a.device == "gpu") {
+        if (batches != 1)
+            throw RuntimeError(line, "batched matmul on GPU is not supported yet — "
+                                         "loop over batches, or move the tensors to \"cpu\"");
+        if (!vela_gpu::matmul(a, b, M, N, K, out))
+            throw RuntimeError(line, "GPU matmul could not run on the GPU backend");
+    } else {
+        for (long long batchIdx = 0; batchIdx < batches; batchIdx++) {
+            long long ao = batchOffset(abatch, batchIdx, M * K);
+            long long bo = batchOffset(bbatch, batchIdx, K * N);
+            long long oo = batchIdx * M * N;
+            for (long long i = 0; i < M; i++) {
+                for (long long k = 0; k < K; k++) {
+                    double aik = a.data[static_cast<size_t>(ao + i * K + k)];
+                    const double* brow = &b.data[static_cast<size_t>(bo + k * N)];
+                    double* orow = &out[static_cast<size_t>(oo + i * N)];
+                    for (long long j = 0; j < N; j++) orow[j] += aik * brow[j];
+                }
+            }
+        }
+    }
+    std::vector<long long> finalShape;
+    if (aVec && bVec) finalShape = {};
+    else if (aVec) { finalShape = batch; finalShape.push_back(N); }
+    else if (bVec) { finalShape = batch; finalShape.push_back(M); }
+    else finalShape = oshape;
+    return makeTensor(finalShape, std::move(out), a.device);
+}
+
+static long long normalizeAxis(long long axis, size_t ndim, const std::string& what, int line) {
+    long long ax = axis < 0 ? axis + static_cast<long long>(ndim) : axis;
+    if (ax < 0 || ax >= static_cast<long long>(ndim))
+        throw RuntimeError(line, what + " axis " + std::to_string(axis) +
+                                     " is out of range for a " +
+                                     std::to_string(ndim) + "-D tensor (valid: " +
+                                     std::to_string(-static_cast<long long>(ndim)) +
+                                     " .. " + std::to_string(static_cast<long long>(ndim) - 1) + ")");
+    return ax;
+}
+
+static Value tensorReduce(const TensorData& t, long long axis, bool keepDim,
+                          bool mean, int line) {
+    if (t.shape.empty()) {
+        if (axis != 0 && axis != -1)
+            throw RuntimeError(line, "cannot reduce a scalar tensor along axis " +
+                                         std::to_string(axis));
+        return makeTensor(keepDim ? std::vector<long long>{1} : std::vector<long long>{},
+                          t.data, t.device);
+    }
+    long long ax = normalizeAxis(axis, t.shape.size(), mean ? "mean" : "sum", line);
+    std::vector<long long> oshape = t.shape;
+    oshape[static_cast<size_t>(ax)] = 1;
+    std::vector<double> out(static_cast<size_t>(tensorNumel(oshape)), 0.0);
+    if (t.device == "gpu") {
+        if (!vela_gpu::reduceSum(t, ax, oshape, out))
+            throw RuntimeError(line, "GPU reduction could not run on the GPU backend");
+    } else {
+        auto istr = tensorStrides(t.shape);
+        auto ostr = tensorStrides(oshape);
+        std::vector<long long> coord(t.shape.size(), 0);
+        long long total = tensorNumel(t.shape);
+        for (long long flat = 0; flat < total; flat++) {
+            long long tmp = flat;
+            for (long long d = static_cast<long long>(t.shape.size()) - 1; d >= 0; d--) {
+                coord[static_cast<size_t>(d)] = t.shape[static_cast<size_t>(d)] == 0
+                    ? 0 : tmp % t.shape[static_cast<size_t>(d)];
+                if (t.shape[static_cast<size_t>(d)] != 0) tmp /= t.shape[static_cast<size_t>(d)];
+            }
+            long long oo = 0;
+            for (size_t d = 0; d < t.shape.size(); d++)
+                if (static_cast<long long>(d) != ax) oo += coord[d] * ostr[d];
+            (void)istr;
+            out[static_cast<size_t>(oo)] += t.data[static_cast<size_t>(flat)];
+        }
+    }
+    if (mean) {
+        double denom = static_cast<double>(t.shape[static_cast<size_t>(ax)]);
+        for (double& v : out) v /= denom;
+    }
+    if (!keepDim) oshape.erase(oshape.begin() + ax);
+    return makeTensor(oshape, std::move(out), t.device);
+}
+
+static Value tensorFromValue(const Value& v, const std::string& device, int line) {
+    requireDevice(device, line);
+    if (v.kind == Value::Kind::Tensor) {
+        if (v.tensor->device == device) return v;
+        return makeTensor(v.tensor->shape, v.tensor->data, device);
+    }
+    if (v.kind == Value::Kind::Num) return makeTensor({}, {v.n}, device);
+    if (v.kind != Value::Kind::Arr)
+        throw RuntimeError(line, "tensor(...) expects a number or nested arrays of "
+                                     "numbers, got " + typeName(v) +
+                                     " — example: tensor([[1, 2], [3, 4]])");
+    std::vector<long long> shape;
+    std::vector<double> data;
+    std::function<void(const Value&, size_t)> walk = [&](const Value& x, size_t depth) {
+        if (x.kind == Value::Kind::Num) {
+            if (depth != shape.size())
+                throw RuntimeError(line, "tensor(...) arrays must be rectangular — "
+                                             "every row needs the same shape");
+            data.push_back(x.n);
+            return;
+        }
+        if (x.kind != Value::Kind::Arr)
+            throw RuntimeError(line, "tensor(...) expects only numbers inside, got " +
+                                         typeName(x));
+        if (depth == shape.size()) shape.push_back(static_cast<long long>(x.arr->size()));
+        else if (shape[depth] != static_cast<long long>(x.arr->size()))
+            throw RuntimeError(line, "tensor(...) arrays must be rectangular — row lengths "
+                                         "differ (" + std::to_string(shape[depth]) + " vs " +
+                                         std::to_string(x.arr->size()) + ")");
+        for (const auto& e : *x.arr) walk(e, depth + 1);
+    };
+    walk(v, 0);
+    return makeTensor(shape, std::move(data), device);
+}
+
+static Value tensorToList(const TensorData& t) {
+    std::function<Value(size_t, long long)> build = [&](size_t dim, long long offset) -> Value {
+        if (dim == t.shape.size()) return Value::Num(t.data[static_cast<size_t>(offset)]);
+        long long stride = 1;
+        for (size_t i = dim + 1; i < t.shape.size(); i++) stride *= t.shape[i];
+        auto arr = std::make_shared<std::vector<Value>>();
+        for (long long i = 0; i < t.shape[dim]; i++)
+            arr->push_back(build(dim + 1, offset + i * stride));
+        return Value::Arr(arr);
+    };
+    if (t.shape.empty()) return Value::Num(t.data.empty() ? 0 : t.data[0]);
+    return build(0, 0);
+}
+
+static std::vector<long long> parseShapeArg(const Value& v, const std::string& what, int line) {
+    std::vector<long long> shape;
+    auto one = [&](const Value& x) {
+        if (x.kind != Value::Kind::Num || x.n != std::floor(x.n) ||
+            !std::isfinite(x.n) || x.n < -1 || x.n > 100000000.0)
+            throw RuntimeError(line, what + " shape entries must be whole numbers "
+                                          "(or -1 to infer one dimension), got " +
+                                          x.toString(false));
+        shape.push_back(static_cast<long long>(x.n));
+    };
+    if (v.kind == Value::Kind::Num) one(v);
+    else if (v.kind == Value::Kind::Arr) {
+        if (v.arr->size() > 8)
+            throw RuntimeError(line, what + " supports at most 8 dimensions");
+        for (const auto& e : *v.arr) one(e);
+    } else {
+        throw RuntimeError(line, what + " expects a shape like [32, 10], got " + typeName(v));
+    }
+    long long total = 1;
+    for (long long d : shape) {
+        if (d > 0) {
+            total *= d;
+            if (total > 268435456LL)
+                throw RuntimeError(line, what + " shape " + tensorShapeText(shape) +
+                                             " is too large (over 268 million numbers)");
+        }
+    }
+    return shape;
+}
+
 static Value applyBinary(const std::string& op, const Value& a, const Value& b, int line) {
+    if (op == "@") return tensorMatmul(a, b, line);
+    if ((a.kind == Value::Kind::Tensor || b.kind == Value::Kind::Tensor) &&
+        (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**") &&
+        a.kind != Value::Kind::Str && b.kind != Value::Kind::Str)
+        return tensorBinary(op, a, b, line);
     if (op == "in") {
+        if (b.kind == Value::Kind::Tensor) {
+            if (a.kind != Value::Kind::Num)
+                throw RuntimeError(line, "'in' on a tensor expects a number on the left — example: 3 in tensor([1, 3])");
+            for (double d : b.tensor->data)
+                if (d == a.n) return Value::Bool(true);
+            return Value::Bool(false);
+        }
         // value in collection (readable membership)
         if (b.kind == Value::Kind::Arr) {
             for (const auto& v : *b.arr)
@@ -1604,6 +2506,26 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
 }
 
 static Value indexGet(const Value& obj, const Value& idx, int line) {
+    if (obj.kind == Value::Kind::Tensor) {
+        const TensorData& t = *obj.tensor;
+        if (t.shape.empty())
+            throw RuntimeError(line, "a scalar tensor cannot be indexed — use item(t) for its number");
+        if (idx.kind != Value::Kind::Num) throw RuntimeError(line, "tensor index must be a number");
+        long long i = toIndex(idx.n, line);
+        long long n = t.shape[0];
+        if (i < 0) i += n;
+        if (i < 0 || i >= n)
+            throw RuntimeError(line, "tensor index " + std::to_string(i) +
+                                         " out of bounds for shape " +
+                                         tensorShapeText(t.shape) + " (valid: 0 .. " +
+                                         std::to_string(n - 1) + ", or negative from the end)");
+        long long block = tensorNumel(t.shape) / (n == 0 ? 1 : n);
+        std::vector<double> sub(t.data.begin() + i * block,
+                                t.data.begin() + (i + 1) * block);
+        if (t.shape.size() == 1) return Value::Num(sub.empty() ? 0 : sub[0]);
+        return makeTensor(std::vector<long long>(t.shape.begin() + 1, t.shape.end()),
+                          std::move(sub), t.device);
+    }
     if (obj.kind == Value::Kind::Arr) {
         if (idx.kind != Value::Kind::Num) throw RuntimeError(line, "array index must be a number");
         long long i = toIndex(idx.n, line);
@@ -1644,6 +2566,34 @@ static Value indexGet(const Value& obj, const Value& idx, int line) {
 }
 
 static void indexSet(Value& obj, const Value& idx, const Value& val, int line) {
+    if (obj.kind == Value::Kind::Tensor) {
+        TensorData& t = *obj.tensor;
+        if (t.shape.empty())
+            throw RuntimeError(line, "a scalar tensor cannot be index-assigned");
+        if (idx.kind != Value::Kind::Num) throw RuntimeError(line, "tensor index must be a number");
+        long long i = toIndex(idx.n, line);
+        long long n = t.shape[0];
+        if (i < 0) i += n;
+        if (i < 0 || i >= n)
+            throw RuntimeError(line, "tensor index out of bounds for shape " +
+                                         tensorShapeText(t.shape));
+        long long block = tensorNumel(t.shape) / (n == 0 ? 1 : n);
+        if (t.shape.size() == 1) {
+            if (val.kind != Value::Kind::Num)
+                throw RuntimeError(line, "assigning into a 1-D tensor expects a number, got " +
+                                             typeName(val));
+            t.data[static_cast<size_t>(i)] = val.n;
+            return;
+        }
+        const TensorData& src = needTensor(val, "tensor row assignment", line);
+        std::vector<long long> want(t.shape.begin() + 1, t.shape.end());
+        if (src.shape != want)
+            throw RuntimeError(line, "tensor row shape mismatch: this tensor needs a row of shape " +
+                                         tensorShapeText(want) + ", got " +
+                                         tensorShapeText(src.shape));
+        std::copy(src.data.begin(), src.data.end(), t.data.begin() + i * block);
+        return;
+    }
     if (obj.kind == Value::Kind::Arr) {
         if (idx.kind != Value::Kind::Num) throw RuntimeError(line, "array index must be a number");
         long long i = toIndex(idx.n, line);
@@ -1742,7 +2692,9 @@ Value BinaryExpr::eval(const EnvPtr& env, Interpreter& I) {
 Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     Value v = operand->eval(env, I);
     if (op == "-") {
-        if (v.kind != Value::Kind::Num) throw RuntimeError(line, "unary '-' expects a number");
+        if (v.kind == Value::Kind::Tensor)
+            return tensorUnary(*v.tensor, 0, [](double x) { return -x; });
+        if (v.kind != Value::Kind::Num) throw RuntimeError(line, "unary '-' expects a number or a tensor");
         return Value::Num(-v.n);
     }
     if (op == "!") return Value::Bool(!truthy(v));
@@ -1983,6 +2935,20 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
         }
         return it->second;
     }
+    if (obj.kind == Value::Kind::Tensor) {
+        const TensorData& t = *obj.tensor;
+        if (field == "shape") {
+            auto arr = std::make_shared<std::vector<Value>>();
+            for (long long d : t.shape) arr->push_back(Value::Num(static_cast<double>(d)));
+            return Value::Arr(arr);
+        }
+        if (field == "ndim") return Value::Num(static_cast<double>(t.shape.size()));
+        if (field == "size") return Value::Num(static_cast<double>(tensorNumel(t.shape)));
+        if (field == "device") return Value::Str(t.device);
+        if (optional) return Value::Nil();
+        throw RuntimeError(line, "a tensor has no field '" + field +
+                                     "' (fields: shape, ndim, size, device)");
+    }
     if (optional) return Value::Nil();
     throw RuntimeError(line, "cannot access field on type " + typeName(obj));
 }
@@ -2061,7 +3027,35 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
         }
         return Value::Str(out);
     }
-    throw RuntimeError(line, "slice expects array or string");
+    if (obj.kind == Value::Kind::Tensor) {
+        const TensorData& t = *obj.tensor;
+        if (t.shape.empty())
+            throw RuntimeError(line, "a scalar tensor cannot be sliced");
+        long long n = t.shape[0];
+        long long s2, e2;
+        if (stepVal > 0) {
+            s2 = resolve(start, 0, n); e2 = resolve(end, n, n);
+            if (s2 < 0) s2 = 0;
+            if (e2 > n) e2 = n;
+        } else {
+            s2 = resolve(start, n - 1, n); e2 = resolve(end, -1, n);
+            if (s2 >= n) s2 = n - 1;
+        }
+        long long block = tensorNumel(t.shape) / (n == 0 ? 1 : n);
+        std::vector<double> out;
+        long long rows = 0;
+        auto takeRow = [&](long long i) {
+            out.insert(out.end(), t.data.begin() + i * block,
+                       t.data.begin() + (i + 1) * block);
+            rows++;
+        };
+        if (stepVal > 0) { for (long long i = s2; i < e2; i += stepVal) if (i >= 0 && i < n) takeRow(i); }
+        else { for (long long i = s2; i > e2; i += stepVal) if (i >= 0 && i < n) takeRow(i); }
+        std::vector<long long> oshape = t.shape;
+        oshape[0] = rows;
+        return makeTensor(oshape, std::move(out), t.device);
+    }
+    throw RuntimeError(line, "slice expects array, string, or tensor");
 }
 
 Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
@@ -2073,6 +3067,7 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
         if (v.kind == Value::Kind::Nil) emp = true;
         else if (v.kind == Value::Kind::Str) emp = v.s.empty();
         else if (v.kind == Value::Kind::Arr) emp = v.arr->empty();
+        else if (v.kind == Value::Kind::Tensor) emp = v.tensor->data.empty();
         else if (v.kind == Value::Kind::Map) {
             // ignore internal markers for sets/records
             size_t n = 0;
@@ -2219,7 +3214,7 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
     // so the check never fired. A matching record/enum value above still
     // returns true even if its type was declared in another module.
     static const char* builtins[] = {"num", "str", "bool", "arr", "array", "map",
-                                     "set", "range", "fn", "function", "nil", "any"};
+                                     "set", "range", "fn", "function", "nil", "any", "tensor"};
     bool known = false;
     for (const char* b : builtins) if (this->typeName == b) known = true;
     if (!known && I.recordTypes.count(this->typeName)) known = true;
@@ -2231,7 +3226,7 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
     }
     if (!known)
         throw RuntimeError(line, "unknown type '" + this->typeName + "' in 'is' check — built-in types are " +
-                                     "num, str, bool, arr, map, set, range, fn, nil (or a record/enum you declared); " +
+                                     "num, str, bool, arr, map, set, range, fn, nil, tensor (or a record/enum you declared); " +
                                      "check the spelling");
     return Value::Bool(false);
 }
@@ -2431,8 +3426,27 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
                                           step, val.rangeIncl);
                 for (double k = 0; k < count; k += 1)
                     v->push_back(Value::Num(val.rangeStart + k * step));
+            } else if (val.kind == Value::Kind::Tensor) {
+                // [...t] spreads rows, exactly like repeat x in t:
+                // numbers for 1-D, sub-tensors for higher dimensions.
+                const TensorData& t = *val.tensor;
+                if (t.shape.empty())
+                    throw RuntimeError(line, "cannot spread a scalar tensor — use item(t) for its number");
+                long long n = t.shape[0];
+                long long block = tensorNumel(t.shape) / (n == 0 ? 1 : n);
+                for (long long i = 0; i < n; i++) {
+                    if (t.shape.size() == 1) {
+                        v->push_back(Value::Num(t.data[static_cast<size_t>(i)]));
+                    } else {
+                        v->push_back(makeTensor(
+                            std::vector<long long>(t.shape.begin() + 1, t.shape.end()),
+                            std::vector<double>(t.data.begin() + i * block,
+                                                t.data.begin() + (i + 1) * block),
+                            t.device));
+                    }
+                }
             } else {
-                throw RuntimeError(line, "spread expects array or range");
+                throw RuntimeError(line, "spread expects array, range or tensor");
             }
         } else {
             v->push_back(val);
@@ -2874,6 +3888,41 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
         return Value::Nil();
     }
 
+    if (it.kind == Value::Kind::Tensor) {
+        const TensorData& t = *it.tensor;
+        if (t.shape.empty())
+            throw RuntimeError(line, "cannot iterate over a scalar tensor");
+        long long n = t.shape[0];
+        long long block = tensorNumel(t.shape) / (n == 0 ? 1 : n);
+        for (long long i = 0; i < n; i++) {
+            EnvPtr iter = std::make_shared<Env>(env);
+            Value row = (t.shape.size() == 1)
+                ? Value::Num(t.data[static_cast<size_t>(i)])
+                : makeTensor(std::vector<long long>(t.shape.begin() + 1, t.shape.end()),
+                             std::vector<double>(t.data.begin() + i * block,
+                                                 t.data.begin() + (i + 1) * block),
+                             t.device);
+            if (!destructure.empty()) {
+                if (row.kind == Value::Kind::Arr) {
+                    for (size_t d = 0; d < destructure.size(); d++)
+                        iter->define(destructure[d],
+                                     d < row.arr->size() ? (*row.arr)[d] : Value::Nil(), false);
+                } else if (row.kind == Value::Kind::Tensor && row.tensor->shape.size() == 1) {
+                    for (size_t d = 0; d < destructure.size(); d++)
+                        iter->define(destructure[d],
+                                     d < row.tensor->data.size()
+                                         ? Value::Num(row.tensor->data[d]) : Value::Nil(), false);
+                } else {
+                    throw RuntimeError(line, "cannot destructure tensor row in repeat");
+                }
+            } else {
+                iter->define(var, row, false);
+            }
+            if (!runBody(iter)) break;
+        }
+        return Value::Nil();
+    }
+
     throw RuntimeError(line, "cannot iterate over value of type " + typeName(it));
 }
 
@@ -3057,9 +4106,9 @@ Value ImportStmt::exec(const EnvPtr& env, Interpreter& I) {
     if (!names.empty()) {
         // import { a, b } from "x.vel"
         for (const auto& n : names) {
-            if (n.size() >= 2 && n[0] == '_' && n[1] == '_')
+            if (!n.empty() && n[0] == '_')
                 throw RuntimeError(line, "module does not export '" + n +
-                                   "' — names starting with __ are private to the module");
+                                   "' — names starting with _ are private to the module");
             Value* v = mod->lookup(n);
             if (!v)
                 throw RuntimeError(line, "module does not export '" + n + "'");
@@ -3068,13 +4117,13 @@ Value ImportStmt::exec(const EnvPtr& env, Interpreter& I) {
     } else if (!asName.empty()) {
         auto m = std::make_shared<std::map<std::string, Value>>();
         for (const auto& kv : mod->vars) {
-            if (kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_') continue;
+            if (!kv.first.empty() && kv.first[0] == '_') continue;
             (*m)[kv.first] = kv.second;
         }
         env->define(asName, Value::Map(m), true);
     } else {
         for (const auto& kv : mod->vars) {
-            if (kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_') continue;
+            if (!kv.first.empty() && kv.first[0] == '_') continue;
             env->define(kv.first, kv.second, true);
         }
     }
@@ -3529,7 +4578,12 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             return Value::Num(rangeCount(v.rangeStart, v.rangeEnd,
                                          v.rangeStep, v.rangeIncl));
         }
-        throw RuntimeError(0, "len expects a string, array, map, set, or range");
+        if (v.kind == Value::Kind::Tensor) {
+            if (v.tensor->shape.empty())
+                throw RuntimeError(0, "len of a scalar tensor — use numel(t) for the total count");
+            return Value::Num(static_cast<double>(v.tensor->shape[0]));
+        }
+        throw RuntimeError(0, "len expects a string, array, map, set, range, or tensor");
     });
 
     def("type", [](std::vector<Value>& args) -> Value {
@@ -3686,8 +4740,21 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     });
 
     def("sum", [](std::vector<Value>& args) -> Value {
+        if (!args.empty() && args[0].kind == Value::Kind::Tensor) {
+            const TensorData& t = *args[0].tensor;
+            if (args.size() == 1) {
+                double total = 0;
+                for (double d : t.data) total += d;
+                return Value::Num(total);
+            }
+            if (args.size() >= 2 && args[1].kind == Value::Kind::Num) {
+                bool keep = args.size() >= 3 && truthy(args[2]);
+                return tensorReduce(t, static_cast<long long>(args[1].n), keep, false, 0);
+            }
+            throw RuntimeError(0, "sum(tensor) or sum(tensor, axis) — example: sum(x, 0)");
+        }
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "sum expects an array");
+            throw RuntimeError(0, "sum expects an array or a tensor");
         double total = 0.0;
         for (const auto& v : *args[0].arr) {
             if (v.kind != Value::Kind::Num)
@@ -3809,34 +4876,44 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Num(p == std::string::npos ? -1.0 : static_cast<double>(utf8Len(args[0].s.substr(0, p))));
     });
 
-    auto addMath1 = [&](const std::string& name, std::function<double(double)> fn) {
+    auto addMath1 = [&](const std::string& name, std::function<double(double)> fn,
+                        int gpuCode = -1) {
         std::string nm = name;
-        def(name, [fn, nm](std::vector<Value>& args) -> Value {
+        def(name, [fn, nm, gpuCode](std::vector<Value>& args) -> Value {
+            if (args.size() == 1 && args[0].kind == Value::Kind::Tensor) {
+                if (args[0].tensor->device == "gpu" && gpuCode < 0)
+                    throw RuntimeError(0, nm + " on a GPU tensor is not supported yet — "
+                                               "move it with to_device(t, \"cpu\") first");
+                return tensorUnary(*args[0].tensor, gpuCode, fn);
+            }
             if (args.size() != 1 || args[0].kind != Value::Kind::Num)
-                throw RuntimeError(0, nm + " expects a number");
+                throw RuntimeError(0, nm + " expects a number or a tensor");
             return Value::Num(fn(args[0].n));
         });
     };
 
-    addMath1("sqrt",  [](double x) { return std::sqrt(x); });
+    addMath1("sqrt",  [](double x) { return std::sqrt(x); }, 6);
     addMath1("sin",   [](double x) { return std::sin(x); });
     addMath1("cos",   [](double x) { return std::cos(x); });
     addMath1("tan",   [](double x) { return std::tan(x); });
     addMath1("asin",  [](double x) { return std::asin(x); });
     addMath1("acos",  [](double x) { return std::acos(x); });
     addMath1("atan",  [](double x) { return std::atan(x); });
-    addMath1("log",   [](double x) { return std::log(x); });
+    addMath1("log",   [](double x) { return std::log(x); }, 5);
     addMath1("log2",  [](double x) { return std::log2(x); });
     addMath1("log10", [](double x) { return std::log10(x); });
-    addMath1("exp",   [](double x) { return std::exp(x); });
-    addMath1("abs",   [](double x) { return std::fabs(x); });
-    addMath1("floor", [](double x) { return std::floor(x); });
-    addMath1("ceil",  [](double x) { return std::ceil(x); });
-    addMath1("round", [](double x) { return std::round(x); });
+    addMath1("exp",   [](double x) { return std::exp(x); }, 4);
+    addMath1("abs",   [](double x) { return std::fabs(x); }, 7);
+    addMath1("floor", [](double x) { return std::floor(x); }, 8);
+    addMath1("ceil",  [](double x) { return std::ceil(x); }, 9);
+    addMath1("round", [](double x) { return std::round(x); }, 10);
     addMath1("sign",  [](double x) {
         if (std::isnan(x)) return x;
         return static_cast<double>((x > 0) - (x < 0));
-    });
+    }, 11);
+    addMath1("tanh",  [](double x) { return std::tanh(x); }, 3);
+    addMath1("sinh",  [](double x) { return std::sinh(x); });
+    addMath1("cosh",  [](double x) { return std::cosh(x); });
 
     def("pow", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
@@ -4361,6 +5438,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     }
                     return r + "}";
                 }
+                case Value::Kind::Tensor:
+                    return ser(tensorToList(*v.tensor), depth + 1);
                 case Value::Kind::Range:
                     throw RuntimeError(0, "json_stringify: a range has no JSON form — convert it with range(...) values in an array first");
                 case Value::Kind::Func:
@@ -4544,8 +5623,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
 
     // ---- More collections ----
     def("flatten", [](std::vector<Value>& args) -> Value {
+        if (args.size() == 1 && args[0].kind == Value::Kind::Tensor) {
+            const TensorData& t = *args[0].tensor;
+            return makeTensor({tensorNumel(t.shape)}, t.data, t.device);
+        }
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "flatten expects an array");
+            throw RuntimeError(0, "flatten expects an array or a tensor");
         auto out = std::make_shared<std::vector<Value>>();
         for (const auto& v : *args[0].arr) {
             if (v.kind == Value::Kind::Arr) {
@@ -4568,6 +5651,66 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
 
     def("concat", [](std::vector<Value>& args) -> Value {
+        // Tensor form: concat([a, b], axis). Array form (older):
+        // concat([1, 2], [3]) joins arrays. The first argument
+        // decides: an array whose first item is a tensor.
+        if (!args.empty() && args[0].kind == Value::Kind::Arr &&
+            !args[0].arr->empty() &&
+            (*args[0].arr)[0].kind == Value::Kind::Tensor) {
+            if (args.empty() || args.size() > 2 || args[0].kind != Value::Kind::Arr ||
+                args[0].arr->empty())
+                throw RuntimeError(0, "concat expects ([tensors], axis) — example: concat([a, b], 0)");
+            const TensorData& first = needTensor((*args[0].arr)[0], "concat", 0);
+            long long axis = 0;
+            if (args.size() == 2) {
+                if (args[1].kind != Value::Kind::Num)
+                    throw RuntimeError(0, "concat axis must be a number");
+                axis = normalizeAxis(static_cast<long long>(args[1].n),
+                                     first.shape.size(), "concat", 0);
+            }
+            std::vector<long long> oshape = first.shape;
+            long long axisTotal = 0;
+            for (const auto& v : *args[0].arr) {
+                const TensorData& t = needTensor(v, "concat", 0);
+                if (t.shape.size() != first.shape.size() || t.device != first.device)
+                    throw RuntimeError(0, "concat tensors must have the same dimensions and device");
+                for (size_t d = 0; d < t.shape.size(); d++)
+                    if (static_cast<long long>(d) != axis && t.shape[d] != first.shape[d])
+                        throw RuntimeError(0, "concat shape mismatch: " +
+                                                  tensorShapeText(first.shape) + " vs " +
+                                                  tensorShapeText(t.shape) +
+                                                  " (only the concat axis may differ)");
+                axisTotal += t.shape[static_cast<size_t>(axis)];
+            }
+            oshape[static_cast<size_t>(axis)] = axisTotal;
+            std::vector<double> out(static_cast<size_t>(tensorNumel(oshape)), 0.0);
+            auto ostr = tensorStrides(oshape);
+            long long axisOff = 0;
+            for (const auto& v : *args[0].arr) {
+                const TensorData& t = *v.tensor;
+                std::vector<long long> coord(t.shape.size(), 0);
+                long long total = tensorNumel(t.shape);
+                for (long long flat = 0; flat < total; flat++) {
+                    long long tmp = flat;
+                    for (long long d = static_cast<long long>(t.shape.size()) - 1; d >= 0; d--) {
+                        coord[static_cast<size_t>(d)] = t.shape[static_cast<size_t>(d)] == 0
+                            ? 0 : tmp % t.shape[static_cast<size_t>(d)];
+                        if (t.shape[static_cast<size_t>(d)] != 0) tmp /= t.shape[static_cast<size_t>(d)];
+                    }
+                    coord[static_cast<size_t>(axis)] += axisOff;
+                    long long oo = 0;
+                    for (size_t d = 0; d < t.shape.size(); d++) oo += coord[d] * ostr[d];
+                    out[static_cast<size_t>(oo)] = t.data[static_cast<size_t>(flat)];
+                }
+                axisOff += t.shape[static_cast<size_t>(axis)];
+            }
+            return makeTensor(oshape, std::move(out), first.device);
+        }
+        // concat(tensor, tensor) must not silently become a list of
+        // two tensors: tensor concat takes a list plus an axis.
+        for (auto& a : args)
+            if (a.kind == Value::Kind::Tensor)
+                throw RuntimeError(0, "concat of tensors takes a list and an axis — example: concat([a, b], 0). How to fix: wrap the tensors in [ ] and pass the axis");
         auto out = std::make_shared<std::vector<Value>>();
         for (auto& a : args) {
             if (a.kind == Value::Kind::Arr) {
@@ -4755,7 +5898,19 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Nil();
     });
     def("dot", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2) throw RuntimeError(0, "dot expects (x, y)");
+        if (args.size() != 2) throw RuntimeError(0, "dot expects (x, y) or (tensor, tensor)");
+        if (args[0].kind == Value::Kind::Tensor ||
+            args[1].kind == Value::Kind::Tensor) {
+            const TensorData& a = needTensor(args[0], "dot", 0);
+            const TensorData& b = needTensor(args[1], "dot", 0);
+            if (a.shape.size() != 1 || b.shape.size() != 1 || a.shape != b.shape)
+                throw RuntimeError(0, "dot expects two 1-D tensors of the same length, got " +
+                                          tensorShapeText(a.shape) + " and " +
+                                          tensorShapeText(b.shape));
+            double total = 0;
+            for (size_t i = 0; i < a.data.size(); i++) total += a.data[i] * b.data[i];
+            return Value::Num(total);
+        }
         vela_art::g.ensure();
         int x = vela_art::iNum(args[0], "dot");
         int y = vela_art::iNum(args[1], "dot");
@@ -5175,6 +6330,476 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         } catch (const std::regex_error& e) {
             throw RuntimeError(0, std::string("invalid regex: ") + e.what());
         }
+    });
+
+    // --- Tensors / AI ---------------------------------------------------
+    // Creation. Every creator accepts an optional device string:
+    // zeros([32, 10]) is CPU, zeros([32, 10], "gpu") is GPU or a
+    // clean error when no GPU answered. Never a silent fake.
+    auto deviceArg = [](std::vector<Value>& args, size_t i, const std::string& what) {
+        if (args.size() <= i) return std::string("cpu");
+        if (args[i].kind != Value::Kind::Str)
+            throw RuntimeError(0, what + " device must be \"cpu\" or \"gpu\"");
+        requireDevice(args[i].s, 0);
+        return args[i].s;
+    };
+    def("tensor", [deviceArg](std::vector<Value>& args) -> Value {
+        if (args.empty() || args.size() > 2)
+            throw RuntimeError(0, "tensor expects data and an optional device — example: tensor([[1, 2], [3, 4]])");
+        return tensorFromValue(args[0], deviceArg(args, 1, "tensor"), 0);
+    });
+    auto filledTensor = [deviceArg](const std::string& what, double fill) {
+        return [deviceArg, what, fill](std::vector<Value>& args) -> Value {
+            if (args.empty() || args.size() > 2)
+                throw RuntimeError(0, what + " expects a shape — example: " + what + "([32, 10])");
+            auto shape = parseShapeArg(args[0], what, 0);
+            for (long long d : shape)
+                if (d < 0) throw RuntimeError(0, what + " shape cannot contain -1");
+            return makeTensor(shape,
+                              std::vector<double>(static_cast<size_t>(tensorNumel(shape)), fill),
+                              deviceArg(args, 1, what));
+        };
+    };
+    def("zeros", filledTensor("zeros", 0.0));
+    def("ones", filledTensor("ones", 1.0));
+    def("full", [deviceArg](std::vector<Value>& args) -> Value {
+        if (args.size() < 2 || args.size() > 3 || args[1].kind != Value::Kind::Num)
+            throw RuntimeError(0, "full expects (shape, value) — example: full([2, 3], 7)");
+        auto shape = parseShapeArg(args[0], "full", 0);
+        for (long long d : shape)
+            if (d < 0) throw RuntimeError(0, "full shape cannot contain -1");
+        return makeTensor(shape,
+                          std::vector<double>(static_cast<size_t>(tensorNumel(shape)), args[1].n),
+                          deviceArg(args, 2, "full"));
+    });
+    def("eye", [deviceArg](std::vector<Value>& args) -> Value {
+        if (args.empty() || args.size() > 2 || args[0].kind != Value::Kind::Num ||
+            args[0].n < 0 || args[0].n != std::floor(args[0].n))
+            throw RuntimeError(0, "eye expects a whole size — example: eye(3)");
+        long long n = static_cast<long long>(args[0].n);
+        std::vector<double> data(static_cast<size_t>(n * n), 0.0);
+        for (long long i = 0; i < n; i++) data[static_cast<size_t>(i * n + i)] = 1.0;
+        return makeTensor({n, n}, std::move(data), deviceArg(args, 1, "eye"));
+    });
+    def("arange", [deviceArg](std::vector<Value>& args) -> Value {
+        double start = 0, end = 0, step = 1;
+        size_t devIdx = 99;
+        if (args.size() >= 1 && args[0].kind == Value::Kind::Num) {
+            if (args.size() == 1 || (args.size() == 2 && args[1].kind == Value::Kind::Str)) {
+                end = args[0].n; devIdx = 1;
+            } else if (args.size() >= 2 && args[1].kind == Value::Kind::Num) {
+                start = args[0].n; end = args[1].n; devIdx = 2;
+                if (args.size() >= 3 && args[2].kind == Value::Kind::Num) {
+                    step = args[2].n; devIdx = 3;
+                }
+            }
+        }
+        if (devIdx == 99 || step == 0 || !std::isfinite(start) ||
+            !std::isfinite(end) || !std::isfinite(step))
+            throw RuntimeError(0, "arange expects arange(end), arange(start, end), or arange(start, end, step)");
+        std::vector<double> data;
+        if (step > 0) { for (double x = start; x < end; x += step) data.push_back(x); }
+        else { for (double x = start; x > end; x += step) data.push_back(x); }
+        long long n = static_cast<long long>(data.size());
+        return makeTensor({n}, std::move(data), deviceArg(args, devIdx, "arange"));
+    });
+    def("linspace", [deviceArg](std::vector<Value>& args) -> Value {
+        if (args.size() < 3 || args[0].kind != Value::Kind::Num ||
+            args[1].kind != Value::Kind::Num || args[2].kind != Value::Kind::Num ||
+            args[2].n < 0 || args[2].n != std::floor(args[2].n))
+            throw RuntimeError(0, "linspace expects (start, end, count) — example: linspace(0, 1, 5)");
+        long long n = static_cast<long long>(args[2].n);
+        std::vector<double> data;
+        for (long long i = 0; i < n; i++)
+            data.push_back(n == 1 ? args[0].n
+                                  : args[0].n + (args[1].n - args[0].n) *
+                                                    static_cast<double>(i) /
+                                                    static_cast<double>(n - 1));
+        return makeTensor({n}, std::move(data), deviceArg(args, 3, "linspace"));
+    });
+    def("set_seed", [this](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Num ||
+            !std::isfinite(args[0].n))
+            throw RuntimeError(0, "set_seed expects a number — example: set_seed(42)");
+        rng.seed(static_cast<std::mt19937_64::result_type>(
+            static_cast<long long>(args[0].n)));
+        return Value::Nil();
+    });
+    def("rand_tensor", [this, deviceArg](std::vector<Value>& args) -> Value {
+        if (args.empty() || args.size() > 2)
+            throw RuntimeError(0, "rand_tensor expects a shape — example: rand_tensor([32, 10])");
+        auto shape = parseShapeArg(args[0], "rand_tensor", 0);
+        for (long long d : shape)
+            if (d < 0) throw RuntimeError(0, "rand_tensor shape cannot contain -1");
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        std::vector<double> data(static_cast<size_t>(tensorNumel(shape)));
+        for (double& d : data) d = dist(rng);
+        return makeTensor(shape, std::move(data), deviceArg(args, 1, "rand_tensor"));
+    });
+    def("randn", [this, deviceArg](std::vector<Value>& args) -> Value {
+        if (args.empty() || args.size() > 2)
+            throw RuntimeError(0, "randn expects a shape — example: randn([32, 10])");
+        auto shape = parseShapeArg(args[0], "randn", 0);
+        for (long long d : shape)
+            if (d < 0) throw RuntimeError(0, "randn shape cannot contain -1");
+        std::normal_distribution<double> dist(0.0, 1.0);
+        std::vector<double> data(static_cast<size_t>(tensorNumel(shape)));
+        for (double& d : data) d = dist(rng);
+        return makeTensor(shape, std::move(data), deviceArg(args, 1, "randn"));
+    });
+
+    // Shape / inspection
+    def("shape", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "shape expects 1 tensor");
+        const TensorData& t = needTensor(args[0], "shape", 0);
+        auto arr = std::make_shared<std::vector<Value>>();
+        for (long long d : t.shape) arr->push_back(Value::Num(static_cast<double>(d)));
+        return Value::Arr(arr);
+    });
+    def("ndim", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "ndim expects 1 tensor");
+        return Value::Num(static_cast<double>(needTensor(args[0], "ndim", 0).shape.size()));
+    });
+    def("numel", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "numel expects 1 tensor");
+        return Value::Num(static_cast<double>(tensorNumel(needTensor(args[0], "numel", 0).shape)));
+    });
+    def("reshape", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2) throw RuntimeError(0, "reshape expects (tensor, shape)");
+        const TensorData& t = needTensor(args[0], "reshape", 0);
+        auto shape = parseShapeArg(args[1], "reshape", 0);
+        long long known = 1, inferAt = -1;
+        for (size_t i = 0; i < shape.size(); i++) {
+            if (shape[i] == -1) {
+                if (inferAt >= 0)
+                    throw RuntimeError(0, "reshape can infer only one dimension with -1");
+                inferAt = static_cast<long long>(i);
+            } else known *= shape[i];
+        }
+        long long total = tensorNumel(t.shape);
+        if (inferAt >= 0) {
+            if (known == 0 || total % known != 0)
+                throw RuntimeError(0, "reshape cannot turn shape " + tensorShapeText(t.shape) +
+                                          " (" + std::to_string(total) + " numbers) into " +
+                                          tensorShapeText(shape));
+            shape[static_cast<size_t>(inferAt)] = total / known;
+        } else if (known != total) {
+            throw RuntimeError(0, "reshape cannot turn shape " + tensorShapeText(t.shape) +
+                                      " (" + std::to_string(total) + " numbers) into " +
+                                      tensorShapeText(shape) + " (" +
+                                      std::to_string(known) + " numbers)");
+        }
+        return makeTensor(shape, t.data, t.device);
+    });
+    def("transpose", [](std::vector<Value>& args) -> Value {
+        if (args.empty() || args.size() > 3)
+            throw RuntimeError(0, "transpose expects (tensor) or (tensor, axis_a, axis_b)");
+        const TensorData& t = needTensor(args[0], "transpose", 0);
+        if (t.shape.size() < 2)
+            throw RuntimeError(0, "transpose needs at least a 2-D tensor, got shape " +
+                                      tensorShapeText(t.shape));
+        long long a = static_cast<long long>(t.shape.size()) - 2;
+        long long b = static_cast<long long>(t.shape.size()) - 1;
+        if (args.size() == 3) {
+            if (args[1].kind != Value::Kind::Num || args[2].kind != Value::Kind::Num)
+                throw RuntimeError(0, "transpose axes must be numbers");
+            a = normalizeAxis(static_cast<long long>(args[1].n), t.shape.size(), "transpose", 0);
+            b = normalizeAxis(static_cast<long long>(args[2].n), t.shape.size(), "transpose", 0);
+        } else if (args.size() == 2) {
+            throw RuntimeError(0, "transpose expects (tensor) or (tensor, axis_a, axis_b)");
+        }
+        std::vector<long long> oshape = t.shape;
+        std::swap(oshape[static_cast<size_t>(a)], oshape[static_cast<size_t>(b)]);
+        std::vector<double> out(t.data.size());
+        if (t.device == "gpu" && t.shape.size() == 2 && a == 0 && b == 1) {
+            if (!vela_gpu::transpose2d(t, out))
+                throw RuntimeError(0, "GPU transpose could not run on the GPU backend");
+            return makeTensor(oshape, std::move(out), t.device);
+        }
+        if (t.device == "gpu")
+            throw RuntimeError(0, "this transpose on GPU is not supported yet — "
+                                      "only 2-D transpose runs on GPU; move to \"cpu\" for other axes");
+        auto istr = tensorStrides(t.shape), ostr = tensorStrides(oshape);
+        std::vector<long long> coord(t.shape.size(), 0);
+        long long total = tensorNumel(t.shape);
+        for (long long flat = 0; flat < total; flat++) {
+            long long tmp = flat;
+            for (long long d = static_cast<long long>(t.shape.size()) - 1; d >= 0; d--) {
+                coord[static_cast<size_t>(d)] = t.shape[static_cast<size_t>(d)] == 0
+                    ? 0 : tmp % t.shape[static_cast<size_t>(d)];
+                if (t.shape[static_cast<size_t>(d)] != 0) tmp /= t.shape[static_cast<size_t>(d)];
+            }
+            std::swap(coord[static_cast<size_t>(a)], coord[static_cast<size_t>(b)]);
+            long long oo = 0;
+            for (size_t d = 0; d < t.shape.size(); d++) oo += coord[d] * ostr[d];
+            (void)istr;
+            out[static_cast<size_t>(oo)] = t.data[static_cast<size_t>(flat)];
+        }
+        return makeTensor(oshape, std::move(out), t.device);
+    });
+    def("squeeze", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "squeeze expects 1 tensor");
+        const TensorData& t = needTensor(args[0], "squeeze", 0);
+        std::vector<long long> shape;
+        for (long long d : t.shape) if (d != 1) shape.push_back(d);
+        return makeTensor(shape, t.data, t.device);
+    });
+    def("unsqueeze", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[1].kind != Value::Kind::Num)
+            throw RuntimeError(0, "unsqueeze expects (tensor, axis)");
+        const TensorData& t = needTensor(args[0], "unsqueeze", 0);
+        long long nd = static_cast<long long>(t.shape.size()) + 1;
+        long long ax = static_cast<long long>(args[1].n);
+        if (ax < 0) ax += nd;
+        if (ax < 0 || ax >= nd)
+            throw RuntimeError(0, "unsqueeze axis out of range for shape " +
+                                      tensorShapeText(t.shape));
+        std::vector<long long> shape = t.shape;
+        shape.insert(shape.begin() + ax, 1);
+        return makeTensor(shape, t.data, t.device);
+    });
+    def("broadcast_to", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2) throw RuntimeError(0, "broadcast_to expects (tensor, shape)");
+        const TensorData& t = needTensor(args[0], "broadcast_to", 0);
+        auto shape = parseShapeArg(args[1], "broadcast_to", 0);
+        for (long long d : shape)
+            if (d < 0) throw RuntimeError(0, "broadcast_to shape cannot contain -1");
+        auto got = broadcastShape(t.shape, shape, "broadcast_to", 0);
+        if (got != shape)
+            throw RuntimeError(0, "cannot broadcast shape " + tensorShapeText(t.shape) +
+                                      " to " + tensorShapeText(shape));
+        Value zerosT = makeTensor(shape,
+                                  std::vector<double>(static_cast<size_t>(tensorNumel(shape)), 0.0),
+                                  t.device);
+        return tensorBinary("+", args[0], zerosT, 0);
+    });
+
+    // Math
+    def("matmul", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2) throw RuntimeError(0, "matmul expects 2 tensors — or use a @ b");
+        return tensorMatmul(args[0], args[1], 0);
+    });
+    def("outer", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2) throw RuntimeError(0, "outer expects 2 tensors");
+        const TensorData& a = needTensor(args[0], "outer", 0);
+        const TensorData& b = needTensor(args[1], "outer", 0);
+        if (a.shape.size() != 1 || b.shape.size() != 1)
+            throw RuntimeError(0, "outer expects two 1-D tensors");
+        std::vector<double> out(a.data.size() * b.data.size());
+        for (size_t i = 0; i < a.data.size(); i++)
+            for (size_t j = 0; j < b.data.size(); j++)
+                out[i * b.data.size() + j] = a.data[i] * b.data[j];
+        return makeTensor({static_cast<long long>(a.data.size()),
+                           static_cast<long long>(b.data.size())},
+                          std::move(out), a.device);
+    });
+    def("mean", [](std::vector<Value>& args) -> Value {
+        if (args.empty() || args[0].kind != Value::Kind::Tensor)
+            throw RuntimeError(0, "mean expects a tensor — example: mean(x) or mean(x, 0)");
+        const TensorData& t = *args[0].tensor;
+        if (args.size() == 1) {
+            double total = 0;
+            for (double d : t.data) total += d;
+            return Value::Num(t.data.empty() ? 0 : total / static_cast<double>(t.data.size()));
+        }
+        if (args.size() >= 2 && args[1].kind == Value::Kind::Num) {
+            bool keep = args.size() >= 3 && truthy(args[2]);
+            return tensorReduce(t, static_cast<long long>(args[1].n), keep, true, 0);
+        }
+        throw RuntimeError(0, "mean(tensor) or mean(tensor, axis)");
+    });
+    auto tensorExtreme = [](const std::string& what, bool wantMax, bool wantIndex) {
+        return [what, wantMax, wantIndex](std::vector<Value>& args) -> Value {
+            if (args.empty() || args[0].kind != Value::Kind::Tensor)
+                throw RuntimeError(0, what + " expects a tensor");
+            const TensorData& t = *args[0].tensor;
+            if (t.data.empty()) throw RuntimeError(0, what + " of an empty tensor");
+            if (args.size() == 1) {
+                size_t best = 0;
+                for (size_t i = 1; i < t.data.size(); i++)
+                    if (wantMax ? t.data[i] > t.data[best] : t.data[i] < t.data[best]) best = i;
+                return Value::Num(wantIndex ? static_cast<double>(best) : t.data[best]);
+            }
+            if (args[1].kind != Value::Kind::Num)
+                throw RuntimeError(0, what + " axis must be a number");
+            bool keep = args.size() >= 3 && truthy(args[2]);
+            long long ax = normalizeAxis(static_cast<long long>(args[1].n),
+                                         t.shape.size(), what, 0);
+            std::vector<long long> oshape = t.shape;
+            oshape[static_cast<size_t>(ax)] = 1;
+            std::vector<double> out(static_cast<size_t>(tensorNumel(oshape)), 0.0);
+            auto ostr = tensorStrides(oshape);
+            std::vector<char> seen(out.size(), 0);
+            std::vector<long long> coord(t.shape.size(), 0);
+            long long total = tensorNumel(t.shape);
+            for (long long flat = 0; flat < total; flat++) {
+                long long tmp = flat;
+                for (long long d = static_cast<long long>(t.shape.size()) - 1; d >= 0; d--) {
+                    coord[static_cast<size_t>(d)] = t.shape[static_cast<size_t>(d)] == 0
+                        ? 0 : tmp % t.shape[static_cast<size_t>(d)];
+                    if (t.shape[static_cast<size_t>(d)] != 0) tmp /= t.shape[static_cast<size_t>(d)];
+                }
+                long long oo = 0;
+                for (size_t d = 0; d < t.shape.size(); d++)
+                    if (static_cast<long long>(d) != ax) oo += coord[d] * ostr[d];
+                double cand = wantIndex ? static_cast<double>(coord[static_cast<size_t>(ax)])
+                                        : t.data[static_cast<size_t>(flat)];
+                if (!seen[static_cast<size_t>(oo)]) {
+                    seen[static_cast<size_t>(oo)] = 1;
+                    out[static_cast<size_t>(oo)] = cand;
+                    // remember best value separately via a second pass marker:
+                    // store value in a parallel map through out when wantIndex
+                    if (wantIndex) {
+                        // encode: keep best value in a static thread_local map is
+                        // overkill; recompute below with a value array instead.
+                    }
+                }
+            }
+            if (wantIndex) {
+                // Second, clear pass for indices (first pass above only sized out).
+                std::vector<double> bestVal(out.size(), 0.0);
+                std::vector<char> have(out.size(), 0);
+                for (long long flat = 0; flat < total; flat++) {
+                    long long tmp = flat;
+                    for (long long d = static_cast<long long>(t.shape.size()) - 1; d >= 0; d--) {
+                        coord[static_cast<size_t>(d)] = t.shape[static_cast<size_t>(d)] == 0
+                            ? 0 : tmp % t.shape[static_cast<size_t>(d)];
+                        if (t.shape[static_cast<size_t>(d)] != 0) tmp /= t.shape[static_cast<size_t>(d)];
+                    }
+                    long long oo = 0;
+                    for (size_t d = 0; d < t.shape.size(); d++)
+                        if (static_cast<long long>(d) != ax) oo += coord[d] * ostr[d];
+                    double v = t.data[static_cast<size_t>(flat)];
+                    if (!have[static_cast<size_t>(oo)] ||
+                        (wantMax ? v > bestVal[static_cast<size_t>(oo)]
+                                 : v < bestVal[static_cast<size_t>(oo)])) {
+                        have[static_cast<size_t>(oo)] = 1;
+                        bestVal[static_cast<size_t>(oo)] = v;
+                        out[static_cast<size_t>(oo)] =
+                            static_cast<double>(coord[static_cast<size_t>(ax)]);
+                    }
+                }
+            } else {
+                std::vector<char> have(out.size(), 0);
+                for (long long flat = 0; flat < total; flat++) {
+                    long long tmp = flat;
+                    for (long long d = static_cast<long long>(t.shape.size()) - 1; d >= 0; d--) {
+                        coord[static_cast<size_t>(d)] = t.shape[static_cast<size_t>(d)] == 0
+                            ? 0 : tmp % t.shape[static_cast<size_t>(d)];
+                        if (t.shape[static_cast<size_t>(d)] != 0) tmp /= t.shape[static_cast<size_t>(d)];
+                    }
+                    long long oo = 0;
+                    for (size_t d = 0; d < t.shape.size(); d++)
+                        if (static_cast<long long>(d) != ax) oo += coord[d] * ostr[d];
+                    double v = t.data[static_cast<size_t>(flat)];
+                    if (!have[static_cast<size_t>(oo)] ||
+                        (wantMax ? v > out[static_cast<size_t>(oo)]
+                                 : v < out[static_cast<size_t>(oo)])) {
+                        have[static_cast<size_t>(oo)] = 1;
+                        out[static_cast<size_t>(oo)] = v;
+                    }
+                }
+            }
+            if (!keep) oshape.erase(oshape.begin() + ax);
+            return makeTensor(oshape, std::move(out), t.device);
+        };
+    };
+    def("tensor_max", tensorExtreme("tensor_max", true, false));
+    def("tensor_min", tensorExtreme("tensor_min", false, false));
+    def("argmax", tensorExtreme("argmax", true, true));
+    def("argmin", tensorExtreme("argmin", false, true));
+    def("relu", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "relu expects 1 tensor or number");
+        if (args[0].kind == Value::Kind::Num)
+            return Value::Num(args[0].n > 0 ? args[0].n : 0);
+        return tensorUnary(needTensor(args[0], "relu", 0), 1,
+                           [](double x) { return x > 0 ? x : 0.0; });
+    });
+    def("sigmoid", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "sigmoid expects 1 tensor or number");
+        auto f = [](double x) {
+            if (x >= 0) return 1.0 / (1.0 + std::exp(-x));
+            double e = std::exp(x);
+            return e / (1.0 + e);
+        };
+        if (args[0].kind == Value::Kind::Num) return Value::Num(f(args[0].n));
+        return tensorUnary(needTensor(args[0], "sigmoid", 0), 2, f);
+    });
+    def("softmax", [tensorExtreme](std::vector<Value>& args) -> Value {
+        if (args.empty() || args.size() > 2)
+            throw RuntimeError(0, "softmax expects (tensor, axis) — example: softmax(logits, 1)");
+        const TensorData& t = needTensor(args[0], "softmax", 0);
+        long long axis = static_cast<long long>(t.shape.size()) - 1;
+        if (args.size() == 2) {
+            if (args[1].kind != Value::Kind::Num)
+                throw RuntimeError(0, "softmax axis must be a number");
+            axis = normalizeAxis(static_cast<long long>(args[1].n), t.shape.size(), "softmax", 0);
+        }
+        // Numerically stable: subtract the max along the axis first.
+        std::vector<Value> mxArgs{args[0], Value::Num(static_cast<double>(axis)),
+                                  Value::Bool(true)};
+        Value mx = tensorExtreme("tensor_max", true, false)(mxArgs);
+        Value shifted = tensorBinary("-", args[0], mx, 0);
+        Value ex = tensorUnary(*shifted.tensor, 4, [](double x) { return std::exp(x); });
+        Value denom = tensorReduce(*ex.tensor, axis, true, false, 0);
+        return tensorBinary("/", ex, denom, 0);
+    });
+    def("clip", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 3 || args[1].kind != Value::Kind::Num ||
+            args[2].kind != Value::Kind::Num)
+            throw RuntimeError(0, "clip expects (tensor, low, high)");
+        if (args[1].n > args[2].n)
+            throw RuntimeError(0, "clip low must not be greater than high");
+        double lo = args[1].n, hi = args[2].n;
+        if (args[0].kind == Value::Kind::Num)
+            return Value::Num(std::min(hi, std::max(lo, args[0].n)));
+        const TensorData& t = needTensor(args[0], "clip", 0);
+        if (t.device == "gpu")
+            throw RuntimeError(0, "clip on a GPU tensor is not supported yet — move to \"cpu\" first");
+        return tensorUnary(t, -1, [lo, hi](double x) { return std::min(hi, std::max(lo, x)); });
+    });
+    def("to_list", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "to_list expects 1 tensor");
+        return tensorToList(needTensor(args[0], "to_list", 0));
+    });
+    def("item", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "item expects 1 tensor");
+        const TensorData& t = needTensor(args[0], "item", 0);
+        if (t.data.size() != 1)
+            throw RuntimeError(0, "item expects a tensor with exactly 1 number, got shape " +
+                                      tensorShapeText(t.shape));
+        return Value::Num(t.data[0]);
+    });
+
+    // Devices
+    def("device", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "device expects 1 tensor");
+        return Value::Str(needTensor(args[0], "device", 0).device);
+    });
+    def("to_device", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "to_device expects (tensor, \"cpu\") or (tensor, \"gpu\")");
+        const TensorData& t = needTensor(args[0], "to_device", 0);
+        requireDevice(args[1].s, 0);
+        return makeTensor(t.shape, t.data, args[1].s);
+    });
+    def("gpu_available", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "gpu_available expects no arguments");
+        return Value::Bool(vela_gpu::tryInit());
+    });
+    def("gpu_info", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "gpu_info expects no arguments");
+        bool ok = vela_gpu::tryInit();
+        const auto& i = vela_gpu::info();
+        auto m = std::make_shared<std::map<std::string, Value>>();
+        (*m)["available"] = Value::Bool(ok);
+        (*m)["backend"] = Value::Str(ok ? i.backend : "cpu");
+        (*m)["name"] = Value::Str(i.name);
+        (*m)["vendor"] = Value::Str(i.vendor);
+        (*m)["fp64"] = Value::Bool(i.fp64);
+        (*m)["max_work_group"] = Value::Num(static_cast<double>(i.maxWorkGroup));
+        (*m)["reason"] = Value::Str(i.reason);
+        return Value::Map(m);
     });
 
     builtins->define("PI",  Value::Num(3.14159265358979323846), true);
@@ -6058,7 +7683,7 @@ private:
 
     ExprPtr multiplicative() {
         ExprPtr e = unary();
-        while (check(Tok::Star) || check(Tok::Slash) || check(Tok::Percent)) {
+        while (check(Tok::Star) || check(Tok::Slash) || check(Tok::Percent) || check(Tok::At)) {
             Token op = advance();
             ExprPtr r = unary();
             e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);

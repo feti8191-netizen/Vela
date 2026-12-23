@@ -5,15 +5,16 @@ interpreter with a REPL, examples, and a standard library written in Vela
 itself. The goal is a serious, powerful language — not a toy. This file is
 the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 
-## Status snapshot (2026-12-21)
+## Status snapshot (2026-12-23)
 
 - Version **1.1.0** (`./vela --version`). "1.x" means the language in the
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **77/77 examples pass** (01–65 language/std, 70–80 art, plus a helper
-  module), including `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **33 standard-library modules** in `std/` — 191 public functions,
+- **81/81 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–85 tensors/AI, plus a helper module), including
+  `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
+- **35 standard-library modules** in `std/` — 257 public functions,
   each module header documenting its contract (bad input throws a
   named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.
@@ -21,13 +22,25 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   (WSL is the Windows path).
 - Tests today: the examples act as smoke tests, and the real
   regression gate is committed in `audit-tests/` with documented run
-  commands (README Tests section): `audit_suite.vel` (195 checks in
-  30 sections), `std_all.vel` (80 behaviour checks over all 33 std
-  modules), and five `scenarios_*.vel` suites of whole small programs
+  commands (README Tests section): `audit_suite.vel` (203 checks in
+  31 sections), `std_all.vel` (84 behaviour checks over all 35 std
+  modules), and six `scenarios_*.vel` suites of whole small programs
   with exact expected outputs (core 7 programs/46 checks, text 131,
-  collections 194, math 113, system 82).
+  collections 194, math 113, system 82, ai 64).
 
 ## Working today
+
+- **AI stack (2026-12-23)** — native tensor type (broadcasting, `@`
+  matmul incl. batched, reductions, devices), `std/tensor.vel`
+  helpers, and `std/ai.vel`: reverse-mode autograd, linear/sequential/
+  MLP layers, MSE/cross-entropy, SGD/Adam, datasets, split/batches,
+  accuracy/confusion, gradcheck. Examples 81–85 train XOR, moons,
+  regression, and digit pictures to measured accuracy; gradients are
+  finite-difference checked. GPU: OpenCL backend implemented behind
+  `device "gpu"` with honest `gpu_info()`, but **unverified on GPU
+  hardware** (no GPU on the dev machine) — verifying it on a real
+  AMD/NVIDIA/Intel GPU and a native Windows build are the next AI
+  steps, then convolution/attention layers and model save/load.
 
 - **Interpreter + REPL** — `./vela file.vel [args...]`, `./vela` for the
   REPL (`.help`, `.vars`, `.type`, `.load`, `.clear`), `--tokens`,

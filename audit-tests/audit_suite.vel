@@ -760,4 +760,40 @@ import { public_value } from "import_helper.vel";
 check("import: selective import of a public name works",
       public_value == 7);
 
+// =====================================================================
+// 31. Tensors and AI math (2026-12-23)
+// The tensor is a native value: broadcasting, @ matmul, reductions,
+// and honest device errors. Shape mismatches must throw with both
+// shapes named — a silently wrong-shaped result would poison a
+// whole training run before anyone noticed.
+audit_t := tensor([[1, 2], [3, 4]]);
+check("tensor: matmul @ and builtin agree",
+      audit_t @ audit_t == tensor([[7, 10], [15, 22]]) and
+      matmul(audit_t, audit_t) == audit_t @ audit_t);
+check("tensor: broadcasting row and column",
+      audit_t + tensor([10, 20]) == tensor([[11, 22], [13, 24]]) and
+      audit_t + tensor([[100], [200]]) == tensor([[101, 102], [203, 204]]));
+check("tensor: type/is/fields", type(audit_t) == "tensor" and
+      audit_t is tensor and audit_t.shape == [2, 2] and
+      audit_t.ndim == 2 and audit_t.device == "cpu");
+check("tensor: reductions keep and drop axes",
+      sum(audit_t) == 10 and sum(audit_t, 0) == tensor([4, 6]) and
+      mean(audit_t, 1, true) == tensor([[1.5], [3.5]]));
+check("tensor: shape mismatches throw",
+      throws(() ==> audit_t + tensor([1, 2, 3])) and
+      throws(() ==> audit_t @ tensor([[1, 2]])) and
+      throws(() ==> reshape(audit_t, [3, 3])) and
+      throws(() ==> tensor([[1, 2], [3]])));
+check("tensor: unknown type in is still throws",
+      throws(() ==> { x := 1; x is tensr; }));
+set_seed(9);
+audit_first_rand := randn([2]);
+set_seed(9);
+check("tensor: seeded randn reproducible", randn([2]) == audit_first_rand);
+when not gpu_available() {
+    check("tensor: gpu without GPU throws, never fakes",
+          throws(() ==> zeros([2], "gpu")) and
+          gpu_info().available == false);
+}
+
 print("audit suite:", passed, "checks passed");

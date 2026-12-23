@@ -25,6 +25,8 @@ Each benchmark runs 3 times; the best (least noisy) time is reported.
 | `bench_maps.vel` | 100,000 map increments over 500 keys |
 | `bench_sort.vel` | `sorted()` on 20,000 fixed scrambled numbers |
 | `bench_strings.vel` | 50,000 `text +=` appends, then `join` of 20,000 parts |
+| `bench_matmul.vel` | Native tensor matmul 256×256 @ 256×256, 20 times |
+| `bench_train.vel` | Train MLP [2, 32, 2] on 512 blob rows, 100 full-batch Adam epochs (autograd) |
 
 ## Measured
 
@@ -48,3 +50,15 @@ Rule (ROADMAP item 8): no performance claim in the docs without a
 benchmark here that reproduces it. When you change the interpreter,
 run these before and after and update the table with the date and
 machine.
+
+AI benchmarks measured 2026-12-23, same VM class:
+
+```
+bench_matmul.vel      0.099 s   matmul 256x256 x20 mean 256
+bench_train.vel       0.469 s   train mlp 100 epochs accuracy 0.99609375
+```
+
+335 million multiply-adds of matmul in ~0.1 s is the native tensor
+core doing the work (the same loops written in Vela would be orders
+of magnitude slower); 100 epochs of forward+backward+Adam on 512
+rows in under half a second is the autograd graph on top of it.

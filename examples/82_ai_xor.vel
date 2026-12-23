@@ -1,0 +1,30 @@
+// 82_ai_xor — train a real neural net in Vela.
+//
+// XOR is the classic problem a single straight line cannot solve:
+// the answer is 1 exactly when the inputs differ. A small MLP
+// with a hidden layer learns it. Watch the loss fall.
+// Run from the repo root: ./vela examples/82_ai_xor.vel
+
+import "std/ai.vel" as AI;
+
+set_seed(42);
+model := AI.mlp([2, 16, 2]);
+print("model parameters:", AI.count_params(model));
+
+x := tensor([[0, 0], [0, 1], [1, 0], [1, 1]]);
+y := [0, 1, 1, 0];
+
+params := AI.params_of(model);
+opt := AI.adam(params, 0.05);
+loss_fn() ==> AI.cross_entropy(model.forward(AI.constant(x)), y);
+
+// Prove the gradients are honest before trusting training.
+print("gradient check (near 0 is correct):",
+      AI.gradcheck(loss_fn, params[0]));
+
+history := AI.train(300, loss_fn, opt, params, 100);
+print("loss:", history[0], "->", history[len(history) - 1]);
+
+logits := model.forward(AI.constant(x)).value;
+print("predictions:", AI.predict(logits), "expected:", y);
+print("accuracy:", AI.accuracy(logits, y));

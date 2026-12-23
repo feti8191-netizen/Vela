@@ -1,0 +1,22 @@
+// 84_ai_regression — learn y = 3x - 2 from noisy examples.
+// The model is two numbers (w and b); training should recover
+// w near 3 and b near -2 without ever being told the formula.
+// Run from the repo root: ./vela examples/84_ai_regression.vel
+
+import "std/ai.vel" as AI;
+
+set_seed(3);
+x := randn([200, 1]);
+y := x * 3 - 2 + randn([200, 1]) * 0.1;
+
+w := AI.variable([[0.0]]);
+b := AI.variable([0.0]);
+params := [w, b];
+opt := AI.adam(params, 0.05);
+
+loss_fn() ==> AI.mse(AI.add(AI.matmul(AI.constant(x), w), b), y);
+history := AI.train(300, loss_fn, opt, params, 100);
+
+print("loss:", history[0], "->", history[len(history) - 1]);
+print("learned w (true 3):", w.value);
+print("learned b (true -2):", b.value);

@@ -1,0 +1,901 @@
+// std/ai — build and train real AI in Vela, in Vela's own syntax.
+//
+// This is Vela's PyTorch-shaped heart, written in readable Vela on
+// top of the native tensor (tensor([...]), @, broadcasting math):
+//
+//     import "std/ai.vel" as AI;
+//     set_seed(42);
+//     model := AI.mlp([2, 16, 2]);
+//     opt := AI.adam(AI.params_of(model), 0.01);
+//     data := AI.moons(400, 0.1);
+//     repeat 200 times {
+//         AI.zero_grad(AI.params_of(model));
+//         loss := AI.cross_entropy(model.forward(AI.constant(data.x)), data.y);
+//         AI.backward(loss);
+//         opt.step();
+//     }
+//
+// How it works, honestly: a "variable" is a tensor plus a memory of
+// how it was made. Every operation (add, matmul, relu, ...) records
+// its parents and a small backward rule. backward(loss) walks that
+// memory in reverse and fills every variable's grad with "how much
+// would the loss change if this number moved" — that is autograd,
+// the same idea PyTorch uses. Optimizers then nudge parameters
+// against their gradients, and the loss goes down. Nothing here is
+// faked: gradients are checked against finite differences in the
+// test suites, and the examples train XOR, moons, blobs and
+// regression to real measured accuracy.
+//
+// Devices: tensors live on "cpu" or "gpu" (see gpu_info()). Build
+// a model on GPU with AI.mlp([2, 16, 2], "gpu") and feed it GPU
+// tensors; every operation below then runs through the same graph
+// on the GPU backend. Asking for "gpu" with no GPU present is a
+// clean error, never a silent CPU pretend.
+//
+// Conventions: bad input throws a named error; data tensors are
+// never changed in place except parameter values during opt.step().
+
+import "tensor.vel" as _T;
+
+_ai_next_id <- 0;
+_ai_tanh := tanh;
+_ai_exp := exp;
+_ai_log := log;
+_ai_sqrt := sqrt;
+_ai_relu_tensor := relu;
+_ai_sigmoid_tensor := sigmoid;
+_ai_softmax_tensor := softmax;
+_ai_transpose_tensor := transpose;
+_ai_reshape_tensor := reshape;
+
+// ---------------------------------------------------------------------
+// Variables: tensors that remember
+// ---------------------------------------------------------------------
+
+_ai_node(value, parents, backward_fn) ==> {
+    _ai_next_id <- _ai_next_id + 1;
+    -> %{"__ai": true, "id": _ai_next_id, "value": value,
+         "grad": nil, "parents": parents, "backward": backward_fn};
+};
+
+_ai_as_tensor(data, device_name) ==> {
+    when data is tensor {
+        when device_name != nil and device(data) != device_name {
+            -> to_device(data, device_name);
+        }
+        -> data;
+    }
+    when device_name == nil { -> tensor(data); }
+    -> tensor(data, device_name);
+};
+
+// variable(data) — a trainable tensor: weights, biases, anything
+// the optimizer may move. data is a tensor, nested arrays, or a
+// number. variable(data, "gpu") puts it on the GPU.
+variable(data, device_name := nil) ==> {
+    // device_name may be omitted by callers using the 1-arg form
+    // through the wrapper below; direct calls pass nil for CPU.
+    -> _ai_node(_ai_as_tensor(data, device_name), [], nil);
+};
+
+// constant(data) — data the model reads but never changes:
+// inputs and targets. Same shape as variable, clearer intent.
+constant(data, device_name := nil) ==> variable(data, device_name);
+
+// is_variable(x) — true for AI variables/constants.
+is_variable(x) ==> x is map and x["__ai"] == true;
+
+// value(x) — the tensor inside a variable.
+value(x) ==> {
+    when not is_variable(x) {
+        throw "value expects an AI variable, got " + type(x);
+    }
+    -> x.value;
+};
+
+// grad(x) — the gradient tensor filled by backward(...), or nil
+// before backward has run.
+grad(x) ==> {
+    when not is_variable(x) {
+        throw "grad expects an AI variable, got " + type(x);
+    }
+    -> x.grad;
+};
+
+_ai_need(name, x) ==> {
+    when not is_variable(x) {
+        throw name + " expects AI variables (AI.variable / AI.constant), got " +
+              type(x) + " — wrap data with AI.constant(...) first";
+    }
+    -> true;
+};
+
+_ai_accumulate(node, grad_tensor) ==> {
+    when node.grad == nil { node["grad"] <- grad_tensor; }
+    else { node["grad"] <- node.grad + grad_tensor; }
+    -> true;
+};
+
+// _ai_reduce_to(grad, shape) — undo broadcasting in a gradient:
+// if x was [10] and it was added to [32, 10], its gradient is the
+// sum over the 32 rows. This is the rule that makes bias gradients
+// correct.
+_ai_reduce_to(grad_tensor, shape_want) ==> {
+    _ai_g <- grad_tensor;
+    until ndim(_ai_g) <= len(shape_want) {
+        _ai_g <- sum(_ai_g, 0);
+    }
+    _ai_axis <- 0;
+    repeat _ai_dim in shape_want {
+        when _ai_dim == 1 and shape(_ai_g)[_ai_axis] != 1 {
+            _ai_g <- sum(_ai_g, _ai_axis, true);
+        }
+        _ai_axis <- _ai_axis + 1;
+    }
+    -> _ai_reshape_tensor(_ai_g, shape_want);
+};
+
+// ---------------------------------------------------------------------
+// Operations (each records how to go backwards)
+// ---------------------------------------------------------------------
+
+// add(a, b) — elementwise add with broadcasting: [32, 10] + [10]
+// adds the same row to every example (that is how biases work).
+add(a, b) ==> {
+    _ai_need("add", a); _ai_need("add", b);
+    _ai_out_value := a.value + b.value;
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, _ai_reduce_to(g, shape(a.value)));
+        _ai_accumulate(b, _ai_reduce_to(g, shape(b.value)));
+        -> true;
+    };
+    -> _ai_node(_ai_out_value, [a, b], _ai_backward);
+};
+
+// sub(a, b) — elementwise subtract with broadcasting.
+sub(a, b) ==> {
+    _ai_need("sub", a); _ai_need("sub", b);
+    _ai_out_value := a.value - b.value;
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, _ai_reduce_to(g, shape(a.value)));
+        _ai_accumulate(b, _ai_reduce_to(0 - g, shape(b.value)));
+        -> true;
+    };
+    -> _ai_node(_ai_out_value, [a, b], _ai_backward);
+};
+
+// mul(a, b) — elementwise multiply with broadcasting (not matmul;
+// matmul is its own operation below, written @ on tensors).
+mul(a, b) ==> {
+    _ai_need("mul", a); _ai_need("mul", b);
+    _ai_out_value := a.value * b.value;
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, _ai_reduce_to(g * b.value, shape(a.value)));
+        _ai_accumulate(b, _ai_reduce_to(g * a.value, shape(b.value)));
+        -> true;
+    };
+    -> _ai_node(_ai_out_value, [a, b], _ai_backward);
+};
+
+// div(a, b) — elementwise divide with broadcasting.
+div(a, b) ==> {
+    _ai_need("div", a); _ai_need("div", b);
+    _ai_out_value := a.value / b.value;
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, _ai_reduce_to(g / b.value, shape(a.value)));
+        _ai_accumulate(b, _ai_reduce_to(0 - g * a.value / (b.value * b.value),
+                                         shape(b.value)));
+        -> true;
+    };
+    -> _ai_node(_ai_out_value, [a, b], _ai_backward);
+};
+
+// neg(a) — flip every sign.
+neg(a) ==> {
+    _ai_need("neg", a);
+    _ai_backward(g) ==> { _ai_accumulate(a, 0 - g); -> true; };
+    -> _ai_node(0 - a.value, [a], _ai_backward);
+};
+
+// matmul(a, b) — matrix multiply, the engine of every layer:
+// [batch, in] @ [in, out] is [batch, out]. Also 1-D and batched
+// shapes, exactly like the @ operator on tensors.
+matmul(a, b) ==> {
+    _ai_need("matmul", a); _ai_need("matmul", b);
+    _ai_out_value := a.value @ b.value;
+    _ai_backward(g) ==> {
+        _ai_a2 <- a.value;
+        _ai_b2 <- b.value;
+        _ai_g2 <- g;
+        when ndim(_ai_a2) == 1 { _ai_a2 <- _ai_reshape_tensor(_ai_a2, [1, shape(_ai_a2)[0]]); }
+        when ndim(_ai_b2) == 1 { _ai_b2 <- _ai_reshape_tensor(_ai_b2, [shape(_ai_b2)[0], 1]); }
+        when ndim(a.value) == 1 and ndim(b.value) == 1 {
+            _ai_g2 <- reshape(g, [1, 1]);
+        } else when ndim(a.value) == 1 {
+            _ai_g2 <- reshape(g, [1, shape(g)[0]]);
+        } else when ndim(b.value) == 1 {
+            _ai_g2 <- reshape(g, [shape(g)[0], 1]);
+        }
+        when ndim(_ai_a2) > 2 {
+            _ai_da := _ai_g2 @ _ai_transpose_tensor(_ai_b2, ndim(_ai_b2) - 2, ndim(_ai_b2) - 1);
+            _ai_db := _ai_transpose_tensor(_ai_a2, ndim(_ai_a2) - 2, ndim(_ai_a2) - 1) @ _ai_g2;
+            _ai_accumulate(a, _ai_reduce_to(_ai_da, shape(a.value)));
+            _ai_accumulate(b, _ai_reduce_to(_ai_db, shape(b.value)));
+        } else {
+            _ai_da := _ai_g2 @ _ai_transpose_tensor(_ai_b2);
+            _ai_db := _ai_transpose_tensor(_ai_a2) @ _ai_g2;
+            _ai_accumulate(a, _ai_reshape_tensor(_ai_da, shape(a.value)));
+            _ai_accumulate(b, _ai_reshape_tensor(_ai_db, shape(b.value)));
+        }
+        -> true;
+    };
+    -> _ai_node(_ai_out_value, [a, b], _ai_backward);
+};
+
+// transpose(a) — swap the last two axes (rows become columns).
+transpose(a) ==> {
+    _ai_need("transpose", a);
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, _ai_transpose_tensor(g, ndim(g) - 2, ndim(g) - 1));
+        -> true;
+    };
+    -> _ai_node(_ai_transpose_tensor(a.value, ndim(a.value) - 2, ndim(a.value) - 1),
+                [a], _ai_backward);
+};
+
+// reshape(a, shape) — same numbers, new shape; -1 infers one size.
+reshape(a, shape_want) ==> {
+    _ai_need("reshape", a);
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, _ai_reshape_tensor(g, shape(a.value)));
+        -> true;
+    };
+    -> _ai_node(_ai_reshape_tensor(a.value, shape_want), [a], _ai_backward);
+};
+
+// relu(a) — keep positives, zero negatives. The workhorse
+// activation: simple, fast, and its gradient is a clean on/off.
+relu(a) ==> {
+    _ai_need("relu", a);
+    _ai_out_value := _ai_relu_tensor(a.value);
+    _ai_backward(g) ==> {
+        _ai_mask := _ai_relu_tensor(sign(a.value));
+        _ai_accumulate(a, g * _ai_mask);
+        -> true;
+    };
+    -> _ai_node(_ai_out_value, [a], _ai_backward);
+};
+
+// sigmoid(a) — squash to 0..1, for probabilities and gates.
+sigmoid(a) ==> {
+    _ai_need("sigmoid", a);
+    _ai_out_value := _ai_sigmoid_tensor(a.value);
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, g * _ai_out_value * (1 - _ai_out_value));
+        -> true;
+    };
+    -> _ai_node(_ai_out_value, [a], _ai_backward);
+};
+
+// tanh_act(a) — squash to -1..1. (Named tanh_act because tanh is
+// already the tensor/number builtin; this is the autograd form.)
+tanh_act(a) ==> {
+    _ai_need("tanh_act", a);
+    _ai_out_value := _ai_tanh(a.value);
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, g * (1 - _ai_out_value * _ai_out_value));
+        -> true;
+    };
+    -> _ai_node(_ai_out_value, [a], _ai_backward);
+};
+
+// gelu(a) — smooth relu used by modern transformers (tanh form).
+gelu(a) ==> {
+    _ai_need("gelu", a);
+    _ai_x := a.value;
+    _ai_inner := 0.7978845608028654 * (_ai_x + 0.044715 * _ai_x * _ai_x * _ai_x);
+    _ai_out_value := 0.5 * _ai_x * (1 + _ai_tanh(_ai_inner));
+    _ai_backward(g) ==> {
+        _ai_t := _ai_tanh(_ai_inner);
+        _ai_dinner := 0.7978845608028654 * (1 + 3 * 0.044715 * _ai_x * _ai_x);
+        _ai_deriv := 0.5 * (1 + _ai_t) + 0.5 * _ai_x * (1 - _ai_t * _ai_t) * _ai_dinner;
+        _ai_accumulate(a, g * _ai_deriv);
+        -> true;
+    };
+    -> _ai_node(_ai_out_value, [a], _ai_backward);
+};
+
+// exp_act(a) / log_act(a) / sqrt_act(a) — elementwise math with
+// gradients, for building custom losses.
+exp_act(a) ==> {
+    _ai_need("exp_act", a);
+    _ai_out_value := _ai_exp(a.value);
+    _ai_backward(g) ==> { _ai_accumulate(a, g * _ai_out_value); -> true; };
+    -> _ai_node(_ai_out_value, [a], _ai_backward);
+};
+log_act(a) ==> {
+    _ai_need("log_act", a);
+    _ai_backward(g) ==> { _ai_accumulate(a, g / a.value); -> true; };
+    -> _ai_node(_ai_log(a.value), [a], _ai_backward);
+};
+sqrt_act(a) ==> {
+    _ai_need("sqrt_act", a);
+    _ai_out_value := _ai_sqrt(a.value);
+    _ai_backward(g) ==> { _ai_accumulate(a, g / (2 * _ai_out_value)); -> true; };
+    -> _ai_node(_ai_out_value, [a], _ai_backward);
+};
+
+// sum_all(a) — add every number into one scalar.
+sum_all(a) ==> {
+    _ai_need("sum_all", a);
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, broadcast_to(g, shape(a.value)));
+        -> true;
+    };
+    -> _ai_node(tensor(sum(a.value), device(a.value)), [a], _ai_backward);
+};
+
+// mean_all(a) — average every number into one scalar.
+mean_all(a) ==> {
+    _ai_need("mean_all", a);
+    _ai_n := numel(a.value);
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, broadcast_to(g / _ai_n, shape(a.value)));
+        -> true;
+    };
+    -> _ai_node(tensor(mean(a.value), device(a.value)), [a], _ai_backward);
+};
+
+// sum_axis(a, axis) — sum along one axis, keeping the axis as 1
+// so broadcasting back is simple: [32, 10] sum_axis 0 is [1, 10].
+sum_axis(a, axis) ==> {
+    _ai_need("sum_axis", a);
+    _ai_ax := axis;
+    when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, broadcast_to(g, shape(a.value)));
+        -> true;
+    };
+    -> _ai_node(sum(a.value, _ai_ax, true), [a], _ai_backward);
+};
+
+// mean_axis(a, axis) — mean along one axis, keeping the axis as 1.
+mean_axis(a, axis) ==> {
+    _ai_need("mean_axis", a);
+    _ai_ax := axis;
+    when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
+    _ai_n := shape(a.value)[_ai_ax];
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, broadcast_to(g / _ai_n, shape(a.value)));
+        -> true;
+    };
+    -> _ai_node(mean(a.value, _ai_ax, true), [a], _ai_backward);
+};
+
+// softmax(a, axis := nil) — turn scores into probabilities along an axis:
+// every row sums to 1. Numerically stable (max subtracted first).
+softmax(a, axis := nil) ==> {
+    _ai_need("softmax", a);
+    _ai_ax := axis;
+    when axis == nil { _ai_ax <- ndim(a.value) - 1; }
+    when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
+    _ai_out_value := _ai_softmax_tensor(a.value, _ai_ax);
+    _ai_backward(g) ==> {
+        _ai_dot := sum(g * _ai_out_value, _ai_ax, true);
+        _ai_accumulate(a, _ai_out_value * (g - _ai_dot));
+        -> true;
+    };
+    -> _ai_node(_ai_out_value, [a], _ai_backward);
+};
+
+// ---------------------------------------------------------------------
+// Backward: walk the memory in reverse
+// ---------------------------------------------------------------------
+
+// backward(loss) — fill grad on every variable that helped make
+// loss. loss must be a scalar (one number), like every real loss.
+backward(loss) ==> {
+    _ai_need("backward", loss);
+    when numel(loss.value) != 1 {
+        throw "backward expects a scalar loss (one number), got shape " +
+              _T.shape_text(loss.value) +
+              " — reduce it first with AI.mean_all(...) or a loss like AI.mse(...)";
+    }
+    _ai_order <- [];
+    _ai_seen <- #{};
+    _ai_visit(node) ==> {
+        when node.id in _ai_seen { -> true; }
+        _ai_seen <- set_add(_ai_seen, node.id);
+        repeat _ai_parent in node.parents { _ai_visit(_ai_parent); }
+        push(_ai_order, node);
+        -> true;
+    };
+    _ai_visit(loss);
+    loss["grad"] <- ones(shape(loss.value), device(loss.value));
+    _ai_i <- len(_ai_order) - 1;
+    until _ai_i < 0 {
+        _ai_node_now := _ai_order[_ai_i];
+        when _ai_node_now.backward != nil and _ai_node_now.grad != nil {
+            _ai_node_now.backward(_ai_node_now.grad);
+        }
+        _ai_i <- _ai_i - 1;
+    }
+    -> true;
+};
+
+// zero_grad(params) — clear gradients before the next step.
+// Forgetting this is the classic training bug: gradients pile up.
+zero_grad(params) ==> {
+    repeat _ai_p in params { _ai_p["grad"] <- nil; }
+    -> true;
+};
+
+// gradcheck(loss_fn, param) — prove gradients are right: compare
+// autograd against finite differences (nudge each number by a
+// tiny epsilon and watch the loss). Returns the largest error;
+// honest gradients land near 1e-9, wrong ones stand out.
+gradcheck(loss_fn, param) ==> {
+    zero_grad([param]);
+    _ai_loss := loss_fn();
+    backward(_ai_loss);
+    _ai_analytic := flatten(param.grad);
+    _ai_eps := 0.000001;
+    _ai_worst <- 0;
+    _ai_flat <- flatten(param.value);
+    _ai_i <- 0;
+    until _ai_i >= numel(param.value) {
+        _ai_original := _ai_flat[_ai_i];
+        _ai_plus <- flatten(param.value);
+        _ai_plus[_ai_i] <- _ai_original + _ai_eps;
+        param["value"] <- _ai_reshape_tensor(_ai_plus, shape(param.value));
+        _ai_loss_plus := item(loss_fn().value);
+        _ai_minus <- flatten(param.value);
+        _ai_minus[_ai_i] <- _ai_original - _ai_eps;
+        param["value"] <- _ai_reshape_tensor(_ai_minus, shape(param.value));
+        _ai_loss_minus := item(loss_fn().value);
+        _ai_restore <- flatten(param.value);
+        _ai_restore[_ai_i] <- _ai_original;
+        param["value"] <- _ai_reshape_tensor(_ai_restore, shape(param.value));
+        _ai_numeric := (_ai_loss_plus - _ai_loss_minus) / (2 * _ai_eps);
+        _ai_err := abs(_ai_numeric - _ai_analytic[_ai_i]);
+        when _ai_err > _ai_worst { _ai_worst <- _ai_err; }
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_worst;
+};
+
+// ---------------------------------------------------------------------
+// Losses
+// ---------------------------------------------------------------------
+
+// mse(pred, target) — mean squared error for regression:
+// average of (prediction - target)^2. target is a tensor/array.
+mse(pred, target) ==> {
+    _ai_need("mse", pred);
+    _ai_target := constant(target, device(pred.value));
+    _ai_diff := sub(pred, _ai_target);
+    -> mean_all(mul(_ai_diff, _ai_diff));
+};
+
+// cross_entropy(logits, labels) — the classification loss.
+// logits is [batch, classes] raw scores, labels is an array of
+// class numbers. Stable form: log-sum-exp minus the true score,
+// so huge logits cannot overflow into nan.
+cross_entropy(logits, labels) ==> {
+    _ai_need("cross_entropy", logits);
+    when ndim(logits.value) != 2 {
+        throw "cross_entropy expects logits shaped [batch, classes], got " +
+              _T.shape_text(logits.value);
+    }
+    when not (labels is arr) or len(labels) != shape(logits.value)[0] {
+        throw "cross_entropy labels must be an array with one class per row (" +
+              str(shape(logits.value)[0]) + " rows)";
+    }
+    _ai_classes := shape(logits.value)[1];
+    _ai_one_hot := _T.one_hot(labels, _ai_classes);
+    when device(logits.value) != "cpu" {
+        _ai_one_hot <- to_device(_ai_one_hot, device(logits.value));
+    }
+    _ai_max := tensor_max(logits.value, 1, true);
+    _ai_shifted := logits.value - _ai_max;
+    _ai_log_sum_exp := _ai_log(sum(_ai_exp(_ai_shifted), 1, true)) + _ai_max;
+    _ai_true_score := sum(logits.value * _ai_one_hot, 1, true);
+    _ai_loss_value := mean(_ai_log_sum_exp - _ai_true_score);
+    _ai_n := shape(logits.value)[0];
+    _ai_backward(g) ==> {
+        _ai_probs := _ai_softmax_tensor(logits.value, 1);
+        _ai_grad := (_ai_probs - _ai_one_hot) / _ai_n;
+        _ai_accumulate(logits, g * _ai_grad);
+        -> true;
+    };
+    -> _ai_node(tensor(_ai_loss_value, device(logits.value)),
+                [logits], _ai_backward);
+};
+
+// ---------------------------------------------------------------------
+// Layers and models
+// ---------------------------------------------------------------------
+
+// xavier(fan_in, fan_out, device) — weight init that keeps signal
+// size steady through a layer (Glorot): randn scaled by
+// sqrt(2 / (in + out)). Good init is half of training.
+xavier(fan_in, fan_out, device_name := nil) ==> {
+    _ai_scale := sqrt(2 / (fan_in + fan_out));
+    when device_name == nil { -> randn([fan_in, fan_out]) * _ai_scale; }
+    -> randn([fan_in, fan_out], device_name) * _ai_scale;
+};
+
+// he(fan_in, fan_out, device) — init tuned for relu layers:
+// randn scaled by sqrt(2 / fan_in).
+he(fan_in, fan_out, device_name := nil) ==> {
+    _ai_scale := sqrt(2 / fan_in);
+    when device_name == nil { -> randn([fan_in, fan_out]) * _ai_scale; }
+    -> randn([fan_in, fan_out], device_name) * _ai_scale;
+};
+
+// linear(fan_in, fan_out) — one fully-connected layer:
+// y = x @ W + b. linear(in, out, "gpu") builds it on GPU.
+// The layer is a map with w, b, and forward(x).
+linear(fan_in, fan_out, device_name := nil) ==> {
+    when not (fan_in is num) or not (fan_out is num) or
+         fan_in < 1 or fan_out < 1 {
+        throw "linear expects positive sizes — example: AI.linear(784, 128)";
+    }
+    _ai_w := variable(he(fan_in, fan_out, device_name), device_name);
+    _ai_b := variable(zeros([fan_out]), device_name);
+    _ai_layer := %{"kind": "linear", "w": _ai_w, "b": _ai_b,
+                   "fan_in": fan_in, "fan_out": fan_out};
+    _ai_layer["forward"] <- (x) ==> add(matmul(x, _ai_layer.w), _ai_layer.b);
+    -> _ai_layer;
+};
+
+// relu_layer() / sigmoid_layer() / tanh_layer() / gelu_layer() —
+// activation layers for sequential(...).
+relu_layer() ==> %{"kind": "relu", "forward": (x) ==> relu(x)};
+sigmoid_layer() ==> %{"kind": "sigmoid", "forward": (x) ==> sigmoid(x)};
+tanh_layer() ==> %{"kind": "tanh", "forward": (x) ==> tanh_act(x)};
+gelu_layer() ==> %{"kind": "gelu", "forward": (x) ==> gelu(x)};
+
+// sequential(layers) — run layers in order: the classic stack.
+sequential(layers) ==> {
+    when not (layers is arr) or len(layers) == 0 {
+        throw "sequential expects a non-empty array of layers";
+    }
+    _ai_model := %{"kind": "sequential", "layers": layers};
+    _ai_model["forward"] <- (x) ==> {
+        _ai_h <- x;
+        repeat _ai_layer in layers { _ai_h <- _ai_layer.forward(_ai_h); }
+        -> _ai_h;
+    };
+    -> _ai_model;
+};
+
+// mlp(sizes) — a multi-layer perceptron in one line:
+// AI.mlp([784, 128, 10]) is linear-relu-linear-relu-linear.
+// AI.mlp(sizes, "gpu") builds every weight on the GPU.
+mlp(sizes, device_name := nil) ==> {
+    when not (sizes is arr) or len(sizes) < 2 {
+        throw "mlp expects layer sizes — example: AI.mlp([2, 16, 2])";
+    }
+    _ai_layers <- [];
+    _ai_i <- 0;
+    until _ai_i >= len(sizes) - 1 {
+        push(_ai_layers, linear(sizes[_ai_i], sizes[_ai_i + 1], device_name));
+        when _ai_i < len(sizes) - 2 { push(_ai_layers, relu_layer()); }
+        _ai_i <- _ai_i + 1;
+    }
+    -> sequential(_ai_layers);
+};
+
+// params_of(model) — every trainable variable in a layer/model,
+// in order. Hand this to an optimizer and zero_grad.
+params_of(model) ==> {
+    when model.kind == "linear" { -> [model.w, model.b]; }
+    when model.kind == "sequential" {
+        _ai_params <- [];
+        repeat _ai_layer in model.layers {
+            repeat _ai_p in params_of(_ai_layer) { push(_ai_params, _ai_p); }
+        }
+        -> _ai_params;
+    }
+    -> [];
+};
+
+// count_params(model) — how many numbers the model learns.
+count_params(model) ==> {
+    _ai_total <- 0;
+    repeat _ai_p in params_of(model) { _ai_total <- _ai_total + numel(_ai_p.value); }
+    -> _ai_total;
+};
+
+// ---------------------------------------------------------------------
+// Optimizers
+// ---------------------------------------------------------------------
+
+// sgd(params, lr) — stochastic gradient descent with momentum:
+// velocity keeps 90% of its direction each step, which rolls
+// through small bumps instead of stalling on them.
+sgd(params, lr) ==> {
+    when not (lr is num) or lr <= 0 {
+        throw "sgd learning rate must be a positive number — example: AI.sgd(params, 0.01)";
+    }
+    _ai_velocity <- [];
+    repeat _ai_p in params { push(_ai_velocity, zeros(shape(_ai_p.value), device(_ai_p.value))); }
+    _ai_opt := %{"kind": "sgd", "lr": lr};
+    _ai_opt["step"] <- () ==> {
+        _ai_i <- 0;
+        repeat _ai_p in params {
+            when _ai_p.grad != nil {
+                _ai_velocity[_ai_i] <- _ai_velocity[_ai_i] * 0.9 - _ai_p.grad * lr;
+                _ai_p["value"] <- _ai_p.value + _ai_velocity[_ai_i];
+            }
+            _ai_i <- _ai_i + 1;
+        }
+        -> true;
+    };
+    -> _ai_opt;
+};
+
+// adam(params, lr) — Adam: per-number adaptive learning rates
+// with momentum. The default choice for most training; lr 0.001
+// to 0.01 is the usual range.
+adam(params, lr) ==> {
+    when not (lr is num) or lr <= 0 {
+        throw "adam learning rate must be a positive number — example: AI.adam(params, 0.01)";
+    }
+    _ai_m <- [];
+    _ai_v <- [];
+    repeat _ai_p in params {
+        push(_ai_m, zeros(shape(_ai_p.value), device(_ai_p.value)));
+        push(_ai_v, zeros(shape(_ai_p.value), device(_ai_p.value)));
+    }
+    _ai_state := %{"t": 0};
+    _ai_opt := %{"kind": "adam", "lr": lr};
+    _ai_opt["step"] <- () ==> {
+        _ai_state["t"] <- _ai_state.t + 1;
+        _ai_t := _ai_state.t;
+        _ai_i <- 0;
+        repeat _ai_p in params {
+            when _ai_p.grad != nil {
+                _ai_m[_ai_i] <- _ai_m[_ai_i] * 0.9 + _ai_p.grad * 0.1;
+                _ai_v[_ai_i] <- _ai_v[_ai_i] * 0.999 +
+                                (_ai_p.grad * _ai_p.grad) * 0.001;
+                _ai_m_hat := _ai_m[_ai_i] / (1 - pow(0.9, _ai_t));
+                _ai_v_hat := _ai_v[_ai_i] / (1 - pow(0.999, _ai_t));
+                _ai_p["value"] <- _ai_p.value -
+                    lr * _ai_m_hat / (_ai_sqrt(_ai_v_hat) + 0.00000001);
+            }
+            _ai_i <- _ai_i + 1;
+        }
+        -> true;
+    };
+    -> _ai_opt;
+};
+
+// ---------------------------------------------------------------------
+// Data: make it, split it, batch it, judge it
+// ---------------------------------------------------------------------
+
+_ai_shuffle_indices(n) ==> {
+    _ai_idx <- [];
+    _ai_i <- 0;
+    until _ai_i >= n { push(_ai_idx, _ai_i); _ai_i <- _ai_i + 1; }
+    _ai_i <- n - 1;
+    until _ai_i <= 0 {
+        _ai_j := floor(random() * (_ai_i + 1));
+        _ai_tmp := _ai_idx[_ai_i];
+        _ai_idx[_ai_i] <- _ai_idx[_ai_j];
+        _ai_idx[_ai_j] <- _ai_tmp;
+        _ai_i <- _ai_i - 1;
+    }
+    -> _ai_idx;
+};
+
+_ai_take_rows(x, indices) ==> {
+    _ai_rows <- [];
+    repeat _ai_i in indices { push(_ai_rows, to_list(x[_ai_i])); }
+    -> tensor(_ai_rows, device(x));
+};
+
+// blobs(n, classes := nil, spread := nil) — Gaussian clusters, the friendly
+// first classification problem. Returns %{"x": tensor, "y": labels}.
+// Call set_seed(...) first for reproducible data.
+blobs(n, classes := nil, spread := nil) ==> {
+    when classes == nil { classes <- 3; }
+    when spread == nil { spread <- 0.6; }
+    _ai_centers := randn([classes, 2]) * 3;
+    _ai_rows <- [];
+    _ai_labels <- [];
+    _ai_i <- 0;
+    until _ai_i >= n {
+        _ai_class := _ai_i % classes;
+        _ai_point := _ai_centers[_ai_class] + randn([2]) * spread;
+        push(_ai_rows, to_list(_ai_point));
+        push(_ai_labels, _ai_class);
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_order := _ai_shuffle_indices(n);
+    _ai_x_rows <- [];
+    _ai_y <- [];
+    repeat _ai_j in _ai_order {
+        push(_ai_x_rows, _ai_rows[_ai_j]);
+        push(_ai_y, _ai_labels[_ai_j]);
+    }
+    -> %{"x": tensor(_ai_x_rows), "y": _ai_y};
+};
+
+// moons(n, noise := nil) — two interleaving half-moons. A straight line
+// cannot separate them; a small MLP can. The classic proof that
+// hidden layers earn their keep.
+moons(n, noise := nil) ==> {
+    when noise == nil { noise <- 0.1; }
+    _ai_half := floor(n / 2);
+    _ai_rows <- [];
+    _ai_labels <- [];
+    _ai_i <- 0;
+    until _ai_i >= _ai_half {
+        _ai_angle := random() * PI;
+        push(_ai_rows, [cos(_ai_angle), sin(_ai_angle)]);
+        push(_ai_labels, 0);
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_i <- 0;
+    until _ai_i >= n - _ai_half {
+        _ai_angle := random() * PI;
+        push(_ai_rows, [1 - cos(_ai_angle), 0.5 - sin(_ai_angle)]);
+        push(_ai_labels, 1);
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_x := tensor(_ai_rows) + randn([n, 2]) * noise;
+    _ai_order := _ai_shuffle_indices(n);
+    _ai_y <- [];
+    repeat _ai_j in _ai_order { push(_ai_y, _ai_labels[_ai_j]); }
+    -> %{"x": _ai_take_rows(_ai_x, _ai_order), "y": _ai_y};
+};
+
+// circles(n, noise := nil) — one ring inside another: radius decides.
+circles(n, noise := nil) ==> {
+    when noise == nil { noise <- 0.08; }
+    _ai_half := floor(n / 2);
+    _ai_rows <- [];
+    _ai_labels <- [];
+    _ai_i <- 0;
+    until _ai_i >= _ai_half {
+        _ai_angle := random() * TAU;
+        push(_ai_rows, [cos(_ai_angle), sin(_ai_angle)]);
+        push(_ai_labels, 0);
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_i <- 0;
+    until _ai_i >= n - _ai_half {
+        _ai_angle := random() * TAU;
+        push(_ai_rows, [0.45 * cos(_ai_angle), 0.45 * sin(_ai_angle)]);
+        push(_ai_labels, 1);
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_x := tensor(_ai_rows) + randn([n, 2]) * noise;
+    _ai_order := _ai_shuffle_indices(n);
+    _ai_y <- [];
+    repeat _ai_j in _ai_order { push(_ai_y, _ai_labels[_ai_j]); }
+    -> %{"x": _ai_take_rows(_ai_x, _ai_order), "y": _ai_y};
+};
+
+// split_data(x, y, train_ratio := nil) — shuffle and split into train
+// and test, so accuracy is measured on data the model never saw.
+// Returns %{"x_train", "y_train", "x_test", "y_test"}.
+split_data(x, y, train_ratio := nil) ==> {
+    when not (x is tensor) or not (y is arr) {
+        throw "split_data expects (tensor x, array y, ratio)";
+    }
+    when train_ratio == nil { train_ratio <- 0.8; }
+    _ai_n := shape(x)[0];
+    _ai_order := _ai_shuffle_indices(_ai_n);
+    _ai_cut := floor(_ai_n * train_ratio);
+    _ai_train_idx <- [];
+    _ai_test_idx <- [];
+    _ai_y_train <- [];
+    _ai_y_test <- [];
+    _ai_i <- 0;
+    repeat _ai_j in _ai_order {
+        when _ai_i < _ai_cut {
+            push(_ai_train_idx, _ai_j); push(_ai_y_train, y[_ai_j]);
+        } else {
+            push(_ai_test_idx, _ai_j); push(_ai_y_test, y[_ai_j]);
+        }
+        _ai_i <- _ai_i + 1;
+    }
+    -> %{"x_train": _ai_take_rows(x, _ai_train_idx), "y_train": _ai_y_train,
+         "x_test": _ai_take_rows(x, _ai_test_idx), "y_test": _ai_y_test};
+};
+
+// batches(x, y, size) — cut data into mini-batches (shuffled),
+// each %{"x": tensor, "y": labels}. Training on batches instead
+// of everything at once is how real models learn from big data.
+batches(x, y, size) ==> {
+    when not (x is tensor) or not (y is arr) or size < 1 {
+        throw "batches expects (tensor x, array y, batch size)";
+    }
+    _ai_n := shape(x)[0];
+    _ai_order := _ai_shuffle_indices(_ai_n);
+    _ai_out <- [];
+    _ai_start <- 0;
+    until _ai_start >= _ai_n {
+        _ai_idx <- [];
+        _ai_labels <- [];
+        _ai_i <- _ai_start;
+        until _ai_i >= _ai_n or _ai_i >= _ai_start + size {
+            push(_ai_idx, _ai_order[_ai_i]);
+            push(_ai_labels, y[_ai_order[_ai_i]]);
+            _ai_i <- _ai_i + 1;
+        }
+        push(_ai_out, %{"x": _ai_take_rows(x, _ai_idx), "y": _ai_labels});
+        _ai_start <- _ai_start + size;
+    }
+    -> _ai_out;
+};
+
+// predict(logits) — the winning class per row, as an array.
+predict(logits) ==> {
+    when not (logits is tensor) or ndim(logits) != 2 {
+        throw "predict expects logits shaped [batch, classes]";
+    }
+    -> to_list(argmax(logits, 1));
+};
+
+// accuracy(logits, labels) — fraction of rows predicted right,
+// 0..1. Measure this on test data, not training data.
+accuracy(logits, labels) ==> {
+    _ai_pred := predict(logits);
+    when len(_ai_pred) != len(labels) or len(labels) == 0 {
+        throw "accuracy needs one label per row";
+    }
+    _ai_right <- 0;
+    _ai_i <- 0;
+    repeat _ai_label in labels {
+        when _ai_pred[_ai_i] == _ai_label { _ai_right <- _ai_right + 1; }
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_right / len(labels);
+};
+
+// confusion(logits, labels, classes) — a tensor where row r,
+// column c counts "true class r, predicted c". The diagonal is
+// what you want to see filled.
+confusion(logits, labels, classes) ==> {
+    _ai_pred := predict(logits);
+    _ai_counts <- zeros([classes, classes]);
+    _ai_i <- 0;
+    repeat _ai_label in labels {
+        _ai_row <- _ai_counts[_ai_label];
+        _ai_row[_ai_pred[_ai_i]] <- _ai_row[_ai_pred[_ai_i]] + 1;
+        _ai_counts[_ai_label] <- _ai_row;
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_counts;
+};
+
+// ---------------------------------------------------------------------
+// Training loop
+// ---------------------------------------------------------------------
+
+// train(epochs, loss_fn, optimizer, params, log_every := nil) — the
+// honest loop: zero grads, forward, backward, step, repeat.
+// loss_fn() returns a scalar loss variable. Returns the loss
+// history (one number per epoch) so progress is data, not vibes.
+train(epochs, loss_fn, optimizer, params, log_every := nil) ==> {
+    _ai_history <- [];
+    _ai_epoch <- 1;
+    until _ai_epoch > epochs {
+        zero_grad(params);
+        _ai_loss := loss_fn();
+        backward(_ai_loss);
+        optimizer.step();
+        push(_ai_history, item(_ai_loss.value));
+        when log_every != nil and log_every > 0 and
+             _ai_epoch % log_every == 0 {
+            print("epoch", _ai_epoch, "loss", item(_ai_loss.value));
+        }
+        _ai_epoch <- _ai_epoch + 1;
+    }
+    -> _ai_history;
+};

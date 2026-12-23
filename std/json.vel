@@ -130,7 +130,8 @@ stringify_pretty(v, indent := "  ") ==> {
              type(value) != "num" and type(value) != "str" and
              type(value) != "arr" and type(value) != "map" and
              type(value) != "set" and type(value) != "fn" and
-             type(value) != "range" and has(value, "__record") {
+             type(value) != "range" and type(value) != "tensor" and
+             has(value, "__record") {
             _json_keys := keys(value);
             _json_values := values(value);
             _json_parts <- [];

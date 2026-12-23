@@ -1,0 +1,7 @@
+// Benchmark: native tensor matmul, 256x256 @ 256x256, 20 times.
+// Expected output: matmul 256x256 x20 mean 256
+a := ones([256, 256]);
+b := ones([256, 256]);
+out <- a;
+repeat 20 times { out <- a @ b; }
+print("matmul 256x256 x20 mean", round(mean(out) * 1000) / 1000);

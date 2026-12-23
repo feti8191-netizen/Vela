@@ -1,0 +1,29 @@
+// 81_tensors — Vela's AI number blocks.
+//
+// A tensor is a shape plus numbers in one fast flat block, like
+// NumPy arrays and PyTorch tensors. Run from the repo root:
+//   ./vela examples/81_tensors.vel
+
+import "std/tensor.vel" as T;
+
+weights := tensor([[1, 2], [3, 4]]);
+inputs := tensor([[5, 6], [7, 8]]);
+
+print(weights);
+print("matmul @ :", weights @ inputs);       // [[19, 22], [43, 50]]
+print("broadcast:", weights + tensor([10, 20]));
+print("scalar   :", weights * 2 + 1);
+print("shape    :", shape(weights), "ndim", ndim(weights),
+      "numbers", numel(weights), "device", device(weights));
+print("row sums :", sum(weights, 1));
+print("col mean :", mean(weights, 0));
+print("transpose:", transpose(weights));
+print("relu     :", relu(tensor([-2, 0, 3])));
+print("softmax  :", softmax(tensor([[1, 2, 3]]), 1));
+print(T.describe(weights));
+print("gpu available:", gpu_available());
+print("gpu info:", gpu_info());
+
+// Seeded random tensors are reproducible: same seed, same numbers.
+set_seed(42);
+print("randn seed 42:", randn([2, 3]));

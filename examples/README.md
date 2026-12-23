@@ -130,3 +130,13 @@ These write `.bmp` files into the current directory.
 | [78_art_checker_bars.vel](78_art_checker_bars.vel) | Checkerboard and bars |
 | [79_art_draw_block.vel](79_art_draw_block.vel) | The `draw W by H { ... }` block |
 | [80_art_clean_style.vel](80_art_clean_style.vel) | Clean `draw`-block style |
+
+## Tensors and AI (81–85)
+
+| File | Shows |
+|------|-------|
+| [81_tensors.vel](81_tensors.vel) | Native tensors: matmul, broadcasting, reductions, devices, `gpu_info()` |
+| [82_ai_xor.vel](82_ai_xor.vel) | Train an MLP on XOR; gradcheck + loss falling to perfect predictions |
+| [83_ai_moons.vel](83_ai_moons.vel) | Moons classification, mini-batches, held-out test accuracy + confusion |
+| [84_ai_regression.vel](84_ai_regression.vel) | Learn `y = 3x - 2` from noisy data |
+| [85_ai_digits.vel](85_ai_digits.vel) | Read noisy 5×5 digit pictures with an MLP |

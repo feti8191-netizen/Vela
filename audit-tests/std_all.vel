@@ -1,5 +1,5 @@
 // =====================================================================
-// Vela std smoke + behaviour suite — all 33 std modules, exercised.
+// Vela std smoke + behaviour suite — all 35 std modules, exercised.
 //
 // WHY THIS FILE EXISTS
 // This file used to only IMPORT each module and print how many names
@@ -472,6 +472,38 @@ check("util: repeat_val builds a list",
       Util.repeat_val("x", 3) == ["x", "x", "x"]);
 done("util", Util);
 
-// Every one of the 33 modules must have been exercised above.
-check("std_all: all 33 modules exercised", modules_done == 33);
+// --- tensor: native AI number blocks through the std helpers ------
+import "std/tensor.vel" as TensorModule;
+check("tensor: matmul and broadcasting",
+      tensor([[1, 2], [3, 4]]) @ tensor([[5, 6], [7, 8]]) ==
+          tensor([[19, 22], [43, 50]]) and
+      tensor([[1, 2], [3, 4]]) + tensor([10, 20]) ==
+          tensor([[11, 22], [13, 24]]));
+check("tensor: helpers describe/trace/one_hot",
+      TensorModule.trace(tensor([[1, 2], [3, 4]])) == 5 and
+      TensorModule.one_hot([1], 3) == tensor([[0, 1, 0]]) and
+      len(TensorModule.describe(tensor([[1]]))) > 0);
+done("tensor", TensorModule);
+
+// --- ai: autograd + a model that actually learns XOR ---------------
+import "std/ai.vel" as AiModule;
+set_seed(42);
+ai_model := AiModule.mlp([2, 16, 2]);
+ai_x := tensor([[0, 0], [0, 1], [1, 0], [1, 1]]);
+ai_y := [0, 1, 1, 0];
+ai_params := AiModule.params_of(ai_model);
+ai_opt := AiModule.adam(ai_params, 0.05);
+ai_loss_fn() ==> AiModule.cross_entropy(
+    ai_model.forward(AiModule.constant(ai_x)), ai_y);
+check("ai: gradients pass finite-difference check",
+      AiModule.gradcheck(ai_loss_fn, ai_params[0]) < 0.000001);
+ai_history := AiModule.train(300, ai_loss_fn, ai_opt, ai_params);
+check("ai: xor training converges",
+      ai_history[len(ai_history) - 1] < 0.05 and
+      AiModule.accuracy(ai_model.forward(AiModule.constant(ai_x)).value,
+                        ai_y) == 1);
+done("ai", AiModule);
+
+// Every one of the 35 modules must have been exercised above.
+check("std_all: all 35 modules exercised", modules_done == 35);
 print("std_all:", passed, "checks passed across", modules_done, "modules");

@@ -1665,10 +1665,10 @@ print(Lib.double(21));
 
 Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single paste-and-run block like the others.)
 
-## E2. What ships in `std/` — all 33 modules
+## E2. What ships in `std/` — all 35 modules
 
 Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. There
-are 191 public functions across the 33 modules. This is the complete
+are 257 public functions across the 35 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
 list:
 
 | Module | Functions |
@@ -1805,13 +1805,14 @@ The repository ships its regression suites in `audit-tests/`. Run
 them from the repo root (so `std/...` imports resolve):
 
 ```bash
-./vela audit-tests/audit_suite.vel            # 195 checks in 30 sections
-./vela audit-tests/std_all.vel                # 80 behaviour checks, all 33 std modules
+./vela audit-tests/audit_suite.vel            # 203 checks in 31 sections
+./vela audit-tests/std_all.vel                # 84 behaviour checks, all 35 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
 ./vela audit-tests/scenarios_math.vel         # 113 checks
 ./vela audit-tests/scenarios_system.vel       # 82 checks
+./vela audit-tests/scenarios_ai.vel           # 64 checks: tensors, autograd, training
 ```
 
 `audit_suite.vel` pins individual promises (things that once broke:
@@ -2803,12 +2804,119 @@ Then, in order if you can:
 1. **Bindings** — Re-read Part A until `:=` / `<-` feels natural. Write five lines that only use names and `print`.
 2. **Decisions and loops** — Redo the Part B exercises without looking at the solutions.
 3. **Functions** — Write `double` and `sum_list` from memory, then a closure of your own.
-4. **Examples folder** — Run the numbered files in `examples/` in order (01–65, then art 70–80), from the repo root. Each one is a short, runnable demo of a feature from this tutorial.
+4. **Examples folder** — Run the numbered files in `examples/` in order (01–65, then art 70–80, then AI 81–85), from the repo root. Each one is a short, runnable demo of a feature from this tutorial.
 5. **Audit** — Run `examples/45_full_language_audit.vel` to see the language check itself.
 6. **Art** — Change colors and sizes in `examples/70_art_hello.vel` … `80_art_clean_style.vel` and open the BMP files.
 7. **Tests** — Import `std/check.vel` and `assert_eq` your own functions (E2).
 
 When something fails, read **What happened** and **How to fix** under the caret (`^`). The message usually names the rule (binding, canvas, nil math, keyword, …), and Part K translates the common ones.
+
+---
+
+# Part N — AI: tensors and training neural nets
+
+Vela can build and train real AI, PyTorch-style, in Vela syntax.
+Two pieces: the native **tensor** (fast number blocks, like NumPy
+arrays) and **`std/ai.vel`** (autograd, layers, losses, optimizers,
+datasets). This part builds up to training a neural net.
+
+## N1. Tensors are shape + numbers
+
+```vela
+x := tensor([[1, 2], [3, 4]]);
+print(shape(x));                 // [2, 2]
+print(x + 10);                   // tensor([[11, 12], [13, 14]])
+print(x + tensor([100, 200]));   // tensor([[101, 202], [103, 204]]) — row broadcasts
+print(x @ tensor([[1], [1]]));   // tensor([[3], [7]]) — @ is matmul
+print(mean(x), sum(x));          // 2.5 10
+print(transpose(x));             // tensor([[1, 3], [2, 4]])
+print(x[0], x[1][0]);            // tensor([1, 2]) 3
+```
+
+Rules that save you: shapes must agree or broadcast (a dimension of
+1 stretches); when they cannot, the error shows **both shapes** and
+how to fix the call. `zeros([2, 3])`, `ones(...)`, `randn([32, 10])`
+(with `set_seed(42)` first for reproducible randomness),
+`reshape`, `softmax`, `relu`, `sigmoid` are all built in.
+`std/tensor.vel` adds `describe`, `normalize`, `standardize`,
+`one_hot`, `cosine`, and friends.
+
+## N2. Variables remember: autograd
+
+A **variable** is a tensor plus a memory of how it was made.
+`AI.backward(loss)` fills every variable's `grad` with "how much
+would the loss change if this number moved" — the same idea
+PyTorch uses, and the reason training works at all.
+
+```vela
+import "std/ai.vel" as AI;
+
+w := AI.variable([[2.0]]);
+loss := AI.mse(AI.matmul(AI.constant(tensor([[3.0]])), w), tensor([[10.0]]));
+AI.backward(loss);
+print("loss:", loss.value);      // tensor(16)
+print("grad:", w.grad);          // tensor([[-24]]) — increase w, loss falls
+```
+
+## N3. Train your first neural net (XOR)
+
+XOR — answer 1 exactly when the inputs differ — cannot be solved
+by one straight line. A small MLP with a hidden layer learns it:
+
+```vela
+import "std/ai.vel" as AI;
+
+set_seed(42);
+model := AI.mlp([2, 16, 2]);
+x := tensor([[0, 0], [0, 1], [1, 0], [1, 1]]);
+y := [0, 1, 1, 0];
+params := AI.params_of(model);
+opt := AI.adam(params, 0.05);
+loss_fn() ==> AI.cross_entropy(model.forward(AI.constant(x)), y);
+history := AI.train(300, loss_fn, opt, params, 0);
+print("loss fell:", history[0] > history[len(history) - 1]);   // true
+logits := model.forward(AI.constant(x)).value;
+print("predictions:", AI.predict(logits));                      // [0, 1, 1, 0]
+print("accuracy:", AI.accuracy(logits, y));                     // 1
+```
+
+The training loop inside `AI.train` is the PyTorch loop in Vela
+words: zero the grads, forward, loss, `AI.backward`, `opt.step()`
+— repeat. Write it by hand once (example `83_ai_moons.vel` does,
+with mini-batches) so the magic becomes mechanics.
+
+## N4. Real workflow: data, split, judge honestly
+
+`AI.blobs`, `AI.moons`, and `AI.circles` make labelled data;
+`AI.split_data` holds back a test set the model never trains on;
+`AI.batches` shuffles mini-batches; `AI.accuracy` and
+`AI.confusion` judge the result. Always judge on held-out data —
+training accuracy alone proves memorization, not learning.
+Examples: `83_ai_moons.vel` (100% held-out), `84_ai_regression.vel`
+(recovers `y = 3x - 2`), `85_ai_digits.vel` (reads noisy 5×5 digit
+pictures).
+
+## N5. Devices: cpu and gpu
+
+Every tensor lives on a device: `tensor([[1]], "cpu")` (the
+default) or `"gpu"`. Build a model with `AI.mlp([2, 16, 2], "gpu")`
+and feed it GPU tensors and the same graph runs on the GPU
+backend (OpenCL, loaded at runtime). `gpu_available()` and
+`gpu_info()` report what actually answered; with no GPU driver,
+asking for `"gpu"` is a clean error with guidance — Vela never
+pretends the CPU is a GPU. Honest status: the GPU backend is
+implemented but not yet verified on GPU hardware; CPU training is
+fully verified (gradients checked against finite differences,
+`AI.gradcheck`).
+
+### Exercises — Part N
+
+1. Make `tensor([[1, 2], [3, 4]])` and print its row means with
+   `mean(x, 1)`. (Answer: `tensor([1.5, 3.5])`.)
+2. Change the XOR net to `AI.mlp([2, 4, 2])` and train 500 epochs.
+   Does it still reach accuracy 1?
+3. Train on `AI.circles(300, 0.05)` with a train/test split and
+   print the confusion matrix. Which class is harder?
 
 ---
 
@@ -2821,7 +2929,7 @@ When something fails, read **What happened** and **How to fix** under the caret 
 | `explain.md` | Narrative language notes |
 | `SPEC.md` | Working behavior specification |
 | `ROADMAP.md` | What is done vs later |
-| `examples/` | Runnable programs (01–65, art 70–80, plus `utils_mod.vel`) |
-| `std/` | The 33 standard modules (E2) |
+| `examples/` | Runnable programs (01–65, art 70–80, AI 81–85, plus `utils_mod.vel`) |
+| `std/` | The 35 standard modules (E2) |
 
 Vela is large; you do not need every builtin on day one. Master **names, control flow, functions, collections, and errors** first — then art and `std/` become tools on top of the same rules.

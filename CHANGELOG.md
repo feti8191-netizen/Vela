@@ -6,6 +6,53 @@ the scenario suites pass before a change is recorded here).
 
 ## Unreleased
 
+Vela AI (2026-12-23): tensors, autograd, and neural-net training in
+Vela's own syntax — PyTorch-shaped, honestly scoped.
+
+### Added
+
+- Native **tensor** value: shape + contiguous doubles + device,
+  broadcasting arithmetic, `@` matmul (incl. batched), reductions,
+  reshape/transpose/squeeze/unsqueeze/concat, indexing/slicing/row
+  assignment/iteration/spread, `set_seed`/`rand_tensor`/`randn`,
+  `relu`/`sigmoid`/`tanh`/stable `softmax`, shape/device errors
+  showing both shapes and how to fix the call. 38 new builtins
+  (177 total).
+- `std/ai.vel` (52 functions): reverse-mode autograd, linear/
+  sequential/MLP layers, activations, MSE/cross-entropy, SGD with
+  momentum and Adam, finite-difference `gradcheck`, blobs/moons/
+  circles datasets, train/test split, mini-batches, predict/
+  accuracy/confusion, training-loop helper.
+- `std/tensor.vel` (14 functions): describe, normalize, standardize,
+  diag/trace, cosine, distance, one_hot, all_close, …
+- Examples 81–85 (tensors, XOR, moons, regression, digits — all
+  train to measured accuracy), `audit-tests/scenarios_ai.vel`
+  (64 checks), tensor/training benchmarks, TUTORIAL Part N,
+  SPEC §13.10. Standard library is now 35 modules / 257 public
+  functions; audit suite 203 checks in 31 sections.
+- **GPU device**: OpenCL backend loaded dynamically (broadcast,
+  unary, matmul, transpose, axis-sum kernels; FP64 or FP32 by
+  device) behind `tensor(..., "gpu")` / `AI.mlp(..., "gpu")`, with
+  honest `gpu_available()`/`gpu_info()`. Implemented but
+  **unverified on GPU hardware** — no GPU on the dev machine;
+  requesting `"gpu"` without a driver errors cleanly, never a
+  silent CPU pretend.
+
+### Fixed
+
+- Module-private names leaked: `_`-prefixed helpers (e.g.
+  `rand._trunc0`, all of `std/ai.vel`'s internals) were exported by
+  namespace/selective/bare imports. Names starting with `_` are now
+  private to their module, as documented.
+- `concat(tensor, tensor)` silently returned a list of two tensors;
+  it now throws with guidance toward `concat([a, b], axis)`.
+- Spread `[...t]` rejected tensors; it now spreads rows like
+  iteration. `std/json` `stringify_pretty` crashed on tensors
+  (mistook them for records); tensors now render as nested arrays.
+
+
+## Earlier unreleased (2026-12-22)
+
 Deep session 2026-12-22: import search path, committed benchmarks, and
 a crash/hang/silent-wrong-answer sweep (audit suite now 195 checks in
 30 sections).

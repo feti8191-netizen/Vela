@@ -1,0 +1,203 @@
+// std/tensor — friendly helpers on top of Vela's native tensor.
+//
+// The tensor itself is built into the language (tensor([...]),
+// zeros, ones, randn, @ for matmul, broadcasting + - * /), because
+// training needs native speed. This module adds the readable
+// helpers a person reaches for while exploring data:
+//
+//     import "std/tensor.vel" as T;
+//     x := tensor([[1, 2], [3, 4]]);
+//     T.describe(x)        // "tensor shape [2, 2] on cpu, mean 2.5"
+//     T.normalize(x)       // every row scaled to length 1
+//     T.trace(x)           // 5
+//
+// Conventions (same as every std module): bad input throws a named
+// error instead of guessing; inputs are never changed.
+
+_tensor_need(name, x) ==> {
+    when not (x is tensor) {
+        throw name + " expects a tensor, got " + type(x) +
+              " — make one with tensor([...])";
+    }
+    -> true;
+};
+
+// shape_text(x) — the shape as readable text: "[32, 10]".
+shape_text(x) ==> {
+    _tensor_need("shape_text", x);
+    _tensor_parts <- [];
+    repeat _tensor_d in shape(x) { push(_tensor_parts, str(_tensor_d)); }
+    -> "[" + join(_tensor_parts, ", ") + "]";
+};
+
+// describe(x) — one honest line about a tensor: shape, device,
+// mean, smallest and largest value. Empty tensors say so.
+describe(x) ==> {
+    _tensor_need("describe", x);
+    when numel(x) == 0 {
+        -> "tensor shape " + shape_text(x) + " on " + device(x) + ", empty";
+    }
+    -> "tensor shape " + shape_text(x) + " on " + device(x) +
+       ", mean " + str(mean(x)) +
+       ", min " + str(tensor_min(x)) +
+       ", max " + str(tensor_max(x));
+};
+
+// is_square(x) — true when x is 2-D with equal rows and columns.
+is_square(x) ==> {
+    _tensor_need("is_square", x);
+    -> ndim(x) == 2 and shape(x)[0] == shape(x)[1];
+};
+
+// diag(x) — the diagonal of a 2-D tensor as a 1-D tensor:
+// diag(tensor([[1, 2], [3, 4]])) is tensor([1, 4]).
+diag(x) ==> {
+    _tensor_need("diag", x);
+    when ndim(x) != 2 {
+        throw "diag expects a 2-D tensor, got shape " + shape_text(x);
+    }
+    _tensor_n := min(shape(x)[0], shape(x)[1]);
+    _tensor_out <- zeros([_tensor_n], device(x));
+    _tensor_i <- 0;
+    until _tensor_i >= _tensor_n {
+        _tensor_out[_tensor_i] <- x[_tensor_i][_tensor_i];
+        _tensor_i <- _tensor_i + 1;
+    }
+    -> _tensor_out;
+};
+
+// trace(x) — sum of the diagonal: trace([[1,2],[3,4]]) is 5.
+trace(x) ==> sum(diag(x));
+
+// l2_norm(x) — the length of the tensor as one long arrow:
+// sqrt of the sum of squares. l2_norm(tensor([3, 4])) is 5.
+l2_norm(x) ==> {
+    _tensor_need("l2_norm", x);
+    -> sqrt(sum(x * x));
+};
+
+// normalize(x) — scale so the whole tensor has length 1.
+// A zero tensor stays zero (there is no direction to keep).
+normalize(x) ==> {
+    _tensor_need("normalize", x);
+    _tensor_len := l2_norm(x);
+    when _tensor_len == 0 { -> x; }
+    -> x / _tensor_len;
+};
+
+// normalize_rows(x) — scale every row of a 2-D tensor to length 1,
+// the shape text embeddings and attention rows want. Zero rows
+// stay zero instead of becoming nan.
+normalize_rows(x) ==> {
+    _tensor_need("normalize_rows", x);
+    when ndim(x) != 2 {
+        throw "normalize_rows expects a 2-D tensor, got shape " + shape_text(x);
+    }
+    _tensor_lengths := sqrt(sum(x * x, 1, true));
+    // rows with length 0 divide by 1 instead of 0
+    _tensor_rows <- [];
+    repeat _tensor_len in flatten(_tensor_lengths) {
+        when _tensor_len == 0 { push(_tensor_rows, [1]); }
+        else { push(_tensor_rows, [_tensor_len]); }
+    }
+    -> x / tensor(_tensor_rows, device(x));
+};
+
+// standardize(x) — shift/scale each column to mean 0, spread 1,
+// the first thing to do to raw features before training.
+// Returns a map: %{"x": standardized, "mean": ..., "std": ...}
+// so the same shift can be applied to new data later.
+standardize(x) ==> {
+    _tensor_need("standardize", x);
+    when ndim(x) != 2 {
+        throw "standardize expects a 2-D tensor of rows, got shape " + shape_text(x);
+    }
+    _tensor_mean := mean(x, 0, true);
+    _tensor_centered := x - _tensor_mean;
+    _tensor_var := mean(_tensor_centered * _tensor_centered, 0, true);
+    _tensor_std <- sqrt(_tensor_var);
+    // a constant column has std 0; dividing by 1 keeps it at 0
+    _tensor_safe <- [];
+    repeat _tensor_s in flatten(_tensor_std) {
+        when _tensor_s == 0 { push(_tensor_safe, 1); }
+        else { push(_tensor_safe, _tensor_s); }
+    }
+    _tensor_std_safe := reshape(tensor(_tensor_safe, device(x)), [1, shape(x)[1]]);
+    -> %{"x": _tensor_centered / _tensor_std_safe,
+         "mean": _tensor_mean, "std": _tensor_std};
+};
+
+// cosine(a, b) — how alike two 1-D tensors point: 1 same
+// direction, 0 unrelated, -1 opposite. Zero vectors give 0.
+cosine(a, b) ==> {
+    _tensor_need("cosine", a);
+    _tensor_need("cosine", b);
+    when shape(a) != shape(b) {
+        throw "cosine expects the same shape, got " + shape_text(a) +
+              " and " + shape_text(b);
+    }
+    _tensor_denom := l2_norm(a) * l2_norm(b);
+    when _tensor_denom == 0 { -> 0; }
+    -> sum(a * b) / _tensor_denom;
+};
+
+// distance(a, b) — straight-line distance between two tensors
+// of the same shape: distance([0,0], [3,4]) is 5.
+distance(a, b) ==> {
+    _tensor_need("distance", a);
+    _tensor_need("distance", b);
+    when shape(a) != shape(b) {
+        throw "distance expects the same shape, got " + shape_text(a) +
+              " and " + shape_text(b);
+    }
+    -> l2_norm(a - b);
+};
+
+// column(x, j) — one column of a 2-D tensor as a 1-D tensor.
+column(x, j) ==> {
+    _tensor_need("column", x);
+    when ndim(x) != 2 {
+        throw "column expects a 2-D tensor, got shape " + shape_text(x);
+    }
+    -> flatten(transpose(x)[j]);
+};
+
+// one_hot(labels, classes) — turn class numbers into rows that
+// are 1 at the class and 0 elsewhere, the target shape a
+// classifier trains against: one_hot([0, 2], 3) is
+// tensor([[1, 0, 0], [0, 0, 1]]).
+one_hot(labels, classes) ==> {
+    when not (labels is arr) {
+        throw "one_hot expects an array of class numbers, got " + type(labels);
+    }
+    when not (classes is num) or classes < 1 or classes != floor(classes) {
+        throw "one_hot classes must be a whole number of 1 or more";
+    }
+    _tensor_out <- zeros([len(labels), classes]);
+    _tensor_i <- 0;
+    repeat _tensor_label in labels {
+        when not (_tensor_label is num) or _tensor_label < 0 or
+             _tensor_label >= classes or _tensor_label != floor(_tensor_label) {
+            throw "one_hot label " + str(_tensor_label) +
+                  " is not a class from 0 to " + str(classes - 1);
+        }
+        _tensor_row <- zeros([classes]);
+        _tensor_row[_tensor_label] <- 1;
+        _tensor_out[_tensor_i] <- _tensor_row;
+        _tensor_i <- _tensor_i + 1;
+    }
+    -> _tensor_out;
+};
+
+// all_close(a, b, tolerance) — true when two tensors have the
+// same shape and every pair of numbers is within tolerance.
+// This is how trained results are checked honestly, since
+// floating point rarely lands on the exact digit.
+all_close(a, b, tolerance) ==> {
+    _tensor_need("all_close", a);
+    _tensor_need("all_close", b);
+    when shape(a) != shape(b) { -> false; }
+    _tensor_diff := abs(a - b);
+    when numel(_tensor_diff) == 0 { -> true; }
+    -> tensor_max(_tensor_diff) <= tolerance;
+};
