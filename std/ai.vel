@@ -32,12 +32,19 @@
 // on the GPU backend. Asking for "gpu" with no GPU present is a
 // clean error, never a silent CPU pretend.
 //
+// Round 2 (your own data + checkpoints): AI.load_csv / load_json /
+// load_jsonl / text_dataset turn files into training tensors, and
+// AI.save(model, "brain.vela-model") / AI.load(...) save and reload
+// architecture + exact weights (+ optimizer state if given).
+//
 // Conventions: bad input throws a named error; data tensors are
-// never changed in place except parameter values during opt.step().
+// never changed in place except parameter values during opt.step(),
+// load_weights, and load_optimizer (those exist to change them).
 
 import "tensor.vel" as _T;
 
 _ai_next_id <- 0;
+_ai_no_grad <- false;
 _ai_tanh := tanh;
 _ai_exp := exp;
 _ai_log := log;
@@ -54,8 +61,10 @@ _ai_reshape_tensor := reshape;
 
 _ai_node(value, parents, backward_fn) ==> {
     _ai_next_id <- _ai_next_id + 1;
+    when _ai_no_grad { parents <- []; backward_fn <- nil; }
     -> %{"__ai": true, "id": _ai_next_id, "value": value,
-         "grad": nil, "parents": parents, "backward": backward_fn};
+         "grad": nil, "parents": parents, "backward": backward_fn,
+         "requires_grad": true, "consumed": false};
 };
 
 _ai_as_tensor(data, device_name) ==> {
@@ -63,7 +72,9 @@ _ai_as_tensor(data, device_name) ==> {
         when device_name != nil and device(data) != device_name {
             -> to_device(data, device_name);
         }
-        -> data;
+        // copy: a variable owns its numbers — mutating the tensor
+        // you passed in must not silently change the model
+        -> _ai_reshape_tensor(flatten(data), shape(data));
     }
     when device_name == nil { -> tensor(data); }
     -> tensor(data, device_name);
@@ -72,15 +83,19 @@ _ai_as_tensor(data, device_name) ==> {
 // variable(data) — a trainable tensor: weights, biases, anything
 // the optimizer may move. data is a tensor, nested arrays, or a
 // number. variable(data, "gpu") puts it on the GPU.
-variable(data, device_name := nil) ==> {
-    // device_name may be omitted by callers using the 1-arg form
-    // through the wrapper below; direct calls pass nil for CPU.
-    -> _ai_node(_ai_as_tensor(data, device_name), [], nil);
+variable(data, device_name := nil, trainable := true) ==> {
+    _ai_var := _ai_node(_ai_as_tensor(data, device_name), [], nil);
+    when trainable == false { _ai_var["requires_grad"] <- false; }
+    -> _ai_var;
 };
 
 // constant(data) — data the model reads but never changes:
 // inputs and targets. Same shape as variable, clearer intent.
-constant(data, device_name := nil) ==> variable(data, device_name);
+constant(data, device_name := nil) ==> {
+    _ai_var := variable(data, device_name);
+    _ai_var["requires_grad"] <- false;
+    -> _ai_var;
+};
 
 // is_variable(x) — true for AI variables/constants.
 is_variable(x) ==> x is map and x["__ai"] == true;
@@ -111,6 +126,7 @@ _ai_need(name, x) ==> {
 };
 
 _ai_accumulate(node, grad_tensor) ==> {
+    when node.requires_grad == false { -> true; }
     when node.grad == nil { node["grad"] <- grad_tensor; }
     else { node["grad"] <- node.grad + grad_tensor; }
     -> true;
@@ -309,17 +325,26 @@ gelu(a) ==> {
 // gradients, for building custom losses.
 exp_act(a) ==> {
     _ai_need("exp_act", a);
+    when numel(a.value) > 0 and tensor_max(a.value) > 709 {
+        throw "exp_act: input above 709 overflows to inf — subtract the max first (softmax/log_softmax do this for you)";
+    }
     _ai_out_value := _ai_exp(a.value);
     _ai_backward(g) ==> { _ai_accumulate(a, g * _ai_out_value); -> true; };
     -> _ai_node(_ai_out_value, [a], _ai_backward);
 };
 log_act(a) ==> {
     _ai_need("log_act", a);
+    when numel(a.value) > 0 and tensor_min(a.value) <= 0 {
+        throw "log_act: log of zero or a negative number is undefined — clip inputs above 0 first, e.g. AI.clip_act(x, 0.000001, 1000000)";
+    }
     _ai_backward(g) ==> { _ai_accumulate(a, g / a.value); -> true; };
     -> _ai_node(_ai_log(a.value), [a], _ai_backward);
 };
 sqrt_act(a) ==> {
     _ai_need("sqrt_act", a);
+    when numel(a.value) > 0 and tensor_min(a.value) < 0 {
+        throw "sqrt_act: sqrt of a negative number is undefined — check the input, or add a small eps";
+    }
     _ai_out_value := _ai_sqrt(a.value);
     _ai_backward(g) ==> { _ai_accumulate(a, g / (2 * _ai_out_value)); -> true; };
     -> _ai_node(_ai_out_value, [a], _ai_backward);
@@ -350,7 +375,7 @@ mean_all(a) ==> {
 // so broadcasting back is simple: [32, 10] sum_axis 0 is [1, 10].
 sum_axis(a, axis) ==> {
     _ai_need("sum_axis", a);
-    _ai_ax := axis;
+    _ai_ax <- axis;
     when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
     _ai_backward(g) ==> {
         _ai_accumulate(a, broadcast_to(g, shape(a.value)));
@@ -362,7 +387,7 @@ sum_axis(a, axis) ==> {
 // mean_axis(a, axis) — mean along one axis, keeping the axis as 1.
 mean_axis(a, axis) ==> {
     _ai_need("mean_axis", a);
-    _ai_ax := axis;
+    _ai_ax <- axis;
     when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
     _ai_n := shape(a.value)[_ai_ax];
     _ai_backward(g) ==> {
@@ -376,7 +401,7 @@ mean_axis(a, axis) ==> {
 // every row sums to 1. Numerically stable (max subtracted first).
 softmax(a, axis := nil) ==> {
     _ai_need("softmax", a);
-    _ai_ax := axis;
+    _ai_ax <- axis;
     when axis == nil { _ai_ax <- ndim(a.value) - 1; }
     when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
     _ai_out_value := _ai_softmax_tensor(a.value, _ai_ax);
@@ -394,7 +419,7 @@ softmax(a, axis := nil) ==> {
 
 // backward(loss) — fill grad on every variable that helped make
 // loss. loss must be a scalar (one number), like every real loss.
-backward(loss) ==> {
+backward(loss, keep_graph := false) ==> {
     _ai_need("backward", loss);
     when numel(loss.value) != 1 {
         throw "backward expects a scalar loss (one number), got shape " +
@@ -410,7 +435,19 @@ backward(loss) ==> {
         push(_ai_order, node);
         -> true;
     };
+    _ai_loss_number := item(loss.value);
+    when _ai_loss_number != _ai_loss_number or
+         (_ai_loss_number != 0 and abs(_ai_loss_number) * 2 == abs(_ai_loss_number)) {
+        throw "backward: the loss is " + str(_ai_loss_number) +
+              " — training diverged (learning rate too high, or log/sqrt/div hit bad data). Lower the learning rate and check inputs for zeros/nan";
+    }
+    when loss.consumed {
+        throw "backward was already called on this loss — its graph is used up and a second pass would corrupt gradients. Recompute the loss (fresh forward) or pass keep_graph := true the first time";
+    }
     _ai_visit(loss);
+    when not keep_graph {
+        repeat _ai_n in _ai_order { _ai_n["consumed"] <- true; }
+    }
     loss["grad"] <- ones(shape(loss.value), device(loss.value));
     _ai_i <- len(_ai_order) - 1;
     until _ai_i < 0 {
@@ -426,7 +463,13 @@ backward(loss) ==> {
 // zero_grad(params) — clear gradients before the next step.
 // Forgetting this is the classic training bug: gradients pile up.
 zero_grad(params) ==> {
-    repeat _ai_p in params { _ai_p["grad"] <- nil; }
+    when not (params is arr) {
+        throw "zero_grad expects the params array from AI.params_of(model)";
+    }
+    repeat _ai_p in params {
+        _ai_need("zero_grad", _ai_p);
+        _ai_p["grad"] <- nil;
+    }
     -> true;
 };
 
@@ -472,7 +515,12 @@ gradcheck(loss_fn, param) ==> {
 // average of (prediction - target)^2. target is a tensor/array.
 mse(pred, target) ==> {
     _ai_need("mse", pred);
-    _ai_target := constant(target, device(pred.value));
+    _ai_target <- constant(target, device(pred.value));
+    when shape(_ai_target.value) != shape(pred.value) {
+        throw "mse: target shape " + _T.shape_text(_ai_target.value) +
+              " must match prediction " + _T.shape_text(pred.value) +
+              " — a silent broadcast would hide a shape bug";
+    }
     _ai_diff := sub(pred, _ai_target);
     -> mean_all(mul(_ai_diff, _ai_diff));
 };
@@ -481,7 +529,7 @@ mse(pred, target) ==> {
 // logits is [batch, classes] raw scores, labels is an array of
 // class numbers. Stable form: log-sum-exp minus the true score,
 // so huge logits cannot overflow into nan.
-cross_entropy(logits, labels) ==> {
+cross_entropy(logits, labels, label_smoothing := 0, weights := nil, ignore := nil) ==> {
     _ai_need("cross_entropy", logits);
     when ndim(logits.value) != 2 {
         throw "cross_entropy expects logits shaped [batch, classes], got " +
@@ -492,19 +540,64 @@ cross_entropy(logits, labels) ==> {
               str(shape(logits.value)[0]) + " rows)";
     }
     _ai_classes := shape(logits.value)[1];
-    _ai_one_hot := _T.one_hot(labels, _ai_classes);
+    when shape(logits.value)[0] == 0 {
+        throw "cross_entropy: empty batch — there is nothing to learn from zero rows";
+    }
+    _ai_safe_labels <- labels;
+    when ignore != nil {
+        _ai_safe_labels <- [];
+        repeat _ai_label in labels {
+            when _ai_label == ignore { push(_ai_safe_labels, 0); }
+            else { push(_ai_safe_labels, _ai_label); }
+        }
+    }
+    _ai_one_hot <- _T.one_hot(_ai_safe_labels, _ai_classes);
+    when label_smoothing > 0 {
+        _ai_one_hot <- _ai_one_hot * (1 - label_smoothing) +
+                       label_smoothing / _ai_classes;
+    }
     when device(logits.value) != "cpu" {
         _ai_one_hot <- to_device(_ai_one_hot, device(logits.value));
     }
     _ai_max := tensor_max(logits.value, 1, true);
     _ai_shifted := logits.value - _ai_max;
     _ai_log_sum_exp := _ai_log(sum(_ai_exp(_ai_shifted), 1, true)) + _ai_max;
-    _ai_true_score := sum(logits.value * _ai_one_hot, 1, true);
-    _ai_loss_value := mean(_ai_log_sum_exp - _ai_true_score);
+    _ai_true_score <- sum(logits.value * _ai_one_hot, 1, true);
+    when label_smoothing > 0 {
+        _ai_true_score <- sum(logits.value * _ai_one_hot, 1, true);
+    }
+    _ai_loss_value <- mean(_ai_log_sum_exp - _ai_true_score);
     _ai_n := shape(logits.value)[0];
+    _ai_row_weight <- ones([_ai_n, 1], device(logits.value));
+    _ai_weight_total <- _ai_n;
+    when weights != nil {
+        _ai_weight_total <- 0;
+        _ai_rows <- [];
+        repeat _ai_label in labels {
+            push(_ai_rows, [weights[_ai_label]]);
+            _ai_weight_total <- _ai_weight_total + weights[_ai_label];
+        }
+        _ai_row_weight <- tensor(_ai_rows, device(logits.value));
+    }
+    when ignore != nil {
+        _ai_rows <- to_list(_ai_row_weight);
+        _ai_i <- 0;
+        _ai_weight_total <- 0;
+        repeat _ai_label in labels {
+            when _ai_label == ignore { _ai_rows[_ai_i] <- [0]; }
+            _ai_weight_total <- _ai_weight_total + _ai_rows[_ai_i][0];
+            _ai_i <- _ai_i + 1;
+        }
+        _ai_row_weight <- tensor(_ai_rows, device(logits.value));
+    }
+    when _ai_weight_total == 0 {
+        throw "cross_entropy: every row is ignored or zero-weighted";
+    }
+    _ai_loss_value <- mean((_ai_log_sum_exp - _ai_true_score) *
+                           _ai_row_weight) * _ai_n / _ai_weight_total;
     _ai_backward(g) ==> {
         _ai_probs := _ai_softmax_tensor(logits.value, 1);
-        _ai_grad := (_ai_probs - _ai_one_hot) / _ai_n;
+        _ai_grad := (_ai_probs - _ai_one_hot) * _ai_row_weight / _ai_weight_total;
         _ai_accumulate(logits, g * _ai_grad);
         -> true;
     };
@@ -536,12 +629,20 @@ he(fan_in, fan_out, device_name := nil) ==> {
 // linear(fan_in, fan_out) — one fully-connected layer:
 // y = x @ W + b. linear(in, out, "gpu") builds it on GPU.
 // The layer is a map with w, b, and forward(x).
-linear(fan_in, fan_out, device_name := nil) ==> {
+linear(fan_in, fan_out, device_name := nil, init := "he") ==> {
     when not (fan_in is num) or not (fan_out is num) or
-         fan_in < 1 or fan_out < 1 {
-        throw "linear expects positive sizes — example: AI.linear(784, 128)";
+         fan_in < 1 or fan_out < 1 or fan_in != floor(fan_in) or
+         fan_out != floor(fan_out) {
+        throw "linear expects positive whole sizes — example: AI.linear(784, 128)";
     }
-    _ai_w := variable(he(fan_in, fan_out, device_name), device_name);
+    _ai_weights <- he(fan_in, fan_out, device_name);
+    when init == "xavier" { _ai_weights <- xavier(fan_in, fan_out, device_name); }
+    else when init == "small" {
+        _ai_weights <- he(fan_in, fan_out, device_name) * 0.1;
+    } else when init != "he" {
+        throw "linear init must be \"he\", \"xavier\", or \"small\", got \"" + str(init) + "\"";
+    }
+    _ai_w := variable(_ai_weights, device_name);
     _ai_b := variable(zeros([fan_out]), device_name);
     _ai_layer := %{"kind": "linear", "w": _ai_w, "b": _ai_b,
                    "fan_in": fan_in, "fan_out": fan_out};
@@ -555,6 +656,12 @@ relu_layer() ==> %{"kind": "relu", "forward": (x) ==> relu(x)};
 sigmoid_layer() ==> %{"kind": "sigmoid", "forward": (x) ==> sigmoid(x)};
 tanh_layer() ==> %{"kind": "tanh", "forward": (x) ==> tanh_act(x)};
 gelu_layer() ==> %{"kind": "gelu", "forward": (x) ==> gelu(x)};
+
+// flatten_layer() — [batch, h, w, c] -> [batch, h*w*c] for the
+// bridge from conv layers to linear layers.
+flatten_layer() ==> %{"kind": "flatten",
+    "forward": (x) ==> reshape(x, [shape(x.value)[0],
+                                   numel(x.value) / shape(x.value)[0]])};
 
 // sequential(layers) — run layers in order: the classic stack.
 sequential(layers) ==> {
@@ -573,15 +680,23 @@ sequential(layers) ==> {
 // mlp(sizes) — a multi-layer perceptron in one line:
 // AI.mlp([784, 128, 10]) is linear-relu-linear-relu-linear.
 // AI.mlp(sizes, "gpu") builds every weight on the GPU.
-mlp(sizes, device_name := nil) ==> {
+mlp(sizes, device_name := nil, activation := "relu", init := "he") ==> {
     when not (sizes is arr) or len(sizes) < 2 {
         throw "mlp expects layer sizes — example: AI.mlp([2, 16, 2])";
     }
     _ai_layers <- [];
     _ai_i <- 0;
     until _ai_i >= len(sizes) - 1 {
-        push(_ai_layers, linear(sizes[_ai_i], sizes[_ai_i + 1], device_name));
-        when _ai_i < len(sizes) - 2 { push(_ai_layers, relu_layer()); }
+        push(_ai_layers, linear(sizes[_ai_i], sizes[_ai_i + 1], device_name, init));
+        when _ai_i < len(sizes) - 2 {
+            when activation == "relu" { push(_ai_layers, relu_layer()); }
+            else when activation == "gelu" { push(_ai_layers, gelu_layer()); }
+            else when activation == "tanh" { push(_ai_layers, tanh_layer()); }
+            else when activation == "sigmoid" { push(_ai_layers, sigmoid_layer()); }
+            else {
+                throw "mlp activation must be \"relu\", \"gelu\", \"tanh\", or \"sigmoid\"";
+            }
+        }
         _ai_i <- _ai_i + 1;
     }
     -> sequential(_ai_layers);
@@ -589,16 +704,66 @@ mlp(sizes, device_name := nil) ==> {
 
 // params_of(model) — every trainable variable in a layer/model,
 // in order. Hand this to an optimizer and zero_grad.
-params_of(model) ==> {
+_ai_params_raw(model) ==> {
+    when contains(["relu", "sigmoid", "tanh", "gelu", "flatten",
+                   "dropout", "max_pool2d"], model.kind) { -> []; }
     when model.kind == "linear" { -> [model.w, model.b]; }
+    when model.kind == "batch_norm" { -> [model.gamma, model.beta]; }
+    when model.kind == "embedding" { -> [model.weight]; }
+    when model.kind == "conv2d" { -> [model.weight, model.bias]; }
+    when model.kind == "attention" {
+        _ai_params <- [];
+        repeat _ai_sub in [model.q, model.k, model.v, model.out] {
+            repeat _ai_p in _ai_params_raw(_ai_sub) { push(_ai_params, _ai_p); }
+        }
+        -> _ai_params;
+    }
+    when model.kind == "rnn" or model.kind == "gru" {
+        -> [model.wx, model.wh, model.b];
+    }
+    when model.kind == "layer_norm" { -> [model.gamma, model.beta]; }
+    when model.kind == "custom" { -> model.params; }
+    when model.kind == "transformer" {
+        _ai_params <- [];
+        repeat _ai_sub in [model.attention, model.norm1, model.norm2, model.mlp] {
+            repeat _ai_p in _ai_params_raw(_ai_sub) { push(_ai_params, _ai_p); }
+        }
+        -> _ai_params;
+    }
+    when model.kind == "tiny_gpt" {
+        _ai_params <- [];
+        repeat _ai_sub in [model.token_embedding, model.position_embedding] {
+            repeat _ai_p in _ai_params_raw(_ai_sub) { push(_ai_params, _ai_p); }
+        }
+        repeat _ai_block in model.stack {
+            repeat _ai_p in _ai_params_raw(_ai_block) { push(_ai_params, _ai_p); }
+        }
+        repeat _ai_p in _ai_params_raw(model.norm) { push(_ai_params, _ai_p); }
+        repeat _ai_p in _ai_params_raw(model.head) { push(_ai_params, _ai_p); }
+        -> _ai_params;
+    }
     when model.kind == "sequential" {
         _ai_params <- [];
         repeat _ai_layer in model.layers {
-            repeat _ai_p in params_of(_ai_layer) { push(_ai_params, _ai_p); }
+            repeat _ai_p in _ai_params_raw(_ai_layer) { push(_ai_params, _ai_p); }
         }
         -> _ai_params;
     }
     -> [];
+};
+
+// params_of(model) — every trainable variable, deduplicated: a
+// shared layer used twice is still one set of weights, stepped once.
+params_of(model) ==> {
+    _ai_seen <- #{};
+    _ai_out <- [];
+    repeat _ai_p in _ai_params_raw(model) {
+        when not (_ai_p.id in _ai_seen) {
+            _ai_seen <- set_add(_ai_seen, _ai_p.id);
+            push(_ai_out, _ai_p);
+        }
+    }
+    -> _ai_out;
 };
 
 // count_params(model) — how many numbers the model learns.
@@ -615,19 +780,33 @@ count_params(model) ==> {
 // sgd(params, lr) — stochastic gradient descent with momentum:
 // velocity keeps 90% of its direction each step, which rolls
 // through small bumps instead of stalling on them.
-sgd(params, lr) ==> {
+sgd(params, lr, momentum := 0.9, weight_decay := 0, nesterov := false) ==> {
     when not (lr is num) or lr <= 0 {
         throw "sgd learning rate must be a positive number — example: AI.sgd(params, 0.01)";
     }
+    when not (params is arr) or len(params) == 0 {
+        throw "sgd expects a non-empty params array from AI.params_of(model)";
+    }
     _ai_velocity <- [];
     repeat _ai_p in params { push(_ai_velocity, zeros(shape(_ai_p.value), device(_ai_p.value))); }
-    _ai_opt := %{"kind": "sgd", "lr": lr};
+    _ai_opt := %{"kind": "sgd", "lr": lr, "momentum": momentum,
+                  "weight_decay": weight_decay, "nesterov": nesterov,
+                  "velocity": _ai_velocity, "params": params};
     _ai_opt["step"] <- () ==> {
         _ai_i <- 0;
         repeat _ai_p in params {
-            when _ai_p.grad != nil {
-                _ai_velocity[_ai_i] <- _ai_velocity[_ai_i] * 0.9 - _ai_p.grad * lr;
-                _ai_p["value"] <- _ai_p.value + _ai_velocity[_ai_i];
+            when _ai_p.grad != nil and _ai_p.requires_grad != false {
+                check_finite([_ai_p]);
+                _ai_grad := _ai_p.grad + _ai_p.value * _ai_opt.weight_decay;
+                _ai_velocity[_ai_i] <- _ai_velocity[_ai_i] * _ai_opt.momentum -
+                                       _ai_grad * _ai_opt.lr;
+                when _ai_opt.nesterov {
+                    _ai_p["value"] <- _ai_p.value +
+                        _ai_velocity[_ai_i] * _ai_opt.momentum -
+                        _ai_grad * _ai_opt.lr;
+                } else {
+                    _ai_p["value"] <- _ai_p.value + _ai_velocity[_ai_i];
+                }
             }
             _ai_i <- _ai_i + 1;
         }
@@ -639,10 +818,14 @@ sgd(params, lr) ==> {
 // adam(params, lr) — Adam: per-number adaptive learning rates
 // with momentum. The default choice for most training; lr 0.001
 // to 0.01 is the usual range.
-adam(params, lr) ==> {
+adam(params, lr, weight_decay := 0, beta1 := 0.9, beta2 := 0.999, eps := nil) ==> {
     when not (lr is num) or lr <= 0 {
         throw "adam learning rate must be a positive number — example: AI.adam(params, 0.01)";
     }
+    when not (params is arr) or len(params) == 0 {
+        throw "adam expects a non-empty params array from AI.params_of(model)";
+    }
+    when eps == nil { eps <- 0.00000001; }
     _ai_m <- [];
     _ai_v <- [];
     repeat _ai_p in params {
@@ -650,20 +833,27 @@ adam(params, lr) ==> {
         push(_ai_v, zeros(shape(_ai_p.value), device(_ai_p.value)));
     }
     _ai_state := %{"t": 0};
-    _ai_opt := %{"kind": "adam", "lr": lr};
+    _ai_opt := %{"kind": "adam", "lr": lr, "t": 0,
+                  "weight_decay": weight_decay, "beta1": beta1,
+                  "beta2": beta2, "eps": eps,
+                  "m": _ai_m, "v": _ai_v, "params": params};
     _ai_opt["step"] <- () ==> {
-        _ai_state["t"] <- _ai_state.t + 1;
+        _ai_state["t"] <- _ai_opt.t + 1;
+        _ai_opt["t"] <- _ai_state.t;
         _ai_t := _ai_state.t;
         _ai_i <- 0;
         repeat _ai_p in params {
-            when _ai_p.grad != nil {
-                _ai_m[_ai_i] <- _ai_m[_ai_i] * 0.9 + _ai_p.grad * 0.1;
-                _ai_v[_ai_i] <- _ai_v[_ai_i] * 0.999 +
-                                (_ai_p.grad * _ai_p.grad) * 0.001;
-                _ai_m_hat := _ai_m[_ai_i] / (1 - pow(0.9, _ai_t));
-                _ai_v_hat := _ai_v[_ai_i] / (1 - pow(0.999, _ai_t));
+            when _ai_p.grad != nil and _ai_p.requires_grad != false {
+                check_finite([_ai_p]);
+                _ai_grad := _ai_p.grad + _ai_p.value * _ai_opt.weight_decay;
+                _ai_m[_ai_i] <- _ai_m[_ai_i] * _ai_opt.beta1 +
+                                _ai_grad * (1 - _ai_opt.beta1);
+                _ai_v[_ai_i] <- _ai_v[_ai_i] * _ai_opt.beta2 +
+                                (_ai_grad * _ai_grad) * (1 - _ai_opt.beta2);
+                _ai_m_hat := _ai_m[_ai_i] / (1 - pow(_ai_opt.beta1, _ai_t));
+                _ai_v_hat := _ai_v[_ai_i] / (1 - pow(_ai_opt.beta2, _ai_t));
                 _ai_p["value"] <- _ai_p.value -
-                    lr * _ai_m_hat / (_ai_sqrt(_ai_v_hat) + 0.00000001);
+                    _ai_opt.lr * _ai_m_hat / (_ai_sqrt(_ai_v_hat) + _ai_opt.eps);
             }
             _ai_i <- _ai_i + 1;
         }
@@ -788,6 +978,13 @@ split_data(x, y, train_ratio := nil) ==> {
         throw "split_data expects (tensor x, array y, ratio)";
     }
     when train_ratio == nil { train_ratio <- 0.8; }
+    when train_ratio <= 0 or train_ratio >= 1 {
+        throw "split_data train_ratio must be between 0 and 1 — example: 0.8 keeps 80% for training";
+    }
+    when len(y) != shape(x)[0] {
+        throw "split_data: x has " + str(shape(x)[0]) + " rows but y has " +
+              str(len(y)) + " labels";
+    }
     _ai_n := shape(x)[0];
     _ai_order := _ai_shuffle_indices(_ai_n);
     _ai_cut := floor(_ai_n * train_ratio);
@@ -815,6 +1012,10 @@ batches(x, y, size) ==> {
     when not (x is tensor) or not (y is arr) or size < 1 {
         throw "batches expects (tensor x, array y, batch size)";
     }
+    when len(y) != shape(x)[0] {
+        throw "batches: x has " + str(shape(x)[0]) + " rows but y has " +
+              str(len(y)) + " labels";
+    }
     _ai_n := shape(x)[0];
     _ai_order := _ai_shuffle_indices(_ai_n);
     _ai_out <- [];
@@ -836,10 +1037,12 @@ batches(x, y, size) ==> {
 
 // predict(logits) — the winning class per row, as an array.
 predict(logits) ==> {
-    when not (logits is tensor) or ndim(logits) != 2 {
-        throw "predict expects logits shaped [batch, classes]";
+    _ai_logits <- logits;
+    when is_variable(logits) { _ai_logits <- logits.value; }
+    when not (_ai_logits is tensor) or ndim(_ai_logits) != 2 {
+        throw "predict expects logits shaped [batch, classes] (tensor or AI variable)";
     }
-    -> to_list(argmax(logits, 1));
+    -> to_list(argmax(_ai_logits, 1));
 };
 
 // accuracy(logits, labels) — fraction of rows predicted right,
@@ -882,7 +1085,7 @@ confusion(logits, labels, classes) ==> {
 // honest loop: zero grads, forward, backward, step, repeat.
 // loss_fn() returns a scalar loss variable. Returns the loss
 // history (one number per epoch) so progress is data, not vibes.
-train(epochs, loss_fn, optimizer, params, log_every := nil) ==> {
+train(epochs, loss_fn, optimizer, params, log_every := nil, stopper := nil) ==> {
     _ai_history <- [];
     _ai_epoch <- 1;
     until _ai_epoch > epochs {
@@ -891,6 +1094,11 @@ train(epochs, loss_fn, optimizer, params, log_every := nil) ==> {
         backward(_ai_loss);
         optimizer.step();
         push(_ai_history, item(_ai_loss.value));
+        when stopper != nil and stopper.update(item(_ai_loss.value)) {
+            print("early stopping at epoch", _ai_epoch,
+                  "— loss stopped improving");
+            -> _ai_history;
+        }
         when log_every != nil and log_every > 0 and
              _ai_epoch % log_every == 0 {
             print("epoch", _ai_epoch, "loss", item(_ai_loss.value));
@@ -899,3 +1107,2916 @@ train(epochs, loss_fn, optimizer, params, log_every := nil) ==> {
     }
     -> _ai_history;
 };
+
+// ---------------------------------------------------------------------
+// Checkpoints: save the brain, load the brain
+// ---------------------------------------------------------------------
+//
+// A .vela-model file is readable JSON: format, version, the layer
+// architecture, every weight tensor (shape + readable values), and
+// metadata you choose (epoch, seed, notes). Beside the readable
+// values sits an "exact" encoding of every number, because Vela
+// prints numbers with 15 digits and a trained weight deserves its
+// last bit back: loading restores weights bit-for-bit, so a loaded
+// model predicts identically, not approximately. A checksum over
+// the architecture and exact weights catches a corrupted or edited
+// file before anything is loaded. Optimizer state (Adam m/v, SGD
+// velocity, step count, learning rate) is saved when you pass the
+// optimizer, so training can resume where it stopped.
+
+_ai_finite(x) ==> x is num and x == x and not (x != 0 and abs(x) * 2 == abs(x));
+
+// _ai_exact_number(x) — one finite double as [sign, exponent, hi, lo]:
+// x = sign * ((hi * 2^27 + lo) / 2^52) * 2^exponent, exactly.
+// Scaling by powers of two never rounds, and hi/lo are integers a
+// double (and JSON) holds exactly, so the round trip is bit-exact.
+_ai_exact_number(x) ==> {
+    when not _ai_finite(x) {
+        throw "save: a weight is " + str(x) +
+              " — nan/inf weights cannot be saved; the model diverged, retrain with a smaller learning rate";
+    }
+    when x == 0 { -> [1, 0, 0, 0]; }
+    _ai_sign <- 1;
+    _ai_m <- x;
+    when _ai_m < 0 { _ai_sign <- -1; _ai_m <- 0 - _ai_m; }
+    _ai_e <- 0;
+    until _ai_m < 2 { _ai_m <- _ai_m / 2; _ai_e <- _ai_e + 1; }
+    until _ai_m >= 1 { _ai_m <- _ai_m * 2; _ai_e <- _ai_e - 1; }
+    _ai_mantissa := _ai_m * 4503599627370496;   // 2^52, now an integer
+    _ai_hi := floor(_ai_mantissa / 134217728);  // 2^27
+    _ai_lo := _ai_mantissa - _ai_hi * 134217728;
+    -> [_ai_sign, _ai_e, _ai_hi, _ai_lo];
+};
+
+_ai_from_exact(parts) ==> {
+    when not (parts is arr) or len(parts) != 4 {
+        throw "load: checkpoint exact weight is malformed — the file is corrupted; re-save the model";
+    }
+    repeat _ai_part in parts {
+        when not _ai_finite(_ai_part) {
+            throw "load: checkpoint exact weight is malformed — the file is corrupted; re-save the model";
+        }
+    }
+    _ai_mantissa := parts[2] * 134217728 + parts[3];
+    _ai_x <- parts[0] * (_ai_mantissa / 4503599627370496);
+    _ai_e <- parts[1];
+    until _ai_e <= 0 { _ai_x <- _ai_x * 2; _ai_e <- _ai_e - 1; }
+    until _ai_e >= 0 { _ai_x <- _ai_x / 2; _ai_e <- _ai_e + 1; }
+    -> _ai_x;
+};
+
+_ai_tensor_record(t) ==> {
+    _ai_exact <- [];
+    repeat _ai_v in flatten(t) { push(_ai_exact, _ai_exact_number(_ai_v)); }
+    -> %{"shape": shape(t), "device": device(t),
+         "values": to_list(t), "exact": _ai_exact};
+};
+
+_ai_checksum(arch_text, records) ==> {
+    _ai_h <- 7;
+    repeat _ai_ch in chars(arch_text) {
+        _ai_h <- (_ai_h * 131 + len(_ai_ch) + 17) % 2147483647;
+    }
+    repeat _ai_rec in records {
+        repeat _ai_dim in _ai_rec.shape {
+            _ai_h <- (_ai_h * 131 + _ai_dim + 3) % 2147483647;
+        }
+        repeat _ai_parts in _ai_rec.exact {
+            repeat _ai_part in _ai_parts {
+                _ai_h <- (_ai_h * 131 + (_ai_part % 1000003) + 1000003) % 2147483647;
+            }
+        }
+    }
+    -> _ai_h;
+};
+
+_ai_layers_of(model) ==> {
+    when model is map and model.kind == "linear" { -> [model]; }
+    when model is map and model.kind == "sequential" { -> model.layers; }
+    when model is map and contains(["linear", "batch_norm", "layer_norm",
+        "embedding", "conv2d", "attention", "transformer", "rnn", "gru",
+        "custom", "dropout", "max_pool2d"], model.kind) { -> [model]; }
+    throw "save: model must come from AI.linear, AI.mlp, or AI.sequential — got " +
+          type(model);
+};
+
+_ai_arch_of(model) ==> {
+    when model is map and model.kind == "tiny_gpt" {
+        -> [%{"kind": "tiny_gpt", "vocab": model.vocab, "dim": model.dim,
+              "heads": model.heads, "blocks": model.blocks,
+              "context": model.context}];
+    }
+    _ai_arch <- [];
+    repeat _ai_layer in _ai_layers_of(model) {
+        when _ai_layer.kind == "linear" {
+            push(_ai_arch, %{"kind": "linear",
+                             "fan_in": _ai_layer.fan_in,
+                             "fan_out": _ai_layer.fan_out});
+        } else when contains(["relu", "sigmoid", "tanh", "gelu", "flatten"], _ai_layer.kind) {
+            push(_ai_arch, %{"kind": _ai_layer.kind});
+        } else when _ai_layer.kind == "dropout" {
+            push(_ai_arch, %{"kind": "dropout", "p": _ai_layer.p});
+        } else when _ai_layer.kind == "batch_norm" {
+            push(_ai_arch, %{"kind": "batch_norm",
+                             "features": _ai_layer.features,
+                             "momentum": _ai_layer.momentum,
+                             "running_mean": _ai_tensor_record(_ai_layer.running_mean),
+                             "running_var": _ai_tensor_record(_ai_layer.running_var)});
+        } else when _ai_layer.kind == "embedding" {
+            push(_ai_arch, %{"kind": "embedding", "vocab": _ai_layer.vocab,
+                             "dim": _ai_layer.dim});
+        } else when _ai_layer.kind == "conv2d" {
+            push(_ai_arch, %{"kind": "conv2d", "in_channels": _ai_layer.in_channels,
+                             "out_channels": _ai_layer.out_channels,
+                             "kernel": _ai_layer.kernel});
+        } else when _ai_layer.kind == "max_pool2d" {
+            push(_ai_arch, %{"kind": "max_pool2d", "size": _ai_layer.size});
+        } else when _ai_layer.kind == "attention" {
+            push(_ai_arch, %{"kind": "attention", "dim": _ai_layer.dim,
+                             "heads": _ai_layer.heads});
+        } else when _ai_layer.kind == "rnn" or _ai_layer.kind == "gru" {
+            push(_ai_arch, %{"kind": _ai_layer.kind,
+                             "input_size": _ai_layer.input_size,
+                             "hidden_size": _ai_layer.hidden_size});
+        } else when _ai_layer.kind == "layer_norm" {
+            push(_ai_arch, %{"kind": "layer_norm",
+                             "features": _ai_layer.features});
+        } else when _ai_layer.kind == "sequential" {
+            push(_ai_arch, %{"kind": "sequential",
+                             "layers": _ai_arch_of(_ai_layer)});
+        } else when _ai_layer.kind == "transformer" {
+            push(_ai_arch, %{"kind": "transformer", "dim": _ai_layer.dim,
+                             "heads": _ai_layer.heads,
+                             "hidden": _ai_layer.hidden});
+        } else when _ai_layer.kind == "custom" {
+            throw "save: a custom AI.layer(...) cannot be checkpointed by architecture (its forward is a function) — save weights with AI.state_of(model, path) and restore with AI.load_state(model, path)";
+        } else {
+            throw "save: layer kind '" + str(_ai_layer.kind) +
+                  "' cannot be saved yet — save supports linear, activations, dropout, batch_norm, embedding, conv2d, max_pool2d, attention, rnn";
+        }
+    }
+    -> _ai_arch;
+};
+
+_ai_optimizer_record(opt) ==> {
+    when opt == nil { -> nil; }
+    when not (opt is map) or not contains(["sgd", "adam"], opt.kind) {
+        throw "save: optimizer must come from AI.sgd or AI.adam";
+    }
+    _ai_rec := %{"kind": opt.kind, "lr": opt.lr};
+    when opt.kind == "sgd" {
+        _ai_rec["momentum"] <- opt.momentum;
+        _ai_states <- [];
+        repeat _ai_t in opt.velocity { push(_ai_states, _ai_tensor_record(_ai_t)); }
+        _ai_rec["velocity"] <- _ai_states;
+    } else {
+        _ai_rec["t"] <- opt.t;
+        _ai_ms <- []; _ai_vs <- [];
+        repeat _ai_t in opt.m { push(_ai_ms, _ai_tensor_record(_ai_t)); }
+        repeat _ai_t in opt.v { push(_ai_vs, _ai_tensor_record(_ai_t)); }
+        _ai_rec["m"] <- _ai_ms;
+        _ai_rec["v"] <- _ai_vs;
+    }
+    -> _ai_rec;
+};
+
+_ai_checkpoint(model, optimizer, metadata) ==> {
+    when metadata == nil { metadata <- %{}; }
+    try { json_stringify(metadata); } catch _ai_err {
+        throw "save: metadata must be plain data (numbers, text, lists, maps) — " +
+              str(_ai_err);
+    }
+    _ai_arch := _ai_arch_of(model);
+    _ai_weights <- [];
+    repeat _ai_p in params_of(model) {
+        push(_ai_weights, _ai_tensor_record(_ai_p.value));
+    }
+    _ai_device <- "cpu";
+    when len(params_of(model)) > 0 {
+        _ai_device <- device(params_of(model)[0].value);
+    }
+    -> %{"format": "vela-model", "version": 1,
+         "architecture": _ai_arch, "device": _ai_device,
+         "weights": _ai_weights,
+         "optimizer": _ai_optimizer_record(optimizer),
+         "metadata": metadata,
+         "checksum": _ai_checksum(json_stringify(_ai_arch), _ai_weights)};
+};
+
+// save(model, path, optimizer := nil, metadata := nil) — write the
+// whole brain to a .vela-model file: architecture, exact weights,
+// and (when passed) optimizer state for resuming training.
+// metadata is your map: %{"epoch": 300, "seed": 42, "note": "..."}.
+// Returns the path. Example:
+//   AI.save(model, "brain.vela-model", opt, %{"epoch": 300});
+save(model, path, optimizer := nil, metadata := nil) ==> {
+    when not (path is str) or len(path) == 0 {
+        throw "save: path must be a file name — example: AI.save(model, \"brain.vela-model\")";
+    }
+    _ai_ck := _ai_checkpoint(model, optimizer, metadata);
+    _ai_lines <- ["{"];
+    push(_ai_lines, "  \"format\": \"vela-model\",");
+    push(_ai_lines, "  \"version\": 1,");
+    push(_ai_lines, "  \"architecture\": " + json_stringify(_ai_ck.architecture) + ",");
+    push(_ai_lines, "  \"device\": " + json_stringify(_ai_ck.device) + ",");
+    push(_ai_lines, "  \"metadata\": " + json_stringify(_ai_ck.metadata) + ",");
+    push(_ai_lines, "  \"weights\": [");
+    _ai_i <- 0;
+    repeat _ai_w in _ai_ck.weights {
+        _ai_comma <- ",";
+        when _ai_i == len(_ai_ck.weights) - 1 { _ai_comma <- ""; }
+        push(_ai_lines, "    " + json_stringify(_ai_w) + _ai_comma);
+        _ai_i <- _ai_i + 1;
+    }
+    push(_ai_lines, "  ],");
+    push(_ai_lines, "  \"optimizer\": " + json_stringify(_ai_ck.optimizer) + ",");
+    push(_ai_lines, "  \"checksum\": " + str(_ai_ck.checksum));
+    push(_ai_lines, "}");
+    try {
+        write_file(path, join(_ai_lines, "\n") + "\n");
+    } catch _ai_err {
+        throw "save: cannot write '" + path + "' — " + str(_ai_err) +
+              "; check the folder exists";
+    }
+    -> path;
+};
+
+// save_weights(model, path) — same checkpoint file as save(...),
+// named for the PyTorch habit. load_weights(...) reads it back
+// into a model you already built.
+save_weights(model, path) ==> save(model, path);
+
+_ai_read_checkpoint(path) ==> {
+    when not (path is str) or len(path) == 0 {
+        throw "load: path must be a file name — example: AI.load(\"brain.vela-model\")";
+    }
+    _ai_text <- "";
+    try { _ai_text <- read_file(path); } catch _ai_err {
+        throw "load: cannot read '" + path + "' — " + str(_ai_err) +
+              "; train and AI.save(...) first, or fix the path";
+    }
+    _ai_ck <- nil;
+    try { _ai_ck <- json_parse(_ai_text); } catch _ai_err {
+        throw "load: '" + path + "' is not a valid checkpoint (broken JSON: " +
+              str(_ai_err) + ") — the file is corrupted or truncated; re-save the model";
+    }
+    when not (_ai_ck is map) or _ai_ck.format != "vela-model" {
+        throw "load: '" + path + "' is not a vela-model checkpoint — save one with AI.save(model, path)";
+    }
+    when _ai_ck.version != 1 {
+        throw "load: checkpoint version " + str(_ai_ck.version) +
+              " is not supported by this Vela (version 1) — re-save with this Vela";
+    }
+    when not (_ai_ck.architecture is arr) or len(_ai_ck.architecture) == 0 or
+         not (_ai_ck.weights is arr) {
+        throw "load: checkpoint is missing its architecture or weights — the file is corrupted; re-save the model";
+    }
+    repeat _ai_w in _ai_ck.weights {
+        when not (_ai_w is map) or not (_ai_w.shape is arr) or
+             not (_ai_w.exact is arr) {
+            throw "load: a saved weight is malformed — the file is corrupted; re-save the model";
+        }
+        _ai_count <- 1;
+        repeat _ai_dim in _ai_w.shape {
+            when not _ai_finite(_ai_dim) or _ai_dim < 0 or _ai_dim != floor(_ai_dim) {
+                throw "load: a saved shape is malformed — the file is corrupted; re-save the model";
+            }
+            _ai_count <- _ai_count * _ai_dim;
+        }
+        when len(_ai_w.shape) == 0 { _ai_count <- 1; }
+        when len(_ai_w.exact) != _ai_count {
+            throw "load: saved weight shape " + json_stringify(_ai_w.shape) +
+                  " needs " + str(_ai_count) + " numbers but the file holds " +
+                  str(len(_ai_w.exact)) + " — the file is corrupted; re-save the model";
+        }
+    }
+    when _ai_ck.checksum != _ai_checksum(json_stringify(_ai_ck.architecture),
+                                         _ai_ck.weights) {
+        throw "load: checkpoint checksum does not match — the file was edited or corrupted; re-save the model instead of trusting these weights";
+    }
+    -> _ai_ck;
+};
+
+_ai_tensor_from_record(rec, device_name) ==> {
+    _ai_flat <- [];
+    repeat _ai_parts in rec.exact { push(_ai_flat, _ai_from_exact(_ai_parts)); }
+    _ai_dev <- device_name;
+    when _ai_dev == nil { _ai_dev <- rec.device; }
+    when _ai_dev == nil { _ai_dev <- "cpu"; }
+    when len(rec.shape) == 0 { -> tensor(_ai_flat[0], _ai_dev); }
+    -> _ai_reshape_tensor(tensor(_ai_flat, _ai_dev), rec.shape);
+};
+
+_ai_build_from_arch(arch, device_name) ==> {
+    _ai_layers <- [];
+    repeat _ai_spec in arch {
+        when _ai_spec.kind == "linear" {
+            push(_ai_layers, linear(_ai_spec.fan_in, _ai_spec.fan_out, device_name));
+        } else when _ai_spec.kind == "relu" { push(_ai_layers, relu_layer()); }
+        else when _ai_spec.kind == "sigmoid" { push(_ai_layers, sigmoid_layer()); }
+        else when _ai_spec.kind == "tanh" { push(_ai_layers, tanh_layer()); }
+        else when _ai_spec.kind == "gelu" { push(_ai_layers, gelu_layer()); }
+        else when _ai_spec.kind == "dropout" { push(_ai_layers, dropout(_ai_spec.p)); }
+        else when _ai_spec.kind == "batch_norm" {
+            _ai_bn := batch_norm(_ai_spec.features, _ai_spec.momentum, nil, device_name);
+            _ai_bn["running_mean"] <- _ai_tensor_from_record(_ai_spec.running_mean, device_name);
+            _ai_bn["running_var"] <- _ai_tensor_from_record(_ai_spec.running_var, device_name);
+            push(_ai_layers, _ai_bn);
+        }
+        else when _ai_spec.kind == "embedding" {
+            push(_ai_layers, embedding(_ai_spec.vocab, _ai_spec.dim, device_name));
+        }
+        else when _ai_spec.kind == "conv2d" {
+            push(_ai_layers, conv2d(_ai_spec.in_channels, _ai_spec.out_channels,
+                                    _ai_spec.kernel, device_name));
+        }
+        else when _ai_spec.kind == "max_pool2d" { push(_ai_layers, max_pool2d(_ai_spec.size)); }
+        else when _ai_spec.kind == "attention" {
+            push(_ai_layers, attention_layer(_ai_spec.dim, _ai_spec.heads, device_name));
+        }
+        else when _ai_spec.kind == "rnn" {
+            push(_ai_layers, rnn_layer(_ai_spec.input_size, _ai_spec.hidden_size, device_name));
+        }
+        else when _ai_spec.kind == "gru" {
+            push(_ai_layers, gru_layer(_ai_spec.input_size, _ai_spec.hidden_size, device_name));
+        }
+        else when _ai_spec.kind == "flatten" {
+            push(_ai_layers, flatten_layer());
+        }
+        else when _ai_spec.kind == "layer_norm" {
+            push(_ai_layers, layer_norm(_ai_spec.features, nil, device_name));
+        }
+        else when _ai_spec.kind == "sequential" {
+            push(_ai_layers, _ai_build_from_arch(_ai_spec.layers, device_name));
+        }
+        else when _ai_spec.kind == "transformer" {
+            push(_ai_layers, transformer_block(_ai_spec.dim, _ai_spec.heads,
+                                               _ai_spec.hidden, device_name));
+        }
+        else when _ai_spec.kind == "tiny_gpt" {
+            push(_ai_layers, tiny_gpt(_ai_spec.vocab, _ai_spec.dim,
+                                      _ai_spec.heads, _ai_spec.blocks,
+                                      _ai_spec.context, device_name));
+        }
+        else {
+            throw "load: unknown layer kind '" + str(_ai_spec.kind) +
+                  "' in checkpoint — this Vela cannot build it";
+        }
+    }
+    when len(_ai_layers) == 1 and _ai_layers[0].kind != "sequential" and
+         not contains(["relu", "sigmoid", "tanh", "gelu", "dropout", "max_pool2d", "flatten"],
+                      _ai_layers[0].kind) {
+        -> _ai_layers[0];
+    }
+    -> sequential(_ai_layers);
+};
+
+// load(path, device_name := nil) — rebuild the saved model with its
+// exact weights, ready to predict or keep training. The device
+// defaults to the one saved; pass "cpu" to load a GPU brain on CPU.
+load(path, device_name := nil) ==> {
+    _ai_ck := _ai_read_checkpoint(path);
+    _ai_model := _ai_build_from_arch(_ai_ck.architecture, device_name);
+    _ai_params := params_of(_ai_model);
+    when len(_ai_params) != len(_ai_ck.weights) {
+        throw "load: checkpoint holds " + str(len(_ai_ck.weights)) +
+              " weight tensors but its architecture needs " +
+              str(len(_ai_params)) + " — the file is corrupted; re-save the model";
+    }
+    _ai_i <- 0;
+    repeat _ai_p in _ai_params {
+        when shape(_ai_p.value) != _ai_ck.weights[_ai_i].shape {
+            throw "load: weight " + str(_ai_i) + " shape mismatch — checkpoint has " +
+                  json_stringify(_ai_ck.weights[_ai_i].shape) + ", architecture needs " +
+                  json_stringify(shape(_ai_p.value)) + "; the file is corrupted";
+        }
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_i <- 0;
+    repeat _ai_p in _ai_params {
+        _ai_p["value"] <- _ai_tensor_from_record(_ai_ck.weights[_ai_i], device_name);
+        _ai_p["grad"] <- nil;
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_model;
+};
+
+// load_weights(model, path) — pour saved weights into a model you
+// already built. Architecture must match exactly; a shape mismatch
+// names both shapes and changes nothing.
+load_weights(model, path) ==> {
+    _ai_ck := _ai_read_checkpoint(path);
+    _ai_want := _ai_arch_of(model);
+    _ai_have <- [];
+    repeat _ai_spec in _ai_ck.architecture {
+        _ai_clean := %{};
+        repeat _ai_key in keys(_ai_spec) {
+            when _ai_key != "running_mean" and _ai_key != "running_var" {
+                _ai_clean[_ai_key] <- _ai_spec[_ai_key];
+            }
+        }
+        push(_ai_have, _ai_clean);
+    }
+    _ai_want_clean <- [];
+    repeat _ai_spec in _ai_want {
+        _ai_clean := %{};
+        repeat _ai_key in keys(_ai_spec) {
+            when _ai_key != "running_mean" and _ai_key != "running_var" {
+                _ai_clean[_ai_key] <- _ai_spec[_ai_key];
+            }
+        }
+        push(_ai_want_clean, _ai_clean);
+    }
+    when json_stringify(_ai_want_clean) != json_stringify(_ai_have) {
+        throw "load_weights: architecture mismatch — your model is " +
+              json_stringify(_ai_want) + " but the checkpoint is " +
+              json_stringify(_ai_ck.architecture) +
+              "; build the same architecture, or use AI.load(path) to rebuild it for you";
+    }
+    _ai_params := params_of(model);
+    when len(_ai_params) != len(_ai_ck.weights) {
+        throw "load_weights: checkpoint holds " + str(len(_ai_ck.weights)) +
+              " weight tensors, your model has " + str(len(_ai_params));
+    }
+    _ai_i <- 0;
+    repeat _ai_p in _ai_params {
+        when shape(_ai_p.value) != _ai_ck.weights[_ai_i].shape {
+            throw "load_weights: weight " + str(_ai_i) + " shape mismatch — checkpoint has " +
+                  json_stringify(_ai_ck.weights[_ai_i].shape) + ", your model has " +
+                  json_stringify(shape(_ai_p.value)) + "; nothing was changed";
+        }
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_i <- 0;
+    repeat _ai_p in _ai_params {
+        _ai_p["value"] <- _ai_tensor_from_record(_ai_ck.weights[_ai_i],
+                                                 device(_ai_p.value));
+        _ai_p["grad"] <- nil;
+        _ai_i <- _ai_i + 1;
+    }
+    -> model;
+};
+
+// checkpoint_info(path) — look inside a checkpoint without loading
+// it: architecture, parameter count, metadata, whether optimizer
+// state was saved. The file is fully validated first.
+checkpoint_info(path) ==> {
+    _ai_ck := _ai_read_checkpoint(path);
+    _ai_params <- 0;
+    repeat _ai_w in _ai_ck.weights { _ai_params <- _ai_params + len(_ai_w.exact); }
+    -> %{"format": _ai_ck.format, "version": _ai_ck.version,
+         "architecture": _ai_ck.architecture, "device": _ai_ck.device,
+         "parameters": _ai_params, "metadata": _ai_ck.metadata,
+         "has_optimizer": _ai_ck.optimizer != nil};
+};
+
+// load_optimizer(optimizer, path) — restore saved optimizer state
+// (Adam m/v and step count, or SGD velocity, plus learning rate)
+// into an optimizer built over the loaded model's parameters, so
+// training resumes instead of restarting cold.
+load_optimizer(optimizer, path) ==> {
+    _ai_ck := _ai_read_checkpoint(path);
+    when _ai_ck.optimizer == nil {
+        throw "load_optimizer: this checkpoint has no optimizer state — save with AI.save(model, path, optimizer) to keep it";
+    }
+    when not (optimizer is map) or optimizer.kind != _ai_ck.optimizer.kind {
+        throw "load_optimizer: checkpoint optimizer is " + str(_ai_ck.optimizer.kind) +
+              " but you passed " + str(optimizer.kind) +
+              " — build the same kind over the loaded parameters";
+    }
+    _ai_saved := _ai_ck.optimizer;
+    when optimizer.kind == "sgd" {
+        when len(_ai_saved.velocity) != len(optimizer.velocity) {
+            throw "load_optimizer: saved velocity has " +
+                  str(len(_ai_saved.velocity)) + " tensors, your optimizer has " +
+                  str(len(optimizer.velocity)) + " — parameters do not match the checkpoint";
+        }
+        _ai_i <- 0;
+        repeat _ai_rec in _ai_saved.velocity {
+            when _ai_rec.shape != shape(optimizer.velocity[_ai_i]) {
+                throw "load_optimizer: velocity shape mismatch — checkpoint has " +
+                      json_stringify(_ai_rec.shape) + ", your optimizer has " +
+                      json_stringify(shape(optimizer.velocity[_ai_i]));
+            }
+            _ai_i <- _ai_i + 1;
+        }
+        _ai_i <- 0;
+        repeat _ai_rec in _ai_saved.velocity {
+            optimizer.velocity[_ai_i] <-
+                _ai_tensor_from_record(_ai_rec, device(optimizer.velocity[_ai_i]));
+            _ai_i <- _ai_i + 1;
+        }
+    } else {
+        when len(_ai_saved.m) != len(optimizer.m) or
+             len(_ai_saved.v) != len(optimizer.v) {
+            throw "load_optimizer: saved Adam state does not match your optimizer's parameter count";
+        }
+        _ai_i <- 0;
+        repeat _ai_rec in _ai_saved.m {
+            when _ai_rec.shape != shape(optimizer.m[_ai_i]) or
+                 _ai_saved.v[_ai_i].shape != shape(optimizer.v[_ai_i]) {
+                throw "load_optimizer: Adam state shape mismatch at parameter " +
+                      str(_ai_i) + " — checkpoint " + json_stringify(_ai_rec.shape) +
+                      ", your optimizer " + json_stringify(shape(optimizer.m[_ai_i]));
+            }
+            _ai_i <- _ai_i + 1;
+        }
+        _ai_i <- 0;
+        repeat _ai_rec in _ai_saved.m {
+            optimizer.m[_ai_i] <-
+                _ai_tensor_from_record(_ai_rec, device(optimizer.m[_ai_i]));
+            optimizer.v[_ai_i] <-
+                _ai_tensor_from_record(_ai_saved.v[_ai_i], device(optimizer.v[_ai_i]));
+            _ai_i <- _ai_i + 1;
+        }
+        optimizer["t"] <- _ai_saved.t;
+    }
+    optimizer["lr"] <- _ai_saved.lr;
+    -> optimizer;
+};
+
+// ---------------------------------------------------------------------
+// Your own data: CSV, JSON, JSONL, lists, records, simulations
+// ---------------------------------------------------------------------
+//
+// Every loader returns the same honest shape:
+//   %{"x": tensor, "y": labels, "feature_names": [...],
+//     "label_name": ..., "label_names": [...] or nil,
+//     "rows": n, "used_rows": n, "dropped_rows": n,
+//     "missing_values": n}
+// Numeric feature columns stay numeric. A column of words (color:
+// red/blue/green) is one-hot encoded into color=red, color=blue,
+// color=green columns. Word labels become class numbers with
+// label_names remembering which number means which word. Missing
+// feature values are filled with the column median (counted in
+// missing_values, never hidden); rows with a missing label are
+// dropped (counted in dropped_rows). Nothing is silently guessed.
+
+_ai_missing(v) ==> {
+    when v == nil { -> true; }
+    when v is str {
+        _ai_s := lower(trim(v));
+        -> contains(["", "na", "n/a", "null", "none", "?", "-"], _ai_s);
+    }
+    -> false;
+};
+
+_ai_number_or_nil(v) ==> {
+    when v is num { when _ai_finite(v) { -> v; } -> nil; }
+    when v is bool { when v { -> 1; } -> 0; }
+    when v is str { -> try_num(trim(v)); }
+    -> nil;
+};
+
+_ai_median(values) ==> {
+    _ai_sorted := sorted(values);
+    _ai_n := len(_ai_sorted);
+    when _ai_n % 2 == 1 { -> _ai_sorted[floor(_ai_n / 2)]; }
+    -> (_ai_sorted[_ai_n / 2 - 1] + _ai_sorted[_ai_n / 2]) / 2;
+};
+
+// _ai_dataset_from_rows(rows, label_name, feature_names_want, source)
+// rows: array of maps. The shared heart of every tabular loader.
+_ai_dataset_from_rows(rows, label_name, feature_names_want, source, columns_hint := nil) ==> {
+    when not (rows is arr) or len(rows) == 0 {
+        throw source + ": no data rows found — check the file has data under the header";
+    }
+    repeat _ai_row in rows {
+        when not (_ai_row is map) {
+            throw source + ": every row must be a record/map, got " + type(_ai_row);
+        }
+    }
+    _ai_columns <- [];
+    when columns_hint != nil {
+        repeat _ai_col in columns_hint { push(_ai_columns, _ai_col); }
+    }
+    repeat _ai_row in rows {
+        repeat _ai_key in keys(_ai_row) {
+            when not contains(_ai_columns, _ai_key) { push(_ai_columns, _ai_key); }
+        }
+    }
+    when label_name == nil { label_name <- _ai_columns[len(_ai_columns) - 1]; }
+    when not contains(_ai_columns, label_name) {
+        throw source + ": label column '" + str(label_name) +
+              "' not found — columns are " + join(_ai_columns, ", ") +
+              "; pass label := \"your_column\"";
+    }
+    _ai_features <- feature_names_want;
+    when _ai_features == nil {
+        _ai_features <- [];
+        repeat _ai_col in _ai_columns {
+            when _ai_col != label_name { push(_ai_features, _ai_col); }
+        }
+    }
+    when len(_ai_features) == 0 {
+        throw source + ": no feature columns — the label cannot be the only column";
+    }
+    repeat _ai_col in _ai_features {
+        when not contains(_ai_columns, _ai_col) {
+            throw source + ": feature column '" + str(_ai_col) +
+                  "' not found — columns are " + join(_ai_columns, ", ");
+        }
+        when _ai_col == label_name {
+            throw source + ": label column '" + str(_ai_col) +
+                  "' cannot also be a feature (that is leaking the answer)";
+        }
+    }
+    // Keep rows that have a label; count the rest honestly.
+    _ai_kept <- [];
+    _ai_dropped <- 0;
+    repeat _ai_row in rows {
+        when _ai_missing(_ai_row[label_name]) { _ai_dropped <- _ai_dropped + 1; }
+        else { push(_ai_kept, _ai_row); }
+    }
+    when len(_ai_kept) == 0 {
+        throw source + ": every row is missing its label — nothing to train on";
+    }
+    // Decide each feature column: numeric, or categories to one-hot.
+    _ai_plan <- [];        // per feature: %{"name", "kind", "median"/"values"}
+    _ai_out_names <- [];
+    _ai_missing_count <- 0;
+    repeat _ai_col in _ai_features {
+        _ai_numeric <- true;
+        _ai_numbers <- [];
+        _ai_categories <- [];
+        repeat _ai_row in _ai_kept {
+            _ai_v := _ai_row[_ai_col];
+            when _ai_missing(_ai_v) { _ai_missing_count <- _ai_missing_count + 1; }
+            else {
+                _ai_num := _ai_number_or_nil(_ai_v);
+                when _ai_num == nil {
+                    _ai_numeric <- false;
+                    when not contains(_ai_categories, str(_ai_v)) {
+                        push(_ai_categories, str(_ai_v));
+                    }
+                } else { push(_ai_numbers, _ai_num); }
+            }
+        }
+        when _ai_numeric {
+            _ai_median_value <- 0;
+            when len(_ai_numbers) > 0 { _ai_median_value <- _ai_median(_ai_numbers); }
+            push(_ai_plan, %{"name": _ai_col, "kind": "number",
+                             "median": _ai_median_value});
+            push(_ai_out_names, _ai_col);
+        } else {
+            _ai_categories <- sorted(_ai_categories);
+            push(_ai_plan, %{"name": _ai_col, "kind": "category",
+                             "values": _ai_categories});
+            repeat _ai_cat in _ai_categories {
+                push(_ai_out_names, _ai_col + "=" + _ai_cat);
+            }
+        }
+    }
+    _ai_x_rows <- [];
+    repeat _ai_row in _ai_kept {
+        _ai_out <- [];
+        repeat _ai_step in _ai_plan {
+            _ai_v := _ai_row[_ai_step.name];
+            when _ai_step.kind == "number" {
+                _ai_num := _ai_number_or_nil(_ai_v);
+                when _ai_missing(_ai_v) or _ai_num == nil {
+                    push(_ai_out, _ai_step.median);
+                } else { push(_ai_out, _ai_num); }
+            } else {
+                repeat _ai_cat in _ai_step.values {
+                    when not _ai_missing(_ai_v) and str(_ai_v) == _ai_cat {
+                        push(_ai_out, 1);
+                    } else { push(_ai_out, 0); }
+                }
+            }
+        }
+        push(_ai_x_rows, _ai_out);
+    }
+    // Labels: numbers stay numbers (regression or class ids); words
+    // become class numbers with names remembered.
+    _ai_labels_numeric <- true;
+    repeat _ai_row in _ai_kept {
+        when _ai_number_or_nil(_ai_row[label_name]) == nil {
+            _ai_labels_numeric <- false;
+        }
+    }
+    _ai_y <- [];
+    _ai_label_names <- nil;
+    when _ai_labels_numeric {
+        repeat _ai_row in _ai_kept {
+            push(_ai_y, _ai_number_or_nil(_ai_row[label_name]));
+        }
+    } else {
+        _ai_label_names <- [];
+        repeat _ai_row in _ai_kept {
+            _ai_name := str(_ai_row[label_name]);
+            when not contains(_ai_label_names, _ai_name) {
+                push(_ai_label_names, _ai_name);
+            }
+        }
+        _ai_label_names <- sorted(_ai_label_names);
+        repeat _ai_row in _ai_kept {
+            push(_ai_y, index_of(_ai_label_names, str(_ai_row[label_name])));
+        }
+    }
+    -> %{"x": tensor(_ai_x_rows), "y": _ai_y,
+         "feature_names": _ai_out_names, "label_name": label_name,
+         "label_names": _ai_label_names,
+         "rows": len(rows), "used_rows": len(_ai_kept),
+         "dropped_rows": _ai_dropped, "missing_values": _ai_missing_count,
+         "plan": _ai_plan, "columns": _ai_columns};
+};
+
+// _ai_parse_csv_rows(text, source) — a real CSV reader: quoted
+// fields, commas and newlines inside quotes, "" as an escaped
+// quote, CRLF, and a UTF-8 BOM are all handled.
+_ai_parse_csv_rows(text, source) ==> {
+    when not (text is str) {
+        throw source + ": CSV text must be a string";
+    }
+    _ai_rows <- [];
+    _ai_row <- [];
+    _ai_field <- "";
+    _ai_quoted <- false;
+    _ai_chars := chars(text);
+    _ai_i <- 0;
+    when len(_ai_chars) > 0 and _ai_chars[0] == "\uFEFF" { _ai_i <- 1; }
+    until _ai_i >= len(_ai_chars) {
+        _ai_ch := _ai_chars[_ai_i];
+        when _ai_quoted {
+            when _ai_ch == "\"" {
+                when _ai_i + 1 < len(_ai_chars) and _ai_chars[_ai_i + 1] == "\"" {
+                    _ai_field <- _ai_field + "\"";
+                    _ai_i <- _ai_i + 1;
+                } else { _ai_quoted <- false; }
+            } else { _ai_field <- _ai_field + _ai_ch; }
+        } else when _ai_ch == "\"" and len(_ai_field) == 0 {
+            _ai_quoted <- true;
+        } else when _ai_ch == "," {
+            push(_ai_row, _ai_field); _ai_field <- "";
+        } else when _ai_ch == "\n" or _ai_ch == "\r" {
+            when _ai_ch == "\r" and _ai_i + 1 < len(_ai_chars) and
+                 _ai_chars[_ai_i + 1] == "\n" { _ai_i <- _ai_i + 1; }
+            push(_ai_row, _ai_field); _ai_field <- "";
+            push(_ai_rows, _ai_row); _ai_row <- [];
+        } else { _ai_field <- _ai_field + _ai_ch; }
+        _ai_i <- _ai_i + 1;
+    }
+    when _ai_quoted {
+        throw source + ": a quoted field is never closed — check for a missing \" in the CSV";
+    }
+    when len(_ai_field) > 0 or len(_ai_row) > 0 {
+        push(_ai_row, _ai_field);
+        push(_ai_rows, _ai_row);
+    }
+    // Drop blank lines (a single empty field).
+    _ai_clean <- [];
+    repeat _ai_r in _ai_rows {
+        when not (len(_ai_r) == 1 and trim(_ai_r[0]) == "") {
+            push(_ai_clean, _ai_r);
+        }
+    }
+    -> _ai_clean;
+};
+
+_ai_csv_dataset(text, label, features, header, source) ==> {
+    _ai_table := _ai_parse_csv_rows(text, source);
+    when len(_ai_table) == 0 {
+        throw source + ": the CSV is empty";
+    }
+    _ai_columns <- [];
+    _ai_first_data <- 0;
+    when header {
+        repeat _ai_name in _ai_table[0] { push(_ai_columns, trim(_ai_name)); }
+        _ai_first_data <- 1;
+        _ai_seen <- [];
+        repeat _ai_name in _ai_columns {
+            when _ai_name == "" {
+                throw source + ": a header name is empty — name every column";
+            }
+            when contains(_ai_seen, _ai_name) {
+                throw source + ": duplicate header '" + _ai_name +
+                      "' — column names must be unique";
+            }
+            push(_ai_seen, _ai_name);
+        }
+    } else {
+        _ai_j <- 0;
+        until _ai_j >= len(_ai_table[0]) {
+            push(_ai_columns, "col" + str(_ai_j));
+            _ai_j <- _ai_j + 1;
+        }
+    }
+    when len(_ai_table) <= _ai_first_data {
+        throw source + ": the CSV has a header but no data rows";
+    }
+    _ai_records <- [];
+    _ai_r <- _ai_first_data;
+    until _ai_r >= len(_ai_table) {
+        when len(_ai_table[_ai_r]) != len(_ai_columns) {
+            throw source + ": row " + str(_ai_r + 1) + " has " +
+                  str(len(_ai_table[_ai_r])) + " fields but the header has " +
+                  str(len(_ai_columns)) + " — fix that row (quote fields containing commas)";
+        }
+        _ai_record := %{};
+        _ai_j <- 0;
+        until _ai_j >= len(_ai_columns) {
+            _ai_record[_ai_columns[_ai_j]] <- trim(_ai_table[_ai_r][_ai_j]);
+            _ai_j <- _ai_j + 1;
+        }
+        push(_ai_records, _ai_record);
+        _ai_r <- _ai_r + 1;
+    }
+    _ai_label_name <- label;
+    when label is num { _ai_label_name <- _ai_columns[label]; }
+    _ai_feature_names <- features;
+    when features is arr {
+        _ai_feature_names <- [];
+        repeat _ai_f in features {
+            when _ai_f is num { push(_ai_feature_names, _ai_columns[_ai_f]); }
+            else { push(_ai_feature_names, _ai_f); }
+        }
+    }
+    -> _ai_dataset_from_rows(_ai_records, _ai_label_name,
+                             _ai_feature_names, source, _ai_columns);
+};
+
+// parse_csv(text, label := nil, features := nil, header := true) —
+// CSV text you already hold, as a training dataset. label is a
+// column name or index (default: last column); features is an
+// array of names/indexes (default: every other column).
+parse_csv(text, label := nil, features := nil, header := true) ==> {
+    -> _ai_csv_dataset(text, label, features, header, "parse_csv");
+};
+
+// load_csv(path, label := nil, features := nil, header := true) —
+// train on YOUR spreadsheet:
+//   data := AI.load_csv("flowers.csv", label := "species");
+//   print(data.feature_names, data.label_names);
+//   print(shape(data.x), data.y);
+load_csv(path, label := nil, features := nil, header := true) ==> {
+    _ai_text <- "";
+    try { _ai_text <- read_file(path); } catch _ai_err {
+        throw "load_csv: cannot read '" + str(path) + "' — " + str(_ai_err);
+    }
+    -> _ai_csv_dataset(_ai_text, label, features, header,
+                       "load_csv('" + str(path) + "')");
+};
+
+// dataset_from_records(records, label := nil, features := nil) —
+// an array of maps (from JSON, a game, a simulation, anywhere)
+// as a training dataset.
+dataset_from_records(records, label := nil, features := nil) ==> {
+    -> _ai_dataset_from_rows(records, label, features, "dataset_from_records");
+};
+
+// load_json(path, label := nil, features := nil) — a JSON file
+// holding an array of record objects (or a map with a "data",
+// "records", or "rows" array inside).
+load_json(path, label := nil, features := nil) ==> {
+    _ai_text <- "";
+    try { _ai_text <- read_file(path); } catch _ai_err {
+        throw "load_json: cannot read '" + str(path) + "' — " + str(_ai_err);
+    }
+    _ai_value <- nil;
+    try { _ai_value <- json_parse(_ai_text); } catch _ai_err {
+        throw "load_json: '" + str(path) + "' is not valid JSON — " + str(_ai_err);
+    }
+    when _ai_value is map {
+        when _ai_value.data is arr { _ai_value <- _ai_value.data; }
+        else when _ai_value.records is arr { _ai_value <- _ai_value.records; }
+        else when _ai_value.rows is arr { _ai_value <- _ai_value.rows; }
+    }
+    when not (_ai_value is arr) {
+        throw "load_json: expected a JSON array of record objects in '" +
+              str(path) + "'";
+    }
+    -> _ai_dataset_from_rows(_ai_value, label, features,
+                             "load_json('" + str(path) + "')");
+};
+
+// load_jsonl(path, label := nil, features := nil) — JSON Lines:
+// one record object per line, the format logs and datasets love.
+load_jsonl(path, label := nil, features := nil) ==> {
+    _ai_text <- "";
+    try { _ai_text <- read_file(path); } catch _ai_err {
+        throw "load_jsonl: cannot read '" + str(path) + "' — " + str(_ai_err);
+    }
+    _ai_records <- [];
+    _ai_line_no <- 0;
+    repeat _ai_line in split(_ai_text, "\n") {
+        _ai_line_no <- _ai_line_no + 1;
+        when trim(_ai_line) != "" {
+            try { push(_ai_records, json_parse(_ai_line)); }
+            catch _ai_err {
+                throw "load_jsonl: line " + str(_ai_line_no) +
+                      " is not valid JSON — " + str(_ai_err);
+            }
+        }
+    }
+    -> _ai_dataset_from_rows(_ai_records, label, features,
+                             "load_jsonl('" + str(path) + "')");
+};
+
+// dataset_from_lists(x_rows, y) — plain nested lists in, dataset
+// out: AI.dataset_from_lists([[1, 2], [3, 4]], ["low", "high"]).
+// Word features are one-hot encoded like every other loader.
+dataset_from_lists(x_rows, y) ==> {
+    when not (x_rows is arr) or not (y is arr) or len(x_rows) != len(y) {
+        throw "dataset_from_lists: x_rows and y must be arrays of the same length";
+    }
+    _ai_records <- [];
+    _ai_i <- 0;
+    until _ai_i >= len(x_rows) {
+        when not (x_rows[_ai_i] is arr) {
+            throw "dataset_from_lists: row " + str(_ai_i) +
+                  " is not an array of features";
+        }
+        _ai_record := %{"label": y[_ai_i]};
+        _ai_j <- 0;
+        until _ai_j >= len(x_rows[_ai_i]) {
+            _ai_record["f" + str(_ai_j)] <- x_rows[_ai_i][_ai_j];
+            _ai_j <- _ai_j + 1;
+        }
+        push(_ai_records, _ai_record);
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_dataset_from_rows(_ai_records, "label", nil, "dataset_from_lists");
+};
+
+// dataset_from_function(n, make_example) — data from YOUR code: a
+// simulation, a game, a physics loop, a sensor model. make_example(i)
+// returns %{"x": [features...], "y": label} (or [features, label]).
+// This is how a model learns from a world you simulate instead of
+// a file you downloaded.
+dataset_from_function(n, make_example) ==> {
+    when not (n is num) or n < 1 or n != floor(n) {
+        throw "dataset_from_function: n must be a positive whole number";
+    }
+    _ai_x_rows <- [];
+    _ai_y <- [];
+    _ai_i <- 0;
+    until _ai_i >= n {
+        _ai_example := make_example(_ai_i);
+        when _ai_example is map {
+            push(_ai_x_rows, _ai_example.x);
+            push(_ai_y, _ai_example.y);
+        } else when _ai_example is arr and len(_ai_example) == 2 {
+            push(_ai_x_rows, _ai_example[0]);
+            push(_ai_y, _ai_example[1]);
+        } else {
+            throw "dataset_from_function: make_example must return %{\"x\": [...], \"y\": label} — example " +
+                  str(_ai_i) + " returned " + type(_ai_example);
+        }
+        _ai_i <- _ai_i + 1;
+    }
+    -> dataset_from_lists(_ai_x_rows, _ai_y);
+};
+
+// fit_standardizer(x) / apply_standardizer(x, scaler) — scale
+// columns to mean 0 / spread 1 using TRAINING statistics only.
+// Fit on train, apply the same shift to test and future data:
+// fitting on everything leaks the test set into training.
+fit_standardizer(x) ==> {
+    when not (x is tensor) or ndim(x) != 2 {
+        throw "fit_standardizer expects a 2-D tensor of training rows";
+    }
+    _ai_mean := mean(x, 0, true);
+    _ai_centered := x - _ai_mean;
+    _ai_std := sqrt(mean(_ai_centered * _ai_centered, 0, true));
+    _ai_safe <- [];
+    repeat _ai_s in flatten(_ai_std) {
+        when _ai_s == 0 { push(_ai_safe, 1); } else { push(_ai_safe, _ai_s); }
+    }
+    -> %{"mean": _ai_mean, "std": _ai_std,
+         "safe_std": _ai_reshape_tensor(tensor(_ai_safe, device(x)), [1, shape(x)[1]])};
+};
+
+apply_standardizer(x, scaler) ==> {
+    when not (x is tensor) or ndim(x) != 2 {
+        throw "apply_standardizer expects a 2-D tensor of rows";
+    }
+    when shape(x)[1] != shape(scaler.mean)[1] {
+        throw "apply_standardizer: data has " + str(shape(x)[1]) +
+              " features but the scaler was fit on " +
+              str(shape(scaler.mean)[1]) + " — same columns, same order";
+    }
+    -> (x - scaler.mean) / scaler.safe_std;
+};
+
+// ---------------------------------------------------------------------
+// Text data: tokenize, vocab, next-token training, generation
+// ---------------------------------------------------------------------
+//
+// Two honest levels. "char": every character is a token — small
+// vocab, learns spelling and rhythm, the classic tiny language
+// model. "word": every word is a token — bigger vocab, learns
+// which words follow which. Either way the model sees a window of
+// recent tokens (one-hot) and predicts the next one; generation
+// feeds its own predictions back in. This is an MLP language
+// model, not a transformer — no attention yet, and the docs say so.
+
+// tokenize_words(text) — lowercase word tokens: letters/digits
+// stay together, punctuation and spaces separate.
+// tokenize_words("Hello, Vela! 42") is ["hello", "vela", "42"].
+tokenize_words(text) ==> {
+    when not (text is str) { throw "tokenize_words expects a string"; }
+    _ai_tokens <- [];
+    _ai_word <- "";
+    repeat _ai_ch in chars(lower(text)) {
+        when contains(chars("abcdefghijklmnopqrstuvwxyz0123456789_"), _ai_ch) or
+             len(_ai_ch) > 1 {
+            _ai_word <- _ai_word + _ai_ch;
+        } else {
+            when len(_ai_word) > 0 { push(_ai_tokens, _ai_word); _ai_word <- ""; }
+        }
+    }
+    when len(_ai_word) > 0 { push(_ai_tokens, _ai_word); }
+    -> _ai_tokens;
+};
+
+// build_vocab(tokens, min_count := 1, max_size := nil) — the token
+// dictionary: %{"vocab": [...], "stoi": %{token: id}, "counts": %{}}.
+// Most frequent first, alphabetical on ties, so ids are stable.
+build_vocab(tokens, min_count := 1, max_size := nil) ==> {
+    when not (tokens is arr) or len(tokens) == 0 {
+        throw "build_vocab expects a non-empty array of tokens";
+    }
+    _ai_counts := %{};
+    repeat _ai_token in tokens {
+        _ai_key := str(_ai_token);
+        when has(_ai_counts, _ai_key) {
+            _ai_counts[_ai_key] <- _ai_counts[_ai_key] + 1;
+        } else { _ai_counts[_ai_key] <- 1; }
+    }
+    _ai_vocab <- [];
+    repeat _ai_key in keys(_ai_counts) {
+        when _ai_counts[_ai_key] >= min_count { push(_ai_vocab, _ai_key); }
+    }
+    // Insertion sort by (count desc, name asc): vocab sizes here are
+    // teaching-scale, and a clear sort beats a clever one.
+    _ai_i <- 1;
+    until _ai_i >= len(_ai_vocab) {
+        _ai_j <- _ai_i;
+        until _ai_j <= 0 {
+            _ai_a := _ai_vocab[_ai_j - 1];
+            _ai_b := _ai_vocab[_ai_j];
+            _ai_swap <- _ai_counts[_ai_b] > _ai_counts[_ai_a] or
+                        (_ai_counts[_ai_b] == _ai_counts[_ai_a] and _ai_b < _ai_a);
+            when not _ai_swap { _ai_j <- 0; }
+            else {
+                _ai_vocab[_ai_j - 1] <- _ai_b;
+                _ai_vocab[_ai_j] <- _ai_a;
+                _ai_j <- _ai_j - 1;
+            }
+        }
+        _ai_i <- _ai_i + 1;
+    }
+    when max_size != nil and len(_ai_vocab) > max_size {
+        _ai_vocab <- _ai_vocab[0:max_size];
+    }
+    when len(_ai_vocab) == 0 {
+        throw "build_vocab: no token reached min_count " + str(min_count);
+    }
+    _ai_stoi := %{};
+    _ai_i <- 0;
+    until _ai_i >= len(_ai_vocab) {
+        _ai_stoi[_ai_vocab[_ai_i]] <- _ai_i;
+        _ai_i <- _ai_i + 1;
+    }
+    -> %{"vocab": _ai_vocab, "stoi": _ai_stoi, "counts": _ai_counts};
+};
+
+// encode_tokens(tokens, vocab_data, unknown_id := nil) — tokens to
+// ids. Unknown tokens throw unless unknown_id says what to use.
+encode_tokens(tokens, vocab_data, unknown_id := nil) ==> {
+    _ai_ids <- [];
+    repeat _ai_token in tokens {
+        _ai_key := str(_ai_token);
+        when has(vocab_data.stoi, _ai_key) {
+            push(_ai_ids, vocab_data.stoi[_ai_key]);
+        } else when unknown_id != nil { push(_ai_ids, unknown_id); }
+        else {
+            throw "encode_tokens: token '" + _ai_key +
+                  "' is not in the vocabulary — rebuild the vocab from this text or pass unknown_id";
+        }
+    }
+    -> _ai_ids;
+};
+
+// decode_ids(ids, vocab_data, joiner := "") — ids back to text:
+// joiner "" for characters, " " for words.
+decode_ids(ids, vocab_data, joiner := "") ==> {
+    _ai_parts <- [];
+    repeat _ai_id in ids {
+        when not (_ai_id is num) or _ai_id < 0 or
+             _ai_id >= len(vocab_data.vocab) {
+            throw "decode_ids: id " + str(_ai_id) + " is outside the vocabulary (0.." +
+                  str(len(vocab_data.vocab) - 1) + ")";
+        }
+        push(_ai_parts, vocab_data.vocab[_ai_id]);
+    }
+    -> join(_ai_parts, joiner);
+};
+
+_ai_text_tokens(text, level) ==> {
+    when level == "char" { -> chars(text); }
+    when level == "word" { -> tokenize_words(text); }
+    throw "text level must be \"char\" or \"word\", got \"" + str(level) + "\"";
+};
+
+// text_dataset(text, context := 8, level := "char", min_count := 1)
+// — next-token training data from any text you own: each row is
+// the last `context` tokens one-hot flattened, each label is the
+// token that came next. Returns x, y, vocab, stoi, context, level
+// (hand the whole map to generate_text later).
+text_dataset(text, context := 8, level := "char", min_count := 1) ==> {
+    when not (text is str) or len(text) == 0 {
+        throw "text_dataset expects non-empty text — read your file with AI.load_text(path) first";
+    }
+    when not (context is num) or context < 1 or context != floor(context) {
+        throw "text_dataset context must be a positive whole number of tokens";
+    }
+    _ai_tokens := _ai_text_tokens(text, level);
+    _ai_vocab_data := build_vocab(_ai_tokens, min_count);
+    _ai_ids := encode_tokens(_ai_tokens, _ai_vocab_data, 0);
+    when len(_ai_ids) <= context {
+        throw "text_dataset: text has " + str(len(_ai_ids)) +
+              " tokens but context is " + str(context) +
+              " — use more text or a smaller context";
+    }
+    _ai_vocab_size := len(_ai_vocab_data.vocab);
+    _ai_x_rows <- [];
+    _ai_y <- [];
+    _ai_i <- 0;
+    until _ai_i + context >= len(_ai_ids) {
+        _ai_row <- zeros([context * _ai_vocab_size]);
+        _ai_j <- 0;
+        until _ai_j >= context {
+            _ai_row[_ai_j * _ai_vocab_size + _ai_ids[_ai_i + _ai_j]] <- 1;
+            _ai_j <- _ai_j + 1;
+        }
+        push(_ai_x_rows, to_list(_ai_row));
+        push(_ai_y, _ai_ids[_ai_i + context]);
+        _ai_i <- _ai_i + 1;
+    }
+    -> %{"x": tensor(_ai_x_rows), "y": _ai_y,
+         "vocab": _ai_vocab_data.vocab, "stoi": _ai_vocab_data.stoi,
+         "counts": _ai_vocab_data.counts,
+         "context": context, "level": level,
+         "feature_names": ["one-hot window of " + str(context) + " tokens"],
+         "label_name": "next_token", "label_names": _ai_vocab_data.vocab,
+         "rows": len(_ai_y), "used_rows": len(_ai_y),
+         "dropped_rows": 0, "missing_values": 0};
+};
+
+// load_text(path) — read a .txt file as one string, with a clean
+// error naming the path. Feed it to text_dataset / bag_of_words.
+load_text(path) ==> {
+    try { -> read_file(path); } catch _ai_err {
+        throw "load_text: cannot read '" + str(path) + "' — " + str(_ai_err);
+    }
+};
+
+// generate_text(model, prompt, data, count := 40) — greedy
+// generation: predict the next token, append it, slide the window,
+// repeat. `data` is the map text_dataset returned (it carries the
+// vocab, context, and level). Returns prompt + generated text.
+generate_text(model, prompt, data, count := 40) ==> {
+    when not (data is map) or data.vocab == nil or data.context == nil {
+        throw "generate_text: data must be the map AI.text_dataset(...) returned";
+    }
+    _ai_vocab_data := %{"vocab": data.vocab, "stoi": data.stoi};
+    _ai_prompt_tokens := _ai_text_tokens(prompt, data.level);
+    _ai_ids <- [];
+    repeat _ai_token in _ai_prompt_tokens {
+        when has(data.stoi, str(_ai_token)) {
+            push(_ai_ids, data.stoi[str(_ai_token)]);
+        }
+    }
+    when len(_ai_ids) == 0 {
+        throw "generate_text: none of the prompt tokens are in the vocabulary — start from text the model trained on";
+    }
+    until len(_ai_ids) >= data.context {
+        _ai_ids <- concat([0], _ai_ids);
+    }
+    _ai_vocab_size := len(data.vocab);
+    _ai_made <- 0;
+    until _ai_made >= count {
+        _ai_window := _ai_ids[len(_ai_ids) - data.context:len(_ai_ids)];
+        _ai_row <- zeros([data.context * _ai_vocab_size]);
+        _ai_j <- 0;
+        until _ai_j >= data.context {
+            _ai_row[_ai_j * _ai_vocab_size + _ai_window[_ai_j]] <- 1;
+            _ai_j <- _ai_j + 1;
+        }
+        _ai_logits := model.forward(constant(_ai_reshape_tensor(_ai_row, [1, data.context * _ai_vocab_size]))).value;
+        push(_ai_ids, predict(_ai_logits)[0]);
+        _ai_made <- _ai_made + 1;
+    }
+    _ai_joiner <- "";
+    when data.level == "word" { _ai_joiner <- " "; }
+    -> decode_ids(_ai_ids, _ai_vocab_data, _ai_joiner);
+};
+
+// bag_of_words(texts, labels := nil, vocab_data := nil, min_count := 1)
+// — text classification data: one row per text, one column per
+// word, counts of each word. Pass labels for a training dataset;
+// pass a saved vocab_data to encode new texts the same way.
+bag_of_words(texts, labels := nil, vocab_data := nil, min_count := 1) ==> {
+    when not (texts is arr) or len(texts) == 0 {
+        throw "bag_of_words expects a non-empty array of texts";
+    }
+    _ai_token_rows <- [];
+    _ai_all <- [];
+    repeat _ai_text in texts {
+        _ai_tokens := tokenize_words(_ai_text);
+        push(_ai_token_rows, _ai_tokens);
+        repeat _ai_token in _ai_tokens { push(_ai_all, _ai_token); }
+    }
+    when vocab_data == nil { vocab_data <- build_vocab(_ai_all, min_count); }
+    _ai_x_rows <- [];
+    repeat _ai_tokens in _ai_token_rows {
+        _ai_row <- zeros([len(vocab_data.vocab)]);
+        repeat _ai_token in _ai_tokens {
+            when has(vocab_data.stoi, _ai_token) {
+                _ai_id := vocab_data.stoi[_ai_token];
+                _ai_row[_ai_id] <- _ai_row[_ai_id] + 1;
+            }
+        }
+        push(_ai_x_rows, to_list(_ai_row));
+    }
+    _ai_y <- labels;
+    _ai_label_names <- nil;
+    when labels != nil {
+        when len(labels) != len(texts) {
+            throw "bag_of_words: labels must match texts one for one";
+        }
+        _ai_numeric <- true;
+        repeat _ai_label in labels {
+            when _ai_number_or_nil(_ai_label) == nil { _ai_numeric <- false; }
+        }
+        when not _ai_numeric {
+            _ai_label_names <- [];
+            repeat _ai_label in labels {
+                when not contains(_ai_label_names, str(_ai_label)) {
+                    push(_ai_label_names, str(_ai_label));
+                }
+            }
+            _ai_label_names <- sorted(_ai_label_names);
+            _ai_y <- [];
+            repeat _ai_label in labels {
+                push(_ai_y, index_of(_ai_label_names, str(_ai_label)));
+            }
+        }
+    }
+    -> %{"x": tensor(_ai_x_rows), "y": _ai_y,
+         "vocab": vocab_data.vocab, "stoi": vocab_data.stoi,
+         "feature_names": vocab_data.vocab, "label_name": "label",
+         "label_names": _ai_label_names,
+         "rows": len(texts), "used_rows": len(texts),
+         "dropped_rows": 0, "missing_values": 0};
+};
+
+// ---------------------------------------------------------------------
+// Image files: ASCII PGM / PPM (the formats Vela art writes)
+// ---------------------------------------------------------------------
+
+_ai_image_tokens(text) ==> {
+    _ai_tokens <- [];
+    _ai_word <- "";
+    _ai_comment <- false;
+    repeat _ai_ch in chars(text) {
+        when _ai_comment {
+            when _ai_ch == "\n" { _ai_comment <- false; }
+        } else when _ai_ch == "#" {
+            when len(_ai_word) > 0 { push(_ai_tokens, _ai_word); _ai_word <- ""; }
+            _ai_comment <- true;
+        } else when contains([" ", "\t", "\n", "\r"], _ai_ch) {
+            when len(_ai_word) > 0 { push(_ai_tokens, _ai_word); _ai_word <- ""; }
+        } else { _ai_word <- _ai_word + _ai_ch; }
+    }
+    when len(_ai_word) > 0 { push(_ai_tokens, _ai_word); }
+    -> _ai_tokens;
+};
+
+_ai_load_image(path, magic, channels, source) ==> {
+    _ai_text <- "";
+    try { _ai_text <- read_file(path); } catch _ai_err {
+        throw source + ": cannot read '" + str(path) + "' — " + str(_ai_err);
+    }
+    _ai_tokens := _ai_image_tokens(_ai_text);
+    when len(_ai_tokens) < 4 or _ai_tokens[0] != magic {
+        throw source + ": '" + str(path) + "' is not an ASCII " + magic +
+              " image — binary P5/P6 and PNG/JPEG are not supported yet; convert to ASCII " +
+              magic + " first";
+    }
+    _ai_width := try_num(_ai_tokens[1]);
+    _ai_height := try_num(_ai_tokens[2]);
+    _ai_max := try_num(_ai_tokens[3]);
+    when _ai_width == nil or _ai_height == nil or _ai_max == nil or
+         _ai_width < 1 or _ai_height < 1 or _ai_max < 1 {
+        throw source + ": bad image header in '" + str(path) + "'";
+    }
+    _ai_need := _ai_width * _ai_height * channels;
+    when len(_ai_tokens) - 4 < _ai_need {
+        throw source + ": image needs " + str(_ai_need) + " pixel values but the file holds " +
+              str(len(_ai_tokens) - 4) + " — the file is truncated";
+    }
+    _ai_pixels <- [];
+    _ai_i <- 0;
+    until _ai_i >= _ai_need {
+        _ai_v := try_num(_ai_tokens[4 + _ai_i]);
+        when _ai_v == nil or _ai_v < 0 or _ai_v > _ai_max {
+            throw source + ": pixel " + str(_ai_i) + " value '" +
+                  _ai_tokens[4 + _ai_i] + "' is outside 0.." + str(_ai_max);
+        }
+        push(_ai_pixels, _ai_v / _ai_max);
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_image <- _ai_reshape_tensor(tensor(_ai_pixels), [_ai_height, _ai_width, channels]);
+    when channels == 1 {
+        _ai_image <- _ai_reshape_tensor(tensor(_ai_pixels), [_ai_height, _ai_width]);
+    }
+    -> %{"x": _ai_reshape_tensor(tensor(_ai_pixels), [1, _ai_need]),
+         "image": _ai_image, "width": _ai_width, "height": _ai_height,
+         "channels": channels, "max_value": _ai_max};
+};
+
+// load_pgm(path) — ASCII grayscale image (P2) as normalized
+// numbers: %{"x": [1, h*w] row for a model, "image": [h, w], ...}.
+load_pgm(path) ==> _ai_load_image(path, "P2", 1, "load_pgm");
+
+// load_ppm(path) — ASCII color image (P3): image is [h, w, 3],
+// x is the flattened [1, h*w*3] model row, values 0..1.
+load_ppm(path) ==> _ai_load_image(path, "P3", 3, "load_ppm");
+
+// ---------------------------------------------------------------------
+// Holes closed: detach / no-grad / freeze, train-eval, more layers
+// ---------------------------------------------------------------------
+//
+// Found by auditing Vela against PyTorch/NumPy structures, not by
+// waiting for a user to trip: inference used to build the full
+// autograd graph, constants received gradients, there was no way
+// to freeze a pretrained layer, and composition stopped at MLP.
+
+// detach(x) — same numbers, no memory: gradients stop here.
+// Use for target networks, frozen features, plain prediction.
+detach(x) ==> {
+    _ai_need("detach", x);
+    _ai_out := constant(x.value);
+    _ai_out["requires_grad"] <- false;
+    -> _ai_out;
+};
+
+// without_grad(fn) — run fn() recording no graph at all: faster,
+// no memory held by parents/closures. Returns fn's result.
+without_grad(fn) ==> {
+    _ai_before := _ai_no_grad;
+    _ai_no_grad <- true;
+    _ai_result <- nil;
+    try { _ai_result <- fn(); } catch _ai_err {
+        _ai_no_grad <- _ai_before;
+        throw _ai_err;
+    }
+    _ai_no_grad <- _ai_before;
+    -> _ai_result;
+};
+
+// freeze(params) / unfreeze(params) — frozen parameters receive
+// no gradient and optimizers leave them alone (transfer learning:
+// load a brain, freeze its early layers, train only the head).
+freeze(params) ==> {
+    repeat _ai_p in params {
+        _ai_need("freeze", _ai_p);
+        _ai_p["requires_grad"] <- false;
+        _ai_p["grad"] <- nil;
+    }
+    -> params;
+};
+
+unfreeze(params) ==> {
+    repeat _ai_p in params {
+        _ai_need("unfreeze", _ai_p);
+        _ai_p["requires_grad"] <- true;
+    }
+    -> params;
+};
+
+// trainable_params(model) — only the parameters that still learn.
+trainable_params(model) ==> {
+    _ai_out <- [];
+    repeat _ai_p in params_of(model) {
+        when _ai_p.requires_grad != false { push(_ai_out, _ai_p); }
+    }
+    -> _ai_out;
+};
+
+_ai_set_training(model, enabled) ==> {
+    when model is map {
+        when has(model, "training") { model["training"] <- enabled; }
+        when model.kind == "sequential" {
+            repeat _ai_layer in model.layers {
+                _ai_set_training(_ai_layer, enabled);
+            }
+        }
+        when model.kind == "attention" or model.kind == "transformer" {
+            repeat _ai_sub in [model.q, model.k, model.v, model.out] {
+                when _ai_sub != nil { _ai_set_training(_ai_sub, enabled); }
+            }
+        }
+        when model.kind == "transformer" {
+            _ai_set_training(model.norm1, enabled);
+            _ai_set_training(model.norm2, enabled);
+            _ai_set_training(model.mlp, enabled);
+            _ai_set_training(model.attention, enabled);
+        }
+    }
+    -> model;
+};
+
+// train_mode(model) / eval_mode(model) — dropout and batch_norm
+// behave differently while learning vs predicting, exactly like
+// PyTorch train()/eval(). Forgetting eval mode is a classic bug:
+// predictions turn random. predict_model handles it for you.
+train_mode(model) ==> _ai_set_training(model, true);
+eval_mode(model) ==> _ai_set_training(model, false);
+
+// forward_no_grad(model, x) — predict with a tensor in, tensor
+// out, no graph recorded.
+forward_no_grad(model, x) ==> {
+    _ai_input := x;
+    when not (x is tensor) { _ai_input <- tensor(x); }
+    -> without_grad(() ==> model.forward(constant(_ai_input)).value);
+};
+
+// predict_model(model, x) — eval mode + no-grad + restore the
+// mode you were in. The safe way to use a trained brain anywhere.
+predict_model(model, x) ==> {
+    _ai_was <- [];
+    _ai_collect(m) ==> {
+        when m is map {
+            when has(m, "training") { push(_ai_was, [m, m.training]); }
+            when m.kind == "sequential" {
+                repeat _ai_l in m.layers { _ai_collect(_ai_l); }
+            }
+            when m.kind == "transformer" {
+                _ai_collect(m.attention); _ai_collect(m.norm1);
+                _ai_collect(m.norm2); _ai_collect(m.mlp);
+            }
+        }
+        -> true;
+    };
+    _ai_collect(model);
+    eval_mode(model);
+    _ai_out <- nil;
+    try { _ai_out <- forward_no_grad(model, x); } catch _ai_err {
+        repeat _ai_pair in _ai_was { _ai_pair[0]["training"] <- _ai_pair[1]; }
+        throw _ai_err;
+    }
+    repeat _ai_pair in _ai_was { _ai_pair[0]["training"] <- _ai_pair[1]; }
+    -> _ai_out;
+};
+
+// clone(x) — an independent copy of a tensor or variable.
+// Tensors alias like arrays in Vela; clone when you need your
+// own numbers that nobody else can change under you.
+clone(x) ==> {
+    when x is tensor { -> _ai_reshape_tensor(flatten(x), shape(x)); }
+    when is_variable(x) { -> variable(clone(x.value)); }
+    throw "clone expects a tensor or AI variable, got " + type(x);
+};
+
+// layer(params, forward_fn) — the blessed custom layer: declare
+// your parameters and your forward, and params_of / optimizers /
+// freeze all work. Custom layers cannot be checkpointed by
+// architecture (a function is not data) — save their weights with
+// state_of / load_state instead.
+layer(params, forward_fn) ==> {
+    repeat _ai_p in params { _ai_need("layer", _ai_p); }
+    -> %{"kind": "custom", "params": params, "forward": forward_fn};
+};
+
+// dropout(p) — randomly zero p of the activations while training
+// (scaled so the average stays), identity in eval mode. Forces
+// the net to not lean on any single neuron.
+dropout(p) ==> {
+    when not (p is num) or p < 0 or p >= 1 {
+        throw "dropout p must be from 0 to under 1 — example: AI.dropout(0.3)";
+    }
+    _ai_layer := %{"kind": "dropout", "p": p, "training": true};
+    _ai_layer["forward"] <- (x) ==> {
+        when not _ai_layer.training or p == 0 { -> x; }
+        _ai_mask := _ai_relu_tensor(sign(rand_tensor(shape(x.value)) - p)) / (1 - p);
+        -> mul(x, constant(_ai_mask));
+    };
+    -> _ai_layer;
+};
+
+// batch_norm(features, momentum := 0.1, eps := nil, device := nil)
+// — normalize each feature over the batch while training, keep
+// running statistics for eval. Gamma/beta are learned.
+batch_norm(features, momentum := 0.1, eps := nil, device_name := nil) ==> {
+    when eps == nil { eps <- 0.00001; }
+    _ai_layer := %{"kind": "batch_norm", "features": features,
+                   "momentum": momentum, "eps": eps, "training": true,
+                   "gamma": variable(ones([features]), device_name),
+                   "beta": variable(zeros([features]), device_name),
+                   "running_mean": zeros([features]),
+                   "running_var": ones([features])};
+    when device_name != nil {
+        _ai_layer["running_mean"] <- to_device(_ai_layer.running_mean, device_name);
+        _ai_layer["running_var"] <- to_device(_ai_layer.running_var, device_name);
+    }
+    _ai_layer["forward"] <- (x) ==> {
+        when _ai_layer.training {
+            _ai_mu := mean_axis(x, 0);
+            _ai_centered := sub(x, _ai_mu);
+            _ai_var := mean_axis(mul(_ai_centered, _ai_centered), 0);
+            _ai_layer["running_mean"] <-
+                _ai_layer.running_mean * (1 - momentum) +
+                flatten(_ai_mu.value) * momentum;
+            _ai_layer["running_var"] <-
+                _ai_layer.running_var * (1 - momentum) +
+                flatten(_ai_var.value) * momentum;
+            _ai_norm := div(_ai_centered,
+                            sqrt_act(add(_ai_var, constant(tensor(eps)))));
+            -> add(mul(_ai_norm, _ai_layer.gamma), _ai_layer.beta);
+        }
+        _ai_norm_value := (x.value - _ai_layer.running_mean) /
+                           sqrt(_ai_layer.running_var + eps);
+        -> add(mul(constant(_ai_norm_value), _ai_layer.gamma), _ai_layer.beta);
+    };
+    -> _ai_layer;
+};
+
+// layer_norm(features, eps := nil, device := nil) — normalize
+// each row over its features (transformers' norm; no batch
+// statistics, same in train and eval).
+layer_norm(features, eps := nil, device_name := nil) ==> {
+    when eps == nil { eps <- 0.00001; }
+    _ai_layer := %{"kind": "layer_norm", "features": features, "eps": eps,
+                   "training": true,
+                   "gamma": variable(ones([features]), device_name),
+                   "beta": variable(zeros([features]), device_name)};
+    _ai_layer["forward"] <- (x) ==> {
+        _ai_mu := mean_axis(x, ndim(x.value) - 1);
+        _ai_centered := sub(x, _ai_mu);
+        _ai_var := mean_axis(mul(_ai_centered, _ai_centered),
+                             ndim(x.value) - 1);
+        _ai_norm := div(_ai_centered,
+                        sqrt_act(add(_ai_var, constant(tensor(eps)))));
+        -> add(mul(_ai_norm, _ai_layer.gamma), _ai_layer.beta);
+    };
+    -> _ai_layer;
+};
+
+// embedding(vocab, dim, device := nil) — a learned vector per
+// token id. forward(ids) gathers rows; gradients scatter back.
+// This replaces one-hot windows: the model learns what tokens
+// mean instead of being told they are unrelated.
+embedding(vocab, dim, device_name := nil) ==> {
+    when not (vocab is num) or vocab < 1 or not (dim is num) or dim < 1 {
+        throw "embedding expects positive vocab and dim — example: AI.embedding(500, 32)";
+    }
+    _ai_layer := %{"kind": "embedding", "vocab": vocab, "dim": dim,
+                   "weight": variable(he(vocab, dim, device_name) * 0.5,
+                                      device_name)};
+    _ai_layer["forward"] <- (ids) ==> embedding_lookup(_ai_layer, ids);
+    -> _ai_layer;
+};
+
+// embedding_lookup(emb, ids) — ids is an array of token ids (or a
+// 1-D tensor of them); returns a [len(ids), dim] variable.
+embedding_lookup(emb, ids) ==> {
+    _ai_weight <- emb;
+    when emb is map and emb.kind == "embedding" { _ai_weight <- emb.weight; }
+    _ai_need("embedding_lookup", _ai_weight);
+    _ai_id_list <- ids;
+    when ids is tensor { _ai_id_list <- to_list(flatten(ids)); }
+    when not (_ai_id_list is arr) or len(_ai_id_list) == 0 {
+        throw "embedding_lookup expects a non-empty array of token ids";
+    }
+    _ai_vocab := shape(_ai_weight.value)[0];
+    _ai_rows <- [];
+    repeat _ai_id in _ai_id_list {
+        when not (_ai_id is num) or _ai_id < 0 or _ai_id >= _ai_vocab or
+             _ai_id != floor(_ai_id) {
+            throw "embedding_lookup: token id " + str(_ai_id) +
+                  " is outside the vocabulary 0.." + str(_ai_vocab - 1);
+        }
+        push(_ai_rows, to_list(_ai_weight.value[_ai_id]));
+    }
+    _ai_backward(g) ==> {
+        _ai_grad <- zeros(shape(_ai_weight.value), device(_ai_weight.value));
+        _ai_i <- 0;
+        repeat _ai_id in _ai_id_list {
+            _ai_grad[_ai_id] <- _ai_grad[_ai_id] + g[_ai_i];
+            _ai_i <- _ai_i + 1;
+        }
+        _ai_accumulate(_ai_weight, _ai_grad);
+        -> true;
+    };
+    -> _ai_node(tensor(_ai_rows, device(_ai_weight.value)),
+                [_ai_weight], _ai_backward);
+};
+
+// conv2d(in_channels, out_channels, kernel, device := nil) —
+// 2-D convolution, stride 1, no padding: forward takes
+// [batch, height, width, in_channels]. Implemented as im2col +
+// matmul, so gradients flow through the same autograd.
+conv2d(in_channels, out_channels, kernel, device_name := nil) ==> {
+    _ai_fan := kernel * kernel * in_channels;
+    _ai_layer := %{"kind": "conv2d", "in_channels": in_channels,
+                   "out_channels": out_channels, "kernel": kernel,
+                   "weight": variable(he(_ai_fan, out_channels, device_name),
+                                      device_name),
+                   "bias": variable(zeros([out_channels]), device_name)};
+    _ai_layer["forward"] <- (x) ==> {
+        _ai_need("conv2d", x);
+        when ndim(x.value) != 4 {
+            throw "conv2d expects [batch, height, width, channels], got " +
+                  _T.shape_text(x.value);
+        }
+        _ai_shape := shape(x.value);
+        when _ai_shape[3] != in_channels {
+            throw "conv2d: input has " + str(_ai_shape[3]) +
+                  " channels, layer was built for " + str(in_channels);
+        }
+        _ai_oh := _ai_shape[1] - kernel + 1;
+        _ai_ow := _ai_shape[2] - kernel + 1;
+        when _ai_oh < 1 or _ai_ow < 1 {
+            throw "conv2d: kernel " + str(kernel) + " is bigger than the image " +
+                  _T.shape_text(x.value);
+        }
+        _ai_patches <- [];
+        _ai_n <- 0;
+        until _ai_n >= _ai_shape[0] {
+            _ai_i <- 0;
+            until _ai_i >= _ai_oh {
+                _ai_j <- 0;
+                until _ai_j >= _ai_ow {
+                    _ai_patch <- [];
+                    _ai_ki <- 0;
+                    until _ai_ki >= kernel {
+                        _ai_kj <- 0;
+                        until _ai_kj >= kernel {
+                            _ai_c <- 0;
+                            until _ai_c >= in_channels {
+                                push(_ai_patch,
+                                     x.value[_ai_n][_ai_i + _ai_ki][_ai_j + _ai_kj][_ai_c]);
+                                _ai_c <- _ai_c + 1;
+                            }
+                            _ai_kj <- _ai_kj + 1;
+                        }
+                        _ai_ki <- _ai_ki + 1;
+                    }
+                    push(_ai_patches, _ai_patch);
+                    _ai_j <- _ai_j + 1;
+                }
+                _ai_i <- _ai_i + 1;
+            }
+            _ai_n <- _ai_n + 1;
+        }
+        _ai_out := add(matmul(constant(tensor(_ai_patches, device(x.value))),
+                              _ai_layer.weight),
+                       _ai_layer.bias);
+        -> reshape(_ai_out, [_ai_shape[0], _ai_oh, _ai_ow, out_channels]);
+    };
+    -> _ai_layer;
+};
+
+// max_pool2d(size := 2) — keep the strongest signal in each
+// size×size window; gradients route to the winning pixel.
+max_pool2d(size := 2) ==> {
+    _ai_layer := %{"kind": "max_pool2d", "size": size};
+    _ai_layer["forward"] <- (x) ==> {
+        _ai_need("max_pool2d", x);
+        when ndim(x.value) != 4 {
+            throw "max_pool2d expects [batch, height, width, channels], got " +
+                  _T.shape_text(x.value);
+        }
+        _ai_shape := shape(x.value);
+        _ai_oh := floor(_ai_shape[1] / size);
+        _ai_ow := floor(_ai_shape[2] / size);
+        _ai_flat_out <- [];
+        _ai_winners <- [];
+        _ai_n <- 0;
+        until _ai_n >= _ai_shape[0] {
+            _ai_i <- 0;
+            until _ai_i >= _ai_oh {
+                _ai_j <- 0;
+                until _ai_j >= _ai_ow {
+                    _ai_c <- 0;
+                    until _ai_c >= _ai_shape[3] {
+                        _ai_best <- nil; _ai_bi <- 0; _ai_bj <- 0;
+                        _ai_ki <- 0;
+                        until _ai_ki >= size {
+                            _ai_kj <- 0;
+                            until _ai_kj >= size {
+                                _ai_v := x.value[_ai_n][_ai_i * size + _ai_ki]
+                                                [_ai_j * size + _ai_kj][_ai_c];
+                                when _ai_best == nil or _ai_v > _ai_best {
+                                    _ai_best <- _ai_v;
+                                    _ai_bi <- _ai_i * size + _ai_ki;
+                                    _ai_bj <- _ai_j * size + _ai_kj;
+                                }
+                                _ai_kj <- _ai_kj + 1;
+                            }
+                            _ai_ki <- _ai_ki + 1;
+                        }
+                        push(_ai_flat_out, _ai_best);
+                        push(_ai_winners, [_ai_n, _ai_bi, _ai_bj, _ai_c,
+                                           _ai_i, _ai_j]);
+                        _ai_c <- _ai_c + 1;
+                    }
+                    _ai_j <- _ai_j + 1;
+                }
+                _ai_i <- _ai_i + 1;
+            }
+            _ai_n <- _ai_n + 1;
+        }
+        _ai_out := _ai_reshape_tensor(tensor(_ai_flat_out, device(x.value)),
+                                      [_ai_shape[0], _ai_oh, _ai_ow, _ai_shape[3]]);
+        _ai_backward(g) ==> {
+            _ai_flat_grad <- [];
+            _ai_total <- numel(x.value);
+            _ai_i <- 0;
+            until _ai_i >= _ai_total { push(_ai_flat_grad, 0); _ai_i <- _ai_i + 1; }
+            _ai_h := _ai_shape[1]; _ai_w := _ai_shape[2]; _ai_ch := _ai_shape[3];
+            repeat _ai_win in _ai_winners {
+                _ai_idx := ((_ai_win[0] * _ai_h + _ai_win[1]) * _ai_w +
+                            _ai_win[2]) * _ai_ch + _ai_win[3];
+                _ai_flat_grad[_ai_idx] <- _ai_flat_grad[_ai_idx] +
+                    g[_ai_win[0]][_ai_win[4]][_ai_win[5]][_ai_win[3]];
+            }
+            _ai_accumulate(x, _ai_reshape_tensor(
+                tensor(_ai_flat_grad, device(x.value)), _ai_shape));
+            -> true;
+        };
+        -> _ai_node(_ai_out, [x], _ai_backward);
+    };
+    -> _ai_layer;
+};
+
+// permute(a, axes) — reorder axes: permute(x, [0, 2, 1, 3]) is
+// how attention heads are split. Backward undoes the reorder.
+permute(a, axes) ==> {
+    _ai_need("permute", a);
+    _ai_shape := shape(a.value);
+    when len(axes) != len(_ai_shape) {
+        throw "permute: axes must name every axis of " + _T.shape_text(a.value);
+    }
+    _ai_out_shape <- [];
+    repeat _ai_ax in axes { push(_ai_out_shape, _ai_shape[_ai_ax]); }
+    _ai_forward_value := _ai_permute_tensor(a.value, axes);
+    _ai_inverse <- [];
+    _ai_i <- 0;
+    until _ai_i >= len(axes) {
+        push(_ai_inverse, index_of(axes, _ai_i));
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, _ai_permute_tensor(g, _ai_inverse));
+        -> true;
+    };
+    -> _ai_node(_ai_forward_value, [a], _ai_backward);
+};
+
+_ai_permute_tensor(t, axes) ==> {
+    _ai_shape := shape(t);
+    _ai_out_shape <- [];
+    repeat _ai_ax in axes { push(_ai_out_shape, _ai_shape[_ai_ax]); }
+    _ai_total <- 1;
+    repeat _ai_dim in _ai_out_shape { _ai_total <- _ai_total * _ai_dim; }
+    _ai_flat_in := flatten(t);
+    _ai_flat_out <- [];
+    _ai_i <- 0;
+    until _ai_i >= _ai_total { push(_ai_flat_out, 0); _ai_i <- _ai_i + 1; }
+    // strides of input and output
+    _ai_in_strides <- []; _ai_out_strides <- [];
+    _ai_s <- 1; _ai_d <- len(_ai_shape) - 1;
+    until _ai_d < 0 {
+        _ai_in_strides <- concat([_ai_s], _ai_in_strides);
+        _ai_s <- _ai_s * _ai_shape[_ai_d];
+        _ai_d <- _ai_d - 1;
+    }
+    _ai_s <- 1; _ai_d <- len(_ai_out_shape) - 1;
+    until _ai_d < 0 {
+        _ai_out_strides <- concat([_ai_s], _ai_out_strides);
+        _ai_s <- _ai_s * _ai_out_shape[_ai_d];
+        _ai_d <- _ai_d - 1;
+    }
+    _ai_i <- 0;
+    until _ai_i >= _ai_total {
+        _ai_rest <- _ai_i;
+        _ai_coord <- [];
+        _ai_d <- 0;
+        until _ai_d >= len(_ai_out_shape) {
+            _ai_c := floor(_ai_rest / _ai_out_strides[_ai_d]);
+            push(_ai_coord, _ai_c);
+            _ai_rest <- _ai_rest - _ai_c * _ai_out_strides[_ai_d];
+            _ai_d <- _ai_d + 1;
+        }
+        _ai_src <- 0;
+        _ai_d <- 0;
+        until _ai_d >= len(axes) {
+            _ai_src <- _ai_src + _ai_coord[_ai_d] * _ai_in_strides[axes[_ai_d]];
+            _ai_d <- _ai_d + 1;
+        }
+        _ai_flat_out[_ai_i] <- _ai_flat_in[_ai_src];
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_reshape_tensor(tensor(_ai_flat_out, device(t)), _ai_out_shape);
+};
+
+// slice_axis(a, axis, start, end_at) — a window along one axis,
+// gradients padded back with zeros. slice_rows is axis 0.
+slice_axis(a, axis, start, end_at) ==> {
+    _ai_need("slice_axis", a);
+    _ai_shape := shape(a.value);
+    _ai_ax <- axis;
+    when _ai_ax < 0 { _ai_ax <- _ai_ax + len(_ai_shape); }
+    when start < 0 or end_at > _ai_shape[_ai_ax] or end_at <= start {
+        throw "slice_axis: window " + str(start) + ":" + str(end_at) +
+              " is outside axis " + str(_ai_ax) + " of size " +
+              str(_ai_shape[_ai_ax]);
+    }
+    _ai_out := _ai_slice_tensor(a.value, _ai_ax, start, end_at);
+    _ai_backward(g) ==> {
+        _ai_grad := _ai_write_slice(zeros(_ai_shape, device(a.value)),
+                                    g, _ai_ax, start);
+        _ai_accumulate(a, _ai_grad);
+        -> true;
+    };
+    -> _ai_node(_ai_out, [a], _ai_backward);
+};
+
+slice_rows(a, start, end_at) ==> slice_axis(a, 0, start, end_at);
+
+_ai_strides_of(shape_list) ==> {
+    _ai_strides <- [];
+    _ai_s <- 1;
+    _ai_d <- len(shape_list) - 1;
+    until _ai_d < 0 {
+        _ai_strides <- concat([_ai_s], _ai_strides);
+        _ai_s <- _ai_s * shape_list[_ai_d];
+        _ai_d <- _ai_d - 1;
+    }
+    -> _ai_strides;
+};
+
+_ai_coord_of(flat_index, strides, shape_list) ==> {
+    _ai_coord <- [];
+    _ai_rest <- flat_index;
+    _ai_d <- 0;
+    until _ai_d >= len(shape_list) {
+        _ai_c := floor(_ai_rest / strides[_ai_d]);
+        push(_ai_coord, _ai_c);
+        _ai_rest <- _ai_rest - _ai_c * strides[_ai_d];
+        _ai_d <- _ai_d + 1;
+    }
+    -> _ai_coord;
+};
+
+_ai_slice_tensor(t, axis, start, end_at) ==> {
+    _ai_shape := shape(t);
+    _ai_out_shape <- [];
+    _ai_d <- 0;
+    until _ai_d >= len(_ai_shape) {
+        when _ai_d == axis { push(_ai_out_shape, end_at - start); }
+        else { push(_ai_out_shape, _ai_shape[_ai_d]); }
+        _ai_d <- _ai_d + 1;
+    }
+    _ai_in_strides := _ai_strides_of(_ai_shape);
+    _ai_out_strides := _ai_strides_of(_ai_out_shape);
+    _ai_flat_in := flatten(t);
+    _ai_total <- 1;
+    repeat _ai_dim in _ai_out_shape { _ai_total <- _ai_total * _ai_dim; }
+    _ai_flat_out <- [];
+    _ai_i <- 0;
+    until _ai_i >= _ai_total {
+        _ai_coord := _ai_coord_of(_ai_i, _ai_out_strides, _ai_out_shape);
+        _ai_coord[axis] <- _ai_coord[axis] + start;
+        _ai_src <- 0;
+        _ai_d <- 0;
+        until _ai_d >= len(_ai_shape) {
+            _ai_src <- _ai_src + _ai_coord[_ai_d] * _ai_in_strides[_ai_d];
+            _ai_d <- _ai_d + 1;
+        }
+        push(_ai_flat_out, _ai_flat_in[_ai_src]);
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_reshape_tensor(tensor(_ai_flat_out, device(t)), _ai_out_shape);
+};
+
+_ai_write_slice(dst, src, axis, offset) ==> {
+    // returns a NEW tensor: dst with src written at offset along axis
+    _ai_dst_shape := shape(dst);
+    _ai_src_shape := shape(src);
+    _ai_dst_strides := _ai_strides_of(_ai_dst_shape);
+    _ai_src_strides := _ai_strides_of(_ai_src_shape);
+    _ai_flat := to_list(flatten(dst));
+    _ai_flat_src := flatten(src);
+    _ai_total <- numel(src);
+    _ai_i <- 0;
+    until _ai_i >= _ai_total {
+        _ai_coord := _ai_coord_of(_ai_i, _ai_src_strides, _ai_src_shape);
+        _ai_coord[axis] <- _ai_coord[axis] + offset;
+        _ai_dst_idx <- 0;
+        _ai_d <- 0;
+        until _ai_d >= len(_ai_dst_shape) {
+            _ai_dst_idx <- _ai_dst_idx + _ai_coord[_ai_d] * _ai_dst_strides[_ai_d];
+            _ai_d <- _ai_d + 1;
+        }
+        _ai_flat[_ai_dst_idx] <- _ai_flat_src[_ai_i];
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_reshape_tensor(tensor(_ai_flat, device(dst)), _ai_dst_shape);
+};
+
+// gather_rows(a, indices) — pick rows by index (repeats allowed),
+// gradients scatter-add back. Embedding is this, learned.
+gather_rows(a, indices) ==> {
+    _ai_need("gather_rows", a);
+    _ai_rows <- [];
+    repeat _ai_i in indices {
+        when _ai_i < 0 or _ai_i >= shape(a.value)[0] {
+            throw "gather_rows: row " + str(_ai_i) + " is outside " +
+                  _T.shape_text(a.value);
+        }
+        push(_ai_rows, to_list(a.value[_ai_i]));
+    }
+    _ai_backward(g) ==> {
+        _ai_grad <- zeros(shape(a.value), device(a.value));
+        _ai_i <- 0;
+        repeat _ai_row in indices {
+            _ai_grad[_ai_row] <- _ai_grad[_ai_row] + g[_ai_i];
+            _ai_i <- _ai_i + 1;
+        }
+        _ai_accumulate(a, _ai_grad);
+        -> true;
+    };
+    -> _ai_node(tensor(_ai_rows, device(a.value)), [a], _ai_backward);
+};
+
+// ---------------------------------------------------------------------
+// Attention, transformer block, RNN/GRU — sequence models
+// ---------------------------------------------------------------------
+
+// scaled_dot_product_attention(q, k, v) — the heart of every
+// transformer: softmax(q @ k^T / sqrt(d)) @ v. q/k/v are
+// [batch, heads, seq, head_dim] variables (or [seq, dim]).
+scaled_dot_product_attention(q, k, v) ==> {
+    _ai_d := shape(q.value)[ndim(q.value) - 1];
+    _ai_scores := div(matmul(q, transpose(k)),
+                      constant(tensor(sqrt(_ai_d))));
+    -> matmul(softmax(_ai_scores, ndim(_ai_scores.value) - 1), v);
+};
+
+// attention_layer(dim, heads, device := nil) — multi-head
+// self-attention over [batch, seq, dim]. dim must divide by heads.
+attention_layer(dim, heads, device_name := nil) ==> {
+    when dim % heads != 0 {
+        throw "attention_layer: dim " + str(dim) +
+              " must divide evenly by heads " + str(heads);
+    }
+    _ai_layer := %{"kind": "attention", "dim": dim, "heads": heads,
+                   "training": true,
+                   "q": linear(dim, dim, device_name),
+                   "k": linear(dim, dim, device_name),
+                   "v": linear(dim, dim, device_name),
+                   "out": linear(dim, dim, device_name)};
+    _ai_layer["forward"] <- (x) ==> {
+        _ai_need("attention", x);
+        when ndim(x.value) != 3 or shape(x.value)[2] != dim {
+            throw "attention expects [batch, seq, " + str(dim) + "], got " +
+                  _T.shape_text(x.value);
+        }
+        _ai_batch := shape(x.value)[0];
+        _ai_seq := shape(x.value)[1];
+        _ai_head_dim := dim / heads;
+        _ai_split_heads(t) ==> permute(
+            reshape(t, [_ai_batch, _ai_seq, heads, _ai_head_dim]),
+            [0, 2, 1, 3]);
+        _ai_q := _ai_split_heads(_ai_layer.q.forward(x));
+        _ai_k := _ai_split_heads(_ai_layer.k.forward(x));
+        _ai_v := _ai_split_heads(_ai_layer.v.forward(x));
+        _ai_attended := scaled_dot_product_attention(_ai_q, _ai_k, _ai_v);
+        _ai_merged := reshape(permute(_ai_attended, [0, 2, 1, 3]),
+                              [_ai_batch, _ai_seq, dim]);
+        -> _ai_layer.out.forward(_ai_merged);
+    };
+    -> _ai_layer;
+};
+
+// transformer_block(dim, heads, hidden := nil, device := nil) —
+// one GPT-style block: x + attention(layer_norm(x)), then
+// x + mlp(layer_norm(x)). Stack them for a tiny language model.
+transformer_block(dim, heads, hidden := nil, device_name := nil) ==> {
+    when hidden == nil { hidden <- dim * 4; }
+    _ai_block := %{"kind": "transformer", "dim": dim, "heads": heads,
+                   "hidden": hidden, "training": true,
+                   "attention": attention_layer(dim, heads, device_name),
+                   "norm1": layer_norm(dim, nil, device_name),
+                   "norm2": layer_norm(dim, nil, device_name),
+                   "mlp": sequential([linear(dim, hidden, device_name),
+                                      gelu_layer(),
+                                      linear(hidden, dim, device_name)])};
+    // q/k/v/out aliases so train/eval walking finds the attention
+    _ai_block["q"] <- _ai_block.attention.q;
+    _ai_block["k"] <- _ai_block.attention.k;
+    _ai_block["v"] <- _ai_block.attention.v;
+    _ai_block["out"] <- _ai_block.attention.out;
+    _ai_block["forward"] <- (x) ==> {
+        _ai_h := add(x, _ai_block.attention.forward(_ai_block.norm1.forward(x)));
+        -> add(_ai_h, _ai_block.mlp.forward(_ai_block.norm2.forward(_ai_h)));
+    };
+    -> _ai_block;
+};
+
+// tiny_gpt(vocab, dim, heads, blocks, context, device := nil) —
+// a real (small) GPT: token embedding + position embedding +
+// transformer blocks + final norm + vocabulary head. forward(ids)
+// takes an array of token ids for ONE sequence and returns
+// [seq, vocab] logits; train it with cross_entropy on next ids.
+tiny_gpt(vocab, dim, heads, blocks, context, device_name := nil) ==> {
+    _ai_model := %{"kind": "tiny_gpt", "vocab": vocab, "dim": dim,
+                   "heads": heads, "blocks": blocks, "context": context,
+                   "training": true,
+                   "token_embedding": embedding(vocab, dim, device_name),
+                   "position_embedding": embedding(context, dim, device_name),
+                   "norm": layer_norm(dim, nil, device_name),
+                   "head": linear(dim, vocab, device_name)};
+    _ai_stack <- [];
+    repeat blocks times {
+        push(_ai_stack, transformer_block(dim, heads, nil, device_name));
+    }
+    _ai_model["stack"] <- _ai_stack;
+    _ai_model["forward"] <- (ids) ==> {
+        _ai_id_list <- ids;
+        when ids is tensor { _ai_id_list <- to_list(flatten(ids)); }
+        when len(_ai_id_list) > context {
+            throw "tiny_gpt: sequence of " + str(len(_ai_id_list)) +
+                  " tokens exceeds context " + str(context) +
+                  " — slide a window of the last " + str(context);
+        }
+        _ai_positions <- [];
+        _ai_i <- 0;
+        until _ai_i >= len(_ai_id_list) {
+            push(_ai_positions, _ai_i);
+            _ai_i <- _ai_i + 1;
+        }
+        _ai_h <- add(_ai_model.token_embedding.forward(_ai_id_list),
+                     _ai_model.position_embedding.forward(_ai_positions));
+        _ai_h <- reshape(_ai_h, [1, len(_ai_id_list), dim]);
+        repeat _ai_block in _ai_stack { _ai_h <- _ai_block.forward(_ai_h); }
+        _ai_h <- _ai_model.norm.forward(_ai_h);
+        _ai_h <- reshape(_ai_h, [len(_ai_id_list), dim]);
+        -> _ai_model.head.forward(_ai_h);
+    };
+    -> _ai_model;
+};
+
+// rnn_layer(input_size, hidden_size, device := nil) — a vanilla
+// recurrent layer over [batch, seq, input]; returns the final
+// hidden state [batch, hidden]. gru_layer adds update/reset
+// gates so longer memory survives.
+rnn_layer(input_size, hidden_size, device_name := nil) ==> {
+    _ai_layer := %{"kind": "rnn", "input_size": input_size,
+                   "hidden_size": hidden_size, "training": true,
+                   "wx": variable(he(input_size, hidden_size, device_name), device_name),
+                   "wh": variable(he(hidden_size, hidden_size, device_name), device_name),
+                   "b": variable(zeros([hidden_size]), device_name)};
+    _ai_layer["forward"] <- (x) ==> {
+        _ai_need("rnn", x);
+        _ai_batch := shape(x.value)[0];
+        _ai_seq := shape(x.value)[1];
+        _ai_h <- constant(zeros([_ai_batch, hidden_size], device(x.value)));
+        _ai_t <- 0;
+        until _ai_t >= _ai_seq {
+            _ai_step := reshape(slice_axis(x, 1, _ai_t, _ai_t + 1),
+                                [_ai_batch, input_size]);
+            _ai_h <- tanh_act(add(add(matmul(_ai_step, _ai_layer.wx),
+                                      matmul(_ai_h, _ai_layer.wh)),
+                                  _ai_layer.b));
+            _ai_t <- _ai_t + 1;
+        }
+        -> _ai_h;
+    };
+    -> _ai_layer;
+};
+
+gru_layer(input_size, hidden_size, device_name := nil) ==> {
+    _ai_layer := %{"kind": "gru", "input_size": input_size,
+                   "hidden_size": hidden_size, "training": true,
+                   "wx": variable(he(input_size, hidden_size * 3, device_name), device_name),
+                   "wh": variable(he(hidden_size, hidden_size * 3, device_name), device_name),
+                   "b": variable(zeros([hidden_size * 3]), device_name)};
+    _ai_layer["forward"] <- (x) ==> {
+        _ai_need("gru", x);
+        _ai_batch := shape(x.value)[0];
+        _ai_seq := shape(x.value)[1];
+        _ai_h <- constant(zeros([_ai_batch, hidden_size], device(x.value)));
+        _ai_t <- 0;
+        until _ai_t >= _ai_seq {
+            _ai_step := reshape(slice_axis(x, 1, _ai_t, _ai_t + 1),
+                                [_ai_batch, input_size]);
+            _ai_gates := add(add(matmul(_ai_step, _ai_layer.wx),
+                                 matmul(_ai_h, _ai_layer.wh)),
+                             _ai_layer.b);
+            _ai_z := sigmoid(slice_axis(_ai_gates, 1, 0, hidden_size));
+            _ai_r := sigmoid(slice_axis(_ai_gates, 1, hidden_size, hidden_size * 2));
+            _ai_n_in := add(matmul(_ai_step,
+                                   slice_axis(_ai_layer.wx, 1, hidden_size * 2, hidden_size * 3)),
+                            mul(_ai_r, matmul(_ai_h,
+                                slice_axis(_ai_layer.wh, 1, hidden_size * 2, hidden_size * 3))));
+            _ai_n := tanh_act(add(_ai_n_in,
+                                  slice_axis(_ai_layer.b, 0, hidden_size * 2, hidden_size * 3)));
+            _ai_h <- add(mul(sub(constant(tensor(1)), _ai_z), _ai_n),
+                         mul(_ai_z, _ai_h));
+            _ai_t <- _ai_t + 1;
+        }
+        -> _ai_h;
+    };
+    -> _ai_layer;
+};
+
+// ---------------------------------------------------------------------
+// More autograd ops, losses, sampling
+// ---------------------------------------------------------------------
+
+// power(a, n) — elementwise a^n with gradient.
+power(a, n) ==> {
+    _ai_need("power", a);
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, g * n * (a.value ** (n - 1)));
+        -> true;
+    };
+    -> _ai_node(a.value ** n, [a], _ai_backward);
+};
+
+// abs_act / clip_act / leaky_relu / silu — activations with grads.
+abs_act(a) ==> {
+    _ai_need("abs_act", a);
+    _ai_backward(g) ==> { _ai_accumulate(a, g * sign(a.value)); -> true; };
+    -> _ai_node(abs(a.value), [a], _ai_backward);
+};
+
+clip_act(a, low, high) ==> {
+    _ai_need("clip_act", a);
+    _ai_backward(g) ==> {
+        _ai_mask := _ai_relu_tensor(sign(a.value - low)) * _ai_relu_tensor(sign(high - a.value));
+        _ai_accumulate(a, g * _ai_mask);
+        -> true;
+    };
+    -> _ai_node(clip(a.value, low, high), [a], _ai_backward);
+};
+
+leaky_relu(a, slope := 0.01) ==> {
+    _ai_need("leaky_relu", a);
+    _ai_out := _ai_relu_tensor(a.value) + slope * (a.value - _ai_relu_tensor(a.value));
+    _ai_backward(g) ==> {
+        _ai_mask := _ai_relu_tensor(sign(a.value)) + slope * _ai_relu_tensor(sign(0 - a.value));
+        _ai_accumulate(a, g * _ai_mask);
+        -> true;
+    };
+    -> _ai_node(_ai_out, [a], _ai_backward);
+};
+
+silu(a) ==> {
+    _ai_need("silu", a);
+    _ai_sig := _ai_sigmoid_tensor(a.value);
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, g * _ai_sig * (1 + a.value * (1 - _ai_sig)));
+        -> true;
+    };
+    -> _ai_node(a.value * _ai_sig, [a], _ai_backward);
+};
+
+// concat_vars(vars, axis := 0) — join variables along an axis
+// (skip connections, feature fusion); grads split back apart.
+concat_vars(vars, axis := 0) ==> {
+    _ai_values <- [];
+    repeat _ai_v in vars { _ai_need("concat_vars", _ai_v); push(_ai_values, _ai_v.value); }
+    _ai_out := concat(_ai_values, axis);
+    _ai_backward(g) ==> {
+        _ai_start <- 0;
+        repeat _ai_v in vars {
+            _ai_size := shape(_ai_v.value)[axis];
+            _ai_accumulate(_ai_v,
+                _ai_slice_tensor(g, axis, _ai_start, _ai_start + _ai_size));
+            _ai_start <- _ai_start + _ai_size;
+        }
+        -> true;
+    };
+    -> _ai_node(_ai_out, vars, _ai_backward);
+};
+
+// where_var(mask, a, b) — pick from a where mask is 1, else b.
+// mask is a 0/1 tensor (broadcasting applies).
+where_var(mask, a, b) ==> {
+    _ai_need("where_var", a); _ai_need("where_var", b);
+    _ai_m <- mask;
+    when mask is arr { _ai_m <- tensor(mask); }
+    _ai_out := _ai_m * a.value + (1 - _ai_m) * b.value;
+    _ai_backward(g) ==> {
+        _ai_accumulate(a, _ai_reduce_to(g * _ai_m, shape(a.value)));
+        _ai_accumulate(b, _ai_reduce_to(g * (1 - _ai_m), shape(b.value)));
+        -> true;
+    };
+    -> _ai_node(_ai_out, [a, b], _ai_backward);
+};
+
+// log_softmax(a, axis := nil) — stable log-probabilities.
+log_softmax(a, axis := nil) ==> {
+    _ai_need("log_softmax", a);
+    _ai_ax <- axis;
+    when axis == nil { _ai_ax <- ndim(a.value) - 1; }
+    _ai_max := tensor_max(a.value, _ai_ax, true);
+    _ai_shifted := a.value - _ai_max;
+    _ai_out := _ai_shifted - _ai_log(sum(_ai_exp(_ai_shifted), _ai_ax, true));
+    _ai_backward(g) ==> {
+        _ai_probs := _ai_softmax_tensor(a.value, _ai_ax);
+        _ai_accumulate(a, g - _ai_probs * sum(g, _ai_ax, true));
+        -> true;
+    };
+    -> _ai_node(_ai_out, [a], _ai_backward);
+};
+
+// var_axis / std_axis — spread along an axis, with gradients.
+var_axis(a, axis) ==> {
+    _ai_mu := mean_axis(a, axis);
+    _ai_centered := sub(a, _ai_mu);
+    -> mean_axis(mul(_ai_centered, _ai_centered), axis);
+};
+
+std_axis(a, axis) ==> sqrt_act(add(var_axis(a, axis),
+                                   constant(tensor(0.00000001))));
+
+// binary_cross_entropy(logits, targets) — stable BCE from raw
+// logits for binary / multi-label problems. targets are 0/1,
+// same shape as logits.
+binary_cross_entropy(logits, targets) ==> {
+    _ai_need("binary_cross_entropy", logits);
+    _ai_target <- targets;
+    when targets is arr { _ai_target <- tensor(targets); }
+    when shape(_ai_target) != shape(logits.value) {
+        throw "binary_cross_entropy: targets shape " +
+              _T.shape_text(_ai_target) + " must match logits " +
+              _T.shape_text(logits.value);
+    }
+    _ai_x := logits.value;
+    _ai_loss_value := mean(clip(_ai_x, 0, 1000000) - _ai_x * _ai_target +
+                           _ai_log(1 + _ai_exp(0 - abs(_ai_x))));
+    _ai_n := numel(_ai_x);
+    _ai_backward(g) ==> {
+        _ai_grad := (_ai_sigmoid_tensor(_ai_x) - _ai_target) / _ai_n;
+        _ai_accumulate(logits, g * _ai_grad);
+        -> true;
+    };
+    -> _ai_node(tensor(_ai_loss_value, device(_ai_x)), [logits], _ai_backward);
+};
+
+// mae / huber — regression losses that forgive outliers more
+// than mse does. huber(delta) is quadratic near zero, linear far.
+mae(pred, target) ==> {
+    _ai_need("mae", pred);
+    _ai_target <- constant(target, device(pred.value));
+    when shape(_ai_target.value) != shape(pred.value) {
+        throw "mae: target shape " + _T.shape_text(_ai_target.value) +
+              " must match prediction " + _T.shape_text(pred.value);
+    }
+    -> mean_all(abs_act(sub(pred, _ai_target)));
+};
+
+huber(pred, target, delta := 1) ==> {
+    _ai_need("huber", pred);
+    _ai_target <- constant(target, device(pred.value));
+    when shape(_ai_target.value) != shape(pred.value) {
+        throw "huber: target shape " + _T.shape_text(_ai_target.value) +
+              " must match prediction " + _T.shape_text(pred.value);
+    }
+    _ai_diff := sub(pred, _ai_target).value;
+    _ai_abs := abs(_ai_diff);
+    _ai_quad := 0.5 * _ai_diff * _ai_diff;
+    _ai_linear := delta * (_ai_abs - 0.5 * delta);
+    _ai_mask := _ai_relu_tensor(sign(delta - _ai_abs));
+    _ai_loss_value := mean(_ai_mask * _ai_quad + (1 - _ai_mask) * _ai_linear);
+    _ai_n := numel(_ai_diff);
+    _ai_backward(g) ==> {
+        _ai_grad := clip(_ai_diff, 0 - delta, delta) / _ai_n;
+        _ai_accumulate(pred, g * _ai_grad);
+        -> true;
+    };
+    -> _ai_node(tensor(_ai_loss_value, device(pred.value)), [pred], _ai_backward);
+};
+
+// l2_penalty(params, strength) — weight decay as a loss term you
+// can add: loss = data_loss + AI.l2_penalty(params, 0.0001).
+l2_penalty(params, strength) ==> {
+    _ai_total <- constant(tensor(0));
+    repeat _ai_p in params {
+        _ai_total <- add(_ai_total, sum_all(mul(_ai_p, _ai_p)));
+    }
+    -> mul(_ai_total, constant(tensor(strength)));
+};
+
+// sample(logits, temperature := 1, top_k := nil) — draw one class
+// from a logits row instead of always taking the argmax.
+// temperature < 1 is sharper, > 1 is wilder; top_k limits choice
+// to the k best. Greedy is predict(); this is for generation.
+sample(logits, temperature := 1, top_k := nil) ==> {
+    _ai_row <- logits;
+    when is_variable(logits) { _ai_row <- logits.value; }
+    when ndim(_ai_row) == 2 { _ai_row <- _ai_row[0]; }
+    when temperature <= 0 {
+        throw "sample: temperature must be positive (use AI.predict for greedy)";
+    }
+    _ai_probs := _ai_softmax_tensor(_ai_row / temperature, 0);
+    _ai_list <- to_list(_ai_probs);
+    when top_k != nil and top_k < len(_ai_list) {
+        _ai_sorted := sorted(_ai_list);
+        _ai_cutoff := _ai_sorted[len(_ai_list) - top_k];
+        _ai_kept <- [];
+        repeat _ai_p in _ai_list {
+            when _ai_p >= _ai_cutoff { push(_ai_kept, _ai_p); }
+            else { push(_ai_kept, 0); }
+        }
+        _ai_total := sum(tensor(_ai_kept));
+        _ai_list <- to_list(tensor(_ai_kept) / _ai_total);
+    }
+    _ai_roll := random();
+    _ai_acc <- 0;
+    _ai_i <- 0;
+    until _ai_i >= len(_ai_list) {
+        _ai_acc <- _ai_acc + _ai_list[_ai_i];
+        when _ai_roll <= _ai_acc { -> _ai_i; }
+        _ai_i <- _ai_i + 1;
+    }
+    -> len(_ai_list) - 1;
+};
+
+// ---------------------------------------------------------------------
+// Training ecosystem: clipping, schedules, metrics, loaders
+// ---------------------------------------------------------------------
+
+// check_finite(params) — throw naming the parameter if any grad
+// or weight is nan/inf, instead of silently poisoning training.
+check_finite(params) ==> {
+    _ai_i <- 0;
+    repeat _ai_p in params {
+        _ai_need("check_finite", _ai_p);
+        repeat _ai_t in [_ai_p.value, _ai_p.grad] {
+            when _ai_t != nil and numel(_ai_t) > 0 {
+                _ai_bad := sum(_ai_t - _ai_t);
+                when _ai_bad != 0 {
+                    throw "check_finite: parameter " + str(_ai_i) + " shape " +
+                          _T.shape_text(_ai_p.value) +
+                          " contains nan/inf — training diverged; lower the learning rate, clip gradients with AI.clip_grad_norm, and check data for zeros";
+                }
+            }
+        }
+        _ai_i <- _ai_i + 1;
+    }
+    -> true;
+};
+
+// clip_grad_norm(params, max_norm) — if the total gradient length
+// exceeds max_norm, scale every gradient down to fit. Returns the
+// norm before clipping. The standard guard against exploding
+// gradients in text/recurrent training.
+clip_grad_norm(params, max_norm) ==> {
+    _ai_total <- 0;
+    repeat _ai_p in params {
+        when _ai_p.grad != nil {
+            _ai_total <- _ai_total + sum(_ai_p.grad * _ai_p.grad);
+        }
+    }
+    _ai_norm := sqrt(_ai_total);
+    when _ai_norm > max_norm and _ai_norm > 0 {
+        _ai_scale := max_norm / _ai_norm;
+        repeat _ai_p in params {
+            when _ai_p.grad != nil {
+                _ai_p["grad"] <- _ai_p.grad * _ai_scale;
+            }
+        }
+    }
+    -> _ai_norm;
+};
+
+clip_grads(params, max_norm) ==> clip_grad_norm(params, max_norm);
+
+// lr_scheduler(optimizer, total_steps, min_lr := 0, kind := "cosine",
+//              warmup_steps := 0) — call sched.step() after each
+// optimizer step; it rewrites optimizer.lr (which step() now reads
+// live). Kinds: "cosine" smooth decay, "step" halve at thirds,
+// "linear" straight line down. Warmup ramps up first — transformers
+// need it.
+lr_scheduler(optimizer, total_steps, min_lr := 0, kind := "cosine",
+             warmup_steps := 0) ==> {
+    _ai_base := optimizer.lr;
+    _ai_sched := %{"kind": "lr_scheduler", "step_count": 0,
+                   "base_lr": _ai_base, "total_steps": total_steps};
+    _ai_sched["step"] <- () ==> {
+        _ai_sched["step_count"] <- _ai_sched.step_count + 1;
+        _ai_t := _ai_sched.step_count;
+        _ai_lr <- _ai_base;
+        when warmup_steps > 0 and _ai_t <= warmup_steps {
+            _ai_lr <- _ai_base * _ai_t / warmup_steps;
+        } else {
+            _ai_progress := (_ai_t - warmup_steps) /
+                            max(1, total_steps - warmup_steps);
+            when _ai_progress > 1 { _ai_progress <- 1; }
+            when kind == "cosine" {
+                _ai_lr <- min_lr + 0.5 * (_ai_base - min_lr) *
+                          (1 + cos(PI * _ai_progress));
+            } else when kind == "linear" {
+                _ai_lr <- _ai_base + (min_lr - _ai_base) * _ai_progress;
+            } else when kind == "step" {
+                _ai_lr <- _ai_base * pow(0.5, floor(_ai_progress * 3));
+            } else {
+                throw "lr_scheduler kind must be \"cosine\", \"linear\", or \"step\"";
+            }
+        }
+        optimizer["lr"] <- _ai_lr;
+        -> _ai_lr;
+    };
+    -> _ai_sched;
+};
+
+cosine_schedule(optimizer, total_steps) ==>
+    lr_scheduler(optimizer, total_steps, 0, "cosine", 0);
+warmup_schedule(optimizer, warmup_steps, total_steps) ==>
+    lr_scheduler(optimizer, total_steps, 0, "cosine", warmup_steps);
+
+// early_stopper(patience, min_delta := 0) — stopper.update(loss)
+// returns true when loss has not improved for patience checks.
+// Keep the best weights yourself: save when update reports a new
+// best via stopper.best / stopper.improved.
+early_stopper(patience, min_delta := 0) ==> {
+    _ai_stopper := %{"kind": "early_stopper", "patience": patience,
+                     "best": nil, "bad": 0, "improved": false};
+    _ai_stopper["update"] <- (loss_value) ==> {
+        when _ai_stopper.best == nil or
+             loss_value < _ai_stopper.best - min_delta {
+            _ai_stopper["best"] <- loss_value;
+            _ai_stopper["bad"] <- 0;
+            _ai_stopper["improved"] <- true;
+            -> false;
+        }
+        _ai_stopper["improved"] <- false;
+        _ai_stopper["bad"] <- _ai_stopper.bad + 1;
+        -> _ai_stopper.bad >= patience;
+    };
+    -> _ai_stopper;
+};
+
+// classification_metrics(logits, labels, classes) — accuracy plus
+// per-class precision/recall/F1 and macro averages. Accuracy alone
+// lies on imbalanced data; F1 does not.
+classification_metrics(logits, labels, classes) ==> {
+    _ai_pred := predict(logits);
+    _ai_matrix := confusion(logits, labels, classes);
+    _ai_precision <- []; _ai_recall <- []; _ai_f1 <- [];
+    _ai_c <- 0;
+    until _ai_c >= classes {
+        _ai_tp := _ai_matrix[_ai_c][_ai_c];
+        _ai_predicted := sum(tensor(to_list(_ai_matrix), device(_ai_matrix)),
+                             0, false);
+        _ai_col_total <- 0;
+        _ai_r <- 0;
+        until _ai_r >= classes {
+            _ai_col_total <- _ai_col_total + _ai_matrix[_ai_r][_ai_c];
+            _ai_r <- _ai_r + 1;
+        }
+        _ai_row_total := sum(_ai_matrix[_ai_c]);
+        _ai_p <- 0; _ai_rec <- 0;
+        when _ai_col_total > 0 { _ai_p <- _ai_tp / _ai_col_total; }
+        when _ai_row_total > 0 { _ai_rec <- _ai_tp / _ai_row_total; }
+        _ai_f <- 0;
+        when _ai_p + _ai_rec > 0 {
+            _ai_f <- 2 * _ai_p * _ai_rec / (_ai_p + _ai_rec);
+        }
+        push(_ai_precision, _ai_p);
+        push(_ai_recall, _ai_rec);
+        push(_ai_f1, _ai_f);
+        _ai_c <- _ai_c + 1;
+    }
+    -> %{"accuracy": accuracy(logits, labels),
+         "precision": _ai_precision, "recall": _ai_recall, "f1": _ai_f1,
+         "macro_precision": mean(tensor(_ai_precision)),
+         "macro_recall": mean(tensor(_ai_recall)),
+         "macro_f1": mean(tensor(_ai_f1)),
+         "confusion": _ai_matrix};
+};
+
+// roc_auc(scores, labels) — area under the ROC curve for binary
+// scores: the chance a random positive outscores a random
+// negative. 0.5 is guessing, 1.0 is perfect ranking.
+roc_auc(scores, labels) ==> {
+    _ai_score_list <- scores;
+    when scores is tensor { _ai_score_list <- to_list(flatten(scores)); }
+    _ai_pos <- 0; _ai_neg <- 0;
+    repeat _ai_label in labels {
+        when _ai_label == 1 { _ai_pos <- _ai_pos + 1; }
+        else { _ai_neg <- _ai_neg + 1; }
+    }
+    when _ai_pos == 0 or _ai_neg == 0 {
+        throw "roc_auc needs both positive (1) and negative (0) labels";
+    }
+    _ai_wins <- 0;
+    _ai_i <- 0;
+    repeat _ai_label in labels {
+        when _ai_label == 1 {
+            _ai_j <- 0;
+            repeat _ai_other in labels {
+                when _ai_other == 0 {
+                    when _ai_score_list[_ai_i] > _ai_score_list[_ai_j] {
+                        _ai_wins <- _ai_wins + 1;
+                    } else when _ai_score_list[_ai_i] == _ai_score_list[_ai_j] {
+                        _ai_wins <- _ai_wins + 0.5;
+                    }
+                }
+                _ai_j <- _ai_j + 1;
+            }
+        }
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_wins / (_ai_pos * _ai_neg);
+};
+
+// regression_metrics(pred, target) — MAE, RMSE, and R² (1 is
+// perfect, 0 means "as good as predicting the mean").
+regression_metrics(pred, target) ==> {
+    _ai_pred <- pred;
+    when is_variable(pred) { _ai_pred <- pred.value; }
+    _ai_target <- target;
+    when target is arr { _ai_target <- tensor(target); }
+    _ai_diff := flatten(_ai_pred) - flatten(_ai_target);
+    _ai_mae := mean(abs(_ai_diff));
+    _ai_rmse := sqrt(mean(_ai_diff * _ai_diff));
+    _ai_mean := mean(flatten(_ai_target));
+    _ai_ss_tot := sum((flatten(_ai_target) - _ai_mean) *
+                      (flatten(_ai_target) - _ai_mean));
+    _ai_ss_res := sum(_ai_diff * _ai_diff);
+    _ai_r2 <- 0;
+    when _ai_ss_tot > 0 { _ai_r2 <- 1 - _ai_ss_res / _ai_ss_tot; }
+    -> %{"mae": _ai_mae, "rmse": _ai_rmse, "r2": _ai_r2};
+};
+
+// stratified_split(x, y, train_ratio := nil) — split keeping each
+// class's proportion in both parts, so a rare class cannot vanish
+// from the test set by shuffle luck.
+stratified_split(x, y, train_ratio := nil) ==> {
+    when train_ratio == nil { train_ratio <- 0.8; }
+    _ai_by_class <- %{};
+    _ai_i <- 0;
+    repeat _ai_label in y {
+        _ai_key := str(_ai_label);
+        when not has(_ai_by_class, _ai_key) { _ai_by_class[_ai_key] <- []; }
+        push(_ai_by_class[_ai_key], _ai_i);
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_train_idx <- []; _ai_test_idx <- [];
+    _ai_y_train <- []; _ai_y_test <- [];
+    repeat _ai_key in keys(_ai_by_class) {
+        _ai_indices := _ai_by_class[_ai_key];
+        _ai_order := _ai_shuffle_indices(len(_ai_indices));
+        _ai_cut := floor(len(_ai_indices) * train_ratio);
+        when _ai_cut < 1 and len(_ai_indices) > 1 { _ai_cut <- 1; }
+        when _ai_cut >= len(_ai_indices) and len(_ai_indices) > 1 {
+            _ai_cut <- len(_ai_indices) - 1;
+        }
+        _ai_pos <- 0;
+        repeat _ai_o in _ai_order {
+            _ai_idx := _ai_indices[_ai_o];
+            when _ai_pos < _ai_cut {
+                push(_ai_train_idx, _ai_idx); push(_ai_y_train, y[_ai_idx]);
+            } else {
+                push(_ai_test_idx, _ai_idx); push(_ai_y_test, y[_ai_idx]);
+            }
+            _ai_pos <- _ai_pos + 1;
+        }
+    }
+    -> %{"x_train": _ai_take_rows(x, _ai_train_idx), "y_train": _ai_y_train,
+         "x_test": _ai_take_rows(x, _ai_test_idx), "y_test": _ai_y_test};
+};
+
+// data_loader(x, y, batch_size, shuffle := true) — an iterator
+// over mini-batches: loader.batch() gives %{"x", "y"} or nil at
+// epoch end; loader.reset() starts a fresh (reshuffled) epoch.
+// The DataLoader shape, without worker processes.
+data_loader(x, y, batch_size, shuffle := true) ==> {
+    when len(y) != shape(x)[0] {
+        throw "data_loader: x has " + str(shape(x)[0]) + " rows but y has " +
+              str(len(y)) + " labels";
+    }
+    _ai_loader := %{"kind": "data_loader", "batch_size": batch_size,
+                    "batches": [], "position": 0};
+    _ai_loader["reset"] <- () ==> {
+        _ai_order <- [];
+        _ai_i <- 0;
+        until _ai_i >= shape(x)[0] { push(_ai_order, _ai_i); _ai_i <- _ai_i + 1; }
+        when shuffle { _ai_order <- _ai_shuffle_indices(shape(x)[0]); }
+        _ai_made <- [];
+        _ai_start <- 0;
+        until _ai_start >= len(_ai_order) {
+            _ai_idx <- []; _ai_labels <- [];
+            _ai_i <- _ai_start;
+            until _ai_i >= len(_ai_order) or _ai_i >= _ai_start + batch_size {
+                push(_ai_idx, _ai_order[_ai_i]);
+                push(_ai_labels, y[_ai_order[_ai_i]]);
+                _ai_i <- _ai_i + 1;
+            }
+            push(_ai_made, %{"x": _ai_take_rows(x, _ai_idx), "y": _ai_labels});
+            _ai_start <- _ai_start + batch_size;
+        }
+        _ai_loader["batches"] <- _ai_made;
+        _ai_loader["position"] <- 0;
+        -> _ai_loader;
+    };
+    _ai_loader["batch"] <- () ==> {
+        when _ai_loader.position >= len(_ai_loader.batches) { -> nil; }
+        _ai_batch := _ai_loader.batches[_ai_loader.position];
+        _ai_loader["position"] <- _ai_loader.position + 1;
+        -> _ai_batch;
+    };
+    _ai_loader.reset();
+    -> _ai_loader;
+};
+
+// add_noise(x, scale) / flip_images(x, width, channels := 1) —
+// augmentation: teach invariance by showing varied copies.
+add_noise(x, scale) ==> x + randn(shape(x)) * scale;
+
+flip_images(x, width, channels := 1) ==> {
+    _ai_rows <- [];
+    _ai_n <- 0;
+    until _ai_n >= shape(x)[0] {
+        _ai_flat := to_list(x[_ai_n]);
+        _ai_height := len(_ai_flat) / (width * channels);
+        _ai_out <- [];
+        _ai_i <- 0;
+        until _ai_i >= _ai_height {
+            _ai_j <- width - 1;
+            until _ai_j < 0 {
+                _ai_c <- 0;
+                until _ai_c >= channels {
+                    push(_ai_out, _ai_flat[(_ai_i * width + _ai_j) * channels + _ai_c]);
+                    _ai_c <- _ai_c + 1;
+                }
+                _ai_j <- _ai_j - 1;
+            }
+            _ai_i <- _ai_i + 1;
+        }
+        push(_ai_rows, _ai_out);
+        _ai_n <- _ai_n + 1;
+    }
+    -> tensor(_ai_rows, device(x));
+};
+
+// train_batches(model, x, y, optimizer, epochs, batch_size,
+//               validate := nil) — mini-batch training with
+// optional validation accuracy each epoch. Returns history maps.
+train_batches(model, x, y, optimizer, epochs, batch_size,
+              validate := nil) ==> {
+    _ai_params := params_of(model);
+    _ai_loader := data_loader(x, y, batch_size, true);
+    _ai_history <- [];
+    _ai_epoch <- 1;
+    until _ai_epoch > epochs {
+        _ai_loader.reset();
+        _ai_total <- 0; _ai_count <- 0;
+        _ai_batch <- _ai_loader.batch();
+        until _ai_batch == nil {
+            zero_grad(_ai_params);
+            _ai_loss := cross_entropy(
+                model.forward(constant(_ai_batch.x)), _ai_batch.y);
+            backward(_ai_loss);
+            optimizer.step();
+            _ai_total <- _ai_total + item(_ai_loss.value);
+            _ai_count <- _ai_count + 1;
+            _ai_batch <- _ai_loader.batch();
+        }
+        _ai_entry := %{"epoch": _ai_epoch, "loss": _ai_total / _ai_count};
+        when validate != nil {
+            _ai_entry["val_accuracy"] <- accuracy(
+                predict_model(model, validate.x), validate.y);
+        }
+        push(_ai_history, _ai_entry);
+        _ai_epoch <- _ai_epoch + 1;
+    }
+    -> _ai_history;
+};
+
+// summary(model) — layer-by-layer shapes and parameter counts,
+// the model.summary() you check before training.
+summary(model) ==> {
+    _ai_lines <- [];
+    _ai_walk(m, depth) ==> {
+        _ai_pad <- "";
+        repeat depth times { _ai_pad <- _ai_pad + "  "; }
+        when m.kind == "sequential" {
+            push(_ai_lines, _ai_pad + "sequential");
+            repeat _ai_l in m.layers { _ai_walk(_ai_l, depth + 1); }
+        } else when m.kind == "linear" {
+            push(_ai_lines, _ai_pad + "linear " + str(m.fan_in) + " -> " +
+                 str(m.fan_out) + "  (" + str(count_params(m)) + " params)");
+        } else when m.kind == "embedding" {
+            push(_ai_lines, _ai_pad + "embedding vocab " + str(m.vocab) +
+                 " dim " + str(m.dim) + "  (" + str(count_params(m)) + " params)");
+        } else when m.kind == "conv2d" {
+            push(_ai_lines, _ai_pad + "conv2d " + str(m.in_channels) + " -> " +
+                 str(m.out_channels) + " kernel " + str(m.kernel) +
+                 "  (" + str(count_params(m)) + " params)");
+        } else when m.kind == "attention" {
+            push(_ai_lines, _ai_pad + "attention dim " + str(m.dim) +
+                 " heads " + str(m.heads) + "  (" + str(count_params(m)) + " params)");
+        } else when m.kind == "transformer" {
+            push(_ai_lines, _ai_pad + "transformer dim " + str(m.dim) +
+                 " heads " + str(m.heads) + "  (" + str(count_params(m)) + " params)");
+        } else when m.kind == "tiny_gpt" {
+            push(_ai_lines, _ai_pad + "tiny_gpt vocab " + str(m.vocab) +
+                 " dim " + str(m.dim) + " blocks " + str(m.blocks) +
+                 " context " + str(m.context) + "  (" +
+                 str(count_params(m)) + " params)");
+        } else {
+            _ai_count <- 0;
+            try { _ai_count <- count_params(m); } catch _ai_e { _ai_count <- 0; }
+            push(_ai_lines, _ai_pad + m.kind + "  (" + str(_ai_count) + " params)");
+        }
+        -> true;
+    };
+    _ai_walk(model, 0);
+    push(_ai_lines, "total: " + str(count_params(model)) + " params");
+    -> join(_ai_lines, "\n");
+};
+
+// state_of(model, path) / load_state(model, path, strict := true)
+// — weights-only files for custom layers and transfer learning.
+// strict false loads what matches and reports skipped shapes.
+state_of(model, path) ==> {
+    _ai_weights <- [];
+    repeat _ai_p in params_of(model) {
+        push(_ai_weights, _ai_tensor_record(_ai_p.value));
+    }
+    _ai_doc := %{"format": "vela-state", "version": 1,
+                 "weights": _ai_weights,
+                 "checksum": _ai_checksum("state", _ai_weights)};
+    write_file(path, json_stringify(_ai_doc));
+    -> path;
+};
+
+load_state(model, path, strict := true) ==> {
+    when not file_exists(path) {
+        throw "load_state: no file at \"" + path + "\"";
+    }
+    _ai_doc <- nil;
+    try { _ai_doc <- json_parse(read_file(path)); } catch _ai_e {
+        throw "load_state: \"" + path + "\" is not valid JSON — the file is corrupt or truncated";
+    }
+    when _ai_doc.format != "vela-state" {
+        throw "load_state: \"" + path + "\" is not a vela-state file (use AI.load for .vela-model checkpoints)";
+    }
+    _ai_params := params_of(model);
+    when strict and len(_ai_doc.weights) != len(_ai_params) {
+        throw "load_state: file holds " + str(len(_ai_doc.weights)) +
+              " tensors but this model has " + str(len(_ai_params)) +
+              " parameters — pass strict := false for partial (transfer) loading";
+    }
+    _ai_loaded <- 0; _ai_skipped <- 0;
+    _ai_i <- 0;
+    until _ai_i >= len(_ai_params) or _ai_i >= len(_ai_doc.weights) {
+        _ai_record := _ai_doc.weights[_ai_i];
+        when shape(_ai_params[_ai_i].value) == _ai_record.shape {
+            _ai_params[_ai_i]["value"] <- _ai_tensor_from_record(_ai_record, nil);
+            _ai_loaded <- _ai_loaded + 1;
+        } else {
+            when strict {
+                throw "load_state: parameter " + str(_ai_i) + " shape " +
+                      str(shape(_ai_params[_ai_i].value)) +
+                      " does not match file shape " + str(_ai_record.shape);
+            }
+            _ai_skipped <- _ai_skipped + 1;
+        }
+        _ai_i <- _ai_i + 1;
+    }
+    -> %{"loaded": _ai_loaded, "skipped": _ai_skipped};
+};
+
+// generate_gpt(model, prompt_ids, count, temperature := 0,
+//              top_k := nil) — extend a token sequence with a
+// tiny_gpt. temperature 0 is greedy; higher is wilder.
+generate_gpt(model, prompt_ids, count, temperature := 0, top_k := nil) ==> {
+    _ai_ids <- [];
+    repeat _ai_id in prompt_ids { push(_ai_ids, _ai_id); }
+    repeat count times {
+        _ai_window <- _ai_ids;
+        when len(_ai_window) > model.context {
+            _ai_window <- _ai_ids[len(_ai_ids) - model.context:len(_ai_ids)];
+        }
+        _ai_logits := without_grad(() ==> model.forward(_ai_window));
+        _ai_last := _ai_logits.value[shape(_ai_logits.value)[0] - 1];
+        _ai_next <- 0;
+        when temperature == 0 {
+            _ai_next <- argmax(tensor([to_list(_ai_last)]), 1)[0];
+        } else {
+            _ai_next <- sample(_ai_last, temperature, top_k);
+        }
+        push(_ai_ids, _ai_next);
+    }
+    -> _ai_ids;
+};
+
+// parse_csv_records(text, header := true) — raw CSV rows as maps,
+// for feeding transform_records with tomorrow's data.
+parse_csv_records(text, header := true) ==> {
+    _ai_table := _ai_parse_csv_rows(text, "parse_csv_records");
+    _ai_names <- [];
+    _ai_start <- 0;
+    when header {
+        _ai_names <- _ai_table[0];
+        _ai_start <- 1;
+    } else {
+        _ai_i <- 0;
+        until _ai_i >= len(_ai_table[0]) {
+            push(_ai_names, "col" + str(_ai_i));
+            _ai_i <- _ai_i + 1;
+        }
+    }
+    _ai_records <- [];
+    _ai_r <- _ai_start;
+    until _ai_r >= len(_ai_table) {
+        _ai_record <- %{};
+        _ai_i <- 0;
+        until _ai_i >= len(_ai_names) {
+            _ai_record[_ai_names[_ai_i]] <- _ai_table[_ai_r][_ai_i];
+            _ai_i <- _ai_i + 1;
+        }
+        push(_ai_records, _ai_record);
+        _ai_r <- _ai_r + 1;
+    }
+    -> _ai_records;
+};
+
+// transform_records(dataset, records) — encode NEW rows with the
+// exact plan learned from training data: same one-hot columns,
+// same medians, same label names. An unseen category becomes all
+// zeros (counted in unseen_categories); an unseen label throws,
+// because inventing a class would corrupt evaluation. This is
+// the train/serve consistency hole, closed.
+transform_records(dataset, records) ==> {
+    when not has(dataset, "plan") {
+        throw "transform_records expects a dataset from load_csv / dataset_from_records (it carries the encoding plan)";
+    }
+    _ai_x_rows <- [];
+    _ai_y <- [];
+    _ai_unseen <- 0;
+    _ai_missing_count <- 0;
+    repeat _ai_row in records {
+        _ai_out <- [];
+        repeat _ai_step in dataset.plan {
+            _ai_v := _ai_row[_ai_step.name];
+            when _ai_step.kind == "number" {
+                _ai_num := _ai_number_or_nil(_ai_v);
+                when _ai_missing(_ai_v) or _ai_num == nil {
+                    push(_ai_out, _ai_step.median);
+                    _ai_missing_count <- _ai_missing_count + 1;
+                } else { push(_ai_out, _ai_num); }
+            } else {
+                _ai_found <- false;
+                repeat _ai_cat in _ai_step.values {
+                    when not _ai_missing(_ai_v) and str(_ai_v) == _ai_cat {
+                        push(_ai_out, 1);
+                        _ai_found <- true;
+                    } else { push(_ai_out, 0); }
+                }
+                when not _ai_found and not _ai_missing(_ai_v) {
+                    _ai_unseen <- _ai_unseen + 1;
+                }
+            }
+        }
+        push(_ai_x_rows, _ai_out);
+        when has(_ai_row, dataset.label_name) and
+             not _ai_missing(_ai_row[dataset.label_name]) {
+            _ai_label := _ai_row[dataset.label_name];
+            when dataset.label_names != nil {
+                _ai_idx := index_of(dataset.label_names, str(_ai_label));
+                when _ai_idx < 0 {
+                    throw "transform_records: label '" + str(_ai_label) +
+                          "' was never seen in training (labels: " +
+                          join(dataset.label_names, ", ") + ")";
+                }
+                push(_ai_y, _ai_idx);
+            } else {
+                push(_ai_y, _ai_number_or_nil(_ai_label));
+            }
+        }
+    }
+    -> %{"x": tensor(_ai_x_rows), "y": _ai_y,
+         "feature_names": dataset.feature_names,
+         "label_name": dataset.label_name,
+         "label_names": dataset.label_names,
+         "rows": len(records), "unseen_categories": _ai_unseen,
+         "missing_values": _ai_missing_count};
+};
+
+// transform_csv(dataset, text) — transform_records for CSV text.
+transform_csv(dataset, text) ==>
+    transform_records(dataset, parse_csv_records(text, true));

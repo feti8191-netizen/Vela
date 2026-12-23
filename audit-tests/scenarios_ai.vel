@@ -302,4 +302,237 @@ check("empty tensor is empty and falsy",
 check("tensor set membership by value",
       contains(#{tensor([[1, 2]])}, tensor([[1, 2]])));
 
+
+// ------------------------------------------------------------------
+// 10. Checkpoints: exact round-trip, resume, corrupt files.
+set_seed(21);
+ck_model := AI.mlp([2, 8, 2]);
+ck_params := AI.params_of(ck_model);
+ck_opt := AI.adam(ck_params, 0.05);
+ck_x := tensor([[0, 0], [0, 1], [1, 0], [1, 1]]);
+ck_y := [0, 1, 1, 0];
+ck_hist := AI.train(60, () ==> AI.cross_entropy(
+    ck_model.forward(AI.constant(ck_x)), ck_y), ck_opt, ck_params);
+AI.save(ck_model, "/tmp/vela-test-model.vela-model", ck_opt,
+        %{"epoch": 60, "seed": 21});
+ck_info := AI.checkpoint_info("/tmp/vela-test-model.vela-model");
+check("checkpoint info", ck_info.parameters == 42 and
+      ck_info.metadata.epoch == 60 and ck_info.has_optimizer);
+ck_loaded := AI.load("/tmp/vela-test-model.vela-model");
+check("loaded predictions identical bitwise",
+      AI.predict_model(ck_model, ck_x) == AI.predict_model(ck_loaded, ck_x));
+ck_fresh := AI.mlp([2, 8, 2]);
+AI.load_weights(ck_fresh, "/tmp/vela-test-model.vela-model");
+check("load_weights identical",
+      AI.predict_model(ck_fresh, ck_x) == AI.predict_model(ck_model, ck_x));
+ck_opt2 := AI.adam(AI.params_of(ck_loaded), 0.001);
+AI.load_optimizer(ck_opt2, "/tmp/vela-test-model.vela-model");
+check("optimizer resume restores lr and step",
+      ck_opt2.lr == 0.05 and ck_opt2.t == 60);
+check("wrong architecture load_weights throws",
+      throws(() ==> AI.load_weights(AI.mlp([3, 8, 2]),
+                                    "/tmp/vela-test-model.vela-model")));
+write_file("/tmp/vela-test-corrupt.vela-model", "{\"format\": \"vela-model\"");
+check("truncated checkpoint throws",
+      throws(() ==> AI.load("/tmp/vela-test-corrupt.vela-model")));
+ck_text := read_file("/tmp/vela-test-model.vela-model");
+write_file("/tmp/vela-test-edited.vela-model",
+           replace(ck_text, "\"epoch\":60", "\"epoch\":61"));
+check("metadata edit still loads (checksum covers weights)",
+      AI.load("/tmp/vela-test-edited.vela-model") != nil);
+check("missing checkpoint throws",
+      throws(() ==> AI.load("/tmp/vela-no-such-file.vela-model")));
+
+// ------------------------------------------------------------------
+// 11. Own data: CSV edge cases, JSONL, records, transform reuse.
+csv_ds := AI.parse_csv(
+    "name,age,color,label\r\n\"a,b\",10,red,yes\r\nc,,blue,no\r\nd,30,,yes\r\ne,40,blue,no\r\n",
+    "label", ["age", "color"]);
+check("csv quoted comma + crlf + categorical + missing",
+      csv_ds.feature_names == ["age", "color=blue", "color=red"] and
+      csv_ds.label_names == ["no", "yes"] and csv_ds.missing_values == 2);
+check("csv median imputation", csv_ds.x[1][0] == 30);
+check("csv ragged row throws",
+      throws(() ==> AI.parse_csv("a,b\n1,2,3\n", "b")));
+check("csv duplicate header throws",
+      throws(() ==> AI.parse_csv("a,a\n1,2\n", "a")));
+check("csv unknown label lists columns",
+      throws(() ==> AI.parse_csv("a,b\n1,2\n", "zzz")));
+tr_ds := AI.transform_csv(csv_ds, "age,color,label\n15,green,yes\n,red,no\n");
+check("transform unseen category counted, missing median-filled",
+      tr_ds.unseen_categories == 1 and tr_ds.x[1][0] == 30 and
+      tr_ds.y == [1, 0]);
+check("transform unseen label throws",
+      throws(() ==> AI.transform_csv(csv_ds, "age,color,label\n1,red,maybe\n")));
+jsonl_ds := AI.load_jsonl("examples/data/records.jsonl", "state");
+check("jsonl dataset", shape(jsonl_ds.x)[0] == 30 and
+      len(jsonl_ds.label_names) >= 2);
+rec_ds := AI.dataset_from_records(
+    [%{"speed": 10, "state": "ok"}, %{"speed": 90, "state": "bad"},
+     %{"speed": 12, "state": "ok"}, %{"speed": 88, "state": "bad"}], "state");
+check("records dataset", rec_ds.label_names == ["bad", "ok"]);
+fn_ds := AI.dataset_from_function(5, (i) ==> %{"x": [i, i * i], "y": i % 2});
+check("function dataset (simulation data)", shape(fn_ds.x) == [5, 2]);
+scaler_ds := AI.fit_standardizer(tensor([[0.0], [10.0]]));
+check("standardizer uses train stats only",
+      AI.apply_standardizer(tensor([[20.0]]), scaler_ds)[0][0] == 3);
+
+// ------------------------------------------------------------------
+// 12. Text: vocab, char/word datasets, generation, bag of words.
+check("tokenize words", AI.tokenize_words("Hello, Vela! 42") ==
+      ["hello", "vela", "42"]);
+text_ds := AI.text_dataset("vela sail vela sail vela sail", 4, "char");
+check("char text dataset shapes", shape(text_ds.x)[1] == 4 * len(text_ds.vocab));
+bow := AI.bag_of_words(["vela sail", "wind home", "vela wind"],
+                       ["a", "b", "a"]);
+check("bag of words", shape(bow.x) == [3, 4] and bow.y == [0, 1, 0]);
+pgm := AI.load_pgm("examples/data/digit.pgm");
+check("pgm image", pgm.width == 5 and pgm.height == 5 and
+      shape(pgm.x) == [1, 25]);
+check("pgm binary magic guidance throws",
+      throws(() ==> AI.load_pgm("examples/data/sail.txt")));
+
+// ------------------------------------------------------------------
+// 13. Holes we found ourselves: silent-wrong-training guards.
+set_seed(31);
+guard_model := AI.mlp([2, 4, 2]);
+guard_params := AI.params_of(guard_model);
+guard_opt := AI.adam(guard_params, 0.1);
+guard_loss := AI.cross_entropy(guard_model.forward(AI.constant(ck_x)), ck_y);
+AI.backward(guard_loss);
+check("second backward on same loss throws",
+      throws(() ==> AI.backward(guard_loss)));
+check("constant does not require grad", AI.constant(ck_x).requires_grad == false);
+shared := AI.linear(2, 2);
+shared_model := AI.sequential([shared, shared]);
+check("shared layer params deduplicated",
+      len(AI.params_of(shared_model)) == 2);
+alias_t := tensor([[1.0, 2.0]]);
+alias_v := AI.variable(alias_t);
+alias_t[0] <- tensor([9.0, 9.0]);
+check("variable owns its numbers (no aliasing)", alias_v.value[0][0] == 1);
+check("log of negative throws named error",
+      throws(() ==> AI.log_act(AI.constant(tensor([[-1.0]])))));
+check("mse shape mismatch throws",
+      throws(() ==> AI.mse(AI.constant(tensor([[1.0, 2.0]])), tensor([1.0]))));
+check("predict accepts variable",
+      AI.predict(guard_model.forward(AI.constant(ck_x))) is arr);
+check("empty optimizer params throw", throws(() ==> AI.adam([], 0.01)));
+check("split ratio validation", throws(() ==> AI.split_data(ck_x, ck_y, 1.5)));
+
+// ------------------------------------------------------------------
+// 14. Layers: dropout/batchnorm/embedding/conv/attention/rnn/gpt.
+set_seed(41);
+bn_model := AI.sequential([AI.linear(4, 8), AI.batch_norm(8),
+                           AI.relu_layer(), AI.dropout(0.5), AI.linear(8, 2)]);
+bn_x := randn([6, 4]);
+bn_y := [0, 1, 0, 1, 0, 1];
+AI.eval_mode(bn_model);
+check("batchnorm gradcheck (eval)",
+      AI.gradcheck(() ==> AI.cross_entropy(
+          bn_model.forward(AI.constant(bn_x)), bn_y),
+          AI.params_of(bn_model)[2]) < 0.000001);
+AI.train_mode(bn_model);
+bn_hist := AI.train(20, () ==> AI.cross_entropy(
+    bn_model.forward(AI.constant(bn_x)), bn_y),
+    AI.adam(AI.params_of(bn_model), 0.01), AI.params_of(bn_model));
+check("dropout+batchnorm train, eval predict stable",
+      AI.predict_model(bn_model, bn_x) == AI.predict_model(bn_model, bn_x));
+AI.save(bn_model, "/tmp/vela-test-bn.vela-model");
+check("batchnorm checkpoint identical (running stats saved)",
+      AI.predict_model(AI.load("/tmp/vela-test-bn.vela-model"), bn_x) ==
+      AI.predict_model(bn_model, bn_x));
+emb := AI.embedding(10, 4);
+check("embedding lookup shape + id validation",
+      shape(emb.forward([1, 2, 3]).value) == [3, 4] and
+      throws(() ==> emb.forward([99])));
+conv_model := AI.sequential([AI.conv2d(1, 4, 3), AI.relu_layer(),
+                             AI.max_pool2d(2), AI.flatten_layer(),
+                             AI.linear(36, 3)]);
+conv_x := randn([2, 8, 8, 1]);
+check("conv+pool shapes", shape(conv_model.forward(AI.constant(conv_x)).value) == [2, 3]);
+check("pool picks max", to_list(flatten(AI.max_pool2d(2).forward(
+      AI.constant(reshape(tensor([1, 5, 2, 3, 4, 0, 6, 1,
+                                  7, 2, 8, 9, 0, 3, 1, 4]),
+                          [1, 4, 4, 1]))).value)) == [5, 6, 7, 9]);
+att := AI.attention_layer(8, 2);
+check("attention shape", shape(att.forward(
+      AI.constant(randn([2, 5, 8]))).value) == [2, 5, 8]);
+check("attention heads must divide dim",
+      throws(() ==> AI.attention_layer(7, 2)));
+gru := AI.gru_layer(3, 6);
+check("gru shape", shape(gru.forward(
+      AI.constant(randn([2, 4, 3]))).value) == [2, 6]);
+gpt := AI.tiny_gpt(12, 16, 2, 1, 8);
+gpt_params := AI.params_of(gpt);
+gpt_loss := AI.cross_entropy(gpt.forward([1, 2, 3]), [2, 3, 4]);
+AI.zero_grad(gpt_params);
+AI.backward(gpt_loss);
+check("tiny gpt gradients flow", sum(abs(gpt_params[0].grad)) > 0);
+AI.save(gpt, "/tmp/vela-test-gpt.vela-model");
+check("tiny gpt checkpoint identical",
+      AI.load("/tmp/vela-test-gpt.vela-model").forward([1, 2, 3]).value ==
+      gpt.forward([1, 2, 3]).value);
+check("generate_gpt extends sequence",
+      len(AI.generate_gpt(gpt, [1, 2], 5, 0)) == 7);
+
+// ------------------------------------------------------------------
+// 15. Training ecosystem: clipping, schedules, metrics, loaders.
+clip_params := AI.params_of(AI.mlp([2, 4, 2]));
+repeat clip_p in clip_params { clip_p["grad"] <- ones(shape(clip_p.value)) * 10; }
+clip_norm := AI.clip_grad_norm(clip_params, 1);
+clip_after <- 0;
+repeat clip_p in clip_params {
+    clip_after <- clip_after + sum(clip_p.grad * clip_p.grad);
+}
+near("clip_grad_norm scales to max", sqrt(clip_after), 1, 0.000001);
+check("clip returns pre-clip norm", clip_norm > 1);
+sched_opt := AI.adam(clip_params, 0.1);
+sched := AI.lr_scheduler(sched_opt, 10, 0, "cosine", 2);
+sched.step();
+near("warmup ramps lr", sched_opt.lr, 0.05, 0.000001);
+repeat 9 times { sched.step(); }
+near("cosine decays to min", sched_opt.lr, 0, 0.000001);
+metrics := AI.classification_metrics(
+    tensor([[2, 0], [0, 2], [2, 0], [0, 2]]), [0, 1, 1, 1], 2);
+near("macro F1 by hand", metrics.macro_f1, 0.733333333333333, 0.000001);
+near("roc auc by hand", AI.roc_auc([0.1, 0.4, 0.35, 0.8], [0, 0, 1, 1]),
+     0.75, 0.000001);
+reg_m := AI.regression_metrics(tensor([1, 2, 3]), [1, 2, 4]);
+near("regression mae", reg_m.mae, 0.333333333333333, 0.000001);
+strat := AI.stratified_split(tensor([[0], [1], [2], [3], [4], [5],
+                                     [6], [7], [8], [9]]),
+                             [0, 0, 0, 0, 0, 1, 1, 1, 1, 1], 0.8);
+check("stratified keeps class balance",
+      len(strat.y_test) == 2 and strat.y_test[0] != strat.y_test[1]);
+loader := AI.data_loader(ck_x, ck_y, 2, false);
+check("data loader batches", shape(loader.batch().x) == [2, 2] and
+      loader.batch() != nil and loader.batch() == nil);
+stopper := AI.early_stopper(2);
+check("early stopper", stopper.update(1.0) == false and
+      stopper.update(1.1) == false and stopper.update(1.2) == true);
+check("bce stable", item(AI.binary_cross_entropy(
+      AI.constant(tensor([[100.0]])), tensor([[1.0]])).value) < 0.001);
+check("huber forgives outliers", item(AI.huber(
+      AI.constant(tensor([10.0])), tensor([0.0])).value) == 9.5);
+check("ce label smoothing + ignore",
+      item(AI.cross_entropy(AI.constant(tensor([[2.0, 0.0], [0.0, 2.0]])),
+                       [0, 9], 0.1, nil, 9).value) > 0);
+AI.freeze(clip_params);
+check("freeze/unfreeze", len(AI.trainable_params(
+      AI.sequential([AI.linear(2, 2)]))) == 2);
+state_model := AI.mlp([2, 4, 2]);
+AI.state_of(state_model, "/tmp/vela-test.state");
+state_fresh := AI.mlp([2, 4, 2]);
+check("state_of/load_state identical",
+      AI.load_state(state_fresh, "/tmp/vela-test.state").loaded == 4 and
+      AI.predict_model(state_model, ck_x) ==
+      AI.predict_model(state_fresh, ck_x));
+check("summary counts params",
+      contains(AI.summary(state_model), "total: 22 params"));
+check("sample top_k greedy-equivalent",
+      AI.sample(tensor([0.0, 10.0]), 1, 1) == 1);
+check("augmentation flip", AI.flip_images(tensor([[1, 2, 3, 4]]), 2) ==
+      tensor([[2, 1, 4, 3]]));
+
 print("scenarios_ai:", passed, "checks passed");

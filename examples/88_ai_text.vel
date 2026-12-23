@@ -1,0 +1,30 @@
+// 88_ai_text — train on a .txt file, then generate text.
+//
+// A character-level tiny language model: the model sees the last
+// 8 characters (one-hot) and predicts the next character.
+// Generation feeds its own predictions back in. This is an MLP
+// language model — honest scope: no attention/transformer yet.
+// Run from the repo root: ./vela examples/88_ai_text.vel
+
+import "std/ai.vel" as AI;
+
+set_seed(3);
+text := AI.load_text("examples/data/sail.txt");
+data := AI.text_dataset(text, 8, "char");
+print("characters:", len(text), "vocab:", data.vocab);
+print("training windows:", shape(data.x)[0]);
+
+model := AI.mlp([shape(data.x)[1], 64, len(data.vocab)]);
+params := AI.params_of(model);
+opt := AI.adam(params, 0.01);
+loss_fn() ==> AI.cross_entropy(model.forward(AI.constant(data.x)), data.y);
+history := AI.train(250, loss_fn, opt, params, 0);
+print("loss:", history[0], "->", history[len(history) - 1]);
+print("next-char accuracy:",
+      AI.accuracy(model.forward(AI.constant(data.x)).value, data.y));
+
+print("seed:      vela sai");
+print("generated:", AI.generate_text(model, "vela sai", data, 48));
+AI.save(model, "sail.vela-model", opt,
+        %{"vocab": data.vocab, "context": data.context, "level": "char"});
+print("saved brain: sail.vela-model");

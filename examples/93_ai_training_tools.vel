@@ -1,0 +1,71 @@
+// 93_ai_training_tools — the training ecosystem around the model:
+// stratified split, data loader, LR schedule, grad clipping,
+// early stopping, metrics (F1/AUC), freeze for transfer learning,
+// transform of new data with the training encoding, detach/no-grad.
+// Run from the repo root: ./vela examples/93_ai_training_tools.vel
+
+import "std/ai.vel" as AI;
+
+set_seed(9);
+data := AI.load_csv("examples/data/flowers.csv", "species");
+split := AI.stratified_split(data.x, data.y, 0.8);
+scaler := AI.fit_standardizer(split.x_train);
+x_train := AI.apply_standardizer(split.x_train, scaler);
+x_test := AI.apply_standardizer(split.x_test, scaler);
+
+model := AI.mlp([4, 24, 3], nil, "gelu", "xavier");
+print(AI.summary(model));
+params := AI.params_of(model);
+opt := AI.adam(params, 0.01, 0.0001);
+sched := AI.lr_scheduler(opt, 40, 0.001, "cosine", 3);
+stopper := AI.early_stopper(8);
+loader := AI.data_loader(x_train, split.y_train, 16);
+
+epoch <- 1;
+until epoch > 40 {
+    loader.reset();
+    batch <- loader.batch();
+    total <- 0;
+    count <- 0;
+    until batch == nil {
+        AI.zero_grad(params);
+        loss := AI.cross_entropy(model.forward(AI.constant(batch.x)), batch.y,
+                                 0.05);
+        AI.backward(loss);
+        AI.clip_grad_norm(params, 5);
+        opt.step();
+        total <- total + item(loss.value);
+        count <- count + 1;
+        batch <- loader.batch();
+    }
+    sched.step();
+    when stopper.update(total / count) {
+        print("early stop at epoch", epoch);
+        epoch <- 41;
+    }
+    epoch <- epoch + 1;
+}
+
+logits := AI.predict_model(model, x_test);
+metrics := AI.classification_metrics(logits, split.y_test, 3);
+print("accuracy:", metrics.accuracy, "macro F1:", metrics.macro_f1);
+print("confusion:\n", metrics.confusion);
+
+// New data tomorrow, encoded exactly like training data:
+tomorrow := AI.transform_csv(data,
+    "sepal_length,sepal_width,petal_length,petal_width,species\n" +
+    "6.4,3.0,5.5,1.9,mountain\n");
+new_x := AI.apply_standardizer(tomorrow.x, scaler);
+print("tomorrow prediction:",
+      data.label_names[AI.predict(AI.predict_model(model, new_x))[0]],
+      "true:", data.label_names[tomorrow.y[0]]);
+
+// Transfer learning: freeze everything except the last layer.
+AI.freeze(params);
+AI.unfreeze([params[len(params) - 2], params[len(params) - 1]]);
+print("trainable after freeze:", len(AI.trainable_params(model)),
+      "of", len(params));
+
+// Detach / no-grad: numbers without the autograd graph.
+frozen := AI.detach(model.forward(AI.constant(x_test)));
+print("detached grad flag:", frozen.requires_grad);

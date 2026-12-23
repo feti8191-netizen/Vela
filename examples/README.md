@@ -131,7 +131,7 @@ These write `.bmp` files into the current directory.
 | [79_art_draw_block.vel](79_art_draw_block.vel) | The `draw W by H { ... }` block |
 | [80_art_clean_style.vel](80_art_clean_style.vel) | Clean `draw`-block style |
 
-## Tensors and AI (81–85)
+## Tensors and AI (81–93)
 
 | File | Shows |
 |------|-------|
@@ -140,3 +140,11 @@ These write `.bmp` files into the current directory.
 | [83_ai_moons.vel](83_ai_moons.vel) | Moons classification, mini-batches, held-out test accuracy + confusion |
 | [84_ai_regression.vel](84_ai_regression.vel) | Learn `y = 3x - 2` from noisy data |
 | [85_ai_digits.vel](85_ai_digits.vel) | Read noisy 5×5 digit pictures with an MLP |
+| [86_ai_csv_train.vel](86_ai_csv_train.vel) | Train on your own CSV (`data/flowers.csv`), save the brain |
+| [87_ai_load_predict.vel](87_ai_load_predict.vel) | Load the saved brain in a fresh program and predict (run 86 first) |
+| [88_ai_text.vel](88_ai_text.vel) | Train on a .txt file, generate text |
+| [89_ai_simulation.vel](89_ai_simulation.vel) | AI inside a physics simulation, choosing actions |
+| [90_ai_data_formats.vel](90_ai_data_formats.vel) | JSONL records, PGM image, bag-of-words |
+| [91_ai_conv.vel](91_ai_conv.vel) | CNN: conv + pool + batch-norm + dropout learns shapes |
+| [92_ai_tiny_gpt.vel](92_ai_tiny_gpt.vel) | Tiny GPT (attention/transformer) learns and generates text |
+| [93_ai_training_tools.vel](93_ai_training_tools.vel) | Stratified split, loader, scheduler, clipping, metrics, freeze, transform |

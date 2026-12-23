@@ -1036,19 +1036,49 @@ development machine has no GPU; with no OpenCL driver, requesting
 `"gpu"` throws What happened / How to fix guidance and never
 silently computes on CPU. Mixing devices in one operation throws.
 
-**AI (`std/ai.vel`).** Reverse-mode autograd over variables
-(`AI.variable`, `AI.constant`, `.value`, `.grad`, `AI.backward` on a
-scalar loss), layers (`AI.linear`, `AI.sequential`, `AI.mlp`, activation
-layers), losses (`AI.mse`, `AI.cross_entropy`), optimizers
-(`AI.sgd` with momentum, `AI.adam`), `AI.gradcheck` (finite
-differences), data (`AI.blobs`, `AI.moons`, `AI.circles`,
-`AI.split_data`, `AI.batches`), judging (`AI.predict`, `AI.accuracy`,
-`AI.confusion`), and `AI.train(epochs, loss_fn, opt, params, report)`.
+**AI (`std/ai.vel`, 143 functions).** Reverse-mode autograd over
+variables (`AI.variable` owns a copy of its numbers; `AI.constant`
+never requires grad; `AI.backward(loss, keep_graph)` on a scalar
+loss — a second backward on a consumed graph throws instead of
+corrupting gradients; `AI.detach`/`AI.without_grad`/`AI.freeze`
+stop gradients). Layers: linear/sequential/mlp (activation + init
+choices), dropout, batch_norm (running stats checkpointed),
+layer_norm, embedding, conv2d (stride 1, no padding, im2col),
+max_pool2d, flatten, multi-head attention, transformer_block,
+tiny_gpt, rnn/gru, custom `AI.layer(params, forward)`;
+train/eval mode with `AI.predict_model` (eval + no-grad + restore).
+Losses: mse (shape-checked), cross_entropy (label smoothing, class
+weights, ignore), binary_cross_entropy (stable, from logits), mae,
+huber, l2_penalty. Optimizers sgd (momentum/nesterov/weight decay)
+and adam (betas/eps/weight decay) read `opt.lr` live, so
+`AI.lr_scheduler` (warmup/cosine/step/linear) and optimizer resume
+actually work; `AI.clip_grad_norm`, `AI.early_stopper`,
+`AI.check_finite` (nan/inf named, never silent), domain guards in
+log/sqrt/exp. Own data: `load_csv`/`parse_csv` (quoted fields, CRLF,
+BOM, categorical one-hot, median imputation counted, label/feature
+selection by name or index), `load_json`/`load_jsonl`,
+`dataset_from_records/lists/function`, `load_text` +
+`text_dataset` (char/word) + `generate_text`, `bag_of_words`,
+`load_pgm`/`load_ppm` (ASCII; binary/PNG/JPEG throw with guidance),
+`fit/apply_standardizer` (train stats only), `transform_records`/
+`transform_csv` (training encoding reused; unseen category counted,
+unseen label throws), stratified split, data_loader, augmentation.
+Checkpoints: `AI.save`/`AI.load` `.vela-model` readable JSON with
+architecture, bit-exact weights, metadata, optional optimizer
+state, checksum; `load_weights` (shape mismatch throws, changes
+nothing), `load_optimizer`, `checkpoint_info`, weights-only
+`state_of`/`load_state` (strict or partial). Metrics:
+classification precision/recall/F1, roc_auc, regression MAE/RMSE/R².
 Gradients are verified against finite differences in
-`audit-tests/scenarios_ai.vel`; examples 82–85 train XOR, moons,
-regression, and digit pictures to measured accuracy.
+`audit-tests/scenarios_ai.vel` (127 checks); examples 82–93 train
+XOR, moons, regression, digits, CSV flowers, text, a simulation
+controller, a CNN, a tiny GPT, and the training ecosystem to
+measured accuracy. Known limits: float64 tensors only (no
+dtypes/views/mixed precision), conv stride/padding, LSTM,
+distributed training, and model export are not implemented; GPU
+unverified (above).
 
-## 14. Standard library (35 modules, 257 public functions)
+## 14. Standard library (35 modules, 348 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`. Import
@@ -1087,11 +1117,11 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 257 exported names are exactly the public functions.
+leaked). The 348 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
-| `std/ai.vel` | `variable constant value grad is_variable add sub mul div neg matmul transpose reshape relu sigmoid tanh_act gelu exp_act log_act sqrt_act softmax mean_all mean_axis sum_all sum_axis linear sequential mlp relu_layer sigmoid_layer tanh_layer gelu_layer params_of count_params mse cross_entropy backward zero_grad sgd adam gradcheck he xavier blobs moons circles split_data batches predict accuracy confusion train` | Autograd + neural nets (§13.10). Variables are maps with `value`/`grad`; bad shapes/labels/loss inputs throw named errors |
+| `std/ai.vel` | `abs_act accuracy adam add add_noise apply_standardizer attention_layer backward bag_of_words batch_norm batches binary_cross_entropy blobs build_vocab check_finite checkpoint_info circles classification_metrics clip_act clip_grad_norm clip_grads clone concat_vars confusion constant conv2d cosine_schedule count_params cross_entropy data_loader dataset_from_function dataset_from_lists dataset_from_records decode_ids detach div dropout early_stopper embedding embedding_lookup encode_tokens eval_mode exp_act fit_standardizer flatten_layer flip_images forward_no_grad freeze gather_rows gelu gelu_layer generate_gpt generate_text grad gradcheck gru_layer he huber is_variable l2_penalty layer layer_norm leaky_relu linear load load_csv load_json load_jsonl load_optimizer load_pgm load_ppm load_state load_text load_weights log_act log_softmax lr_scheduler mae matmul max_pool2d mean_all mean_axis mlp moons mse mul neg params_of parse_csv parse_csv_records permute power predict predict_model regression_metrics relu relu_layer reshape rnn_layer roc_auc sample save save_weights scaled_dot_product_attention sequential sgd sigmoid sigmoid_layer silu slice_axis slice_rows softmax split_data sqrt_act state_of std_axis stratified_split sub sum_all sum_axis summary tanh_act tanh_layer text_dataset tiny_gpt tokenize_words train train_batches train_mode trainable_params transform_csv transform_records transformer_block transpose unfreeze value var_axis variable warmup_schedule where_var without_grad xavier zero_grad` | Autograd + neural nets (§13.10). Variables are maps with `value`/`grad`; bad shapes/labels/loss inputs throw named errors |
 | `std/tensor.vel` | `shape_text describe is_square diag trace normalize normalize_rows standardize cosine distance column one_hot all_close` | Friendly tensor helpers; inputs never changed |
 | `std/art.vel` | `pick_ink blob ring ngon star checker bar` | Drawing helpers on the global canvas (§11); canvas state they set stays set. `checker(cell, c0, c1)` draws exactly `ceil(w/cell)` × `ceil(h/cell)` squares (partial at the edges) and throws when `cell` is not positive — `cell` 0 used to loop forever. `star` points must be a whole number ≥ 2; fractional `ngon` sides throw |
 | `std/bag.vel` | `empty add count_of to_list size` | Multiset; `add` mutates. Keys are typed: `1` and `"1"` are different items with different counts, and `to_list` returns items in their original kind (numbers stay numbers). Items must be text/number/bool/nil; amount must be a positive whole number |

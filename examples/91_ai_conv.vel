@@ -1,0 +1,90 @@
+// 91_ai_conv — a small CNN learns shapes from pixels.
+// conv2d finds local patterns, max_pool2d shrinks, dropout +
+// batch_norm regularize, a linear head decides. Train/eval mode
+// matters: predict_model switches dropout off for prediction.
+// Run from the repo root: ./vela examples/91_ai_conv.vel
+
+import "std/ai.vel" as AI;
+
+set_seed(7);
+
+// Make 8x8 images: class 0 = horizontal bar, 1 = vertical bar,
+// 2 = diagonal, with noise and random position jitter.
+make_images(n) ==> {
+    rows <- [];
+    labels <- [];
+    i <- 0;
+    until i >= n {
+        class := i % 3;
+        flat <- [];
+        repeat 64 times { push(flat, 0); }
+        pos := 2 + floor(random() * 4);
+        j <- 0;
+        until j >= 8 {
+            when class == 0 { flat[pos * 8 + j] <- 1; }
+            when class == 1 { flat[j * 8 + pos] <- 1; }
+            when class == 2 and pos + j - 2 >= 0 and pos + j - 2 < 8 {
+                flat[j * 8 + pos + j - 2] <- 1;
+            }
+            j <- j + 1;
+        }
+        noisy := tensor(flat) + randn([64]) * 0.1;
+        push(rows, to_list(noisy));
+        push(labels, class);
+        i <- i + 1;
+    }
+    -> %{"x": tensor(rows), "y": labels};
+};
+
+data := make_images(150);
+split := AI.stratified_split(data.x, data.y, 0.8);
+x_train := reshape(split.x_train, [shape(split.x_train)[0], 8, 8, 1]);
+x_test := reshape(split.x_test, [shape(split.x_test)[0], 8, 8, 1]);
+
+model := AI.sequential([
+    AI.conv2d(1, 8, 3),          // 8x8 -> 6x6, 8 pattern detectors
+    AI.relu_layer(),
+    AI.max_pool2d(2),            // 6x6 -> 3x3
+    AI.flatten_layer(),
+    AI.linear(8 * 3 * 3, 32),
+    AI.batch_norm(32),
+    AI.relu_layer(),
+    AI.dropout(0.2),
+    AI.linear(32, 3)
+]);
+print(AI.summary(model));
+
+params := AI.params_of(model);
+opt := AI.adam(params, 0.02, 0.001);
+sched := AI.lr_scheduler(opt, 20, 0.001, "cosine", 5);
+loader := AI.data_loader(split.x_train, split.y_train, 32);
+epoch <- 1;
+until epoch > 20 {
+    loader.reset();
+    epoch_loss <- 0;
+    batch_count <- 0;
+    batch <- loader.batch();
+    until batch == nil {
+        AI.zero_grad(params);
+        bx := reshape(batch.x, [shape(batch.x)[0], 8, 8, 1]);
+        loss := AI.cross_entropy(model.forward(AI.constant(bx)), batch.y);
+        epoch_loss <- epoch_loss + item(loss.value);
+        batch_count <- batch_count + 1;
+        AI.backward(loss);
+        AI.clip_grad_norm(params, 5);
+        opt.step();
+        batch <- loader.batch();
+    }
+    sched.step();
+    when epoch % 5 == 0 {
+        print("epoch", epoch, "loss", epoch_loss / batch_count, "lr", opt.lr);
+    }
+    epoch <- epoch + 1;
+}
+
+metrics := AI.classification_metrics(
+    AI.predict_model(model, x_test), split.y_test, 3);
+print("test accuracy:", metrics.accuracy);
+print("macro F1:", metrics.macro_f1);
+AI.save(model, "shapes.vela-model", opt, %{"task": "bar shapes"});
+print("saved brain: shapes.vela-model");

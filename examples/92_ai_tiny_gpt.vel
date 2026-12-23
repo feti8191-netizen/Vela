@@ -1,0 +1,64 @@
+// 92_ai_tiny_gpt — a real (tiny) GPT in Vela: token embedding +
+// position embedding + transformer blocks (multi-head attention,
+// layer norm, GELU MLP, residual connections) + vocabulary head.
+// It learns the sail.txt text and generates from a seed, greedy
+// and sampled. Run from the repo root: ./vela examples/92_ai_tiny_gpt.vel
+
+import "std/ai.vel" as AI;
+
+set_seed(11);
+text := AI.load_text("examples/data/sail.txt");
+data := AI.text_dataset(text, 16, "char");
+vocab_size := len(data.vocab);
+
+// Build the full id stream character by character.
+char_ids <- [];
+i <- 0;
+until i >= len(text) {
+    push(char_ids, data.stoi[text[i]]);
+    i <- i + 1;
+}
+print("characters:", len(char_ids));
+
+model := AI.tiny_gpt(vocab_size, 24, 3, 1, 16);
+print(AI.summary(model));
+params := AI.params_of(model);
+opt := AI.adam(params, 0.005);
+sched := AI.lr_scheduler(opt, 200, 0.0005, "cosine", 20);
+
+// Train on sliding windows: input ids[0..15], targets ids[1..16].
+context := 16;
+step <- 0;
+until step >= 200 {
+    start := floor(random() * (len(char_ids) - context - 1));
+    window := char_ids[start:start + context];
+    targets := char_ids[start + 1:start + context + 1];
+    AI.zero_grad(params);
+    loss := AI.cross_entropy(model.forward(window), targets);
+    AI.backward(loss);
+    AI.clip_grad_norm(params, 1);
+    opt.step();
+    sched.step();
+    when step % 50 == 0 { print("step", step, "loss", item(loss.value)); }
+    step <- step + 1;
+}
+
+seed_text := "vela sai";
+seed_ids <- [];
+i <- 0;
+until i >= len(seed_text) {
+    push(seed_ids, data.stoi[seed_text[i]]);
+    i <- i + 1;
+}
+greedy := AI.generate_gpt(model, seed_ids, 40, 0);
+print("greedy: ", AI.decode_ids(greedy, data));
+set_seed(5);
+sampled := AI.generate_gpt(model, seed_ids, 40, 0.8, 5);
+print("sampled:", AI.decode_ids(sampled, data));
+
+AI.save(model, "gpt.vela-model", opt,
+        %{"vocab": data.vocab, "context": 16, "kind": "tiny_gpt"});
+print("saved brain: gpt.vela-model");
+loaded := AI.load("gpt.vela-model");
+print("loaded identical:",
+      AI.generate_gpt(loaded, seed_ids, 40, 0) == greedy);

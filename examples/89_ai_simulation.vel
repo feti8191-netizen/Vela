@@ -1,0 +1,60 @@
+// 89_ai_simulation — AI inside a simulation, not a chatbot.
+//
+// A cannon simulation generates the training data: pick an angle
+// and power, simulate the projectile, record where it lands.
+// The model learns angle+power -> landing distance. Then the
+// model is used INSIDE the simulation loop: to hit a target, it
+// scores candidate angles, picks the best, and the real physics
+// simulation fires it and measures the miss.
+// Run from the repo root: ./vela examples/89_ai_simulation.vel
+
+import "std/ai.vel" as AI;
+
+// The world: gravity pulls, the projectile flies, x lands.
+simulate(angle_deg, power) ==> {
+    angle := angle_deg * PI / 180;
+    vx <- power * cos(angle);
+    vy <- power * sin(angle);
+    x <- 0; y <- 0; dt := 0.02;
+    until y < 0 and x > 0 {
+        vy <- vy - 9.8 * dt;
+        x <- x + vx * dt;
+        y <- y + vy * dt;
+    }
+    -> x;
+};
+
+set_seed(9);
+data := AI.dataset_from_function(600, (i) ==> {
+    angle := 15 + random() * 60;
+    power := 12 + random() * 18;
+    -> %{"x": [angle / 75, power / 30], "y": simulate(angle, power) / 100};
+});
+print("simulated shots:", data.used_rows);
+
+model := AI.mlp([2, 32, 1]);
+params := AI.params_of(model);
+opt := AI.adam(params, 0.01);
+loss_fn() ==> AI.mse(model.forward(AI.constant(data.x)),
+                     reshape(tensor(data.y), [len(data.y), 1]));
+history := AI.train(300, loss_fn, opt, params, 0);
+print("loss:", history[0], "->", history[len(history) - 1]);
+
+// Use the brain in the loop: find the angle that hits 55 metres
+// at power 24, asking the model instead of simulating every try.
+target := 55;
+power := 24;
+best_angle <- 45;
+best_miss <- 1000000;
+angle <- 15;
+until angle > 75 {
+    guess := item(model.forward(
+        AI.constant(tensor([[angle / 75, power / 30]]))).value) * 100;
+    miss := abs(guess - target);
+    when miss < best_miss { best_miss <- miss; best_angle <- angle; }
+    angle <- angle + 0.5;
+}
+landed := simulate(best_angle, power);
+print("target:", target, "model chose angle:", best_angle);
+print("real simulation landed at:", landed);
+print("miss distance:", abs(landed - target));

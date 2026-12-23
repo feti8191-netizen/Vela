@@ -1,0 +1,23 @@
+// 90_ai_data_formats — JSONL records, a PGM image, word counts.
+//
+// Your data is not always a CSV. Same dataset shape out:
+//   load_jsonl   one record object per line
+//   load_pgm     ASCII grayscale image -> normalized tensor
+//   bag_of_words texts -> word-count rows for classification
+// Run from the repo root: ./vela examples/90_ai_data_formats.vel
+
+import "std/ai.vel" as AI;
+
+records := AI.load_jsonl("examples/data/records.jsonl", label := "state");
+print("jsonl features:", records.feature_names, "labels:", records.label_names);
+print("jsonl x shape:", shape(records.x), "first labels:", records.y[0:4]);
+
+image := AI.load_pgm("examples/data/digit.pgm");
+print("pgm:", image.width, "x", image.height, "model row:", shape(image.x));
+print(image.image);
+
+texts := ["the cat sat", "the dog ran", "cat and dog", "sat and ran"];
+bow := AI.bag_of_words(texts, ["animal", "animal", "animal", "action"]);
+print("words:", bow.feature_names);
+print(bow.x);
+print("labels:", bow.y, bow.label_names);

@@ -1,0 +1,27 @@
+// 87_ai_load_predict — load a saved brain in a fresh program.
+//
+// Run 86_ai_csv_train.vel first; it writes flowers.vela-model.
+// This program never trains: it rebuilds the architecture from
+// the checkpoint, restores the exact weights, and predicts.
+// That is how a trained model ships inside a game, a simulation,
+// a tool — anywhere. Run from the repo root:
+//   ./vela examples/87_ai_load_predict.vel
+
+import "std/ai.vel" as AI;
+
+info := AI.checkpoint_info("flowers.vela-model");
+print("checkpoint:", info.architecture, "parameters:", info.parameters);
+print("trained on:", info.metadata.data, "epoch:", info.metadata.epoch);
+
+model := AI.load("flowers.vela-model");
+
+// One new flower, measured by hand. Standardize it with the same
+// training statistics the checkpoint metadata carries.
+flower := tensor([[6.4, 3.0, 5.5, 1.9]]);
+scaler := %{"mean": tensor(info.metadata.scaler_mean),
+            "safe_std": tensor(info.metadata.scaler_std)};
+logits := model.forward(AI.constant(AI.apply_standardizer(flower, scaler))).value;
+guess := AI.predict(logits)[0];
+print("flower:", to_list(flower));
+print("prediction:", info.metadata.label_names[guess]);
+print("scores:", logits);

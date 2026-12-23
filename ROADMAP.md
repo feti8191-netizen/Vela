@@ -11,10 +11,10 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **81/81 numbered examples pass** (01–65 language/std, 70–80 art,
-  81–85 tensors/AI, plus a helper module), including
+- **89/89 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–93 tensors/AI, plus a helper module and examples/data/), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **35 standard-library modules** in `std/` — 257 public functions,
+- **35 standard-library modules** in `std/` — 348 public functions,
   each module header documenting its contract (bad input throws a
   named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.
@@ -23,24 +23,30 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 - Tests today: the examples act as smoke tests, and the real
   regression gate is committed in `audit-tests/` with documented run
   commands (README Tests section): `audit_suite.vel` (203 checks in
-  31 sections), `std_all.vel` (84 behaviour checks over all 35 std
+  31 sections), `std_all.vel` (88 behaviour checks over all 35 std
   modules), and six `scenarios_*.vel` suites of whole small programs
   with exact expected outputs (core 7 programs/46 checks, text 131,
-  collections 194, math 113, system 82, ai 64).
+  collections 194, math 113, system 82, ai 127).
 
 ## Working today
 
-- **AI stack (2026-12-23)** — native tensor type (broadcasting, `@`
-  matmul incl. batched, reductions, devices), `std/tensor.vel`
-  helpers, and `std/ai.vel`: reverse-mode autograd, linear/sequential/
-  MLP layers, MSE/cross-entropy, SGD/Adam, datasets, split/batches,
-  accuracy/confusion, gradcheck. Examples 81–85 train XOR, moons,
-  regression, and digit pictures to measured accuracy; gradients are
-  finite-difference checked. GPU: OpenCL backend implemented behind
-  `device "gpu"` with honest `gpu_info()`, but **unverified on GPU
-  hardware** (no GPU on the dev machine) — verifying it on a real
-  AMD/NVIDIA/Intel GPU and a native Windows build are the next AI
-  steps, then convolution/attention layers and model save/load.
+- **AI stack (2026-12-23, rounds 1–2)** — native tensor type
+  (broadcasting, `@` matmul incl. batched, reductions, devices),
+  `std/tensor.vel` helpers, and `std/ai.vel` (143 functions):
+  autograd with detach/no-grad/freeze and consumed-graph guards,
+  MLP/CNN/embedding/attention/transformer/tiny-GPT/RNN/GRU layers
+  with train/eval mode, own-data loaders (CSV/JSON/JSONL/TXT/
+  PGM-PPM, categorical encoding, missing values, transform reuse),
+  bit-exact `.vela-model` checkpoints with optimizer resume,
+  schedulers/clipping/early stopping/metrics, simulation example.
+  Examples 81–93 train to measured accuracy; gradients are
+  finite-difference checked (scenarios_ai 127 checks). Remaining
+  honestly: GPU execution **unverified on GPU hardware** (deferred
+  by the user; no GPU on the dev machine), float64-only tensors
+  (no dtypes/views/strides/mixed precision — native work), conv
+  stride/padding/dilation, LSTM, DataLoader workers/streaming,
+  distributed training, model export/quantization, double-backward,
+  native Windows build.
 
 - **Interpreter + REPL** — `./vela file.vel [args...]`, `./vela` for the
   REPL (`.help`, `.vars`, `.type`, `.load`, `.clear`), `--tokens`,

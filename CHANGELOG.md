@@ -6,6 +6,43 @@ the scenario suites pass before a change is recorded here).
 
 ## Unreleased
 
+Vela AI round 2 (2026-12-23): own data, saved brains, and every
+hole a PyTorch/NumPy comparison audit found, closed.
+
+### Added
+
+- **Checkpoints**: `AI.save`/`AI.load` `.vela-model` readable JSON
+  (architecture, bit-exact weights, metadata, optimizer state,
+  checksum), `load_weights`, `load_optimizer`, `checkpoint_info`,
+  `state_of`/`load_state`. Corrupt/edited/wrong-shape files throw
+  named errors; loaded predictions are identical.
+- **Own data**: `load_csv`/`parse_csv` (quoted fields, CRLF, BOM,
+  categorical one-hot, median imputation, label/feature selection),
+  `load_json`/`load_jsonl`, `dataset_from_records/lists/function`,
+  `load_text`/`text_dataset`/`generate_text`/`bag_of_words`,
+  `load_pgm`/`load_ppm`, standardizer without leakage,
+  `transform_records`/`transform_csv` reusing the training encoding.
+- **Layers**: dropout, batch_norm, layer_norm, embedding, conv2d,
+  max_pool2d, flatten, multi-head attention, transformer_block,
+  tiny_gpt (+ `generate_gpt` sampling), rnn/gru, custom layers,
+  train/eval mode, `predict_model`.
+- **Training ecosystem**: detach/without_grad/freeze, grad
+  clipping, LR schedulers (warmup/cosine/step/linear), weight
+  decay, early stopping, stratified split, data_loader,
+  augmentation, BCE/Huber/MAE losses, label smoothing/class
+  weights/ignore, precision/recall/F1/AUC/R² metrics, `summary`.
+- **Silent-wrong-training fixes** from the audit: optimizer `lr`
+  is live (schedulers/resume previously did nothing), constants
+  receive no gradient, second `backward` throws, variables copy
+  their tensor (no aliasing), shared-layer params deduplicated,
+  nested sequential checkpoints, nan/inf guards with named errors,
+  mse shape check, input validation widening.
+- Examples 86–93 (CSV train+save, load+predict, text generation,
+  simulation controller, data formats, CNN, tiny GPT, training
+  tools) with `examples/data/`; scenarios_ai 64 → 127 checks;
+  std_all 88 checks; standard library 35 modules / 348 public
+  functions (`std/ai.vel` 143).
+
 Vela AI (2026-12-23): tensors, autograd, and neural-net training in
 Vela's own syntax — PyTorch-shaped, honestly scoped.
 

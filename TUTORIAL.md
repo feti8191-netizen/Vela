@@ -1668,7 +1668,7 @@ Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single p
 ## E2. What ships in `std/` — all 35 modules
 
 Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. There
-are 257 public functions across the 35 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
+are 348 public functions across the 35 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
 list:
 
 | Module | Functions |
@@ -2804,7 +2804,7 @@ Then, in order if you can:
 1. **Bindings** — Re-read Part A until `:=` / `<-` feels natural. Write five lines that only use names and `print`.
 2. **Decisions and loops** — Redo the Part B exercises without looking at the solutions.
 3. **Functions** — Write `double` and `sum_list` from memory, then a closure of your own.
-4. **Examples folder** — Run the numbered files in `examples/` in order (01–65, then art 70–80, then AI 81–85), from the repo root. Each one is a short, runnable demo of a feature from this tutorial.
+4. **Examples folder** — Run the numbered files in `examples/` in order (01–65, then art 70–80, then AI 81–93), from the repo root. Each one is a short, runnable demo of a feature from this tutorial.
 5. **Audit** — Run `examples/45_full_language_audit.vel` to see the language check itself.
 6. **Art** — Change colors and sizes in `examples/70_art_hello.vel` … `80_art_clean_style.vel` and open the BMP files.
 7. **Tests** — Import `std/check.vel` and `assert_eq` your own functions (E2).
@@ -2909,6 +2909,150 @@ implemented but not yet verified on GPU hardware; CPU training is
 fully verified (gradients checked against finite differences,
 `AI.gradcheck`).
 
+
+## N6. Train on YOUR OWN data — CSV, JSON, anything
+
+Your data does not need to look like the examples. Point a loader
+at your file and name the label column; Vela encodes word columns
+as one-hot features, fills missing numbers with the column median
+(and counts them), and remembers the encoding so tomorrow's data
+is transformed identically:
+
+```vela
+import "std/ai.vel" as AI;
+set_seed(7);
+data := AI.load_csv("examples/data/flowers.csv", "species");
+print(data.feature_names, data.label_names);
+split := AI.stratified_split(data.x, data.y, 0.8);
+scaler := AI.fit_standardizer(split.x_train);
+x_train := AI.apply_standardizer(split.x_train, scaler);
+x_test := AI.apply_standardizer(split.x_test, scaler);
+model := AI.mlp([4, 24, 3]);
+params := AI.params_of(model);
+opt := AI.adam(params, 0.01);
+history := AI.train(250, () ==> AI.cross_entropy(
+    model.forward(AI.constant(x_train)), split.y_train), opt, params, 0);
+print("test accuracy:",
+      AI.accuracy(AI.predict_model(model, x_test), split.y_test));
+```
+
+Other shapes of "your data": `AI.load_json` / `AI.load_jsonl`
+(records), `AI.dataset_from_records`, `AI.dataset_from_lists`,
+`AI.dataset_from_function(n, make_example)` for data your own
+code generates (a simulation, a game, a sensor), `AI.load_pgm` /
+`AI.load_ppm` for simple images, and `AI.transform_csv(data, text)`
+to encode new rows with the training plan (unseen categories are
+counted, unseen labels throw). Standardize with training
+statistics only — `fit_standardizer` on train, `apply_standardizer`
+on everything else — or the test set leaks into training.
+Example: `86_ai_csv_train.vel`, `90_ai_data_formats.vel`.
+
+## N7. Save the brain, load the brain
+
+Training is only useful if the weights survive the program:
+
+```vela
+import "std/ai.vel" as AI;
+set_seed(1);
+model := AI.mlp([2, 8, 2]);
+params := AI.params_of(model);
+opt := AI.adam(params, 0.05);
+x := tensor([[0, 0], [0, 1], [1, 0], [1, 1]]);
+y := [0, 1, 1, 0];
+history := AI.train(60, () ==> AI.cross_entropy(
+    model.forward(AI.constant(x)), y), opt, params, 0);
+AI.save(model, "brain.vela-model", opt, %{"epoch": 60});
+loaded := AI.load("brain.vela-model");
+print("identical:", AI.predict_model(model, x) ==
+      AI.predict_model(loaded, x));
+```
+
+A `.vela-model` file is readable JSON: architecture, every weight
+(readable values plus an exact encoding, so loading restores the
+last bit — predictions are identical, not approximately), your
+metadata, and optimizer state when you pass the optimizer.
+`AI.load_weights(model, path)` loads into a model you built
+(shape mismatches throw naming both shapes, changing nothing),
+`AI.load_optimizer(opt, path)` resumes Adam/SGD where it stopped,
+`AI.checkpoint_info(path)` inspects without building, and a
+corrupt or edited file is caught by checksum before anything
+loads. Examples: `86_ai_csv_train.vel` then
+`87_ai_load_predict.vel` (a separate program that never trains).
+
+## N8. Train on a .txt file and generate text
+
+```vela
+import "std/ai.vel" as AI;
+set_seed(3);
+text := AI.load_text("examples/data/sail.txt");
+data := AI.text_dataset(text, 8, "char");
+model := AI.mlp([shape(data.x)[1], 64, len(data.vocab)]);
+params := AI.params_of(model);
+opt := AI.adam(params, 0.01);
+history := AI.train(250, () ==> AI.cross_entropy(
+    model.forward(AI.constant(data.x)), data.y), opt, params, 0);
+print(AI.generate_text(model, "vela sai", data, 40));
+```
+
+`text_dataset` makes next-token windows at `"char"` or `"word"`
+level; `AI.tokenize_words`, `AI.build_vocab`, `AI.encode_tokens`,
+`AI.decode_ids`, and `AI.bag_of_words` (text classification) are
+the pieces underneath. For attention instead of one-hot windows,
+`AI.tiny_gpt(vocab, dim, heads, blocks, context)` is a real small
+GPT — token + position embeddings, transformer blocks, vocabulary
+head — trained and sampled in `92_ai_tiny_gpt.vel`
+(`AI.generate_gpt(model, seed_ids, count, temperature, top_k)`).
+
+## N9. AI inside a simulation or game
+
+A trained model is just a function from numbers to numbers, so it
+can live inside any loop: predict physics, pick an action, score
+candidates. Example `89_ai_simulation.vel` generates cannon shots
+from a physics simulation (`dataset_from_function`), trains a
+model to predict landing distance, then puts the model **inside**
+the simulation choosing the angle that hits a target — and checks
+its choice against the real physics. The pattern is always:
+generate or collect examples → train → `AI.predict_model` in the
+loop (eval mode + no-grad handled for you) → verify against the
+real thing.
+
+## N10. Bigger architectures and training tools
+
+Layers: `AI.conv2d` + `AI.max_pool2d` + `AI.flatten_layer` for
+images (`91_ai_conv.vel`), `AI.embedding` for tokens,
+`AI.attention_layer` / `AI.transformer_block`, `AI.rnn_layer` /
+`AI.gru_layer` for sequences, `AI.dropout`, `AI.batch_norm`,
+`AI.layer_norm` with `AI.train_mode` / `AI.eval_mode` (forgetting
+eval mode is the classic random-predictions bug;
+`AI.predict_model` handles it). Custom layers:
+`AI.layer(params, forward_fn)`. Control gradients with
+`AI.detach`, `AI.without_grad`, `AI.freeze` / `AI.unfreeze`
+(transfer learning), `AI.clip_grad_norm`. Train longer with
+`AI.lr_scheduler` (warmup + cosine/step/linear), weight decay in
+`AI.adam(params, lr, weight_decay)`, `AI.early_stopper`,
+`AI.data_loader`, augmentation (`AI.add_noise`,
+`AI.flip_images`), losses (`AI.binary_cross_entropy`, `AI.huber`,
+`AI.mae`, label smoothing / class weights / ignore in
+`AI.cross_entropy`), and honest metrics
+(`AI.classification_metrics` precision/recall/F1,
+`AI.roc_auc`, `AI.regression_metrics` MAE/RMSE/R²).
+`AI.summary(model)` prints the architecture before you train.
+Example: `93_ai_training_tools.vel`.
+
+## N11. What AI in Vela can and cannot do yet
+
+Can: tensors/autograd, MLP/CNN/embedding/attention/transformer/
+tiny-GPT/RNN/GRU training on CPU, own-data loaders, exact
+checkpoints, the full training ecosystem above — all
+finite-difference checked and scenario-tested. Cannot yet: GPU
+execution is implemented (OpenCL) but **unverified on GPU
+hardware**; tensors are float64 only (no float32/int/bool dtypes,
+no mixed precision); conv is stride-1/no-padding; no LSTM,
+distributed training, or export to other runtimes; very large
+models will be slow in an interpreter — Vela AI is for learning,
+prototyping, and embedding small brains in programs, honestly
+scoped.
+
 ### Exercises — Part N
 
 1. Make `tensor([[1, 2], [3, 4]])` and print its row means with
@@ -2929,7 +3073,7 @@ fully verified (gradients checked against finite differences,
 | `explain.md` | Narrative language notes |
 | `SPEC.md` | Working behavior specification |
 | `ROADMAP.md` | What is done vs later |
-| `examples/` | Runnable programs (01–65, art 70–80, AI 81–85, plus `utils_mod.vel`) |
+| `examples/` | Runnable programs (01–65, art 70–80, AI 81–93, plus `utils_mod.vel`) |
 | `std/` | The 35 standard modules (E2) |
 
 Vela is large; you do not need every builtin on day one. Master **names, control flow, functions, collections, and errors** first — then art and `std/` become tools on top of the same rules.

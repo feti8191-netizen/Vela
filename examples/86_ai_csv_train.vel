@@ -1,0 +1,44 @@
+// 86_ai_csv_train — train on YOUR OWN CSV file, then save the brain.
+//
+// This is the real workflow, not a toy dataset baked into code:
+//   1. load examples/data/flowers.csv (measurements + species word)
+//   2. split train/test, standardize using TRAINING rows only
+//   3. train an MLP, judge it on held-out test rows
+//   4. save architecture + exact weights + optimizer + metadata
+//      to flowers.vela-model
+// Then run 87_ai_load_predict.vel — a separate program that loads
+// the saved brain and predicts without retraining.
+// Run from the repo root: ./vela examples/86_ai_csv_train.vel
+
+import "std/ai.vel" as AI;
+
+set_seed(42);
+data := AI.load_csv("examples/data/flowers.csv", label := "species");
+print("rows:", data.used_rows, "features:", data.feature_names);
+print("species:", data.label_names);
+
+split := AI.split_data(data.x, data.y, 0.8);
+scaler := AI.fit_standardizer(split.x_train);
+x_train := AI.apply_standardizer(split.x_train, scaler);
+x_test := AI.apply_standardizer(split.x_test, scaler);
+
+model := AI.mlp([shape(data.x)[1], 24, len(data.label_names)]);
+params := AI.params_of(model);
+opt := AI.adam(params, 0.01);
+loss_fn() ==> AI.cross_entropy(model.forward(AI.constant(x_train)), split.y_train);
+history := AI.train(250, loss_fn, opt, params, 0);
+print("loss:", history[0], "->", history[len(history) - 1]);
+
+logits := model.forward(AI.constant(x_test)).value;
+print("test accuracy:", AI.accuracy(logits, split.y_test));
+print("confusion (rows = true species):");
+print(AI.confusion(logits, split.y_test, len(data.label_names)));
+
+AI.save(model, "flowers.vela-model", opt,
+        %{"epoch": 250, "seed": 42, "data": "examples/data/flowers.csv",
+          "label_names": data.label_names,
+          "feature_names": data.feature_names,
+          "scaler_mean": to_list(scaler.mean),
+          "scaler_std": to_list(scaler.safe_std)});
+print("saved brain: flowers.vela-model");
+print(AI.checkpoint_info("flowers.vela-model"));
