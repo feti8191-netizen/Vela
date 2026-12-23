@@ -1,0 +1,40 @@
+// Websites and terminal apps, in Vela words.
+//
+// A whole website is a few lines (see projects/web-demo):
+//
+//     import "std/web.vel" as Web;
+//     site := Web.site();
+//     site.page("/", (req) ==> "<h1>Hello</h1>");
+//     site.answer("GET", "/api/time",
+//                 (req) ==> Web.json(%{now: time()}));
+//     site.files("/static", "public");
+//     site.serve(8080);
+//
+// Downloading a file from the internet:
+//
+//     import "std/http.vel" as Http;
+//     Http.download("https://example.com/file.zip", "file.zip",
+//                   %{sha256: "the expected fingerprint"});
+//
+// This example runs the pieces that need no server or network.
+
+import "std/web.vel" as Web;
+import "std/term.vel" as Term;
+
+// Templates escape values, so user text cannot break the page.
+print(Web.fill("<h1>Hello {{name}}</h1>", %{name: "<Ada & Co>"}));
+print(Web.escape("5 < 6 & 7 > 2"));
+
+// Reading a page someone else wrote.
+page := "<html><title> Vela News </title>" +
+        "<a href=\"/one\">one</a> <a href=\"/two\">two</a>" +
+        "<p>Big <b>news</b> today</p></html>";
+print(Web.title(page));
+print(Web.links(page));
+print(Web.text_of(page));
+
+// Terminal colour, bars and tables (plain when piped to a file).
+print(Term.paint("ready", "green"), Term.bold("go"));
+Term.bar(3, 4);
+Term.table([["city", "temp"], ["Dubai", 31], ["Riyadh", 28]]);
+print("terminal:", Term.size());

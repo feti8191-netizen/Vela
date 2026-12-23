@@ -1,0 +1,91 @@
+// notes — a small colourful command-line app written in Vela.
+//
+// Run it:
+//     ./vela projects/notes-cli/main.vel add "buy milk"
+//     ./vela projects/notes-cli/main.vel list
+//     ./vela projects/notes-cli/main.vel done 1
+//     ./vela projects/notes-cli/main.vel --help
+//
+// Build it into a standalone program named `notes`:
+//     ./vela build projects/notes-cli/main.vel --name notes
+//     ./notes add "ship it"
+//
+// Notes live in notes.json next to wherever you run it.
+
+import "../../std/cli.vel" as Cli;
+import "../../std/term.vel" as Term;
+
+store := "notes.json";
+
+load_notes() ==> {
+    when not file_exists(store) { -> []; }
+    -> json_parse(read_file(store));
+};
+
+save_notes(notes) ==> write_file(store, json_stringify(notes));
+
+help() ==> {
+    print(Term.bold("notes") + " — tiny notes in your terminal");
+    print("");
+    print("  notes add \"text\"   add a note");
+    print("  notes list         show your notes");
+    print("  notes done <n>     remove note number n");
+    print("  notes clear        remove every note");
+};
+
+main() ==> {
+    spec := [
+        %{name: "help", short: "h", takes: false, help: "show help"}
+    ];
+    parsed := Cli.parse(args(), spec);
+    when parsed.values.help or len(parsed.rest) == 0 {
+        help();
+        -> true;
+    }
+    command := parsed.rest[0];
+    notes <- load_notes();
+    when command == "add" {
+        when len(parsed.rest) < 2 {
+            print(Term.paint("What should the note say?", "yellow"));
+            print("Try: notes add \"buy milk\"");
+            -> false;
+        }
+        push(notes, join(parsed.rest[1:], " "));
+        save_notes(notes);
+        print(Term.paint("added", "green") + " #" + str(len(notes)) +
+              ": " + notes[len(notes) - 1]);
+    } else when command == "list" {
+        when len(notes) == 0 {
+            print("No notes yet. Add one: notes add \"hello\"");
+            -> true;
+        }
+        rows <- [["#", "note"]];
+        repeat i in (0 to len(notes)) {
+            push(rows, [i + 1, notes[i]]);
+        }
+        Term.table(rows);
+    } else when command == "done" {
+        n := len(parsed.rest) >= 2 ? try_num(parsed.rest[1]) : nil;
+        when n == nil or n < 1 or n > len(notes) {
+            print(Term.paint("Pick a note number from the list.", "yellow"));
+            -> false;
+        }
+        removed := notes[n - 1];
+        kept <- [];
+        repeat i in (0 to len(notes)) {
+            when i != n - 1 { push(kept, notes[i]); }
+        }
+        save_notes(kept);
+        print(Term.paint("done", "green") + ": " + removed);
+    } else when command == "clear" {
+        save_notes([]);
+        print(Term.paint("cleared", "green") + " every note");
+    } else {
+        print(Term.paint("Unknown command: " + command, "red"));
+        help();
+        -> false;
+    }
+    -> true;
+};
+
+main();

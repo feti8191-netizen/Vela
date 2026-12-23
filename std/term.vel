@@ -1,0 +1,147 @@
+// std/term — make terminal apps feel alive: colour, bars, tables,
+// questions. Plain Vela words, no escape codes to memorise.
+//
+// Import:  import "std/term.vel" as Term;
+//
+//     print(Term.paint("ready", "green"));
+//     print(Term.bold(Term.paint("careful", "yellow")));
+//     Term.bar(7, 10);                       // [#######---] 70%
+//     name := Term.ask("Your name? ");
+//     when Term.confirm("Continue?") { ... }
+//     pick := Term.choose("Colour?", ["red", "green", "blue"]);
+//
+// Colour is switched off automatically when output is not a
+// terminal (piped to a file), so logs stay clean. Set the
+// environment variable NO_COLOR to switch it off always.
+
+_size := term_size;
+_key := read_key;
+_out := write_out;
+_ask_line := ask;
+
+_colours := %{
+    black: 30, red: 31, green: 32, yellow: 33,
+    blue: 34, magenta: 35, cyan: 36, white: 37, grey: 90
+};
+
+_on() ==> is_terminal() and getenv("NO_COLOR") == nil;
+_wrap(text, code) ==> _on()
+    ? "\u001b[" + str(code) + "m" + str(text) + "\u001b[0m"
+    : str(text);
+
+// paint(text, colour) — colour is a name: red, green, yellow, blue,
+// magenta, cyan, white, grey, black. Unknown names throw.
+paint(text, colour) ==> {
+    when not has(_colours, colour) {
+        throw "term.paint: unknown colour '" + colour +
+              "' (red, green, yellow, blue, magenta, cyan, white, grey, black)";
+    }
+    -> _wrap(text, _colours[colour]);
+};
+
+bold(text) ==> _wrap(text, 1);
+dim(text) ==> _wrap(text, 2);
+underline(text) ==> _wrap(text, 4);
+
+// clear() — wipe the screen. move_to(column, row) — put the cursor
+// there (1,1 is top-left). hide_cursor/show_cursor for animations.
+clear() ==> { when _on() { _out("\u001b[2J\u001b[H"); } -> true; };
+move_to(column, row) ==> {
+    when _on() { _out("\u001b[" + str(row) + ";" + str(column) + "H"); }
+    -> true;
+};
+hide_cursor() ==> { when _on() { _out("\u001b[?25l"); } -> true; };
+show_cursor() ==> { when _on() { _out("\u001b[?25h"); } -> true; };
+
+// size() — %{columns, rows} of the terminal.
+size() ==> {
+    _s := _size();
+    -> %{columns: _s[0], rows: _s[1]};
+};
+
+// bar(done, total, width := 24) — draw a progress bar on its own
+// line. Call it again with bigger done to redraw in place.
+bar(done, total, width := 24) ==> {
+    _share <- total <= 0 ? 1 : done / total;
+    when _share > 1 { _share <- 1; }
+    when _share < 0 { _share <- 0; }
+    _filled := floor(_share * width);
+    _line <- "[";
+    repeat i in (0 to width) {
+        _line <- _line + (i < _filled ? "#" : "-");
+    }
+    _line <- _line + "] " + str(floor(_share * 100)) + "%";
+    when _on() { _out("\r" + _line); } else { print(_line); }
+    when done >= total and _on() { _out("\n"); }
+    -> true;
+};
+
+// spin(step) — one frame of a waiting spinner, for your own loop:
+//     repeat i in (0 to 40) { Term.spin(i); sleep(0.08); }
+spin(step) ==> {
+    _frames := ["|", "/", "-", "\\"];
+    when _on() { _out("\r" + _frames[step % 4] + " "); }
+    -> true;
+};
+
+// table(rows) — print rows (a list of lists) lined up in columns.
+// The first row is the heading.
+table(rows) ==> {
+    when len(rows) == 0 { -> true; }
+    _widths <- [];
+    repeat cell in rows[0] { push(_widths, 0); }
+    repeat row in rows {
+        repeat i in (0 to len(row)) {
+            _w := len(str(row[i]));
+            when _w > _widths[i] { _widths[i] <- _w; }
+        }
+    }
+    repeat r in (0 to len(rows)) {
+        _line <- "";
+        repeat i in (0 to len(rows[r])) {
+            _cell <- str(rows[r][i]);
+            _pad := _widths[i] - len(_cell);
+            repeat j in (0 to _pad) { _cell <- _cell + " "; }
+            _line <- _line + (i == 0 ? "" : "  ") + _cell;
+        }
+        when r == 0 {
+            print(bold(_line));
+        } else {
+            print(_line);
+        }
+    }
+    -> true;
+};
+
+// ask(question) — print the question, read one line of typing.
+ask(question) ==> _ask_line(question);
+
+// confirm(question) — yes/no; true only for y/yes (any case).
+confirm(question) ==> {
+    _answer := _ask_line(question + " [y/N] ");
+    when _answer == nil { -> false; }
+    _a := lower(trim(_answer));
+    -> _a == "y" or _a == "yes";
+};
+
+// choose(question, options) — numbered list; returns the picked
+// option. Keeps asking until the answer is a valid number.
+choose(question, options) ==> {
+    print(question);
+    repeat i in (0 to len(options)) {
+        print("  " + str(i + 1) + ") " + str(options[i]));
+    }
+    loop {
+        _answer := _ask_line("Pick a number: ");
+        when _answer == nil { throw "term.choose: no answer given"; }
+        _n := try_num(trim(_answer));
+        when _n != nil and _n >= 1 and _n <= len(options) and
+             _n == floor(_n) {
+            -> options[_n - 1];
+        }
+        print("Please type a number from 1 to " + str(len(options)) + ".");
+    }
+};
+
+// key() — wait for one key press: "a", "enter", "up", "escape"...
+key() ==> _key();

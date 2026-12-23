@@ -6,6 +6,57 @@ the scenario suites pass before a change is recorded here).
 
 ## Unreleased
 
+Keep-working round 3 (2026-12-23): real apps, exact numbers, no leaks.
+
+### Added
+
+- **Websites**: `std/web.vel` — `Web.site()`, `page`/`answer` routes
+  with `:name` pieces, `files` static serving with content types and
+  traversal guard, `json`/`reply`/`redirect`, `fill` templates with
+  escaping, query/form/JSON bodies, page reading (`title`/`links`/
+  `text_of`). Runnable site in `projects/web-demo/`.
+- **Window apps**: `std/gui.vel` — `Gui.window`, label/button/entry/
+  checkbox/slider/canvas in Vela words over Tk (dlopen, honest error
+  without display/Tk). Verified headlessly under Xvfb; runnable app
+  in `projects/counter-app/`.
+- **Standalone apps**: `vela build app.vel --name MyApp [--icon
+  icon.png]` bundles interpreter + program + imports into one
+  executable that runs from any folder without a Vela install.
+  Linux icon + `.desktop` written; Windows `.exe` needs a Windows
+  build (mingw/WSL notes in README) — never faked.
+- **Terminal apps**: `std/term.vel` — paint/bold/bar/spin/table/
+  ask/confirm/choose/key/size; colour off when piped or `NO_COLOR`.
+  Runnable CLI in `projects/notes-cli/`.
+- **Downloading**: `Http.download(url, path, %{sha256, progress,
+  resume})` streams in 256 KB pieces, follows redirects, verifies
+  the fingerprint. **HTTPS** now verifies real certificates via
+  dlopen OpenSSL (proxy CONNECT honoured).
+- **Packages fetch from outside**: `vela pkg add <git-url|archive-url>`
+  into `packages/` with `vela.lock`; `list`/`update`/`remove`.
+  No central registry yet — you give the address.
+- **Exact big integers**: `123n` literals, `bigint(x)`, exact
+  arithmetic/comparison/bitwise/shifts, JSON big ids round-trip,
+  SQLite big integers exact, `sum`/`sorted`/sets agree with `==`.
+- **Cycle collector**: discarded closure/object cycles are reclaimed
+  (50k discarded counters: 58.6 MB → 11.0 MB peak RSS);
+  `gc_collect()` / `gc_stats()`.
+- **`...rest` parameters and `f(...xs)` spread calls.**
+- **Editor support**: `vela lsp` — diagnostics with plain hints,
+  completion (keywords/builtins/file names/`Alias.` members),
+  document symbols, formatting, hover.
+- Examples 98–99; `audit-tests/scenarios_round3.vel` (49 checks);
+  61 std modules, 639 public functions, 95 examples.
+
+### Fixed
+
+- Top-level and module `defer` now run; builtin named arguments
+  throw instead of being ignored; slice assignment with a step
+  writes exactly the selected slots; set destructuring explains
+  itself; record redeclaration keeps trait impls and `type()` of
+  old instances; `zeros` huge-shape wording; `Task.spawn` nil
+  arguments; SQLite parameters bind across statements (too few/many
+  throw) and big integers round-trip exactly.
+
 Keep-working round (2026-12-23): remaining feasible gaps attacked.
 
 ### Added

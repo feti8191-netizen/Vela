@@ -1,0 +1,41 @@
+// Exact big integers, flexible arguments, and tidy-up with defer.
+//
+// A number ending in n is a bigint: it never rounds, however big.
+// Plain numbers are fast decimals; mix them and Vela stays exact
+// while both sides are whole.
+
+price := 123456789012345678901234567890n;
+print(price * 98765432109876543210n);
+print(2n ** 200);
+print(-7n / 2n, -7n % 2n);          // -3 -1 (toward zero)
+print(5n == 5, type(5n));          // true bigint
+
+// Factorial 50, every digit exact.
+fact(n) ==> n <= 1n ? 1n : n * fact(n - 1n);
+print(fact(50n));
+
+// JSON keeps big ids exact instead of rounding them.
+saved := json_parse("{\"id\": 12345678901234567890}");
+print(saved.id + 1n);
+
+// ...rest collects extra arguments; f(...xs) spreads a list in.
+total(first, ...rest) ==> {
+    acc <- first;
+    repeat x in rest { acc <- acc + x; }
+    -> acc;
+};
+print(total(1, 2, 3, 4));          // 10
+numbers := [10, 20, 30];
+print(total(...numbers));          // 60
+
+// defer runs when the program ends, even at the top level.
+defer print("tidied up at the end");
+print("working...");
+
+// Cycles are collected: making and dropping linked objects does
+// not grow memory forever. gc_stats() shows the collector at work.
+repeat i in (0 to 20000) {
+    node <- %{name: i};
+    node["self"] <- node;
+}
+print("collector:", gc_stats().collections > 0);

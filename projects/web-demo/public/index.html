@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vela Web Demo</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main>
+    <h1>Vela is serving this page</h1>
+    <p id="visits">Asking Vela how many visits...</p>
+    <label>
+      Type something and Vela will shout it back:
+      <input id="words" type="text" value="hello vela">
+    </label>
+    <button id="shout">Shout it</button>
+    <p id="answer"></p>
+    <p>Try a page Vela builds itself:
+      <a href="/hello/world">/hello/world</a></p>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

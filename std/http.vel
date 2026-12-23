@@ -1,4 +1,6 @@
-// std/http — HTTP client (plain http://; https needs TLS, see below).
+// std/http — talk to the internet: fetch pages, post JSON, download
+// files. Both http:// and https:// work (https verifies the real
+// certificate; it needs OpenSSL on the system, present on most).
 //
 // Import:  import "std/http.vel" as Http;
 //     r := Http.get("http://127.0.0.1:8000/data");
@@ -7,8 +9,13 @@
 //
 // Returns %{status, headers, body}; an HTTP error status (404, 500)
 // is a normal result, not a throw. Transport failure throws naming
-// the URL. https:// throws with guidance: Vela does not bundle TLS
-// yet, so use http:// or run_argv(["curl", ...]) for https.
+// the URL.
+//
+// Download a file to disk (streamed in pieces, not held in memory):
+//     done := Http.download("https://example.com/big.zip", "big.zip",
+//         %{sha256: "abc...", progress: (got, total) ==>
+//             print(got, "/", total)});
+//     print(done.bytes, done.path);
 
 _http_req := http_request;
 
@@ -51,4 +58,95 @@ post_json(url, value, opts := %{}) ==> {
     _h["Content-Type"] <- "application/json";
     _o["headers"] <- _h;
     -> post(url, json_stringify(value), _o);
+};
+
+// download(url, path, opts := %{}) — save a file from the internet.
+// Pieces of 256 KB are written as they arrive, so big files never
+// sit in memory. Redirects are followed. opts:
+//   sha256:   expected fingerprint; mismatch throws and says so
+//   progress: fn(got_bytes, total_bytes_or_nil), called per piece
+//   resume:   true continues a partial file already at path
+// Returns %{path, bytes, status}. A bad status (404...) throws.
+download(url, path, opts := %{}) ==> {
+    _sha := has(opts, "sha256") ? lower(opts.sha256) : nil;
+    _progress := has(opts, "progress") ? opts.progress : nil;
+    _done <- 0;
+    when has(opts, "resume") and opts.resume and file_exists(path) {
+        _done <- fs_stat(path).size;
+    }
+    _total <- nil;
+    _hops <- 0;
+    _at <- url;
+    loop {
+        _headers <- %{"Range": "bytes=" + str(_done) + "-" +
+                      str(_done + 262143)};
+        _r := request("GET", _at, %{headers: _headers, timeout_ms: 60000});
+        when _r.status == 301 or _r.status == 302 or _r.status == 303 or
+             _r.status == 307 or _r.status == 308 {
+            _hops <- _hops + 1;
+            when _hops > 5 { throw "http.download: too many redirects for " + url; }
+            when not has(_r.headers, "location") {
+                throw "http.download: redirect without an address from " + _at;
+            }
+            _at <- _follow(_at, _r.headers.location);
+            skip;
+        }
+        when _r.status == 416 and _done > 0 {
+            // Already have the whole file.
+            bail;
+        }
+        when _r.status != 200 and _r.status != 206 {
+            throw "http.download: " + _at + " answered status " +
+                  str(_r.status) + " — nothing saved";
+        }
+        when _r.status == 200 {
+            // The server sent the whole file (it ignored the piece
+            // request, or this is the first piece): start fresh.
+            write_file(path, _r.body);
+            _done <- len(_r.body);
+            _total <- _done;
+            when _progress != nil { _progress(_done, _total); }
+            bail;
+        }
+        // 206: one piece of the file.
+        when has(_r.headers, "content-range") {
+            _slash := index_of(_r.headers["content-range"], "/");
+            when _slash >= 0 {
+                _tail := _r.headers["content-range"][_slash + 1:];
+                when _tail != "*" { _total <- num(_tail); }
+            }
+        }
+        when _done == 0 {
+            write_file(path, _r.body);
+        } else {
+            append_file(path, _r.body);
+        }
+        _done <- _done + len(_r.body);
+        when _progress != nil { _progress(_done, _total); }
+        when _total != nil and _done >= _total { bail; }
+        when len(_r.body) == 0 { bail; }
+    }
+    when _sha != nil {
+        _actual := sha256_file(path);
+        when _actual != _sha {
+            throw "http.download: " + path + " fingerprint mismatch — " +
+                  "expected " + _sha + ", got " + _actual +
+                  ". The file may be corrupt or not the one you wanted.";
+        }
+    }
+    -> %{path: path, bytes: _done, status: 200};
+};
+
+// Resolve a redirect address, which may be relative.
+_follow(from_url, location) ==> {
+    when starts_with(location, "http://") or starts_with(location, "https://") {
+        -> location;
+    }
+    _scheme_end := index_of(from_url, "://");
+    _host_end := index_of(from_url[_scheme_end + 3:], "/");
+    _origin := _host_end < 0
+        ? from_url
+        : from_url[0:_scheme_end + 3 + _host_end];
+    when starts_with(location, "/") { -> _origin + location; }
+    -> _origin + "/" + location;
 };

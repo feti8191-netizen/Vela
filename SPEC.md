@@ -1096,7 +1096,7 @@ implemented; conv stride/padding/dilation, LSTM, and int8 quantized
 export (`export_quantized`/`load_quantized`) are implemented; GPU
 unverified (above).
 
-## 14. Standard library (58 modules, 608 public functions)
+## 14. Standard library (61 modules, 639 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`. Import
@@ -1135,7 +1135,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 608 exported names are exactly the public functions.
+leaked). The 639 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
@@ -1151,7 +1151,10 @@ leaked). The 608 exported names are exactly the public functions.
 | `std/stream.vel` | `make from_list count_from cycle map filter take drop zip enumerate to_list each fold` | Lazy sequences pulled one at a time |
 | `std/fs.vel` | `stat is_file is_dir exists make_dir rename copy read_lines write_lines walk remove_tree` | Filesystem depth; remove_tree refuses roots |
 | `std/regex.vel` | `matches find groups find_all split replace escape` | Linear-time regex wrappers |
-| `std/http.vel` | `request get post get_json post_json` | Plain-HTTP client; https throws with guidance |
+| `std/http.vel` | `request get post get_json post_json download` | HTTP/HTTPS client (certificates verified); download streams to disk with progress/resume/sha256 |
+| `std/web.vel` | `escape fill reply json redirect not_found query form body_json title links text_of site` | Build websites: pages, JSON answers, static files, templates; site.serve(port) |
+| `std/gui.vel` | `window` | Window apps: label/button/entry/checkbox/slider/canvas in Vela words (Tk underneath; needs display + Tk libs) |
+| `std/term.vel` | `paint bold dim underline clear move_to hide_cursor show_cursor size bar spin table ask confirm choose key` | Terminal colour/bars/tables/questions; colour off when piped or NO_COLOR |
 | `std/art.vel` | `pick_ink blob ring ngon star checker bar` | Drawing helpers on the global canvas (§11); canvas state they set stays set. `checker(cell, c0, c1)` draws exactly `ceil(w/cell)` × `ceil(h/cell)` squares (partial at the edges) and throws when `cell` is not positive — `cell` 0 used to loop forever. `star` points must be a whole number ≥ 2; fractional `ngon` sides throw |
 | `std/bag.vel` | `empty add count_of to_list size` | Multiset; `add` mutates. Keys are typed: `1` and `"1"` are different items with different counts, and `to_list` returns items in their original kind (numbers stay numbers). Items must be text/number/bool/nil; amount must be a positive whole number |
 | `std/check.vel` | `assert_true assert_false assert_eq assert_nil assert_near assert_throws assert_contains assert_not_eq` | Return `true` on pass, throw the message (a string) on failure. `assert_near(a, b, tolerance)` is for computed decimals; negative tolerance or non-numbers throw |

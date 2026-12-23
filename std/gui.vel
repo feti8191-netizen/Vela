@@ -1,0 +1,122 @@
+// std/gui — window apps written in Vela.
+//
+// Import:  import "std/gui.vel" as Gui;
+//
+//     win := Gui.window("Counter", 420, 320);
+//     count <- 0;
+//     shown := win.label("shown", "0");
+//     win.button("plus", "Add one", () ==> {
+//         count <- count + 1;
+//         shown.show(str(count));
+//     });
+//     win.wait();
+//
+// Widgets stack top to bottom in the order you make them. Every
+// widget has a name you choose ("shown", "plus") and answers plain
+// verbs: a label show(text), an entry read() / write(text), a
+// checkbox ticked() / tick(yes), a slider value() / move_to(n),
+// a canvas line/box/circle/words/clear. win.after(ms, fn) runs fn
+// later; win.wait() keeps the window open until it is closed.
+//
+// Needs a desktop display and the Tk libraries (libtk8.6) — the
+// same toolkit Python's tkinter uses, reached directly. Without
+// them, Gui.window throws saying what is missing; std/web.vel is
+// the no-install alternative. Verified on Linux (X11/Xvfb).
+
+_open := gui_open;
+_widget := gui_widget;
+_pack := gui_pack;
+_set_text := gui_set_text;
+_get_text := gui_get_text;
+_get_value := gui_get_value;
+_set_value := gui_set_value;
+_click := gui_click;
+_draw := gui_canvas_draw;
+_words := gui_canvas_text;
+_clear := gui_canvas_clear;
+_after := gui_after;
+_update := gui_update;
+_mainloop := gui_mainloop;
+_close := gui_close;
+
+// window(title, width, height) — open the app window.
+window(title, width := 480, height := 360) ==> {
+    _open(title, width, height);
+
+    _label := (name, text) ==> {
+        _widget("label", name, text);
+        _pack(name, "-padx 12 -pady 6");
+        -> %{
+            show: (new_text) ==> _set_text(name, new_text),
+            read: () ==> _get_text(name)
+        };
+    };
+
+    _button := (name, text, on_press) ==> {
+        _widget("button", name, text, on_press);
+        _pack(name, "-padx 12 -pady 6");
+        -> %{
+            show: (new_text) ==> _set_text(name, new_text),
+            press: () ==> _click(name)
+        };
+    };
+
+    _entry := (name, start_text) ==> {
+        _widget("entry", name, start_text);
+        _pack(name, "-padx 12 -pady 6");
+        -> %{
+            read: () ==> _get_text(name),
+            write: (new_text) ==> _set_text(name, new_text)
+        };
+    };
+
+    _checkbox := (name, text) ==> {
+        _widget("checkbox", name, text);
+        _pack(name, "-padx 12 -pady 6");
+        -> %{
+            ticked: () ==> _get_value(name) != 0,
+            tick: (yes) ==> _set_value(name, yes),
+            press: () ==> _click(name)
+        };
+    };
+
+    _slider := (name, low, high) ==> {
+        _widget("slider", name, "", [low, high]);
+        _pack(name, "-padx 12 -pady 6 -fill x");
+        -> %{
+            value: () ==> _get_value(name),
+            move_to: (n) ==> _set_value(name, n)
+        };
+    };
+
+    _canvas := (name, width, height) ==> {
+        _widget("canvas", name, "", [width, height]);
+        _pack(name, "-padx 12 -pady 6");
+        -> %{
+            line: (x1, y1, x2, y2, color := "black") ==>
+                _draw(name, "line", [x1, y1, x2, y2], color),
+            box: (x1, y1, x2, y2, color := "black") ==>
+                _draw(name, "rectangle", [x1, y1, x2, y2], color),
+            circle: (cx, cy, radius, color := "black") ==>
+                _draw(name, "oval",
+                      [cx - radius, cy - radius, cx + radius, cy + radius],
+                      color),
+            words: (x, y, text) ==> _words(name, x, y, text),
+            clear: () ==> _clear(name)
+        };
+    };
+
+    -> %{
+        label: (name, text) ==> _label(name, text),
+        button: (name, text, on_press) ==> _button(name, text, on_press),
+        entry: (name, start_text := "") ==> _entry(name, start_text),
+        checkbox: (name, text) ==> _checkbox(name, text),
+        slider: (name, low, high) ==> _slider(name, low, high),
+        canvas: (name, width := 400, height := 300) ==>
+            _canvas(name, width, height),
+        after: (ms, fn) ==> _after(ms, fn),
+        refresh: () ==> _update(),
+        wait: () ==> _mainloop(),
+        close: () ==> _close()
+    };
+};

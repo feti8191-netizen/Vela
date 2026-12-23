@@ -1,0 +1,18 @@
+body {
+  font-family: Georgia, serif;
+  background: #faf6ee;
+  color: #26221c;
+  margin: 0;
+  padding: 3rem 1.5rem;
+}
+main { max-width: 34rem; margin: 0 auto; }
+h1 { font-weight: normal; }
+input, button {
+  font: inherit;
+  padding: 0.5rem 0.8rem;
+  border: 1px solid #c9bda6;
+  border-radius: 0.6rem;
+  background: #fffdf8;
+}
+button { background: #5c6b3c; color: #fff; border: none; cursor: pointer; }
+#answer { font-size: 1.4rem; color: #b4552d; min-height: 1.6em; }

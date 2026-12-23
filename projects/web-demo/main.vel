@@ -1,0 +1,37 @@
+// A website whose backend is Vela.
+//
+// Run from the repository root:
+//     ./vela projects/web-demo/main.vel
+// Then open http://127.0.0.1:8080/ in your browser.
+//
+// The browser shows public/index.html + style.css + app.js.
+// app.js fetch()es /api/... and Vela answers with JSON, so the
+// page updates without reloading. Stop the server with Ctrl+C.
+
+import "../../std/web.vel" as Web;
+
+visits <- 0;
+
+site := Web.site();
+
+// The home page and its files.
+site.files("/static", "projects/web-demo/public");
+site.page("/", (req) ==> Web.redirect("/static/index.html"));
+
+// A page built by Vela itself, with the name safely escaped.
+site.page("/hello/:name", (req) ==> Web.fill(
+    "<h1>Hello {{name}}</h1><p>This page was built by Vela.</p>",
+    %{name: req.params.name}));
+
+// JSON answers for the page's JavaScript.
+site.answer("GET", "/api/visits", (req) ==> {
+    visits <- visits + 1;
+    -> Web.json(%{visits: visits});
+});
+
+site.answer("POST", "/api/shout", (req) ==> {
+    words := Web.body_json(req).words;
+    -> Web.json(%{shouted: upper(words) + "!"});
+});
+
+site.serve(8080);

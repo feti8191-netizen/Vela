@@ -6,8 +6,8 @@
 language with its own readable syntax — not a Python clone. Fixed names are
 created with `:=`, changeable names with `<-`, functions are declared with
 `==>`, and conditionals read as `when … { … } else { … }`. It ships as a
-single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 93
-numbered example programs, 58 standard-library modules written in Vela
+single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 95
+numbered example programs, 61 standard-library modules written in Vela
 itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
 training neural nets.
@@ -383,14 +383,14 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 58 modules in `std/`, written in Vela — 608 public functions (table below) |
+| Standard library | 61 modules in `std/`, written in Vela — 639 public functions (table below) |
 | AI | Native tensors + `std/ai.vel` (169 functions): autograd, MLP/CNN (stride/padding/dilation)/embedding/attention/transformer/tiny-GPT/RNN/GRU/LSTM, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, int8 quantized export, schedulers/clipping/metrics |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
-### Standard library — all 58 modules
+### Standard library — all 61 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively. 608 public functions in total;
+import single functions selectively. 639 public functions in total;
 each module file opens with a header that is the detailed contract
 for its functions. The shared rule: **bad input throws a message
 naming the function** — wrong types, negative/fractional counts, and
@@ -465,10 +465,10 @@ stored value. Most functions return new values; the mutating ones
 
 ## Examples
 
-`examples/` holds 94 `.vel` files: 93 numbered programs plus
+`examples/` holds 96 `.vel` files: 95 numbered programs plus
 `utils_mod.vel`, a helper module used by the module examples. Numbering
 runs 01–65 for language and standard library (there are no 66–69),
-70–80 for visual art, 81–93 for tensors/AI, and 94–96 for the
+70–80 for visual art, 81–93 for tensors/AI, and 94–99 for the
 grand-sweep tools. Highlights:
 
 - `01_hello.vel` — first program · `02_bindings.vel` — `:=` vs `<-`
@@ -483,7 +483,7 @@ grand-sweep tools. Highlights:
   `85_ai_digits.vel` — train real neural nets (XOR, moons, regression,
   noisy digit pictures)
 
-All 93 numbered examples currently pass. The broad self-check is:
+All 95 numbered examples currently pass. The broad self-check is:
 
 ```bash
 ./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
@@ -532,6 +532,95 @@ as working directory and no extra command-line arguments.)
 New here? Quickstart above → TUTORIAL Parts A–D → run the examples that
 match what you just read.
 
+## Real apps: web, windows, terminal, standalone programs
+
+**Websites** (`std/web.vel`) — Vela is the backend, the browser shows
+HTML/CSS/JS, and the page's JavaScript `fetch()`es Vela's JSON answers:
+
+```vela
+import "std/web.vel" as Web;
+site := Web.site();
+site.page("/", (req) ==> "<h1>Hello from Vela</h1>");
+site.page("/hello/:name", (req) ==>
+    "<h1>Hello " + Web.escape(req.params.name) + "</h1>");
+site.answer("GET", "/api/time", (req) ==> Web.json(%{now: time()}));
+site.files("/static", "public");
+site.serve(8080);
+```
+
+Run the full demo and open <http://127.0.0.1:8080/>:
+
+```bash
+./vela projects/web-demo/main.vel
+```
+
+**Window apps** (`std/gui.vel`) — buttons, entries, checkboxes,
+sliders and a drawing canvas, in Vela words (needs a desktop display
+and the Tk libraries; verified on Linux/Xvfb):
+
+```vela
+import "std/gui.vel" as Gui;
+win := Gui.window("Counter", 420, 320);
+count <- 0;
+shown := win.label("shown", "0");
+win.button("plus", "Add one", () ==> {
+    count <- count + 1;
+    shown.show(str(count));
+});
+win.wait();
+```
+
+```bash
+./vela projects/counter-app/main.vel
+```
+
+**Standalone apps** — bundle the interpreter, your program and every
+import into one executable with your name (and icon on Linux):
+
+```bash
+./vela build projects/counter-app/main.vel --name Counter --icon Vela.png
+./Counter            # runs anywhere, no Vela install needed
+```
+
+On Windows, build Vela there first (or cross-compile `vela.cpp` with
+mingw-w64), then `vela build app.vel --name MyApp` makes `MyApp.exe`;
+set its icon with a resource editor. A Linux build named `.exe` is
+still a Linux program — `vela build` says so instead of pretending.
+
+**Terminal apps** (`std/term.vel` + `std/cli.vel`) — colour, progress
+bars, tables, questions, key presses:
+
+```bash
+./vela build projects/notes-cli/main.vel --name notes
+./notes add "buy milk" && ./notes list
+```
+
+**Downloading files and fetching packages:**
+
+```vela
+import "std/http.vel" as Http;
+Http.download("https://example.com/big.zip", "big.zip",
+    %{sha256: "expected fingerprint",
+      progress: (got, total) ==> print(got, "/", total)});
+```
+
+```bash
+vela pkg add https://github.com/someone/their-vela-lib.git
+vela pkg list        # what was fetched (vela.lock records it)
+vela pkg update      # pull newer code
+vela pkg remove their-vela-lib
+```
+
+There is no central Vela registry yet — you give the address, like
+`pip install git+https://...`. Fetched code lands in `packages/`.
+
+**Exact big integers** — a number ending in `n` never rounds:
+`2n ** 200`, `fact(50n)`, JSON ids stay exact. `...rest` collects
+extra arguments and `f(...xs)` spreads a list into a call. Cycles
+are garbage-collected (`gc_collect()`, `gc_stats()`), `https://`
+verifies real certificates, and editors can use `vela lsp`
+(diagnostics, completion, symbols, formatting, hover).
+
 ## Honest limits
 
 - **GPU training is implemented but unverified.** Tensors accept a
@@ -540,18 +629,20 @@ match what you just read.
   GPU, so GPU kernel execution has not been verified on hardware yet;
   asking for `"gpu"` with no GPU driver is a clean error, never a
   silent CPU pretend. CPU training is fully verified.
-
-- **Interpreted, by design.** There is no compile-to-binary step
-  (`vela build` was removed). A tree-walking interpreter is the current
-  performance ceiling; a bytecode VM is a roadmap milestone, not a feature.
-- **Single-threaded.** No async, channels, or threads.
-- **No package manager, FFI, debugger, or profiler** yet, and no
-  editor/LSP support. HTTP is plain `http://` only (`std/http`);
-  `https://` needs TLS, which is not bundled — it errors with guidance
-  instead of pretending.
-- **Numbers are doubles.** `type(1)` and `type(1.5)` are both `num`, and
-  very large integers lose precision (`9007199254740993` prints as
-  `9.00719925474099e+15`).
+- **Interpreted, by design.** `vela build` bundles the interpreter
+  with your program (one file, runs anywhere on the same system); it
+  does not compile Vela to machine code. A bytecode VM is a roadmap
+  milestone, not a feature.
+- **Cooperative tasks, not parallel threads.** One task runs at a
+  time (channels hand control over), so there are no data races — and
+  no multi-core speedup yet.
+- **No central package registry, debugger, or FFI** yet. `vela pkg`
+  fetches from addresses you give; `vela lsp` covers editors.
+- **Numbers:** plain numbers are doubles (`9007199254740993` rounds);
+  write `9007199254740993n` for exact big integers.
+- **Window apps** need the Tk libraries and a display (verified on
+  Linux/X11 + Xvfb; Windows/macOS unverified). **HTTPS** needs OpenSSL
+  on the system and says so plainly when it is missing.
 - **Recursion is capped** at call depth 2000, with a clean error rather
   than a crash — but **tail calls reuse the frame**, so tail recursion
   (`-> f(...)` as a function's last act) runs in constant stack.
@@ -574,8 +665,9 @@ match what you just read.
 | `explain.md` | Narrative explanation of behavior |
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
-| `examples/` | 93 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–97 tools, plus a helper module) |
-| `std/` | 58 standard-library modules written in Vela (608 public functions) |
+| `examples/` | 95 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–99 tools, plus a helper module) |
+| `projects/` | Runnable apps: web-demo (website), counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
+| `std/` | 61 standard-library modules written in Vela (639 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |

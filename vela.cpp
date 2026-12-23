@@ -22,6 +22,8 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <termios.h>
+#include <sys/ioctl.h>
 #include <signal.h>
 #include <cerrno>
 #include <bitset>
@@ -74,6 +76,7 @@ struct Param {
     std::string name;
     std::string type = "any";
     ExprPtr defaultValue; // nullptr if required
+    bool variadic = false; // ...rest — collects remaining args into an array
 };
 
 // ---------------------------------------------------------------------------
@@ -120,6 +123,7 @@ struct Token {
     Tok type = Tok::Eof;
     std::string lexeme;
     double num = 0.0;
+    bool big = false; // 123n arbitrary-precision literal
     std::string str;
     int line = 1;
 };
@@ -312,6 +316,16 @@ private:
         Token t;
         t.type = Tok::Number;
         t.lexeme = text;
+        // 123n: arbitrary-precision integer literal (digits only).
+        if (pos < src.size() && src[pos] == 'n' &&
+            text.find_first_not_of("0123456789") == std::string::npos &&
+            !(pos + 1 < src.size() &&
+              (std::isalnum((unsigned char)src[pos + 1]) || src[pos + 1] == '_'))) {
+            pos++;
+            t.big = true;
+            t.line = l;
+            return t;
+        }
         // strtod, not stod: stod throws for subnormals (1e-320 is a
         // valid double). Only overflow to inf is out of range.
         t.num = std::strtod(text.c_str(), nullptr);
@@ -477,8 +491,282 @@ struct TensorData {
     std::string device = "cpu";
 };
 
+
+// Arbitrary-precision integer: sign + little-endian base-2^32 limbs.
+// Exact at any size (factorials, cryptography-sized numbers, money in
+// minor units) where a double silently rounds past 2^53. Written as
+// 123n or bigint("123..."); plain numbers stay doubles, and mixing a
+// bigint with a whole number stays exact, while mixing with a
+// fractional number falls back to double math (documented in SPEC).
+struct BigInt {
+    int sign = 0; // -1, 0, +1
+    std::vector<uint32_t> mag; // little-endian, no trailing zero limbs
+};
+static void bigNormalize(BigInt& b) {
+    while (!b.mag.empty() && b.mag.back() == 0) b.mag.pop_back();
+    if (b.mag.empty()) b.sign = 0;
+}
+static int bigCmpMag(const BigInt& a, const BigInt& b) {
+    if (a.mag.size() != b.mag.size()) return a.mag.size() < b.mag.size() ? -1 : 1;
+    for (size_t i = a.mag.size(); i-- > 0;)
+        if (a.mag[i] != b.mag[i]) return a.mag[i] < b.mag[i] ? -1 : 1;
+    return 0;
+}
+static int bigCmp(const BigInt& a, const BigInt& b) {
+    if (a.sign != b.sign) return a.sign < b.sign ? -1 : 1;
+    if (a.sign == 0) return 0;
+    int c = bigCmpMag(a, b);
+    return a.sign > 0 ? c : -c;
+}
+static BigInt bigAddMag(const BigInt& a, const BigInt& b, int sign) {
+    BigInt r; r.sign = sign;
+    size_t n = std::max(a.mag.size(), b.mag.size());
+    r.mag.assign(n + 1, 0);
+    uint64_t carry = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t cur = carry + (i < a.mag.size() ? a.mag[i] : 0) +
+                       (i < b.mag.size() ? b.mag[i] : 0);
+        r.mag[i] = (uint32_t)cur; carry = cur >> 32;
+    }
+    r.mag[n] = (uint32_t)carry;
+    bigNormalize(r);
+    return r;
+}
+// requires |a| >= |b|
+static BigInt bigSubMag(const BigInt& a, const BigInt& b, int sign) {
+    BigInt r; r.sign = sign; r.mag.assign(a.mag.size(), 0);
+    int64_t borrow = 0;
+    for (size_t i = 0; i < a.mag.size(); i++) {
+        int64_t cur = (int64_t)a.mag[i] - borrow -
+                      (i < b.mag.size() ? (int64_t)b.mag[i] : 0);
+        if (cur < 0) { cur += (int64_t)1 << 32; borrow = 1; } else borrow = 0;
+        r.mag[i] = (uint32_t)cur;
+    }
+    bigNormalize(r);
+    return r;
+}
+static BigInt bigAdd(const BigInt& a, const BigInt& b) {
+    if (a.sign == 0) return b;
+    if (b.sign == 0) return a;
+    if (a.sign == b.sign) return bigAddMag(a, b, a.sign);
+    int c = bigCmpMag(a, b);
+    if (c == 0) return BigInt{};
+    return c > 0 ? bigSubMag(a, b, a.sign) : bigSubMag(b, a, b.sign);
+}
+static BigInt bigNeg(BigInt a) { a.sign = -a.sign; return a; }
+static BigInt bigSub(const BigInt& a, const BigInt& b) { return bigAdd(a, bigNeg(b)); }
+static BigInt bigMul(const BigInt& a, const BigInt& b) {
+    if (a.sign == 0 || b.sign == 0) return BigInt{};
+    BigInt r; r.sign = a.sign * b.sign;
+    r.mag.assign(a.mag.size() + b.mag.size(), 0);
+    for (size_t i = 0; i < a.mag.size(); i++) {
+        uint64_t carry = 0;
+        for (size_t j = 0; j < b.mag.size(); j++) {
+            uint64_t cur = r.mag[i + j] + (uint64_t)a.mag[i] * b.mag[j] + carry;
+            r.mag[i + j] = (uint32_t)cur; carry = cur >> 32;
+        }
+        r.mag[i + b.mag.size()] = (uint32_t)carry;
+    }
+    bigNormalize(r);
+    return r;
+}
+static size_t bigBitLen(const BigInt& a) {
+    if (a.mag.empty()) return 0;
+    size_t bits = (a.mag.size() - 1) * 32;
+    uint32_t top = a.mag.back();
+    while (top) { bits++; top >>= 1; }
+    return bits;
+}
+static bool bigBit(const BigInt& a, size_t i) {
+    size_t limb = i / 32;
+    return limb < a.mag.size() && ((a.mag[limb] >> (i % 32)) & 1u);
+}
+static void bigSetBit(BigInt& a, size_t i) {
+    size_t limb = i / 32;
+    if (a.mag.size() <= limb) a.mag.resize(limb + 1, 0);
+    a.mag[limb] |= (1u << (i % 32));
+    if (a.sign == 0) a.sign = 1;
+}
+// Quotient/remainder on magnitudes; signs applied by caller
+// (truncation toward zero, remainder takes the dividend's sign).
+static void bigDivModMag(const BigInt& a, const BigInt& b, BigInt& q, BigInt& r) {
+    q = BigInt{}; r = BigInt{};
+    if (bigCmpMag(a, b) < 0) { r = a; r.sign = r.mag.empty() ? 0 : 1; return; }
+    BigInt rem; rem.sign = 1;
+    for (size_t i = bigBitLen(a); i-- > 0;) {
+        // rem = rem*2 + bit i of a
+        uint32_t carry = bigBit(a, i) ? 1 : 0;
+        for (size_t k = 0; k < rem.mag.size(); k++) {
+            uint32_t next = rem.mag[k] >> 31;
+            rem.mag[k] = (rem.mag[k] << 1) | carry;
+            carry = next;
+        }
+        if (carry) rem.mag.push_back(carry);
+        bigNormalize(rem);
+        if (rem.sign == 0) rem.sign = 1;
+        BigInt bb = b; bb.sign = 1;
+        if (bigCmpMag(rem, bb) >= 0) {
+            rem = bigSubMag(rem, bb, 1);
+            bigSetBit(q, i);
+        }
+    }
+    if (q.mag.empty()) q.sign = 0; else q.sign = 1;
+    r = rem; bigNormalize(r);
+}
+static BigInt bigFromString(const std::string& text, bool& ok) {
+    ok = false;
+    size_t i = 0;
+    int sign = 1;
+    if (i < text.size() && (text[i] == '-' || text[i] == '+')) {
+        if (text[i] == '-') sign = -1;
+        i++;
+    }
+    if (i >= text.size() || text.size() - i > 100000) return BigInt{};
+    BigInt r; r.sign = sign;
+    for (; i < text.size(); i++) {
+        if (!std::isdigit((unsigned char)text[i])) return BigInt{};
+        uint64_t carry = (uint64_t)(text[i] - '0');
+        for (size_t k = 0; k < r.mag.size(); k++) {
+            uint64_t cur = (uint64_t)r.mag[k] * 10 + carry;
+            r.mag[k] = (uint32_t)cur; carry = cur >> 32;
+        }
+        while (carry) { r.mag.push_back((uint32_t)carry); carry >>= 32; }
+    }
+    bigNormalize(r);
+    ok = true;
+    return r;
+}
+static std::string bigToString(const BigInt& a) {
+    if (a.sign == 0) return "0";
+    BigInt cur = a; cur.sign = 1;
+    std::string out;
+    while (!cur.mag.empty()) {
+        uint64_t rem = 0;
+        for (size_t i = cur.mag.size(); i-- > 0;) {
+            uint64_t v = (rem << 32) | cur.mag[i];
+            cur.mag[i] = (uint32_t)(v / 1000000000ULL);
+            rem = v % 1000000000ULL;
+        }
+        bigNormalize(cur);
+        char buf[16];
+        if (cur.mag.empty()) std::snprintf(buf, sizeof(buf), "%llu", (unsigned long long)rem);
+        else std::snprintf(buf, sizeof(buf), "%09llu", (unsigned long long)rem);
+        out = std::string(buf) + out;
+    }
+    return a.sign < 0 ? "-" + out : out;
+}
+static BigInt bigFromDouble(double d, bool& ok) {
+    ok = false;
+    if (!std::isfinite(d) || d != std::floor(d)) return BigInt{};
+    if (d == 0) { ok = true; return BigInt{}; }
+    BigInt r; r.sign = d < 0 ? -1 : 1;
+    double v = std::abs(d);
+    while (v >= 1.0) {
+        double q = std::floor(v / 4294967296.0);
+        double rem = v - q * 4294967296.0;
+        r.mag.push_back((uint32_t)rem);
+        v = q;
+    }
+    bigNormalize(r);
+    ok = true;
+    return r;
+}
+static double bigToDouble(const BigInt& a) {
+    double v = 0;
+    for (size_t i = a.mag.size(); i-- > 0;) v = v * 4294967296.0 + a.mag[i];
+    return a.sign * v;
+}
+static BigInt bigPow(const BigInt& base, long long exp, bool& ok) {
+    ok = false;
+    if (exp < 0) return BigInt{};
+    if (exp > 0 && bigBitLen(base) > 1 &&
+        (double)exp * (double)bigBitLen(base) > 1000000.0) return BigInt{};
+    BigInt r; r.sign = 1; r.mag = {1};
+    BigInt b = base;
+    long long e = exp;
+    while (e > 0) {
+        if (e & 1) r = bigMul(r, b);
+        e >>= 1;
+        if (e) b = bigMul(b, b);
+    }
+    ok = true;
+    return r;
+}
+// Two's-complement bitwise ops at a width wide enough for both signs.
+static BigInt bigBitwise(const BigInt& a, const BigInt& b, char op) {
+    size_t width = std::max(bigBitLen(a), bigBitLen(b)) + 2;
+    auto toTwos = [&](const BigInt& x) {
+        std::vector<uint32_t> w((width + 31) / 32, 0);
+        for (size_t i = 0; i < x.mag.size() && i < w.size(); i++) w[i] = x.mag[i];
+        if (x.sign < 0) {
+            for (auto& limb : w) limb = ~limb;
+            uint64_t carry = 1;
+            for (size_t i = 0; i < w.size() && carry; i++) {
+                uint64_t cur = (uint64_t)w[i] + carry;
+                w[i] = (uint32_t)cur; carry = cur >> 32;
+            }
+        }
+        return w;
+    };
+    auto wa = toTwos(a), wb = toTwos(b);
+    std::vector<uint32_t> wr(wa.size());
+    for (size_t i = 0; i < wa.size(); i++)
+        wr[i] = op == '&' ? (wa[i] & wb[i]) : op == '|' ? (wa[i] | wb[i]) : (wa[i] ^ wb[i]);
+    bool negative = (wr[(width - 1) / 32] >> ((width - 1) % 32)) & 1u;
+    BigInt r;
+    if (!negative) {
+        r.sign = 1; r.mag = wr;
+    } else {
+        for (auto& limb : wr) limb = ~limb;
+        uint64_t carry = 1;
+        for (size_t i = 0; i < wr.size() && carry; i++) {
+            uint64_t cur = (uint64_t)wr[i] + carry;
+            wr[i] = (uint32_t)cur; carry = cur >> 32;
+        }
+        r.sign = -1; r.mag = wr;
+    }
+    bigNormalize(r);
+    return r;
+}
+static BigInt bigShiftLeft(const BigInt& a, long long n) {
+    if (a.sign == 0 || n == 0) return a;
+    BigInt r; r.sign = a.sign;
+    size_t limbs = (size_t)(n / 32);
+    int bits = (int)(n % 32);
+    r.mag.assign(a.mag.size() + limbs + 1, 0);
+    for (size_t i = 0; i < a.mag.size(); i++) {
+        uint64_t v = (uint64_t)a.mag[i] << bits;
+        r.mag[i + limbs] |= (uint32_t)v;
+        r.mag[i + limbs + 1] |= (uint32_t)(v >> 32);
+    }
+    bigNormalize(r);
+    return r;
+}
+static BigInt bigShiftRight(const BigInt& a, long long n) {
+    // Arithmetic shift (floor for negatives, like Python/Rust >>).
+    if (a.sign >= 0) {
+        BigInt r; r.sign = a.sign;
+        size_t limbs = (size_t)(n / 32);
+        int bits = (int)(n % 32);
+        if (limbs >= a.mag.size()) return BigInt{};
+        r.mag.assign(a.mag.size() - limbs, 0);
+        for (size_t i = limbs; i < a.mag.size(); i++) {
+            uint32_t lo = a.mag[i] >> bits;
+            uint32_t hi = (bits && i + 1 < a.mag.size()) ? (a.mag[i + 1] << (32 - bits)) : 0;
+            r.mag[i - limbs] = lo | hi;
+        }
+        bigNormalize(r);
+        return r;
+    }
+    // -x >> n == -((x - 1) >> n) - 1
+    BigInt one; one.sign = 1; one.mag = {1};
+    BigInt mag = a; mag.sign = 1;
+    BigInt shifted = bigShiftRight(bigSub(mag, one), n);
+    return bigNeg(bigAdd(shifted, one));
+}
+
 struct Value {
-    enum class Kind { Nil, Num, Str, Bool, Arr, Map, Range, Func, Native, Tensor };
+    enum class Kind { Nil, Num, Str, Bool, Arr, Map, Range, Func, Native, Tensor, Big };
 
     Kind kind = Kind::Nil;
     double n = 0.0;
@@ -491,6 +779,7 @@ struct Value {
     std::shared_ptr<Function> func;
     std::shared_ptr<NativeFunction> native;
     std::shared_ptr<TensorData> tensor;
+    std::shared_ptr<BigInt> big;
 
     Value() = default;
 
@@ -504,6 +793,7 @@ struct Value {
     static Value Func(std::shared_ptr<Function> f);
     static Value Native(std::shared_ptr<NativeFunction> f);
     static Value Tensor(std::shared_ptr<TensorData> t);
+    static Value Big(BigInt v);
 
     bool isNil() const { return kind == Kind::Nil; }
     std::string toString(bool nested = false) const;
@@ -530,6 +820,11 @@ Value Value::Native(std::shared_ptr<NativeFunction> f) {
 }
 Value Value::Tensor(std::shared_ptr<TensorData> t) {
     Value x; x.kind = Kind::Tensor; x.tensor = std::move(t); return x;
+}
+Value Value::Big(BigInt v) {
+    Value x; x.kind = Kind::Big;
+    x.big = std::make_shared<BigInt>(std::move(v));
+    return x;
 }
 
 // Unguessable per-process proof that a set was really constructed as a
@@ -774,6 +1069,7 @@ struct UnaryExpr : Expr {
 struct CallArg {
     std::string name; // empty if positional
     ExprPtr expr;
+    bool spread = false; // f(...xs) expands an array into arguments
 };
 
 struct CallExpr : Expr {
@@ -784,7 +1080,7 @@ struct CallExpr : Expr {
     // convenience for positional-only construction
     CallExpr(ExprPtr c, std::vector<ExprPtr> a, int l) : callee(std::move(c)) {
         line = l;
-        for (auto& e : a) args.push_back({"", std::move(e)});
+        for (auto& e : a) args.push_back({"", std::move(e), false});
     }
     Value eval(const EnvPtr& env, Interpreter& I) override;
     void prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut);
@@ -1127,6 +1423,176 @@ struct Function {
 };
 
 // ---------------------------------------------------------------------------
+// Cycle collector (trial deletion)
+// ---------------------------------------------------------------------------
+// Values are shared_ptr-managed, which reclaims acyclic garbage the
+// moment it is dropped — but cycles never reach zero: a closure stored
+// in the very scope it captures (every named function!), a self-
+// referencing array a[0] <- a, mutually recursive records. Left alone,
+// a loop making counters leaked ~1 KB per iteration forever.
+//
+// Every heap object that can take part in a cycle (Env, Function,
+// array, map) is registered here as a weak_ptr at birth via gcMake.
+// Periodically the collector runs trial deletion, the same family of
+// algorithm CPython's gc uses:
+//   1. Count, for each registered object, how many of its references
+//      come from other registered objects (internal edges).
+//   2. An object whose use_count exceeds its internal edges is held
+//      from outside the graph — a C++ local, the interpreter, a task
+//      queue, a native capture — so it is a root and stays.
+//   3. Everything reachable from a root stays. The rest is a cycle
+//      nobody outside can reach: break its outgoing edges and let
+//      shared_ptr finish the job.
+// Because outside references are counted rather than enumerated, no
+// root set has to be maintained by hand and temporaries mid-expression
+// are always safe.
+enum class GcKind { Env, Func, Arr, Map };
+struct GcEntry {
+    std::weak_ptr<void> weak;
+    GcKind kind;
+};
+static std::vector<GcEntry>& gcRegistry() {
+    static std::vector<GcEntry> reg;
+    return reg;
+}
+static long long gcAllocTotal = 0;
+static long long gcNextCollectAt = 8192;
+static long long gcCollections = 0;
+static long long gcCollectedTotal = 0;
+static bool gcRunning = false;
+
+static long long gcCollect(); // defined below, after gcMake
+
+template <typename T, typename... Args>
+static std::shared_ptr<T> gcMake(GcKind kind, Args&&... args) {
+    auto p = std::make_shared<T>(std::forward<Args>(args)...);
+    gcRegistry().push_back({std::weak_ptr<void>(p), kind});
+    if (++gcAllocTotal >= gcNextCollectAt && !gcRunning) gcCollect();
+    return p;
+}
+
+static void gcEdgesOf(const GcEntry& e, void* self,
+                      std::vector<void*>& out) {
+    auto pushValue = [&](const Value& v) {
+        if (v.kind == Value::Kind::Arr && v.arr) out.push_back(v.arr.get());
+        else if (v.kind == Value::Kind::Map && v.map) out.push_back(v.map.get());
+        else if (v.kind == Value::Kind::Func && v.func) out.push_back(v.func.get());
+    };
+    switch (e.kind) {
+        case GcKind::Env: {
+            Env* env = static_cast<Env*>(self);
+            if (env->parent) out.push_back(env->parent.get());
+            for (auto& kv : env->vars.entries) pushValue(kv.second);
+            for (auto& al : env->aliases)
+                if (al.second.first) out.push_back(al.second.first.get());
+            break;
+        }
+        case GcKind::Func: {
+            Function* fn = static_cast<Function*>(self);
+            if (fn->closure) out.push_back(fn->closure.get());
+            break;
+        }
+        case GcKind::Arr: {
+            auto* arr = static_cast<std::vector<Value>*>(self);
+            for (auto& v : *arr) pushValue(v);
+            break;
+        }
+        case GcKind::Map: {
+            auto* m = static_cast<std::map<std::string, Value>*>(self);
+            for (auto& kv : *m) pushValue(kv.second);
+            break;
+        }
+    }
+}
+
+static long long gcCollect() {
+    if (gcRunning) return 0;
+    gcRunning = true;
+    gcCollections++;
+    auto& reg = gcRegistry();
+    // Snapshot: lock every live entry (this adds one reference each,
+    // accounted for below) and prune the expired ones.
+    struct Live {
+        std::shared_ptr<void> keep;
+        GcKind kind;
+        long internal = 0;
+        bool reachable = false;
+        std::vector<void*> edges;
+    };
+    std::vector<Live> live;
+    live.reserve(reg.size());
+    std::vector<GcEntry> pruned;
+    pruned.reserve(reg.size());
+    for (auto& e : reg) {
+        if (auto p = e.weak.lock()) {
+            live.push_back({p, e.kind, 0, false, {}});
+            pruned.push_back(e);
+        }
+    }
+    reg.swap(pruned);
+    std::unordered_map<void*, size_t> index;
+    index.reserve(live.size() * 2);
+    for (size_t i = 0; i < live.size(); i++) index[live[i].keep.get()] = i;
+    for (size_t i = 0; i < live.size(); i++) {
+        GcEntry e{live[i].keep, live[i].kind};
+        gcEdgesOf(e, live[i].keep.get(), live[i].edges);
+        for (void* t : live[i].edges) {
+            auto it = index.find(t);
+            if (it != index.end()) live[it->second].internal++;
+        }
+    }
+    // Roots: referenced from outside the registered graph. The +1 is
+    // our own snapshot lock.
+    std::vector<size_t> stack;
+    for (size_t i = 0; i < live.size(); i++) {
+        long external = live[i].keep.use_count() - 1 - live[i].internal;
+        if (external > 0) { live[i].reachable = true; stack.push_back(i); }
+    }
+    while (!stack.empty()) {
+        size_t i = stack.back(); stack.pop_back();
+        for (void* t : live[i].edges) {
+            auto it = index.find(t);
+            if (it != index.end() && !live[it->second].reachable) {
+                live[it->second].reachable = true;
+                stack.push_back(it->second);
+            }
+        }
+    }
+    long long collected = 0;
+    for (auto& o : live) {
+        if (o.reachable) continue;
+        collected++;
+        void* self = o.keep.get();
+        switch (o.kind) {
+            case GcKind::Env: {
+                Env* env = static_cast<Env*>(self);
+                env->vars.entries.clear();
+                env->vars.index.clear();
+                env->aliases.clear();
+                env->parent.reset();
+                break;
+            }
+            case GcKind::Func:
+                static_cast<Function*>(self)->closure.reset();
+                break;
+            case GcKind::Arr:
+                static_cast<std::vector<Value>*>(self)->clear();
+                break;
+            case GcKind::Map:
+                static_cast<std::map<std::string, Value>*>(self)->clear();
+                break;
+        }
+    }
+    gcCollectedTotal += collected;
+    long long liveCount = (long long)live.size() - collected;
+    long long gap = liveCount < 8192 ? 8192 : (liveCount > 262144 ? 262144 : liveCount);
+    gcNextCollectAt = gcAllocTotal + gap;
+    gcRunning = false;
+    return collected;
+    // `live` snapshot releases here; broken cycles now destruct.
+}
+
+// ---------------------------------------------------------------------------
 // Interpreter
 // ---------------------------------------------------------------------------
 struct RecordType {
@@ -1151,6 +1617,7 @@ struct Interpreter {
     int funcDepth = 0;  // >0 inside a user function body
     std::mt19937_64 rng;
     std::unordered_map<std::string, std::shared_ptr<RecordType>> recordTypes;
+    std::unordered_map<std::string, std::string> recordTokenNames; // token -> record name (all versions)
     long long nextRecordId = 1;
     // enum name -> variant name -> payload field names, for match-pattern
     // validation (a typo'd variant must error, not silently never match)
@@ -1194,6 +1661,10 @@ struct Interpreter {
     std::unordered_map<long long, void*> sqliteDbs;
     long long nextSqliteId = 1;
     std::vector<std::string> fileStack; // module files being loaded
+    // GUI (Tk via dlopen): one window per process, Vela callbacks by name.
+    void* guiInterp = nullptr;
+    std::unordered_map<std::string, Value> guiCallbacks;
+    long long guiCallbackSeq = 0;
 
     Interpreter();
     void run(const std::vector<StmtPtr>& program);
@@ -1384,6 +1855,7 @@ static std::string valueToString(const Value& root, bool nested) {
                 return true;
             case Value::Kind::Native: out = "<native fn>"; return true;
             case Value::Kind::Tensor: out = tensorToString(*v.tensor); return true;
+            case Value::Kind::Big: out = bigToString(*v.big); return true;
             default: return false; // Arr / Map expand into frames
         }
     };
@@ -1498,6 +1970,7 @@ std::string Value::toString(bool nested) const {
     switch (kind) {
         case Kind::Nil:  return "nil";
         case Kind::Num:  return numToString(n);
+        case Kind::Big:  return bigToString(*big);
         case Kind::Bool: return b ? "true" : "false";
         case Kind::Str:  return nested ? quoteString(s) : s;
         default:         return valueToString(*this, nested);
@@ -1519,7 +1992,19 @@ static bool valuesEqual(const Value& a0, const Value& b0) {
     while (!work.empty()) {
         auto [a, b] = work.back();
         work.pop_back();
-        if (a.kind != b.kind) return false;
+        if (a.kind != b.kind) {
+            // 5 == 5n: a whole number equals the same bigint exactly.
+            if ((a.kind == Value::Kind::Big && b.kind == Value::Kind::Num) ||
+                (a.kind == Value::Kind::Num && b.kind == Value::Kind::Big)) {
+                const Value& bigV = a.kind == Value::Kind::Big ? a : b;
+                const Value& numV = a.kind == Value::Kind::Num ? a : b;
+                bool ok = false;
+                BigInt nb = bigFromDouble(numV.n, ok);
+                if (!ok || bigCmp(*bigV.big, nb) != 0) return false;
+                continue;
+            }
+            return false;
+        }
         switch (a.kind) {
             case Value::Kind::Nil:  break;
             case Value::Kind::Num:  if (a.n != b.n) return false; break;
@@ -1559,6 +2044,9 @@ static bool valuesEqual(const Value& a0, const Value& b0) {
                 break;
             case Value::Kind::Func:   if (a.func != b.func) return false; break;
             case Value::Kind::Native: if (a.native != b.native) return false; break;
+            case Value::Kind::Big:
+                if (bigCmp(*a.big, *b.big) != 0) return false;
+                break;
             case Value::Kind::Tensor:
                 if (a.tensor->shape != b.tensor->shape) return false;
                 if (a.tensor->data.size() != b.tensor->data.size()) return false;
@@ -1579,6 +2067,7 @@ static bool truthy(const Value& v) {
         case Value::Kind::Arr:  return !v.arr->empty();
         case Value::Kind::Map:  return !v.map->empty();
         case Value::Kind::Tensor: return !v.tensor->data.empty();
+        case Value::Kind::Big: return v.big->sign != 0;
         default: return true;
     }
 }
@@ -1607,6 +2096,7 @@ static std::string typeName(const Value& v) {
         case Value::Kind::Func: return "fn";
         case Value::Kind::Native: return "fn";
         case Value::Kind::Tensor: return "tensor";
+        case Value::Kind::Big: return "bigint";
     }
     return "?";
 }
@@ -1646,6 +2136,17 @@ static std::string setKey(const Value& v, int depth = 0) {
                 if (c == '\x1e' || c == '\x1f') out += c;
             }
             return out + "\x1e";
+        }
+        case Value::Kind::Big: {
+            // 1n == 1, so they must be the same set member: a bigint
+            // a double holds exactly uses the number key.
+            double d = bigToDouble(*v.big);
+            bool ok = false;
+            if (std::isfinite(d) && bigCmp(*v.big, bigFromDouble(d, ok)) == 0 && ok) {
+                Value asNum = Value::Num(d);
+                return setKey(asNum, depth);
+            }
+            return "bigint\x1f" + bigToString(*v.big);
         }
         case Value::Kind::Arr: {
             std::string out = "arr\x1f[";
@@ -1712,6 +2213,7 @@ static void checkType(const Value& v, const std::string& type, int line, bool is
     else if (type == "range") ok = v.kind == Value::Kind::Range;
     else if (type == "fn" || type == "function")   ok = v.kind == Value::Kind::Func || v.kind == Value::Kind::Native;
     else if (type == "nil")  ok = v.kind == Value::Kind::Nil;
+    else if (type == "bigint") ok = v.kind == Value::Kind::Big;
     else if (type == "tensor") ok = v.kind == Value::Kind::Tensor;
     else ok = (typeName(v) == type); // record / enum type names
 
@@ -2541,7 +3043,7 @@ static Value tensorToList(const TensorData& t) {
         if (dim == t.shape.size()) return Value::Num(t.data[static_cast<size_t>(offset)]);
         long long stride = 1;
         for (size_t i = dim + 1; i < t.shape.size(); i++) stride *= t.shape[i];
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
         for (long long i = 0; i < t.shape[dim]; i++)
             arr->push_back(build(dim + 1, offset + i * stride));
         return Value::Arr(arr);
@@ -2554,10 +3056,13 @@ static std::vector<long long> parseShapeArg(const Value& v, const std::string& w
     std::vector<long long> shape;
     auto one = [&](const Value& x) {
         if (x.kind != Value::Kind::Num || x.n != std::floor(x.n) ||
-            !std::isfinite(x.n) || x.n < -1 || x.n > 100000000.0)
+            !std::isfinite(x.n) || x.n < -1)
             throw RuntimeError(line, what + " shape entries must be whole numbers "
                                           "(or -1 to infer one dimension), got " +
                                           x.toString(false));
+        if (x.n > 100000000.0)
+            throw RuntimeError(line, what + " shape entry " + x.toString(false) +
+                                          " is too large (one dimension is capped at 100 million)");
         shape.push_back(static_cast<long long>(x.n));
     };
     if (v.kind == Value::Kind::Num) one(v);
@@ -2586,6 +3091,88 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**") &&
         a.kind != Value::Kind::Str && b.kind != Value::Kind::Str)
         return tensorBinary(op, a, b, line);
+    if ((a.kind == Value::Kind::Big || b.kind == Value::Kind::Big) &&
+        op != "in" && op != "==" && op != "!=" &&
+        a.kind != Value::Kind::Str && b.kind != Value::Kind::Str) {
+        // Bigint arithmetic: exact with bigints and whole numbers;
+        // a fractional/inf/nan partner falls back to double math.
+        auto toBig = [](const Value& v, BigInt& out) -> bool {
+            if (v.kind == Value::Kind::Big) { out = *v.big; return true; }
+            if (v.kind == Value::Kind::Num) {
+                bool ok = false;
+                out = bigFromDouble(v.n, ok);
+                return ok;
+            }
+            return false;
+        };
+        BigInt x, y;
+        bool xBig = toBig(a, x), yBig = toBig(b, y);
+        if (!xBig || !yBig) {
+            if ((a.kind != Value::Kind::Big && a.kind != Value::Kind::Num) ||
+                (b.kind != Value::Kind::Big && b.kind != Value::Kind::Num))
+                throw RuntimeError(line, "operator '" + op + "' expects numbers (got " +
+                                             typeName(a) + " and " + typeName(b) + ")");
+            double dx = a.kind == Value::Kind::Big ? bigToDouble(*a.big) : a.n;
+            double dy = b.kind == Value::Kind::Big ? bigToDouble(*b.big) : b.n;
+            if (op == "+") return Value::Num(dx + dy);
+            if (op == "-") return Value::Num(dx - dy);
+            if (op == "*") return Value::Num(dx * dy);
+            if (op == "/") {
+                if (dy == 0.0) throw RuntimeError(line, "division by zero");
+                return Value::Num(dx / dy);
+            }
+            if (op == "%") {
+                if (dy == 0.0) throw RuntimeError(line, "modulo by zero");
+                return Value::Num(std::fmod(dx, dy));
+            }
+            if (op == "**") return Value::Num(std::pow(dx, dy));
+            if (op == "<")  return Value::Bool(dx < dy);
+            if (op == "<=") return Value::Bool(dx <= dy);
+            if (op == ">")  return Value::Bool(dx > dy);
+            if (op == ">=") return Value::Bool(dx >= dy);
+            throw RuntimeError(line, "operator '" + op + "' needs whole numbers — "
+                                     "convert with bigint(...) or round(...) first");
+        }
+        if (op == "+") return Value::Big(bigAdd(x, y));
+        if (op == "-") return Value::Big(bigSub(x, y));
+        if (op == "*") return Value::Big(bigMul(x, y));
+        if (op == "/" || op == "%") {
+            if (y.sign == 0)
+                throw RuntimeError(line, op == "/" ? "division by zero" : "modulo by zero");
+            BigInt q, r;
+            bigDivModMag(x, y, q, r);
+            if (op == "/") { q.sign = q.mag.empty() ? 0 : x.sign * y.sign; return Value::Big(q); }
+            r.sign = r.mag.empty() ? 0 : x.sign;
+            return Value::Big(r);
+        }
+        if (op == "**") {
+            if (y.sign < 0)
+                throw RuntimeError(line, "bigint ** needs a non-negative exponent — "
+                                         "use num(x) ** num(y) for fractional powers");
+            double yd = bigToDouble(y);
+            if (yd > 10000000.0)
+                throw RuntimeError(line, "bigint exponent is too large");
+            bool ok = false;
+            BigInt r = bigPow(x, (long long)yd, ok);
+            if (!ok) throw RuntimeError(line, "bigint ** result would be over a million bits — too large");
+            return Value::Big(r);
+        }
+        if (op == "<")  return Value::Bool(bigCmp(x, y) < 0);
+        if (op == "<=") return Value::Bool(bigCmp(x, y) <= 0);
+        if (op == ">")  return Value::Bool(bigCmp(x, y) > 0);
+        if (op == ">=") return Value::Bool(bigCmp(x, y) >= 0);
+        if (op == "&" || op == "|" || op == "^")
+            return Value::Big(bigBitwise(x, y, op[0]));
+        if (op == "<<" || op == ">>") {
+            double yd = bigToDouble(y);
+            if (y.sign < 0 || yd > 1000000.0)
+                throw RuntimeError(line, "shift amount out of range — '" + op +
+                                             "' shifts a bigint by 0 to 1000000");
+            return Value::Big(op == "<<" ? bigShiftLeft(x, (long long)yd)
+                                         : bigShiftRight(x, (long long)yd));
+        }
+        throw RuntimeError(line, "unknown operator '" + op + "'");
+    }
     if (op == "in") {
         if (b.kind == Value::Kind::Tensor) {
             if (a.kind != Value::Kind::Num)
@@ -2737,6 +3324,9 @@ static Value indexGet(const Value& obj, const Value& idx, int line) {
         return Value::Str(chars[static_cast<size_t>(i)]);
     }
     if (obj.kind == Value::Kind::Map) {
+        if (isSetMap(obj))
+            throw RuntimeError(line, "a set cannot be indexed or destructured by position — "
+                                     "sets have no order; use repeat x in s, or sorted(Set.to_list(s)) from std/set.vel first");
         if (idx.kind != Value::Kind::Str) throw RuntimeError(line, "map key must be a string");
         // Shaped values (record / enum payload / set) use dot access for
         // their fixed fields; ["..."] must not leak internals or read a
@@ -2892,6 +3482,7 @@ Value BinaryExpr::eval(const EnvPtr& env, Interpreter& I) {
 Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     Value v = operand->eval(env, I);
     if (op == "-") {
+        if (v.kind == Value::Kind::Big) return Value::Big(bigNeg(*v.big));
         if (v.kind == Value::Kind::Tensor)
             return tensorUnary(*v.tensor, 0, [](double x) { return -x; });
         if (v.kind != Value::Kind::Num) throw RuntimeError(line, "unary '-' expects a number or a tensor");
@@ -2899,6 +3490,10 @@ Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     }
     if (op == "!") return Value::Bool(!truthy(v));
     if (op == "~") {
+        if (v.kind == Value::Kind::Big) {
+            BigInt one; one.sign = 1; one.mag = {1};
+            return Value::Big(bigNeg(bigAdd(*v.big, one))); // ~x == -x-1
+        }
         if (v.kind != Value::Kind::Num) throw RuntimeError(line, "unary '~' expects a number");
         return Value::Num(static_cast<double>(~toBitwiseInt(v.n, line, "~")));
     }
@@ -2933,9 +3528,32 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
         calleeVal = this->callee->eval(env, I);
     }
     Value callee = calleeVal;
+    // Evaluate arguments once, expanding f(...xs) spreads in order.
+    struct EArg { std::string name; Value value; };
+    std::vector<EArg> eargs;
+    for (const auto& a : args) {
+        Value v = a.expr->eval(env, I);
+        if (a.spread) {
+            if (v.kind == Value::Kind::Arr) {
+                for (const auto& e : *v.arr) eargs.push_back({"", e});
+            } else if (v.kind == Value::Kind::Range) {
+                double countD = rangeCount(v.rangeStart, v.rangeEnd, v.rangeStep == 0 ? 1.0 : v.rangeStep, v.rangeIncl);
+                long long count = (long long)countD;
+                if (count > 1000000)
+                    throw RuntimeError(line, "spread of a range into a call is too large");
+                for (long long k = 0; k < count; k++)
+                    eargs.push_back({"", Value::Num(v.rangeStart + k * v.rangeStep)});
+            } else {
+                throw RuntimeError(line, "spread in a call expects an array, e.g. f(...xs) — got " +
+                                             typeName(v));
+            }
+        } else {
+            eargs.push_back({a.name, v});
+        }
+    }
     // Named args: resolve against function params
     bool anyNamed = false;
-    for (const auto& a : args) if (!a.name.empty()) anyNamed = true;
+    for (const auto& a : eargs) if (!a.name.empty()) anyNamed = true;
 
     if (anyNamed && callee.kind == Value::Kind::Native &&
         !callee.native->paramNames.empty()) {
@@ -2946,8 +3564,8 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
         std::vector<Value> vals(names.size());
         std::vector<bool> filled(names.size(), false);
         size_t positional = 0;
-        for (const auto& a : args) {
-            Value v = a.expr->eval(env, I);
+        for (const auto& a : eargs) {
+            Value v = a.value;
             if (a.name.empty()) {
                 while (positional < names.size() && filled[positional]) positional++;
                 if (positional >= names.size())
@@ -2981,23 +3599,40 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
         calleeOut = callee; argsOut = vals; return;
     }
 
+    if (anyNamed && callee.kind == Value::Kind::Native &&
+        callee.native->paramNames.empty()) {
+        // Builtins take positional arguments; a name used to be
+        // silently ignored, so len(x := [1,2]) looked meaningful.
+        for (const auto& a : args)
+            if (!a.name.empty())
+                throw RuntimeError(line, "unknown argument name '" + a.name +
+                    "' — builtins take positional arguments, e.g. len(xs) not len(x := xs)");
+    }
+
     if (anyNamed && callee.kind == Value::Kind::Func) {
         auto fn = callee.func;
+        bool hasVariadic = !fn->params.empty() && fn->params.back().variadic;
+        size_t fixedCount = hasVariadic ? fn->params.size() - 1 : fn->params.size();
         std::vector<Value> vals(fn->params.size());
         std::vector<bool> filled(fn->params.size(), false);
+        std::vector<Value> restVals;
         size_t positional = 0;
-        for (const auto& a : args) {
-            Value v = a.expr->eval(env, I);
+        for (const auto& a : eargs) {
+            Value v = a.value;
             if (a.name.empty()) {
-                while (positional < fn->params.size() && filled[positional]) positional++;
-                if (positional >= fn->params.size())
-                    throw RuntimeError(line, "too many arguments to '" + fn->name + "'");
+                while (positional < fixedCount && filled[positional]) positional++;
+                if (positional >= fixedCount) {
+                    if (!hasVariadic)
+                        throw RuntimeError(line, "too many arguments to '" + fn->name + "'");
+                    restVals.push_back(v);
+                    continue;
+                }
                 vals[positional] = v;
                 filled[positional] = true;
                 positional++;
             } else {
                 bool found = false;
-                for (size_t i = 0; i < fn->params.size(); i++) {
+                for (size_t i = 0; i < fixedCount; i++) {
                     if (fn->params[i].name == a.name) {
                         if (filled[i])
                             throw RuntimeError(line, "argument '" + a.name + "' was given more than once");
@@ -3011,7 +3646,7 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
             }
         }
         // Fill defaults for missing
-        for (size_t i = 0; i < fn->params.size(); i++) {
+        for (size_t i = 0; i < fixedCount; i++) {
             if (!filled[i]) {
                 if (fn->params[i].defaultValue) {
                     // defaults filled inside call — pass a sentinel by using call with partial
@@ -3023,12 +3658,12 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
         }
         // Build compact args vector matching param order for filled+defaults
         std::vector<Value> ordered;
-        for (size_t i = 0; i < fn->params.size(); i++) {
+        for (size_t i = 0; i < fixedCount; i++) {
             if (filled[i]) ordered.push_back(vals[i]);
             else break; // rest must be defaults trailing
         }
         // If holes exist before trailing defaults, error
-        for (size_t i = 0; i < fn->params.size(); i++) {
+        for (size_t i = 0; i < fixedCount; i++) {
             if (!filled[i] && !fn->params[i].defaultValue)
                 throw RuntimeError(line, "missing argument '" + fn->params[i].name + "'");
             if (!filled[i] && fn->params[i].defaultValue) {
@@ -3049,8 +3684,8 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
         }
         // Final approach: evaluate defaults here for missing
         ordered.clear();
-        EnvPtr tmp = std::make_shared<Env>(fn->closure);
-        for (size_t i = 0; i < fn->params.size(); i++) {
+        EnvPtr tmp = gcMake<Env>(GcKind::Env, fn->closure);
+        for (size_t i = 0; i < fixedCount; i++) {
             if (filled[i]) {
                 ordered.push_back(vals[i]);
                 tmp->define(fn->params[i].name, vals[i], false);
@@ -3062,13 +3697,14 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
                 throw RuntimeError(line, "missing argument '" + fn->params[i].name + "'");
             }
         }
+        for (auto& rv : restVals) ordered.push_back(rv);
         calleeOut = callee; argsOut = ordered; return;
     }
 
     std::vector<Value> vals;
     if (hasSelf) vals.push_back(methodSelf);
-    vals.reserve(vals.size() + args.size());
-    for (const auto& a : args) vals.push_back(a.expr->eval(env, I));
+    vals.reserve(vals.size() + eargs.size());
+    for (const auto& a : eargs) vals.push_back(a.value);
     calleeOut = callee; argsOut = vals;
 }
 
@@ -3183,7 +3819,7 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
     if (obj.kind == Value::Kind::Tensor) {
         const TensorData& t = *obj.tensor;
         if (field == "shape") {
-            auto arr = std::make_shared<std::vector<Value>>();
+            auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
             for (long long d : t.shape) arr->push_back(Value::Num(static_cast<double>(d)));
             return Value::Arr(arr);
         }
@@ -3238,7 +3874,7 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
             e = resolve(end, -1, n);
             if (s >= n) s = n - 1;
         }
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         if (stepVal > 0) {
             for (long long i = s; i < e; i += stepVal)
                 if (i >= 0 && i < n) out->push_back((*obj.arr)[static_cast<size_t>(i)]);
@@ -3579,7 +4215,7 @@ bool Pattern::match(const Value& v, const EnvPtr& binds) const {
                 for (size_t i = 0; i < elems.size(); i++) {
                     if (!elems[i].match(arr[i], binds)) return false;
                 }
-                auto restArr = std::make_shared<std::vector<Value>>();
+                auto restArr = gcMake<std::vector<Value>>(GcKind::Arr);
                 for (size_t i = elems.size(); i < arr.size(); i++) restArr->push_back(arr[i]);
                 if (binds->vars.count(rest) &&
                     !valuesEqual(binds->vars.at(rest), Value::Arr(restArr)))
@@ -3674,7 +4310,7 @@ Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
                     tok->second.s != et->second) continue; // forged enum payload
             }
         }
-        EnvPtr binds = std::make_shared<Env>(env);
+        EnvPtr binds = gcMake<Env>(GcKind::Env, env);
         if (!arm.pat.match(subj, binds)) continue;
         if (arm.guard) {
             try {
@@ -3711,7 +4347,7 @@ Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
 
 Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false;
-    auto v = std::make_shared<std::vector<Value>>();
+    auto v = gcMake<std::vector<Value>>(GcKind::Arr);
     for (const auto& e : elems) {
         Value val = e.expr->eval(env, I);
         if (e.spread) {
@@ -3760,7 +4396,7 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
 
 Value MapExpr::eval(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false;
-    auto m = std::make_shared<std::map<std::string, Value>>();
+    auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
     for (const auto& p : pairs) {
         Value k = p.first->eval(env, I);
         if (k.kind != Value::Kind::Str) throw RuntimeError(line, "map keys must be strings");
@@ -3770,7 +4406,7 @@ Value MapExpr::eval(const EnvPtr& env, Interpreter& I) {
 }
 
 Value LambdaExpr::eval(const EnvPtr& env, Interpreter& I) {
-    auto fn = std::make_shared<Function>();
+    auto fn = gcMake<Function>(GcKind::Func);
     if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
     fn->name = "<lambda>";
     fn->params = params;
@@ -3798,7 +4434,7 @@ Value BlockStmt::exec(const EnvPtr& env, Interpreter& I) {
         for (const auto& s : stmts) s->exec(env, I);
         return Value::Nil();
     }
-    EnvPtr child = std::make_shared<Env>(env);
+    EnvPtr child = gcMake<Env>(GcKind::Env, env);
     size_t deferMark = I.defers.size();
     // Run every defer (LIFO), even if one throws: a failing defer must
     // never stop the others, and its error must never vanish silently.
@@ -3999,24 +4635,56 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
             throw RuntimeError(line, "slice assignment value must be an array");
         }
         long long n = static_cast<long long>(obj.arr->size());
-        long long s = 0, e = n;
-        if (se->start) {
-            Value sv = se->start->eval(env, I);
-            if (sv.kind != Value::Kind::Num) throw RuntimeError(line, "slice start must be number");
-            s = static_cast<long long>(sv.n);
-            if (s < 0) s += n;
+        long long stepVal = 1;
+        if (se->step) {
+            Value stv = se->step->eval(env, I);
+            if (stv.kind != Value::Kind::Num || !std::isfinite(stv.n))
+                throw RuntimeError(line, "slice step must be a finite number");
+            stepVal = static_cast<long long>(stv.n);
+            if (stepVal == 0) throw RuntimeError(line, "slice step cannot be 0");
         }
-        if (se->end) {
-            Value ev = se->end->eval(env, I);
-            if (ev.kind != Value::Kind::Num) throw RuntimeError(line, "slice end must be number");
-            e = static_cast<long long>(ev.n);
-            if (e < 0) e += n;
+        auto resolveIdx = [&](ExprPtr& ep, long long def) -> long long {
+            if (!ep) return def;
+            Value vv = ep->eval(env, I);
+            if (vv.kind != Value::Kind::Num || !std::isfinite(vv.n))
+                throw RuntimeError(line, "slice index must be a finite number");
+            long long i = static_cast<long long>(vv.n);
+            if (i < 0) i += n;
+            return i;
+        };
+        if (stepVal != 1) {
+            // Stepped slice assignment writes exactly the selected
+            // slots (it used to ignore the step and replace the whole
+            // array — silent data loss).
+            long long s = resolveIdx(se->start, stepVal > 0 ? 0 : n - 1);
+            long long e = resolveIdx(se->end, stepVal > 0 ? n : -1);
+            std::vector<long long> idxs;
+            if (stepVal > 0) {
+                if (s < 0) s = 0;
+                if (e > n) e = n;
+                for (long long i = s; i < e; i += stepVal)
+                    if (i >= 0 && i < n) idxs.push_back(i);
+            } else {
+                if (s >= n) s = n - 1;
+                for (long long i = s; i > e; i += stepVal)
+                    if (i >= 0 && i < n) idxs.push_back(i);
+            }
+            if (v.arr->size() != idxs.size())
+                throw RuntimeError(line, "slice assignment with step " +
+                    std::to_string(stepVal) + " selects " +
+                    std::to_string(idxs.size()) + " slots but got " +
+                    std::to_string(v.arr->size()) + " values — sizes must match");
+            for (size_t k = 0; k < idxs.size(); k++)
+                (*obj.arr)[static_cast<size_t>(idxs[k])] = (*v.arr)[k];
+            return Value::Nil();
         }
+        long long s = resolveIdx(se->start, 0);
+        long long e = resolveIdx(se->end, n);
         if (s < 0) s = 0;
         if (e > n) e = n;
         if (s > e) s = e;
         // Rebuild array: prefix + replacement + suffix
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (long long i = 0; i < s; i++) out->push_back((*obj.arr)[static_cast<size_t>(i)]);
         for (const auto& x : *v.arr) out->push_back(x);
         for (long long i = e; i < n; i++) out->push_back((*obj.arr)[static_cast<size_t>(i)]);
@@ -4084,7 +4752,7 @@ Value ForRangeStmt::exec(const EnvPtr& env, Interpreter& I) {
     double count = rangeCount(s, e, st, inclusive);
     for (double k = 0; k < count; k += 1) {
         double i = s + k * st;
-        EnvPtr iter = std::make_shared<Env>(env);
+        EnvPtr iter = gcMake<Env>(GcKind::Env, env);
         iter->define(var, Value::Num(i), false);
         try {
             body->exec(iter, I);
@@ -4114,7 +4782,7 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
     if (it.kind == Value::Kind::Arr) {
         std::vector<Value> snapshot = *it.arr;
         for (const auto& v : snapshot) {
-            EnvPtr iter = std::make_shared<Env>(env);
+            EnvPtr iter = gcMake<Env>(GcKind::Env, env);
             if (!destructure.empty()) {
                 if (v.kind == Value::Kind::Arr) {
                     if (v.arr->size() < destructure.size())
@@ -4152,7 +4820,7 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
             snapshot.push_back(kv.second);
         }
         for (const auto& v : snapshot) {
-            EnvPtr iter = std::make_shared<Env>(env);
+            EnvPtr iter = gcMake<Env>(GcKind::Env, env);
             if (!destructure.empty()) {
                 if (v.kind == Value::Kind::Arr) {
                     if (v.arr->size() < destructure.size())
@@ -4186,14 +4854,14 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
             snapshot.push_back(kv);
         }
         for (const auto& kv : snapshot) {
-            EnvPtr iter = std::make_shared<Env>(env);
+            EnvPtr iter = gcMake<Env>(GcKind::Env, env);
             if (!destructure.empty()) {
                 if (destructure.size() >= 1) iter->define(destructure[0], Value::Str(kv.first), false);
                 if (destructure.size() >= 2) iter->define(destructure[1], kv.second, false);
                 for (size_t i = 2; i < destructure.size(); i++)
                     iter->define(destructure[i], Value::Nil(), false);
             } else {
-                auto pair = std::make_shared<std::vector<Value>>();
+                auto pair = gcMake<std::vector<Value>>(GcKind::Arr);
                 pair->push_back(Value::Str(kv.first));
                 pair->push_back(kv.second);
                 iter->define(var, Value::Arr(pair), false);
@@ -4207,7 +4875,7 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
         double step = it.rangeStep == 0 ? 1.0 : it.rangeStep;
         double count = rangeCount(it.rangeStart, it.rangeEnd, step, it.rangeIncl);
         for (double k = 0; k < count; k += 1) {
-            EnvPtr iter = std::make_shared<Env>(env);
+            EnvPtr iter = gcMake<Env>(GcKind::Env, env);
             iter->define(var, Value::Num(it.rangeStart + k * step), false);
             try {
                 body->exec(iter, I);
@@ -4222,7 +4890,7 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
 
     if (it.kind == Value::Kind::Str) {
         for (const auto& c : utf8Chars(it.s)) {
-            EnvPtr iter = std::make_shared<Env>(env);
+            EnvPtr iter = gcMake<Env>(GcKind::Env, env);
             iter->define(var, Value::Str(c), false);
             try {
                 body->exec(iter, I);
@@ -4243,7 +4911,7 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
         for (const auto& k : keys) {
             auto mit = it.map->find(k);
             if (mit == it.map->end()) continue;
-            EnvPtr iter = std::make_shared<Env>(env);
+            EnvPtr iter = gcMake<Env>(GcKind::Env, env);
             iter->define(var, Value::Str(k), false);
             try {
                 body->exec(iter, I);
@@ -4263,7 +4931,7 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
         long long n = t.shape[0];
         long long block = tensorNumel(t.shape) / (n == 0 ? 1 : n);
         for (long long i = 0; i < n; i++) {
-            EnvPtr iter = std::make_shared<Env>(env);
+            EnvPtr iter = gcMake<Env>(GcKind::Env, env);
             Value row = (t.shape.size() == 1)
                 ? Value::Num(t.data[static_cast<size_t>(i)])
                 : makeTensor(std::vector<long long>(t.shape.begin() + 1, t.shape.end()),
@@ -4312,7 +4980,7 @@ static void checkDeclaration(const EnvPtr& env, const std::string& name,
 
 Value FuncDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     checkDeclaration(env, name, "function", line);
-    auto fn = std::make_shared<Function>();
+    auto fn = gcMake<Function>(GcKind::Func);
     fn->name = name;
     fn->params = params;
     fn->returnType = returnType;
@@ -4382,12 +5050,12 @@ Value TryCatchStmt::exec(const EnvPtr& env, Interpreter& I) {
         return r;
     } catch (const ErrorSignal& e) {
         I.errorStack.clear();
-        auto local = std::make_shared<Env>(env);
+        auto local = gcMake<Env>(GcKind::Env, env);
         if (!catchVar.empty()) local->define(catchVar, e.value, true);
         return catchBlock->exec(local, I);
     } catch (const RuntimeError& e) {
         I.errorStack.clear();
-        auto local = std::make_shared<Env>(env);
+        auto local = gcMake<Env>(GcKind::Env, env);
         if (!catchVar.empty()) local->define(catchVar, Value::Str(e.what()), true);
         return catchBlock->exec(local, I);
     }
@@ -4407,10 +5075,20 @@ Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     }
     rt->fields = fields;
     for (auto& fn : methods) rt->methods.push_back({fn->name, fn});
+    // Redeclaring a record keeps earlier impl methods (unless the new
+    // declaration overrides them) and trait impls — they used to vanish
+    // silently. Old instances keep the old shape: `p is P` is false for
+    // them, but type(p) still answers "P".
+    auto oldIt = I.recordTypes.find(name);
+    if (oldIt != I.recordTypes.end()) {
+        for (auto& m : oldIt->second->methods) {
+            bool overridden = false;
+            for (auto& nm : rt->methods) if (nm.first == m.first) overridden = true;
+            if (!overridden) rt->methods.push_back(m);
+        }
+    }
     I.recordTypes[name] = rt;
-    // Redeclaring a record replaces the type, so earlier trait impls for
-    // the old shape no longer count for `x is Trait`.
-    for (auto& kv : I.traitImpls) kv.second.erase(name);
+    I.recordTokenNames[rt->token] = name;
     env->define(name, Value::Str(name), true);
     env->declKinds[name] = "record";
     return Value::Nil();
@@ -4430,7 +5108,7 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
         enumToken = buf;
     }
     I.enumTokens[name] = enumToken;
-    auto m = std::make_shared<std::map<std::string, Value>>();
+    auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
     (*m)["__enum"] = Value::Str(name);
     (*m)["__enum_token"] = Value::Str(enumToken);
     for (const auto& vd : variants) {
@@ -4449,7 +5127,7 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
                 if (args.size() != fieldNames.size())
                     throw RuntimeError(0, "enum variant '" + tagCopy + "' expects " +
                         std::to_string(fieldNames.size()) + " argument(s)");
-                auto mm = std::make_shared<std::map<std::string, Value>>();
+                auto mm = gcMake<std::map<std::string, Value>>(GcKind::Map);
                 (*mm)["__tag"] = Value::Str(tagCopy);
                 (*mm)["__enum_token"] = Value::Str(tokenCopy);
                 for (size_t i = 0; i < fieldNames.size(); i++) {
@@ -4524,7 +5202,7 @@ Value ImportStmt::exec(const EnvPtr& env, Interpreter& I) {
             env->defineAlias(n, mod, n);
         }
     } else if (!asName.empty()) {
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         for (const auto& kv : mod->vars) {
             if (!kv.first.empty() && kv.first[0] == '_') continue;
             (*m)[kv.first] = kv.second;
@@ -4551,7 +5229,7 @@ Value RecordConstructExpr::eval(const EnvPtr& env, Interpreter& I) {
     if (it == I.recordTypes.end()) {
         throw RuntimeError(line, "unknown record type '" + typeName + "'");
     }
-    auto m = std::make_shared<std::map<std::string, Value>>();
+    auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
     (*m)["__record"] = Value::Str(typeName);
     (*m)["__record_id"] = Value::Num(static_cast<double>(it->second->id));
     (*m)["__record_token"] = Value::Str(it->second->token);
@@ -4572,7 +5250,7 @@ Value RecordConstructExpr::eval(const EnvPtr& env, Interpreter& I) {
     }
     // Attach methods (shared Function objects; call uses method-self sugar when first param is self)
     for (const auto& meth : it->second->methods) {
-        auto fv = std::make_shared<Function>(*meth.second);
+        auto fv = gcMake<Function>(GcKind::Func, *meth.second);
         fv->closure = env;
         (*m)[meth.first] = Value::Func(fv);
     }
@@ -4640,9 +5318,18 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
     // omitted arguments, because the missing-argument fill dereferenced
     // b's (absent) default. Reject the shape cleanly at call time, the
     // same place duplicate parameter names are rejected.
+    for (size_t i = 0; i < fn->params.size(); i++) {
+        if (fn->params[i].variadic && i + 1 != fn->params.size())
+            throw RuntimeError(line, "variadic parameter '..." + fn->params[i].name +
+                "' must be the last parameter");
+        if (fn->params[i].variadic && fn->params[i].defaultValue)
+            throw RuntimeError(line, "variadic parameter '..." + fn->params[i].name +
+                "' cannot have a default — it collects the remaining arguments");
+    }
     {
         bool seenDefault = false;
         for (const auto& p : fn->params) {
+            if (p.variadic) continue;
             if (p.defaultValue) seenDefault = true;
             else if (seenDefault)
                 throw RuntimeError(line, "function '" +
@@ -4653,23 +5340,31 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
     }
     fn->checked = true;
     }
-    // Count required (no default) params
+    // Count required (no default) params; a variadic tail is optional
+    // and unbounded.
+    bool hasVariadic = !fn->params.empty() && fn->params.back().variadic;
+    size_t fixedCount = hasVariadic ? fn->params.size() - 1 : fn->params.size();
     size_t required = 0;
-    for (const auto& p : fn->params) {
-        if (!p.defaultValue) required++;
+    for (size_t i = 0; i < fixedCount; i++) {
+        if (!fn->params[i].defaultValue) required++;
         else break; // defaults must be trailing
     }
-    if (args.size() < required || args.size() > fn->params.size()) {
+    if (args.size() < required || (!hasVariadic && args.size() > fn->params.size())) {
         throw RuntimeError(line, "function '" + fn->name + "' expects " +
                                     std::to_string(required) +
-                                    (required < fn->params.size() ? " to " + std::to_string(fn->params.size()) : "") +
+                                    (hasVariadic ? " or more"
+                                     : required < fn->params.size() ? " to " + std::to_string(fn->params.size()) : "") +
                                     " arguments, got " + std::to_string(args.size()));
     }
 
-    EnvPtr callEnv = std::make_shared<Env>(fn->closure);
+    EnvPtr callEnv = gcMake<Env>(GcKind::Env, fn->closure);
     for (size_t i = 0; i < fn->params.size(); i++) {
         Value argVal;
-        if (i < args.size()) {
+        if (fn->params[i].variadic) {
+            auto rest = gcMake<std::vector<Value>>(GcKind::Arr);
+            for (size_t k = i; k < args.size(); k++) rest->push_back(args[k]);
+            argVal = Value::Arr(rest);
+        } else if (i < args.size() && i < fixedCount) {
             argVal = args[i];
         } else if (fn->params[i].defaultValue) {
             argVal = fn->params[i].defaultValue->eval(callEnv, *this);
@@ -4739,15 +5434,33 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
 }
 
 void Interpreter::run(const std::vector<StmtPtr>& program) {
+    size_t deferMark = defers.size();
+    auto runTopDefers = [&]() -> std::exception_ptr {
+        std::exception_ptr firstError = nullptr;
+        while (defers.size() > deferMark) {
+            auto d = defers.back();
+            defers.pop_back();
+            try { d.second->exec(d.first, *this); }
+            catch (...) { if (!firstError) firstError = std::current_exception(); }
+        }
+        return firstError;
+    };
     try {
         for (const auto& s : program) s->exec(global, *this);
-    } catch (const ReturnSignal&) {
-        throw RuntimeError(0, "'->' (return) only works inside a function");
-    } catch (const BreakSignal&) {
-        throw RuntimeError(0, "'stop'/'bail' only works inside a loop or repeat");
-    } catch (const ContinueSignal&) {
-        throw RuntimeError(0, "'next'/'skip' only works inside a loop or repeat");
+    } catch (...) {
+        // Top-level defer runs even when the program fails.
+        std::exception_ptr orig = std::current_exception();
+        runTopDefers();
+        try { std::rethrow_exception(orig); }
+        catch (const ReturnSignal&) {
+            throw RuntimeError(0, "'->' (return) only works inside a function");
+        } catch (const BreakSignal&) {
+            throw RuntimeError(0, "'stop'/'bail' only works inside a loop or repeat");
+        } catch (const ContinueSignal&) {
+            throw RuntimeError(0, "'next'/'skip' only works inside a loop or repeat");
+        }
     }
+    if (auto e = runTopDefers()) std::rethrow_exception(e);
 }
 
 
@@ -5407,8 +6120,8 @@ static std::string hmac(const std::string& key, const std::string& data) {
 } // namespace vela_sha
 
 Interpreter::Interpreter() : rng(std::random_device{}()) {
-    builtins = std::make_shared<Env>();
-    global = std::make_shared<Env>(builtins);
+    builtins = gcMake<Env>(GcKind::Env);
+    global = gcMake<Env>(GcKind::Env, builtins);
 
     auto def = [&](const std::string& name,
                    std::function<Value(std::vector<Value>&)> f) {
@@ -5465,13 +6178,13 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             auto it = v.map->find("__record");
             if (it != v.map->end() && it->second.kind == Value::Kind::Str) {
                 if (g_activeInterp) {
-                    auto rt = g_activeInterp->recordTypes.find(it->second.s);
-                    if (rt != g_activeInterp->recordTypes.end()) {
-                        auto tok = v.map->find("__record_token");
-                        if (tok == v.map->end() || tok->second.kind != Value::Kind::Str ||
-                            tok->second.s != rt->second->token)
-                            return Value::Str("map"); // forged shape, not a record
-                    }
+                    auto tok = v.map->find("__record_token");
+                    bool known = tok != v.map->end() &&
+                                 tok->second.kind == Value::Kind::Str &&
+                                 g_activeInterp->recordTokenNames.count(tok->second.s) &&
+                                 g_activeInterp->recordTokenNames[tok->second.s] == it->second.s;
+                    if (!known)
+                        return Value::Str("map"); // forged shape, not a record
                 }
                 return Value::Str(it->second.s);
             }
@@ -5504,6 +6217,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (args.size() != 1) throw RuntimeError(0, "num expects 1 argument");
         const Value& v = args[0];
         if (v.kind == Value::Kind::Num) return v;
+        if (v.kind == Value::Kind::Big) return Value::Num(bigToDouble(*v.big));
         if (v.kind == Value::Kind::Bool) return Value::Num(v.b ? 1.0 : 0.0);
         if (v.kind == Value::Kind::Str) {
             try {
@@ -5527,11 +6241,37 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         throw RuntimeError(0, "cannot convert " + typeName(v) + " to number");
     });
 
+    def("bigint", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "bigint expects 1 argument");
+        const Value& v = args[0];
+        if (v.kind == Value::Kind::Big) return v;
+        if (v.kind == Value::Kind::Num) {
+            bool ok = false;
+            BigInt b = bigFromDouble(v.n, ok);
+            if (!ok) throw RuntimeError(0, "bigint(...) needs a whole number, got " +
+                                               v.toString(false) + " — round it first");
+            return Value::Big(std::move(b));
+        }
+        if (v.kind == Value::Kind::Str) {
+            std::string t = v.s;
+            size_t b0 = t.find_first_not_of(" \t\r\n");
+            size_t e0 = t.find_last_not_of(" \t\r\n");
+            t = (b0 == std::string::npos) ? "" : t.substr(b0, e0 - b0 + 1);
+            bool ok = false;
+            BigInt b = bigFromString(t, ok);
+            if (!ok) throw RuntimeError(0, "cannot convert '" + v.s +
+                                               "' to bigint (digits with an optional minus)");
+            return Value::Big(std::move(b));
+        }
+        throw RuntimeError(0, "cannot convert " + typeName(v) + " to bigint");
+    });
+
     // Soft conversion: returns nil instead of throwing on failure
     def("try_num", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1) throw RuntimeError(0, "try_num expects 1 argument");
         const Value& v = args[0];
         if (v.kind == Value::Kind::Num) return v;
+        if (v.kind == Value::Kind::Big) return Value::Num(bigToDouble(*v.big));
         if (v.kind == Value::Kind::Bool) return Value::Num(v.b ? 1.0 : 0.0);
         if (v.kind == Value::Kind::Nil) return Value::Nil();
         if (v.kind == Value::Kind::Str) {
@@ -5587,7 +6327,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Num(static_cast<double>(std::clock()) / double(CLOCKS_PER_SEC));
     });
     def("stack_trace", [](std::vector<Value>&) -> Value {
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
         if (g_activeInterp)
             for (const auto& f : g_activeInterp->callStack)
                 arr->push_back(Value::Str(f.format()));
@@ -5620,7 +6360,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         Value v = args[0];
         if (g_activeInterp) syncModuleMap(v, *g_activeInterp);
         bool shaped = isShapedMap(v);
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (const auto& kv : *v.map) {
             if (shaped && isInternalKey(kv.first)) continue;
             if (v.map->count("__tag") && !kv.first.empty() &&
@@ -5637,7 +6377,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         Value v = args[0];
         if (g_activeInterp) syncModuleMap(v, *g_activeInterp);
         bool shaped = isShapedMap(v);
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (const auto& kv : *v.map) {
             if (shaped && isInternalKey(kv.first)) continue;
             if (v.map->count("__tag") && !kv.first.empty() &&
@@ -5673,11 +6413,29 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "sum expects an array or a tensor");
         double total = 0.0;
+        bool anyBig = false;
+        BigInt bigTotal;
         for (const auto& v : *args[0].arr) {
-            if (v.kind != Value::Kind::Num)
+            if (v.kind == Value::Kind::Big) {
+                if (!anyBig) {
+                    bool ok = false;
+                    bigTotal = bigFromDouble(total, ok);
+                    if (!ok) throw RuntimeError(0, "sum: cannot add bigint to a fractional total exactly");
+                    anyBig = true;
+                }
+                bigTotal = bigAdd(bigTotal, *v.big);
+            } else if (v.kind == Value::Kind::Num) {
+                if (anyBig) {
+                    bool ok = false;
+                    BigInt add = bigFromDouble(v.n, ok);
+                    if (!ok) return Value::Num(bigToDouble(bigTotal) + v.n);
+                    bigTotal = bigAdd(bigTotal, add);
+                } else total += v.n;
+            } else {
                 throw RuntimeError(0, "sum expects an array of numbers");
-            total += v.n;
+            }
         }
+        if (anyBig) return Value::Big(bigTotal);
         return Value::Num(total);
     });
 
@@ -5685,7 +6443,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (args.size() != 2 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "map expects an array and a function");
         std::vector<Value> snapshot = *args[0].arr;
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         out->reserve(snapshot.size());
         for (auto& v : snapshot) {
             std::vector<Value> a{v};
@@ -5698,7 +6456,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (args.size() != 2 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "filter expects an array and a function");
         std::vector<Value> snapshot = *args[0].arr;
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (auto& v : snapshot) {
             std::vector<Value> a{v};
             if (truthy(call(args[1], a, 0))) out->push_back(v);
@@ -5733,7 +6491,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("split", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "split expects 2 strings");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         const std::string& s = args[0].s;
         const std::string& sep = args[1].s;
         if (sep.empty()) {
@@ -5887,7 +6645,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("sorted", [this](std::vector<Value>& args) -> Value {
         if (args.empty() || args.size() > 2 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "sorted expects an array and an optional compare function");
-        auto out = std::make_shared<std::vector<Value>>(*args[0].arr);
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr, *args[0].arr);
         if (args.size() == 2) {
             Value cmp = args[1];
             auto less = [&](const Value& a, const Value& b) {
@@ -5927,14 +6685,29 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             for (const Value& v : *out) {
                 if (v.kind == Value::Kind::Num && std::isnan(v.n))
                     throw RuntimeError(0, "sorted cannot order nan — nan is neither smaller nor larger than any number; remove it or pass a compare function");
-                if (v.kind != Value::Kind::Num && v.kind != Value::Kind::Str)
+                if (v.kind != Value::Kind::Num && v.kind != Value::Kind::Str &&
+                    v.kind != Value::Kind::Big)
                     throw RuntimeError(0, "sorted expects all numbers or all strings (got " + typeName(v) + ") — pass a compare function for other values");
-                if (v.kind != (*out)[0].kind)
+                bool vText = v.kind == Value::Kind::Str;
+                bool firstText = (*out)[0].kind == Value::Kind::Str;
+                if (vText != firstText)
                     throw RuntimeError(0, "sorted cannot mix numbers and strings — pass a compare function to define the order");
             }
             std::sort(out->begin(), out->end(), [](const Value& a, const Value& b) {
-                if (a.kind == Value::Kind::Num) return a.n < b.n;
-                return a.s < b.s;
+                if (a.kind == Value::Kind::Str) return a.s < b.s;
+                if (a.kind == Value::Kind::Big && b.kind == Value::Kind::Big)
+                    return bigCmp(*a.big, *b.big) < 0;
+                if (a.kind == Value::Kind::Big) {
+                    bool ok = false;
+                    BigInt bb = bigFromDouble(b.n, ok);
+                    return ok ? bigCmp(*a.big, bb) < 0 : bigToDouble(*a.big) < b.n;
+                }
+                if (b.kind == Value::Kind::Big) {
+                    bool ok = false;
+                    BigInt aa = bigFromDouble(a.n, ok);
+                    return ok ? bigCmp(aa, *b.big) < 0 : a.n < bigToDouble(*b.big);
+                }
+                return a.n < b.n;
             });
         }
         return Value::Arr(out);
@@ -5949,7 +6722,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         }
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "reverse expects an array or string");
-        auto out = std::make_shared<std::vector<Value>>(*args[0].arr);
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr, *args[0].arr);
         std::reverse(out->begin(), out->end());
         return Value::Arr(out);
     });
@@ -5978,9 +6751,9 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (args.size() != 2 || args[0].kind != Value::Kind::Arr || args[1].kind != Value::Kind::Arr)
             throw RuntimeError(0, "zip expects two arrays");
         size_t n = std::min(args[0].arr->size(), args[1].arr->size());
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (size_t i = 0; i < n; i++) {
-            auto pair = std::make_shared<std::vector<Value>>();
+            auto pair = gcMake<std::vector<Value>>(GcKind::Arr);
             pair->push_back((*args[0].arr)[i]);
             pair->push_back((*args[1].arr)[i]);
             out->push_back(Value::Arr(pair));
@@ -6003,7 +6776,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("chars", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "chars expects a string");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (const auto& c : utf8Chars(args[0].s)) out->push_back(Value::Str(c));
         return Value::Arr(out);
     });
@@ -6104,7 +6877,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
 
     // ---- Sets (represented as maps with __set marker) ----
     def("set", [](std::vector<Value>& args) -> Value {
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["__set"] = Value::Str(setToken());
         for (auto& a : args) {
             (*m)[setKey(a)] = a;
@@ -6137,7 +6910,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
             !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "union expects two sets");
-        auto m = std::make_shared<std::map<std::string, Value>>(*args[0].map);
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map, *args[0].map);
         for (const auto& kv : *args[1].map) (*m)[kv.first] = kv.second;
         (*m)["__set"] = Value::Str(setToken());
         return Value::Map(m);
@@ -6146,7 +6919,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
             !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "intersect expects two sets");
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["__set"] = Value::Str(setToken());
         for (const auto& kv : *args[0].map) {
             if (kv.first == "__set") continue;
@@ -6158,7 +6931,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
             !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "difference expects two sets");
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["__set"] = Value::Str(setToken());
         for (const auto& kv : *args[0].map) {
             if (kv.first == "__set") continue;
@@ -6170,7 +6943,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
             !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "set_union expects two sets");
-        auto m = std::make_shared<std::map<std::string, Value>>(*args[0].map);
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map, *args[0].map);
         for (const auto& kv : *args[1].map) (*m)[kv.first] = kv.second;
         (*m)["__set"] = Value::Str(setToken());
         return Value::Map(m);
@@ -6179,7 +6952,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
             !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "set_intersect expects two sets");
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["__set"] = Value::Str(setToken());
         for (const auto& kv : *args[0].map) {
             if (kv.first == "__set") continue;
@@ -6191,7 +6964,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map || args[1].kind != Value::Kind::Map ||
             !isSetMap(args[0]) || !isSetMap(args[1]))
             throw RuntimeError(0, "set_difference expects two sets");
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["__set"] = Value::Str(setToken());
         for (const auto& kv : *args[0].map) {
             if (kv.first == "__set") continue;
@@ -6233,7 +7006,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             throw RuntimeError(0, "list_dir expects a path string");
         DIR* d = opendir(args[0].s.c_str());
         if (!d) throw RuntimeError(0, "cannot open directory '" + args[0].s + "'");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         while (dirent* ent = readdir(d)) {
             std::string n = ent->d_name;
             if (n == "." || n == "..") continue;
@@ -6284,6 +7057,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             switch (v.kind) {
                 case Value::Kind::Nil: return "null";
                 case Value::Kind::Bool: return v.b ? "true" : "false";
+                case Value::Kind::Big: return bigToString(*v.big);
                 case Value::Kind::Num: {
                     // JSON has no nan/inf; writing null silently changed
                     // the data. Fail loudly instead.
@@ -6486,7 +7260,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             }
             if (s[i] == '[') {
                 i++;
-                auto arr = std::make_shared<std::vector<Value>>();
+                auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
                 skip();
                 if (i < s.size() && s[i] == ']') { i++; return Value::Arr(arr); }
                 while (true) {
@@ -6502,7 +7276,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             }
             if (s[i] == '{') {
                 i++;
-                auto m = std::make_shared<std::map<std::string, Value>>();
+                auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
                 skip();
                 if (i < s.size() && s[i] == '}') { i++; return Value::Map(m); }
                 while (true) {
@@ -6543,7 +7317,16 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     throw RuntimeError(0, "json: invalid number — digits required in exponent");
                 while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) i++;
             }
-            double d = std::strtod(s.substr(start, i - start).c_str(), nullptr);
+            std::string tok = s.substr(start, i - start);
+            // A JSON integer a double cannot hold exactly becomes a
+            // bigint, so ids and counters survive the round trip.
+            if (tok.find_first_not_of("-0123456789") == std::string::npos &&
+                tok.size() - (tok[0] == '-' ? 1 : 0) > 15) {
+                bool ok = false;
+                BigInt bv = bigFromString(tok, ok);
+                if (ok) return Value::Big(std::move(bv));
+            }
+            double d = std::strtod(tok.c_str(), nullptr);
             if (std::isinf(d)) throw RuntimeError(0, "json: invalid number");
             return Value::Num(d);
         };
@@ -6561,7 +7344,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         }
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "flatten expects an array or a tensor");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (const auto& v : *args[0].arr) {
             if (v.kind == Value::Kind::Arr) {
                 for (const auto& x : *v.arr) out->push_back(x);
@@ -6573,7 +7356,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("unique", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "unique expects an array");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         std::unordered_set<std::string> seen;
         for (const auto& v : *args[0].arr) {
             std::string k = setKey(v);
@@ -6643,7 +7426,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         for (auto& a : args)
             if (a.kind == Value::Kind::Tensor)
                 throw RuntimeError(0, "concat of tensors takes a list and an axis — example: concat([a, b], 0). How to fix: wrap the tensors in [ ] and pass the axis");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (auto& a : args) {
             if (a.kind == Value::Kind::Arr) {
                 for (const auto& x : *a.arr) out->push_back(x);
@@ -6655,9 +7438,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("enumerate", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "enumerate expects an array");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (size_t i = 0; i < args[0].arr->size(); i++) {
-            auto pair = std::make_shared<std::vector<Value>>();
+            auto pair = gcMake<std::vector<Value>>(GcKind::Arr);
             pair->push_back(Value::Num(static_cast<double>(i)));
             pair->push_back((*args[0].arr)[i]);
             out->push_back(Value::Arr(pair));
@@ -6672,9 +7455,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             args[1].n != std::floor(args[1].n))
             throw RuntimeError(0, "chunks size must be a whole number > 0");
         size_t n = static_cast<size_t>(args[1].n);
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (size_t i = 0; i < args[0].arr->size(); i += n) {
-            auto chunk = std::make_shared<std::vector<Value>>();
+            auto chunk = gcMake<std::vector<Value>>(GcKind::Arr);
             for (size_t j = i; j < i + n && j < args[0].arr->size(); j++)
                 chunk->push_back((*args[0].arr)[j]);
             out->push_back(Value::Arr(chunk));
@@ -6761,7 +7544,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     // --- Visual art ---
     def("rgb", [](std::vector<Value>& args) -> Value {
         if (args.size() != 3) throw RuntimeError(0, "rgb expects (r, g, b) each 0..255");
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
         for (int i = 0; i < 3; i++) {
             if (args[i].kind != Value::Kind::Num) throw RuntimeError(0, "rgb components must be numbers");
             arr->push_back(Value::Num(std::max(0.0, std::min(255.0, args[i].n))));
@@ -6770,7 +7553,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
     def("rgba", [](std::vector<Value>& args) -> Value {
         if (args.size() != 4) throw RuntimeError(0, "rgba expects (r, g, b, a) each 0..255");
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
         for (int i = 0; i < 4; i++) {
             if (args[i].kind != Value::Kind::Num) throw RuntimeError(0, "rgba components must be numbers");
             arr->push_back(Value::Num(std::max(0.0, std::min(255.0, args[i].n))));
@@ -6985,7 +7768,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (x < 0 || y < 0 || x >= vela_art::g.w || y >= vela_art::g.h)
             return Value::Nil();
         size_t i = vela_art::g.idx(x, y);
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
         arr->push_back(Value::Num(vela_art::g.px[i]));
         arr->push_back(Value::Num(vela_art::g.px[i+1]));
         arr->push_back(Value::Num(vela_art::g.px[i+2]));
@@ -7110,7 +7893,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Nil();
     });
     def("args", [](std::vector<Value>&) -> Value {
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
         for (const auto& a : g_programArgs) arr->push_back(Value::Str(a));
         return Value::Arr(arr);
     });
@@ -7166,7 +7949,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         while (fgets(buf, sizeof(buf), pipe)) out += buf;
         int st = pclose(pipe);
         int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["status"] = Value::Num(code);
         (*m)["stdout"] = Value::Str(out);
         return Value::Map(m);
@@ -7182,14 +7965,14 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("partition", [this](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "partition expects (array, fn)");
-        auto yes = std::make_shared<std::vector<Value>>();
-        auto no = std::make_shared<std::vector<Value>>();
+        auto yes = gcMake<std::vector<Value>>(GcKind::Arr);
+        auto no = gcMake<std::vector<Value>>(GcKind::Arr);
         for (auto& v : *args[0].arr) {
             std::vector<Value> a{v};
             if (truthy(call(args[1], a, 0))) yes->push_back(v);
             else no->push_back(v);
         }
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         out->push_back(Value::Arr(yes));
         out->push_back(Value::Arr(no));
         return Value::Arr(out);
@@ -7200,10 +7983,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             throw RuntimeError(0, "windows expects (array, size)");
         long long n = static_cast<long long>(args[1].n);
         if (n <= 0) throw RuntimeError(0, "windows size must be > 0");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         long long len = static_cast<long long>(args[0].arr->size());
         for (long long i = 0; i + n <= len; i++) {
-            auto w = std::make_shared<std::vector<Value>>();
+            auto w = gcMake<std::vector<Value>>(GcKind::Arr);
             for (long long j = 0; j < n; j++) w->push_back((*args[0].arr)[static_cast<size_t>(i + j)]);
             out->push_back(Value::Arr(w));
         }
@@ -7213,13 +7996,13 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("group_by", [this](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "group_by expects (array, fn)");
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         for (auto& v : *args[0].arr) {
             std::vector<Value> a{v};
             Value key = call(args[1], a, 0);
             std::string ks = key.toString(false);
             if (!m->count(ks)) {
-                (*m)[ks] = Value::Arr(std::make_shared<std::vector<Value>>());
+                (*m)[ks] = Value::Arr(gcMake<std::vector<Value>>(GcKind::Arr));
             }
             (*m)[ks].arr->push_back(v);
         }
@@ -7302,6 +8085,14 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             throw RuntimeError(0, "sha256 expects a string");
         return Value::Str(vela_sha::hex(vela_sha::digest(args[0].s)));
     });
+    def("sha256_file", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "sha256_file expects a path string");
+        std::ifstream in(args[0].s, std::ios::binary);
+        if (!in) throw RuntimeError(0, "sha256_file: cannot open '" + args[0].s + "'");
+        std::stringstream ss; ss << in.rdbuf();
+        return Value::Str(vela_sha::hex(vela_sha::digest(ss.str())));
+    });
     def("hmac_sha256", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "hmac_sha256 expects (key, message) strings");
@@ -7352,6 +8143,62 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
 #endif
         return Value::Num(diff / 60.0);
     });
+    def("write_out", [](std::vector<Value>& args) -> Value {
+        for (size_t i = 0; i < args.size(); i++) {
+            if (i) std::cout << ' ';
+            std::cout << args[i].toString(false);
+        }
+        std::cout << std::flush;
+        return Value::Nil();
+    });
+    def("term_size", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "term_size expects no arguments");
+        struct winsize ws{};
+        long long cols = 80, rows = 24;
+        if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+            cols = ws.ws_col;
+            rows = ws.ws_row;
+        }
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        out->push_back(Value::Num((double)cols));
+        out->push_back(Value::Num((double)rows));
+        return Value::Arr(out);
+    });
+    def("read_key", [](std::vector<Value>& args) -> Value {
+        // One key press, no Enter needed: "a", "enter", "up", ...
+        if (!args.empty()) throw RuntimeError(0, "read_key expects no arguments");
+        if (!isatty(0))
+            throw RuntimeError(0, "read_key needs a real terminal on stdin");
+        struct termios before{}, raw{};
+        tcgetattr(0, &before);
+        raw = before;
+        raw.c_lflag &= ~(ICANON | ECHO);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        tcsetattr(0, TCSANOW, &raw);
+        char c = 0;
+        ssize_t got = ::read(0, &c, 1);
+        std::string key;
+        if (got <= 0) key = "eof";
+        else if (c == '\r' || c == '\n') key = "enter";
+        else if (c == '\t') key = "tab";
+        else if (c == 127 || c == '\b') key = "backspace";
+        else if (c == 27) {
+            char seq[2] = {0, 0};
+            struct pollfd pfd{0, POLLIN, 0};
+            if (poll(&pfd, 1, 30) > 0 && ::read(0, seq, 2) == 2 &&
+                seq[0] == '[') {
+                if (seq[1] == 'A') key = "up";
+                else if (seq[1] == 'B') key = "down";
+                else if (seq[1] == 'C') key = "right";
+                else if (seq[1] == 'D') key = "left";
+                else key = "escape";
+            } else key = "escape";
+        }
+        else key = std::string(1, c);
+        tcsetattr(0, TCSANOW, &before);
+        return Value::Str(key);
+    });
     def("is_terminal", [](std::vector<Value>& args) -> Value {
         if (!args.empty()) throw RuntimeError(0, "is_terminal expects no arguments");
         return Value::Bool(isatty(1) != 0);
@@ -7362,7 +8209,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             throw RuntimeError(0, "fs_stat expects a path string");
         struct stat st;
         if (stat(args[0].s.c_str(), &st) != 0) return Value::Nil();
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["kind"] = Value::Str(S_ISDIR(st.st_mode) ? "dir" : S_ISREG(st.st_mode) ? "file" : "other");
         (*m)["size"] = Value::Num((double)st.st_size);
         (*m)["modified_sec"] = Value::Num((double)st.st_mtime);
@@ -7500,7 +8347,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (errOpen) close(errPipe[0]);
         int status = 0;
         waitpid(pid, &status, 0);
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["status"] = timedOut ? Value::Nil()
                                   : Value::Num(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         (*m)["stdout"] = Value::Str(out);
@@ -7520,16 +8367,14 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (hasBody) body = args[2].s;
         long timeoutMs = 10000;
         if (args.size() >= 5 && args[4].kind == Value::Kind::Num) timeoutMs = (long)args[4].n;
-        if (url.rfind("https://", 0) == 0)
-            throw RuntimeError(0, "http_request: https:// needs TLS, which Vela does not bundle yet — "
-                                  "use an http:// URL, or fetch with an external tool via run_argv([\"curl\", ...])");
-        if (url.rfind("http://", 0) != 0)
-            throw RuntimeError(0, "http_request: url must start with http:// (got '" + url + "')");
-        std::string rest = url.substr(7);
+        bool tls = url.rfind("https://", 0) == 0;
+        if (!tls && url.rfind("http://", 0) != 0)
+            throw RuntimeError(0, "http_request: url must start with http:// or https:// (got '" + url + "')");
+        std::string rest = url.substr(tls ? 8 : 7);
         size_t slash = rest.find('/');
         std::string hostport = slash == std::string::npos ? rest : rest.substr(0, slash);
         std::string path = slash == std::string::npos ? "/" : rest.substr(slash);
-        std::string host = hostport; int port = 80;
+        std::string host = hostport; int port = tls ? 443 : 80;
         size_t colon = hostport.rfind(':');
         if (colon != std::string::npos) {
             host = hostport.substr(0, colon);
@@ -7538,10 +8383,82 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 throw RuntimeError(0, "http_request: bad port in url '" + url + "'");
         }
         if (host.empty()) throw RuntimeError(0, "http_request: url has no host");
+        // Proxy support: honor https_proxy/http_proxy (and uppercase),
+        // with no_proxy bypass for listed hosts. HTTPS goes through a
+        // CONNECT tunnel, so TLS still verifies the real origin.
+        std::string proxyHost, proxyAuth;
+        int proxyPort = 0;
+        {
+            auto envOf = [](const char* a, const char* b) -> std::string {
+                const char* v = std::getenv(a);
+                if (!v || !*v) v = std::getenv(b);
+                return v ? v : "";
+            };
+            std::string noProxy = envOf("no_proxy", "NO_PROXY");
+            bool bypass = false;
+            size_t np = 0;
+            while (np <= noProxy.size()) {
+                size_t comma = noProxy.find(',', np);
+                std::string item = noProxy.substr(np, comma == std::string::npos
+                                                          ? std::string::npos : comma - np);
+                size_t b0 = item.find_first_not_of(" \t");
+                size_t e0 = item.find_last_not_of(" \t");
+                item = b0 == std::string::npos ? "" : item.substr(b0, e0 - b0 + 1);
+                if (item == "*" || item == host ||
+                    (!item.empty() && item[0] == '.' && host.size() > item.size() &&
+                     host.compare(host.size() - item.size(), item.size(), item) == 0))
+                    bypass = true;
+                if (comma == std::string::npos) break;
+                np = comma + 1;
+            }
+            std::string proxy = bypass ? "" : (tls ? envOf("https_proxy", "HTTPS_PROXY")
+                                                    : envOf("http_proxy", "HTTP_PROXY"));
+            if (proxy.empty() && !bypass) proxy = envOf("all_proxy", "ALL_PROXY");
+            if (!proxy.empty()) {
+                std::string p = proxy;
+                size_t scheme = p.find("://");
+                if (scheme != std::string::npos) p = p.substr(scheme + 3);
+                size_t pslash = p.find('/');
+                if (pslash != std::string::npos) p = p.substr(0, pslash);
+                size_t at = p.rfind('@');
+                if (at != std::string::npos) {
+                    std::string cred = p.substr(0, at);
+                    p = p.substr(at + 1);
+                    static const char* b64 =
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    std::string enc;
+                    for (size_t i = 0; i < cred.size(); i += 3) {
+                        size_t rem = cred.size() - i;
+                        unsigned v = (unsigned char)cred[i] << 16;
+                        if (rem > 1) v |= (unsigned char)cred[i + 1] << 8;
+                        if (rem > 2) v |= (unsigned char)cred[i + 2];
+                        enc += b64[(v >> 18) & 63];
+                        enc += b64[(v >> 12) & 63];
+                        enc += rem > 1 ? b64[(v >> 6) & 63] : '=';
+                        enc += rem > 2 ? b64[v & 63] : '=';
+                    }
+                    proxyAuth = enc;
+                }
+                size_t pcolon = p.rfind(':');
+                if (pcolon != std::string::npos) {
+                    proxyHost = p.substr(0, pcolon);
+                    proxyPort = std::atoi(p.substr(pcolon + 1).c_str());
+                } else {
+                    proxyHost = p;
+                    proxyPort = 3128;
+                }
+                if (proxyHost.empty() || proxyPort <= 0 || proxyPort > 65535) {
+                    proxyHost.clear(); proxyPort = 0; proxyAuth.clear();
+                }
+            }
+        }
+        bool useProxy = !proxyHost.empty();
+        std::string connectHost = useProxy ? proxyHost : host;
+        int connectPort = useProxy ? proxyPort : port;
         struct addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
-        if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0)
-            throw RuntimeError(0, "http_request: could not resolve host '" + host + "'");
+        if (getaddrinfo(connectHost.c_str(), std::to_string(connectPort).c_str(), &hints, &res) != 0)
+            throw RuntimeError(0, "http_request: could not resolve host '" + connectHost + "'");
         int sock = -1;
         for (auto* rp = res; rp; rp = rp->ai_next) {
             sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
@@ -7556,8 +8473,138 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (sock < 0)
             throw RuntimeError(0, "http_request: could not connect to " + host + ":" +
                                   std::to_string(port) + " — is the server running?");
-        std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + hostport +
+        if (useProxy && tls) {
+            std::string target = host + ":" + std::to_string(port);
+            std::string conn = "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n";
+            if (!proxyAuth.empty()) conn += "Proxy-Authorization: Basic " + proxyAuth + "\r\n";
+            conn += "\r\n";
+            size_t csent = 0;
+            while (csent < conn.size()) {
+                ssize_t w = send(sock, conn.data() + csent, conn.size() - csent, 0);
+                if (w <= 0) { close(sock); throw RuntimeError(0, "http_request: proxy CONNECT failed"); }
+                csent += (size_t)w;
+            }
+            std::string resp;
+            char cbuf[4096];
+            while (resp.find("\r\n\r\n") == std::string::npos && resp.size() < 65536) {
+                ssize_t r = recv(sock, cbuf, sizeof(cbuf), 0);
+                if (r <= 0) break;
+                resp.append(cbuf, (size_t)r);
+            }
+            int pstatus = 0;
+            { std::istringstream hs(resp); std::string ver; hs >> ver >> pstatus; }
+            if (pstatus != 200) {
+                close(sock);
+                throw RuntimeError(0, "http_request: proxy refused CONNECT to " + target +
+                                          " (status " + std::to_string(pstatus) + ")");
+            }
+        }
+        // HTTPS via dlopen'd OpenSSL (same no-link-dependency pattern as
+        // SQLite/GPU): certificate chain AND hostname are verified, so
+        // https:// here means the real thing, not encrypted-but-blind.
+        struct TlsApi {
+            void* sslLib = nullptr; void* cryptoLib = nullptr;
+            const void* (*clientMethod)() = nullptr;
+            void* (*ctxNew)(const void*) = nullptr;
+            int (*ctxDefaultPaths)(void*) = nullptr;
+            void (*ctxSetVerify)(void*, int, void*) = nullptr;
+            void* (*sslNew)(void*) = nullptr;
+            int (*sslSetFd)(void*, int) = nullptr;
+            int (*sslSet1Host)(void*, const char*) = nullptr;
+            long (*sslCtrl)(void*, int, long, void*) = nullptr;
+            int (*sslConnect)(void*) = nullptr;
+            int (*sslWrite)(void*, const void*, int) = nullptr;
+            int (*sslRead)(void*, void*, int) = nullptr;
+            int (*sslShutdown)(void*) = nullptr;
+            void (*sslFree)(void*) = nullptr;
+            void (*ctxFree)(void*) = nullptr;
+            long (*sslVerifyResult)(void*) = nullptr;
+            unsigned long (*errGet)() = nullptr;
+            void (*errString)(unsigned long, char*, size_t) = nullptr;
+            bool ok = false;
+        };
+        static TlsApi tlsApi;
+        void* ssl = nullptr; void* sslCtx = nullptr;
+        auto closeAll = [&]() {
+            if (ssl) { tlsApi.sslShutdown(ssl); tlsApi.sslFree(ssl); ssl = nullptr; }
+            if (sslCtx) { tlsApi.ctxFree(sslCtx); sslCtx = nullptr; }
+            if (sock >= 0) { close(sock); sock = -1; }
+        };
+        if (tls) {
+#if defined(_WIN32) || defined(VELA_NO_GPU)
+            close(sock);
+            throw RuntimeError(0, "http_request: https:// is not available in this build "
+                                  "(no OpenSSL) — use http:// or run_argv([\"curl\", ...])");
+#else
+            if (!tlsApi.sslLib) {
+                const char* sslNames[] = {"libssl.so.3", "libssl.so", "libssl.dylib", nullptr};
+                const char* cryptoNames[] = {"libcrypto.so.3", "libcrypto.so", "libcrypto.dylib", nullptr};
+                for (int i = 0; sslNames[i] && !tlsApi.sslLib; i++)
+                    tlsApi.sslLib = dlopen(sslNames[i], RTLD_NOW);
+                for (int i = 0; cryptoNames[i] && !tlsApi.cryptoLib; i++)
+                    tlsApi.cryptoLib = dlopen(cryptoNames[i], RTLD_NOW);
+                if (tlsApi.sslLib && tlsApi.cryptoLib) {
+                    auto sym = [](void* lib, const char* n) { return dlsym(lib, n); };
+                    tlsApi.clientMethod = (const void* (*)())sym(tlsApi.sslLib, "TLS_client_method");
+                    tlsApi.ctxNew = (void* (*)(const void*))sym(tlsApi.sslLib, "SSL_CTX_new");
+                    tlsApi.ctxDefaultPaths = (int (*)(void*))sym(tlsApi.sslLib, "SSL_CTX_set_default_verify_paths");
+                    tlsApi.ctxSetVerify = (void (*)(void*, int, void*))sym(tlsApi.sslLib, "SSL_CTX_set_verify");
+                    tlsApi.sslNew = (void* (*)(void*))sym(tlsApi.sslLib, "SSL_new");
+                    tlsApi.sslSetFd = (int (*)(void*, int))sym(tlsApi.sslLib, "SSL_set_fd");
+                    tlsApi.sslSet1Host = (int (*)(void*, const char*))sym(tlsApi.sslLib, "SSL_set1_host");
+                    tlsApi.sslCtrl = (long (*)(void*, int, long, void*))sym(tlsApi.sslLib, "SSL_ctrl");
+                    tlsApi.sslConnect = (int (*)(void*))sym(tlsApi.sslLib, "SSL_connect");
+                    tlsApi.sslWrite = (int (*)(void*, const void*, int))sym(tlsApi.sslLib, "SSL_write");
+                    tlsApi.sslRead = (int (*)(void*, void*, int))sym(tlsApi.sslLib, "SSL_read");
+                    tlsApi.sslShutdown = (int (*)(void*))sym(tlsApi.sslLib, "SSL_shutdown");
+                    tlsApi.sslFree = (void (*)(void*))sym(tlsApi.sslLib, "SSL_free");
+                    tlsApi.ctxFree = (void (*)(void*))sym(tlsApi.sslLib, "SSL_CTX_free");
+                    tlsApi.sslVerifyResult = (long (*)(void*))sym(tlsApi.sslLib, "SSL_get_verify_result");
+                    tlsApi.errGet = (unsigned long (*)())sym(tlsApi.cryptoLib, "ERR_get_error");
+                    tlsApi.errString = (void (*)(unsigned long, char*, size_t))sym(tlsApi.cryptoLib, "ERR_error_string_n");
+                    tlsApi.ok = tlsApi.clientMethod && tlsApi.ctxNew && tlsApi.ctxDefaultPaths &&
+                                tlsApi.ctxSetVerify && tlsApi.sslNew && tlsApi.sslSetFd &&
+                                tlsApi.sslSet1Host && tlsApi.sslCtrl && tlsApi.sslConnect &&
+                                tlsApi.sslWrite && tlsApi.sslRead && tlsApi.sslShutdown &&
+                                tlsApi.sslFree && tlsApi.ctxFree && tlsApi.sslVerifyResult;
+                }
+            }
+            if (!tlsApi.ok) {
+                close(sock);
+                throw RuntimeError(0, "http_request: https:// needs OpenSSL (libssl), which was "
+                                      "not found on this system — use http:// or run_argv([\"curl\", ...])");
+            }
+            sslCtx = tlsApi.ctxNew(tlsApi.clientMethod());
+            if (!sslCtx) { close(sock); throw RuntimeError(0, "http_request: could not create TLS context"); }
+            tlsApi.ctxDefaultPaths(sslCtx);
+            tlsApi.ctxSetVerify(sslCtx, 1 /* SSL_VERIFY_PEER */, nullptr);
+            ssl = tlsApi.sslNew(sslCtx);
+            if (!ssl) { closeAll(); throw RuntimeError(0, "http_request: could not create TLS session"); }
+            tlsApi.sslSetFd(ssl, sock);
+            tlsApi.sslSet1Host(ssl, host.c_str());
+            // SNI: SSL_CTRL_SET_TLSEXT_HOSTNAME=55, TLSEXT_NAMETYPE_host_name=0
+            tlsApi.sslCtrl(ssl, 55, 0, (void*)host.c_str());
+            if (tlsApi.sslConnect(ssl) != 1) {
+                std::string why = "handshake failed";
+                if (tlsApi.errGet && tlsApi.errString) {
+                    unsigned long e = tlsApi.errGet();
+                    if (e) { char eb[256]; tlsApi.errString(e, eb, sizeof(eb)); why = eb; }
+                }
+                closeAll();
+                throw RuntimeError(0, "http_request: TLS handshake with " + host + " failed: " + why);
+            }
+            if (tlsApi.sslVerifyResult(ssl) != 0) {
+                closeAll();
+                throw RuntimeError(0, "http_request: certificate for " + host +
+                                      " did not verify — refusing to continue");
+            }
+#endif
+        }
+        std::string reqTarget = (useProxy && !tls) ? url : path;
+        std::string req = method + " " + reqTarget + " HTTP/1.1\r\nHost: " + hostport +
                           "\r\nConnection: close\r\nAccept: */*\r\n";
+        if (useProxy && !tls && !proxyAuth.empty())
+            req += "Proxy-Authorization: Basic " + proxyAuth + "\r\n";
         if (args.size() >= 4 && args[3].kind == Value::Kind::Map) {
             for (auto& kv : *args[3].map)
                 if (kv.second.kind == Value::Kind::Str)
@@ -7567,13 +8614,15 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         req += "\r\n" + body;
         size_t sent = 0;
         while (sent < req.size()) {
-            ssize_t w = send(sock, req.data() + sent, req.size() - sent, 0);
-            if (w <= 0) { close(sock); throw RuntimeError(0, "http_request: failed sending to " + host); }
+            ssize_t w = ssl ? tlsApi.sslWrite(ssl, req.data() + sent, (int)(req.size() - sent))
+                            : send(sock, req.data() + sent, req.size() - sent, 0);
+            if (w <= 0) { closeAll(); throw RuntimeError(0, "http_request: failed sending to " + host); }
             sent += (size_t)w;
         }
         std::string raw; char buf[8192]; ssize_t r;
-        while ((r = recv(sock, buf, sizeof(buf), 0)) > 0) raw.append(buf, (size_t)r);
-        close(sock);
+        while ((r = ssl ? tlsApi.sslRead(ssl, buf, sizeof(buf))
+                        : recv(sock, buf, sizeof(buf), 0)) > 0) raw.append(buf, (size_t)r);
+        closeAll();
         if (raw.empty())
             throw RuntimeError(0, "http_request: empty response from " + host +
                                   " (timed out after " + std::to_string(timeoutMs) + " ms?)");
@@ -7584,7 +8633,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         {
             std::istringstream hs(head); std::string ver; hs >> ver >> status;
         }
-        auto headers = std::make_shared<std::map<std::string, Value>>();
+        auto headers = gcMake<std::map<std::string, Value>>(GcKind::Map);
         bool chunked = false;
         {
             std::istringstream hs(head); std::string line; std::getline(hs, line);
@@ -7613,7 +8662,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             }
             respBody = decoded;
         }
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["status"] = Value::Num(status);
         (*m)["headers"] = Value::Map(headers);
         (*m)["body"] = Value::Str(respBody);
@@ -7633,17 +8682,535 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         auto re = reCompile(args[0].s);
         return Value::Bool(!re.search(args[1].s).empty());
     });
+    // --- HTTP server: http_serve(port, handler, max_requests, host) ----
+    // handler(request_map) -> response_map %{status, headers, body},
+    // a string (200 text/html), or nil (404). Blocking; max_requests 0
+    // serves forever. std/web.vel builds routes/static/templates on top.
+    def("http_serve", [this](std::vector<Value>& args) -> Value {
+        if (args.size() < 2 || args.size() > 4 ||
+            args[0].kind != Value::Kind::Num ||
+            (args[1].kind != Value::Kind::Func && args[1].kind != Value::Kind::Native))
+            throw RuntimeError(0, "http_serve expects (port, handler, max_requests, host)");
+        int port = (int)args[0].n;
+        if (port < 0 || port > 65535)
+            throw RuntimeError(0, "http_serve: port must be 0 to 65535 (0 picks a free port)");
+        long long maxRequests = 0;
+        if (args.size() >= 3 && args[2].kind == Value::Kind::Num)
+            maxRequests = (long long)args[2].n;
+        std::string host = "127.0.0.1";
+        if (args.size() >= 4 && args[3].kind == Value::Kind::Str) host = args[3].s;
+        Value handler = args[1];
+
+        struct addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_PASSIVE;
+        if (getaddrinfo(host == "0.0.0.0" ? nullptr : host.c_str(),
+                        std::to_string(port).c_str(), &hints, &res) != 0)
+            throw RuntimeError(0, "http_serve: could not resolve host '" + host + "'");
+        int listener = -1;
+        for (auto* rp = res; rp; rp = rp->ai_next) {
+            listener = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (listener < 0) continue;
+            int one = 1;
+            setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            if (bind(listener, rp->ai_addr, rp->ai_addrlen) == 0 &&
+                listen(listener, 64) == 0) break;
+            close(listener); listener = -1;
+        }
+        freeaddrinfo(res);
+        if (listener < 0)
+            throw RuntimeError(0, "http_serve: could not listen on " + host + ":" +
+                                      std::to_string(port) +
+                                      " — is the port already in use?");
+        if (port == 0) {
+            struct sockaddr_storage ss{}; socklen_t sl = sizeof(ss);
+            if (getsockname(listener, (struct sockaddr*)&ss, &sl) == 0) {
+                if (ss.ss_family == AF_INET)
+                    port = ntohs(((struct sockaddr_in*)&ss)->sin_port);
+                else if (ss.ss_family == AF_INET6)
+                    port = ntohs(((struct sockaddr_in6*)&ss)->sin6_port);
+            }
+            std::cerr << "http_serve: listening on http://" << host << ":" << port << "/\n";
+        }
+        long long served = 0;
+        while (maxRequests == 0 || served < maxRequests) {
+            int client = accept(listener, nullptr, nullptr);
+            if (client < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            struct timeval tv{10, 0};
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            std::string raw; char buf[8192];
+            size_t headEnd = std::string::npos;
+            long long contentLength = 0;
+            while (true) {
+                ssize_t r = recv(client, buf, sizeof(buf), 0);
+                if (r <= 0) break;
+                raw.append(buf, (size_t)r);
+                if (headEnd == std::string::npos) {
+                    headEnd = raw.find("\r\n\r\n");
+                    if (headEnd != std::string::npos) {
+                        std::string head = raw.substr(0, headEnd);
+                        std::string lower = head;
+                        for (auto& c : lower) c = std::tolower((unsigned char)c);
+                        size_t cl = lower.find("content-length:");
+                        if (cl != std::string::npos)
+                            contentLength = std::atoll(head.c_str() + cl + 15);
+                    }
+                }
+                if (headEnd != std::string::npos &&
+                    (long long)(raw.size() - headEnd - 4) >= contentLength) break;
+                if (raw.size() > 16 * 1024 * 1024) break;
+            }
+            auto respond = [&](int status, const std::string& ctype,
+                               const std::string& respBody,
+                               const std::map<std::string, Value>* extra) {
+                static const std::map<int, const char*> reasons = {
+                    {200, "OK"}, {201, "Created"}, {204, "No Content"},
+                    {301, "Moved Permanently"}, {302, "Found"},
+                    {400, "Bad Request"}, {401, "Unauthorized"},
+                    {403, "Forbidden"}, {404, "Not Found"},
+                    {405, "Method Not Allowed"}, {500, "Internal Server Error"}};
+                auto rit = reasons.find(status);
+                std::string resp = "HTTP/1.1 " + std::to_string(status) + " " +
+                    (rit == reasons.end() ? "Status" : rit->second) + "\r\n";
+                resp += "Content-Type: " + ctype + "\r\n";
+                resp += "Content-Length: " + std::to_string(respBody.size()) + "\r\n";
+                resp += "Connection: close\r\n";
+                if (extra) for (auto& kv : *extra)
+                    if (kv.second.kind == Value::Kind::Str &&
+                        kv.first != "content-type" && kv.first != "content-length")
+                        resp += kv.first + ": " + kv.second.s + "\r\n";
+                resp += "\r\n" + respBody;
+                size_t sent = 0;
+                while (sent < resp.size()) {
+                    ssize_t w = send(client, resp.data() + sent, resp.size() - sent, 0);
+                    if (w <= 0) break;
+                    sent += (size_t)w;
+                }
+            };
+            if (headEnd == std::string::npos) {
+                respond(400, "text/plain; charset=utf-8", "bad request", nullptr);
+                close(client);
+                served++;
+                continue;
+            }
+            std::string head = raw.substr(0, headEnd);
+            std::string reqBody = raw.substr(headEnd + 4, (size_t)contentLength);
+            std::string method, target, version;
+            {
+                std::istringstream hs(head);
+                hs >> method >> target >> version;
+            }
+            auto reqHeaders = gcMake<std::map<std::string, Value>>(GcKind::Map);
+            {
+                std::istringstream hs(head); std::string line; std::getline(hs, line);
+                while (std::getline(hs, line)) {
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    size_t c = line.find(':');
+                    if (c == std::string::npos) continue;
+                    std::string name = line.substr(0, c), value = line.substr(c + 1);
+                    size_t b = value.find_first_not_of(" \t");
+                    if (b != std::string::npos) value = value.substr(b);
+                    for (auto& ch : name) ch = std::tolower((unsigned char)ch);
+                    (*reqHeaders)[name] = Value::Str(value);
+                }
+            }
+            std::string path = target, query;
+            size_t q = target.find('?');
+            if (q != std::string::npos) {
+                path = target.substr(0, q);
+                query = target.substr(q + 1);
+            }
+            auto req = gcMake<std::map<std::string, Value>>(GcKind::Map);
+            (*req)["method"] = Value::Str(method);
+            (*req)["path"] = Value::Str(path);
+            (*req)["query"] = Value::Str(query);
+            (*req)["headers"] = Value::Map(reqHeaders);
+            (*req)["body"] = Value::Str(reqBody);
+            (*req)["port"] = Value::Num(port);
+            try {
+                std::vector<Value> hargs = {Value::Map(req)};
+                Value out = call(handler, hargs, 0);
+                if (out.isNil()) {
+                    respond(404, "text/plain; charset=utf-8", "not found: " + path, nullptr);
+                } else if (out.kind == Value::Kind::Str) {
+                    respond(200, "text/html; charset=utf-8", out.s, nullptr);
+                } else if (out.kind == Value::Kind::Map) {
+                    int status = 200;
+                    std::string ctype = "text/html; charset=utf-8";
+                    std::string respBody;
+                    auto sit = out.map->find("status");
+                    if (sit != out.map->end() && sit->second.kind == Value::Kind::Num)
+                        status = (int)sit->second.n;
+                    auto bit = out.map->find("body");
+                    if (bit != out.map->end() && bit->second.kind == Value::Kind::Str)
+                        respBody = bit->second.s;
+                    const std::map<std::string, Value>* extra = nullptr;
+                    auto hit = out.map->find("headers");
+                    if (hit != out.map->end() && hit->second.kind == Value::Kind::Map) {
+                        extra = hit->second.map.get();
+                        auto cit = extra->find("content-type");
+                        if (cit != extra->end() && cit->second.kind == Value::Kind::Str)
+                            ctype = cit->second.s;
+                    }
+                    respond(status, ctype, respBody, extra);
+                } else {
+                    respond(500, "text/plain; charset=utf-8",
+                            "handler must return a string, a response map, or nil", nullptr);
+                }
+            } catch (const RuntimeError& e) {
+                std::cerr << "http_serve handler error: " << e.what() << "\n";
+                respond(500, "text/plain; charset=utf-8",
+                        std::string("internal error: ") + e.what(), nullptr);
+            } catch (const ErrorSignal& e) {
+                std::cerr << "http_serve handler error: " << e.value.toString(false) << "\n";
+                respond(500, "text/plain; charset=utf-8",
+                        "internal error: " + e.value.toString(false), nullptr);
+            }
+            close(client);
+            served++;
+        }
+        close(listener);
+        return Value::Num((double)served);
+    });
+
+    // --- GUI: Tk via dlopen (Tkinter-style, std/gui.vel wraps this) ----
+    // One window per process. Callbacks are Vela functions registered as
+    // Tcl commands; widget text travels through Tcl variables so no
+    // quoting of user text is ever needed.
+    struct GuiApi {
+        void* tkLib = nullptr; void* tclLib = nullptr;
+        void* (*createInterp)() = nullptr;
+        int (*tkInit)(void*) = nullptr;
+        int (*tclInit)(void*) = nullptr;
+        int (*eval)(void*, const char*) = nullptr;
+        const char* (*getResult)(void*) = nullptr;
+        const char* (*setVar)(void*, const char*, const char*, int) = nullptr;
+        const char* (*getVar)(void*, const char*, int) = nullptr;
+        void* (*createCommand)(void*, const char*,
+                               int (*)(void*, void*, int, const char**),
+                               void*, void (*)(void*)) = nullptr;
+        void (*mainLoop)() = nullptr;
+        int (*doOneEvent)(int) = nullptr;
+        void (*findExecutable)(const char*) = nullptr;
+        bool ok = false;
+    };
+    static GuiApi guiApi;
+    auto guiLoad = [&]() -> bool {
+#if defined(_WIN32) || defined(VELA_NO_GPU)
+        return false;
+#else
+        if (guiApi.ok) return true;
+        const char* tkNames[] = {"libtk8.6.so", "libtk8.6.so.0", "libtk.so",
+                                 "libtk8.6.dylib", nullptr};
+        const char* tclNames[] = {"libtcl8.6.so", "libtcl8.6.so.0", "libtcl.so",
+                                  "libtcl8.6.dylib", nullptr};
+        for (int i = 0; tkNames[i] && !guiApi.tkLib; i++)
+            guiApi.tkLib = dlopen(tkNames[i], RTLD_NOW);
+        for (int i = 0; tclNames[i] && !guiApi.tclLib; i++)
+            guiApi.tclLib = dlopen(tclNames[i], RTLD_NOW);
+        if (!guiApi.tkLib || !guiApi.tclLib) return false;
+        guiApi.createInterp = (void* (*)())dlsym(guiApi.tclLib, "Tcl_CreateInterp");
+        guiApi.tkInit = (int (*)(void*))dlsym(guiApi.tkLib, "Tk_Init");
+        guiApi.tclInit = (int (*)(void*))dlsym(guiApi.tclLib, "Tcl_Init");
+        guiApi.eval = (int (*)(void*, const char*))dlsym(guiApi.tclLib, "Tcl_Eval");
+        guiApi.getResult = (const char* (*)(void*))dlsym(guiApi.tclLib, "Tcl_GetStringResult");
+        guiApi.setVar = (const char* (*)(void*, const char*, const char*, int))dlsym(guiApi.tclLib, "Tcl_SetVar");
+        guiApi.getVar = (const char* (*)(void*, const char*, int))dlsym(guiApi.tclLib, "Tcl_GetVar");
+        guiApi.createCommand = (void* (*)(void*, const char*,
+            int (*)(void*, void*, int, const char**), void*, void (*)(void*)))
+            dlsym(guiApi.tclLib, "Tcl_CreateCommand");
+        guiApi.mainLoop = (void (*)())dlsym(guiApi.tkLib, "Tk_MainLoop");
+        guiApi.doOneEvent = (int (*)(int))dlsym(guiApi.tclLib, "Tcl_DoOneEvent");
+        guiApi.findExecutable = (void (*)(const char*))dlsym(guiApi.tclLib, "Tcl_FindExecutable");
+        guiApi.ok = guiApi.createInterp && guiApi.tkInit && guiApi.eval &&
+                    guiApi.getResult && guiApi.setVar && guiApi.getVar &&
+                    guiApi.createCommand && guiApi.mainLoop && guiApi.doOneEvent;
+        return guiApi.ok;
+#endif
+    };
+    auto guiEval = [&](const std::string& script) -> std::string {
+        if (!guiInterp)
+            throw RuntimeError(0, "no GUI window yet — call gui_open(title) first "
+                                  "(std/gui.vel: Gui.window(...))");
+        if (guiApi.eval(guiInterp, script.c_str()) != 0) {
+            const char* r = guiApi.getResult(guiInterp);
+            throw RuntimeError(0, std::string("gui error: ") + (r ? r : "unknown"));
+        }
+        const char* r = guiApi.getResult(guiInterp);
+        return r ? r : "";
+    };
+    auto guiId = [&](const Value& v, const char* what) -> std::string {
+        if (v.kind != Value::Kind::Str || v.s.empty() ||
+            !(std::isalpha((unsigned char)v.s[0]) || v.s[0] == '_'))
+            throw RuntimeError(0, std::string(what) +
+                " widget id must be a name like \"ok_button\"");
+        for (char c : v.s)
+            if (!std::isalnum((unsigned char)c) && c != '_')
+                throw RuntimeError(0, std::string(what) +
+                    " widget id must use letters, digits and _ only");
+        return v.s;
+    };
+    auto guiRegisterCallback = [&](const Value& fn) -> std::string {
+        std::string name = "vela_cb_" + std::to_string(++guiCallbackSeq);
+        guiCallbacks[name] = fn;
+        char* nameCopy = strdup(name.c_str());
+        guiApi.createCommand(guiInterp, name.c_str(),
+            [](void* clientData, void*, int, const char**) -> int {
+                const char* cbName = (const char*)clientData;
+                Interpreter* I = g_activeInterp;
+                if (!I) return 0;
+                auto it = I->guiCallbacks.find(cbName);
+                if (it == I->guiCallbacks.end()) return 0;
+                try {
+                    std::vector<Value> noArgs;
+                    I->call(it->second, noArgs, 0);
+                } catch (const RuntimeError& e) {
+                    std::cerr << "gui callback error: " << e.what() << "\n";
+                } catch (const ErrorSignal& e) {
+                    std::cerr << "gui callback error: " << e.value.toString(false) << "\n";
+                } catch (...) {
+                    std::cerr << "gui callback error: unknown\n";
+                }
+                return 0;
+            },
+            nameCopy,
+            [](void* clientData) { free(clientData); });
+        return name;
+    };
+
+    def("gui_open", [this, guiLoad, guiEval](std::vector<Value>& args) -> Value {
+        std::string title = args.size() >= 1 && args[0].kind == Value::Kind::Str
+                                ? args[0].s : "Vela";
+        long long w = args.size() >= 2 && args[1].kind == Value::Kind::Num ? (long long)args[1].n : 480;
+        long long h = args.size() >= 3 && args[2].kind == Value::Kind::Num ? (long long)args[2].n : 360;
+#if !defined(_WIN32) && !defined(__APPLE__)
+        const char* display = std::getenv("DISPLAY");
+        if (!display || !*display)
+            throw RuntimeError(0, "gui_open: no display (DISPLAY is not set) — "
+                                  "run on a desktop, or under Xvfb for headless testing");
+#endif
+        if (!guiLoad())
+            throw RuntimeError(0, "gui_open: Tk libraries (libtk8.6/libtcl8.6) were not "
+                                  "found on this system — install Tk, or use the web UI "
+                                  "(std/web.vel) which needs no GUI libraries");
+        if (!guiInterp) {
+            if (guiApi.findExecutable) guiApi.findExecutable("vela");
+            guiInterp = guiApi.createInterp();
+            if (guiInterp && guiApi.tclInit) guiApi.tclInit(guiInterp);
+            if (!guiInterp || guiApi.tkInit(guiInterp) != 0) {
+                const char* r = guiInterp ? guiApi.getResult(guiInterp) : nullptr;
+                guiInterp = nullptr;
+                throw RuntimeError(0, std::string("gui_open: Tk could not start") +
+                                          (r && *r ? std::string(": ") + r : ""));
+            }
+        }
+        guiApi.setVar(guiInterp, "::vela_title", title.c_str(), 0);
+        guiEval("wm title . $::vela_title");
+        guiEval("wm geometry . " + std::to_string(w) + "x" + std::to_string(h));
+        return Value::Bool(true);
+    });
+    def("gui_widget", [this, guiEval, guiId, guiRegisterCallback](std::vector<Value>& args) -> Value {
+        // gui_widget(kind, id, text, extra) — extra is a callback for
+        // button, [from,to] for slider, parent id string otherwise.
+        if (args.size() < 2 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "gui_widget expects (kind, id, text, extra)");
+        std::string kind = args[0].s;
+        std::string id = guiId(args[1], "gui_widget");
+        std::string text = args.size() >= 3 && args[2].kind == Value::Kind::Str ? args[2].s : "";
+        std::string parent;
+        if (args.size() >= 4 && args[3].kind == Value::Kind::Str) parent = guiId(args[3], "gui_widget parent");
+        std::string path = (parent.empty() ? "." : "." + parent + ".") + id;
+        std::string var = "::vela_text_" + id;
+        if (kind == "label" || kind == "button" || kind == "checkbox") {
+            guiApi.setVar(guiInterp, var.c_str(), text.c_str(), 0);
+            if (kind == "label") {
+                guiEval("label " + path + " -text $" + var);
+            } else if (kind == "button") {
+                std::string cmd;
+                if (args.size() >= 4 &&
+                    (args[3].kind == Value::Kind::Func || args[3].kind == Value::Kind::Native))
+                    cmd = guiRegisterCallback(args[3]);
+                guiEval("button " + path + " -text $" + var +
+                        (cmd.empty() ? "" : " -command " + cmd));
+            } else {
+                guiApi.setVar(guiInterp, ("::vela_var_" + id).c_str(), "0", 0);
+                guiEval("checkbutton " + path + " -text $" + var +
+                        " -variable ::vela_var_" + id);
+            }
+        } else if (kind == "entry") {
+            guiEval("entry " + path + " -width 30");
+            if (!text.empty()) {
+                guiApi.setVar(guiInterp, var.c_str(), text.c_str(), 0);
+                guiEval(path + " insert 0 $" + var);
+            }
+        } else if (kind == "slider") {
+            double from = 0, to = 100;
+            if (args.size() >= 4 && args[3].kind == Value::Kind::Arr &&
+                args[3].arr->size() >= 2) {
+                from = (*args[3].arr)[0].n;
+                to = (*args[3].arr)[1].n;
+            }
+            guiApi.setVar(guiInterp, ("::vela_var_" + id).c_str(),
+                          numToString(from).c_str(), 0);
+            guiEval("scale " + path + " -from " + numToString(from) +
+                    " -to " + numToString(to) +
+                    " -orient horizontal -variable ::vela_var_" + id);
+        } else if (kind == "canvas") {
+            long long cw = 400, ch = 300;
+            if (args.size() >= 4 && args[3].kind == Value::Kind::Arr &&
+                args[3].arr->size() >= 2) {
+                cw = (long long)(*args[3].arr)[0].n;
+                ch = (long long)(*args[3].arr)[1].n;
+            }
+            guiEval("canvas " + path + " -width " + std::to_string(cw) +
+                    " -height " + std::to_string(ch) + " -background white");
+        } else if (kind == "frame") {
+            guiEval("frame " + path);
+        } else {
+            throw RuntimeError(0, "gui_widget: unknown kind '" + kind +
+                "' (label, button, entry, checkbox, slider, canvas, frame)");
+        }
+        return Value::Str(id);
+    });
+    def("gui_pack", [guiEval, guiId](std::vector<Value>& args) -> Value {
+        if (args.empty()) throw RuntimeError(0, "gui_pack expects a widget id");
+        std::string id = guiId(args[0], "gui_pack");
+        std::string parent = args.size() >= 3 && args[2].kind == Value::Kind::Str
+                                 ? guiId(args[2], "gui_pack parent") : "";
+        std::string path = (parent.empty() ? "." : "." + parent + ".") + id;
+        std::string opts = args.size() >= 2 && args[1].kind == Value::Kind::Str
+                               ? args[1].s : "padx 8 pady 4";
+        for (char c : opts)
+            if (!std::isalnum((unsigned char)c) && c != ' ' && c != '-' && c != '_')
+                throw RuntimeError(0, "gui_pack options must be plain words like \"side left padx 8\"");
+        guiEval("pack " + path + " " + opts);
+        return Value::Bool(true);
+    });
+    def("gui_set_text", [this, guiEval, guiId](std::vector<Value>& args) -> Value {
+        if (args.size() < 2) throw RuntimeError(0, "gui_set_text expects (id, text)");
+        std::string id = guiId(args[0], "gui_set_text");
+        std::string kind = guiEval("winfo class ." + id);
+        std::string var = "::vela_text_" + id;
+        guiApi.setVar(guiInterp, var.c_str(), args[1].toString(false).c_str(), 0);
+        if (kind == "Entry") {
+            guiEval("." + id + " delete 0 end");
+            guiEval("." + id + " insert 0 $" + var);
+        } else {
+            guiEval("." + id + " configure -text $" + var);
+        }
+        return Value::Bool(true);
+    });
+    def("gui_get_text", [guiEval, guiId](std::vector<Value>& args) -> Value {
+        if (args.empty()) throw RuntimeError(0, "gui_get_text expects a widget id");
+        std::string id = guiId(args[0], "gui_get_text");
+        std::string kind = guiEval("winfo class ." + id);
+        if (kind == "Entry") return Value::Str(guiEval("." + id + " get"));
+        return Value::Str(guiEval("." + id + " cget -text"));
+    });
+    def("gui_get_value", [this, guiId](std::vector<Value>& args) -> Value {
+        if (args.empty()) throw RuntimeError(0, "gui_get_value expects a widget id");
+        std::string id = guiId(args[0], "gui_get_value");
+        if (!guiInterp) throw RuntimeError(0, "no GUI window yet — call gui_open(title) first");
+        const char* v = guiApi.getVar(guiInterp, ("::vela_var_" + id).c_str(), 0);
+        if (!v) throw RuntimeError(0, "gui_get_value: '" + id + "' has no value (checkbox/slider only)");
+        return Value::Num(std::strtod(v, nullptr));
+    });
+    def("gui_set_value", [this, guiEval, guiId](std::vector<Value>& args) -> Value {
+        if (args.size() < 2) throw RuntimeError(0, "gui_set_value expects (id, value)");
+        std::string id = guiId(args[0], "gui_set_value");
+        std::string kind = guiEval("winfo class ." + id);
+        if (kind == "Scale") guiEval("." + id + " set " + numToString(args[1].n));
+        else guiApi.setVar(guiInterp, ("::vela_var_" + id).c_str(),
+                           args[1].kind == Value::Kind::Bool
+                               ? (args[1].b ? "1" : "0")
+                               : numToString(args[1].n).c_str(), 0);
+        return Value::Bool(true);
+    });
+    def("gui_click", [guiEval, guiId](std::vector<Value>& args) -> Value {
+        if (args.empty()) throw RuntimeError(0, "gui_click expects a widget id");
+        std::string id = guiId(args[0], "gui_click");
+        guiEval("." + id + " invoke");
+        return Value::Bool(true);
+    });
+    def("gui_canvas_draw", [guiEval, guiId](std::vector<Value>& args) -> Value {
+        // gui_canvas_draw(id, shape, coords_array, color)
+        if (args.size() < 3) throw RuntimeError(0, "gui_canvas_draw expects (id, shape, coords, color)");
+        std::string id = guiId(args[0], "gui_canvas_draw");
+        std::string shape = args[1].s;
+        if (shape != "line" && shape != "rectangle" && shape != "oval" &&
+            shape != "polygon")
+            throw RuntimeError(0, "gui_canvas_draw shape must be line, rectangle, oval or polygon (gui_canvas_text draws text)");
+        std::string coords;
+        if (args[2].kind == Value::Kind::Arr)
+            for (auto& c : *args[2].arr) coords += " " + numToString(c.n);
+        std::string color = args.size() >= 4 && args[3].kind == Value::Kind::Str
+                                ? args[3].s : "black";
+        for (char c : color)
+            if (!std::isalnum((unsigned char)c) && c != '#' && c != ' ')
+                throw RuntimeError(0, "gui_canvas_draw color must be a name like \"red\" or \"#ff8800\"");
+        if (shape == "line") {
+            guiEval("." + id + " create line" + coords + " -fill " + color + " -width 2");
+        } else {
+            guiEval("." + id + " create " + shape + coords +
+                    " -outline " + color + " -fill " + color);
+        }
+        return Value::Bool(true);
+    });
+    def("gui_canvas_text", [this, guiEval, guiId](std::vector<Value>& args) -> Value {
+        if (args.size() < 4) throw RuntimeError(0, "gui_canvas_text expects (id, x, y, text)");
+        std::string id = guiId(args[0], "gui_canvas_text");
+        guiApi.setVar(guiInterp, "::vela_canvas_text", args[3].toString(false).c_str(), 0);
+        guiEval("." + id + " create text " + numToString(args[1].n) + " " +
+                numToString(args[2].n) + " -text $::vela_canvas_text");
+        return Value::Bool(true);
+    });
+    def("gui_canvas_clear", [guiEval, guiId](std::vector<Value>& args) -> Value {
+        if (args.empty()) throw RuntimeError(0, "gui_canvas_clear expects a widget id");
+        std::string id = guiId(args[0], "gui_canvas_clear");
+        guiEval("." + id + " delete all");
+        return Value::Bool(true);
+    });
+    def("gui_after", [this, guiEval, guiRegisterCallback](std::vector<Value>& args) -> Value {
+        if (args.size() < 2) throw RuntimeError(0, "gui_after expects (milliseconds, function)");
+        std::string cmd = guiRegisterCallback(args[1]);
+        guiEval("after " + std::to_string((long long)args[0].n) + " " + cmd);
+        return Value::Bool(true);
+    });
+    def("gui_update", [this](std::vector<Value>&) -> Value {
+        if (!guiInterp) throw RuntimeError(0, "no GUI window yet — call gui_open(title) first");
+        int n = 0;
+        while (n < 1000 && guiApi.doOneEvent(2 /* TCL_DONT_WAIT */)) n++;
+        return Value::Num(n);
+    });
+    def("gui_mainloop", [this](std::vector<Value>&) -> Value {
+        if (!guiInterp) throw RuntimeError(0, "no GUI window yet — call gui_open(title) first");
+        guiApi.mainLoop();
+        return Value::Bool(true);
+    });
+    def("gui_close", [guiEval](std::vector<Value>&) -> Value {
+        guiEval("destroy .");
+        return Value::Bool(true);
+    });
+    def("gui_exists", [guiEval, guiId](std::vector<Value>& args) -> Value {
+        if (args.empty()) throw RuntimeError(0, "gui_exists expects a widget id");
+        std::string id = guiId(args[0], "gui_exists");
+        return Value::Bool(guiEval("winfo exists ." + id) == "1");
+    });
+
     def("re_find", [reCompile](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "re_find expects (pattern, string)");
         auto re = reCompile(args[0].s);
         auto caps = re.search(args[1].s);
         if (caps.empty()) return Value::Nil();
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["text"] = Value::Str(args[1].s.substr(caps[0], caps[1] - caps[0]));
         (*m)["start"] = Value::Num(caps[0]);
         (*m)["end"] = Value::Num(caps[1]);
-        auto gs = std::make_shared<std::vector<Value>>();
+        auto gs = gcMake<std::vector<Value>>(GcKind::Arr);
         for (int g = 1; g <= re.groups; g++) {
             int a = caps[2*g], b = caps[2*g+1];
             gs->push_back(a < 0 ? Value::Nil()
@@ -7658,7 +9225,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         auto re = reCompile(args[0].s);
         auto caps = re.search(args[1].s);
         if (caps.empty()) return Value::Nil();
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (int g = 0; g <= re.groups; g++) {
             int a = caps[2*g], b = caps[2*g+1];
             out->push_back(a < 0 ? Value::Nil()
@@ -7670,7 +9237,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "re_find_all expects (pattern, string)");
         auto re = reCompile(args[0].s);
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         int pos = 0, n = (int)args[1].s.size();
         while (pos <= n) {
             auto caps = re.search(args[1].s, pos);
@@ -7684,7 +9251,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "re_split expects (pattern, string)");
         auto re = reCompile(args[0].s);
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         int pos = 0, n = (int)args[1].s.size();
         while (pos <= n) {
             auto caps = re.search(args[1].s, pos);
@@ -7855,7 +9422,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("shape", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1) throw RuntimeError(0, "shape expects 1 tensor");
         const TensorData& t = needTensor(args[0], "shape", 0);
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
         for (long long d : t.shape) arr->push_back(Value::Num(static_cast<double>(d)));
         return Value::Arr(arr);
     });
@@ -8194,7 +9761,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (!args.empty()) throw RuntimeError(0, "gpu_info expects no arguments");
         bool ok = vela_gpu::tryInit();
         const auto& i = vela_gpu::info();
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["available"] = Value::Bool(ok);
         (*m)["backend"] = Value::Str(ok ? i.backend : "cpu");
         (*m)["name"] = Value::Str(i.name);
@@ -8324,7 +9891,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         long long id = nextChannelId++;
         auto cs = std::make_shared<ChannelState>(); cs->cap = cap;
         channels[id] = cs;
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["__channel"] = Value::Num((double)id);
         return Value::Map(m);
     });
@@ -8402,16 +9969,29 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
 
     // ---- Profiler ----
+    def("gc_collect", [](std::vector<Value>&) -> Value {
+        return Value::Num((double)gcCollect());
+    });
+    def("gc_stats", [](std::vector<Value>&) -> Value {
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+        long long live = 0;
+        for (auto& e : gcRegistry()) if (!e.weak.expired()) live++;
+        (*m)["registered"] = Value::Num((double)live);
+        (*m)["collections"] = Value::Num((double)gcCollections);
+        (*m)["collected"] = Value::Num((double)gcCollectedTotal);
+        (*m)["allocations"] = Value::Num((double)gcAllocTotal);
+        return Value::Map(m);
+    });
     def("profile_start", [this](std::vector<Value>&) -> Value {
         profiling = true; profile.clear(); return Value::Nil();
     });
     def("profile_stop", [this](std::vector<Value>&) -> Value {
         profiling = false;
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         std::vector<std::pair<std::string, std::pair<long long, double>>> rows(profile.begin(), profile.end());
         std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.second.second > b.second.second; });
         for (auto& r : rows) {
-            auto m = std::make_shared<std::map<std::string, Value>>();
+            auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
             (*m)["name"] = Value::Str(r.first);
             (*m)["calls"] = Value::Num((double)r.second.first);
             (*m)["seconds"] = Value::Num(r.second.second);
@@ -8441,7 +10021,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (rc != 0 || !db) throw RuntimeError(0, "sqlite_open: cannot open '" + args[0].s + "'");
         long long id = nextSqliteId++;
         sqliteDbs[id] = db;
-        auto m = std::make_shared<std::map<std::string, Value>>();
+        auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["__sqlite"] = Value::Num((double)id);
         (*m)["path"] = args[0];
         return Value::Map(m);
@@ -8472,6 +10052,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         using ColName = const char* (*)(void*, int);
         using ColType = int (*)(void*, int);
         using ColDouble = double (*)(void*, int);
+        using BindInt64 = int (*)(void*, int, long long);
+        using ColInt64 = long long (*)(void*, int);
+        using ParamCount = int (*)(void*);
         using ColText = const unsigned char* (*)(void*, int);
         using Finalize = int (*)(void*);
         using ErrMsg = const char* (*)(void*);
@@ -8484,6 +10067,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         auto colName = (ColName)dlsym(lib, "sqlite3_column_name");
         auto colType = (ColType)dlsym(lib, "sqlite3_column_type");
         auto colDouble = (ColDouble)dlsym(lib, "sqlite3_column_double");
+        auto bindInt64 = (BindInt64)dlsym(lib, "sqlite3_bind_int64");
+        auto colInt64 = (ColInt64)dlsym(lib, "sqlite3_column_int64");
+        auto paramCount = (ParamCount)dlsym(lib, "sqlite3_bind_parameter_count");
         auto colText = (ColText)dlsym(lib, "sqlite3_column_text");
         auto finalize = (Finalize)dlsym(lib, "sqlite3_finalize");
         auto errmsg = (ErrMsg)dlsym(lib, "sqlite3_errmsg");
@@ -8494,7 +10080,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 throw RuntimeError(0, "sqlite_exec parameters must be an array, e.g. [1, \"ada\"] for ? placeholders");
             params = *args[2].arr;
         }
-        auto rows = std::make_shared<std::vector<Value>>();
+        auto rows = gcMake<std::vector<Value>>(GcKind::Arr);
+        size_t paramOffset = 0;
         const char* tail = args[1].s.c_str();
         while (tail && *tail) {
             void* stmt = nullptr;
@@ -8507,24 +10094,58 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             }
             tail = next;
             if (!stmt) continue; // whitespace/comment only
-            for (size_t i = 0; i < params.size(); i++) {
-                int idx = (int)i + 1;
-                const Value& pv = params[i];
-                if (pv.kind == Value::Kind::Num) bindDouble(stmt, idx, pv.n);
+            // Parameters are consumed in order across statements: each
+            // statement takes as many as it has ? placeholders.
+            int want = paramCount ? paramCount(stmt) : (int)(params.size() - paramOffset);
+            if (want < 0) want = 0;
+            if (paramOffset + (size_t)want > params.size()) {
+                finalize(stmt);
+                throw RuntimeError(0, "sqlite_exec: not enough parameters — the SQL needs " +
+                    std::to_string(paramOffset + (size_t)want) + " values for its ? placeholders, got " +
+                    std::to_string(params.size()));
+            }
+            for (int i = 0; i < want; i++) {
+                int idx = i + 1;
+                const Value& pv = params[paramOffset + (size_t)i];
+                if (pv.kind == Value::Kind::Num) {
+                    if (bindInt64 && pv.n == std::floor(pv.n) && std::abs(pv.n) < 9.0e18)
+                        bindInt64(stmt, idx, (long long)pv.n);
+                    else bindDouble(stmt, idx, pv.n);
+                }
+                else if (pv.kind == Value::Kind::Big) {
+                    double d = bigToDouble(*pv.big);
+                    if (bindInt64 && std::abs(d) < 9.0e18 &&
+                        bigCmp(*pv.big, [&]{ bool ok=false; return bigFromDouble(d, ok); }()) == 0)
+                        bindInt64(stmt, idx, (long long)d);
+                    else {
+                        std::string t = bigToString(*pv.big);
+                        bindText(stmt, idx, t.c_str(), (int)t.size(), (void*)-1);
+                    }
+                }
                 else if (pv.kind == Value::Kind::Str) bindText(stmt, idx, pv.s.c_str(), (int)pv.s.size(), (void*)-1);
                 else if (pv.kind == Value::Kind::Bool) bindDouble(stmt, idx, pv.b ? 1 : 0);
                 else if (pv.isNil()) bindNull(stmt, idx);
                 else { finalize(stmt); throw RuntimeError(0, "sqlite_exec parameters must be numbers, strings, bools or nil"); }
             }
+            paramOffset += (size_t)want;
             while (true) {
                 rc = step(stmt);
                 if (rc == 100) { // SQLITE_ROW
-                    auto row = std::make_shared<std::map<std::string, Value>>();
+                    auto row = gcMake<std::map<std::string, Value>>(GcKind::Map);
                     int n = colCount(stmt);
                     for (int c = 0; c < n; c++) {
                         std::string name = colName(stmt, c) ? colName(stmt, c) : std::to_string(c);
                         int t = colType(stmt, c);
                         if (t == 5) (*row)[name] = Value::Nil();
+                        else if (t == 1 && colInt64) {
+                            long long iv = colInt64(stmt, c);
+                            // Integers a double cannot hold exactly
+                            // come back as bigint, never rounded.
+                            if (iv > 9007199254740992LL || iv < -9007199254740992LL) {
+                                bool ok = false;
+                                (*row)[name] = Value::Big(bigFromString(std::to_string(iv), ok));
+                            } else (*row)[name] = Value::Num((double)iv);
+                        }
                         else if (t == 1 || t == 2) (*row)[name] = Value::Num(colDouble(stmt, c));
                         else {
                             const unsigned char* txt = colText(stmt, c);
@@ -8540,8 +10161,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 }
             }
             finalize(stmt);
-            params.clear(); // parameters bind to the first statement only
         }
+        if (paramOffset < params.size())
+            throw RuntimeError(0, "sqlite_exec: too many parameters — the SQL used " +
+                std::to_string(paramOffset) + " of " + std::to_string(params.size()) +
+                " values (one per ? placeholder)");
         return Value::Arr(rows);
 #endif
     });
@@ -8786,6 +10410,7 @@ private:
                 if (!check(Tok::RParen)) {
                     do {
                         Param p;
+                        if (match(Tok::DotDotDot)) p.variadic = true;
                         p.name = expect(Tok::Ident, "expected param").lexeme;
                         if (match(Tok::Colon)) p.type = expect(Tok::Ident, "type").lexeme;
                         if (match(Tok::Define)) p.defaultValue = expression();
@@ -8802,7 +10427,7 @@ private:
                     ss.push_back(std::make_shared<ReturnStmt>(e, fname.line));
                     body = std::make_shared<BlockStmt>(std::move(ss), fname.line);
                 }
-                auto fn = std::make_shared<Function>();
+                auto fn = gcMake<Function>(GcKind::Func);
                 fn->name = fname.lexeme;
                 fn->params = std::move(params);
                 fn->body = body;
@@ -8859,6 +10484,7 @@ private:
                 if (!check(Tok::RParen)) {
                     do {
                         Param p;
+                        if (match(Tok::DotDotDot)) p.variadic = true;
                         p.name = expect(Tok::Ident, "expected param").lexeme;
                         if (match(Tok::Colon)) p.type = expect(Tok::Ident, "type").lexeme;
                         if (match(Tok::Define)) p.defaultValue = expression();
@@ -8875,7 +10501,7 @@ private:
                     ss.push_back(std::make_shared<ReturnStmt>(e, mname.line));
                     body = std::make_shared<BlockStmt>(std::move(ss), mname.line);
                 }
-                auto fn = std::make_shared<Function>();
+                auto fn = gcMake<Function>(GcKind::Func);
                 fn->name = mname.lexeme;
                 fn->params = std::move(params);
                 fn->body = body;
@@ -8952,10 +10578,13 @@ private:
         bool ok = true;
         if (!check(Tok::RParen)) {
             while (true) {
+                bool variadic = false;
+                if (check(Tok::DotDotDot)) { advance(); variadic = true; }
                 if (!check(Tok::Ident)) { ok = false; break; }
                 Token pn = advance();
                 Param p;
                 p.name = pn.lexeme;
+                p.variadic = variadic;
                 if (check(Tok::Colon)) {
                     advance();
                     if (!check(Tok::Ident)) { ok = false; break; }
@@ -9551,8 +11180,12 @@ private:
                 if (!check(Tok::RParen)) {
                     do {
                         CallArg arg;
+                        if (check(Tok::DotDotDot)) {
+                            advance();
+                            arg.spread = true;
+                            arg.expr = expression();
                         // named: ident := expr
-                        if (check(Tok::Ident) && pos + 1 < toks.size() && toks[pos + 1].type == Tok::Define) {
+                        } else if (check(Tok::Ident) && pos + 1 < toks.size() && toks[pos + 1].type == Tok::Define) {
                             arg.name = advance().lexeme;
                             advance(); // :=
                             arg.expr = expression();
@@ -9574,6 +11207,12 @@ private:
     ExprPtr primary() {
         if (check(Tok::Number)) {
             Token t = advance();
+            if (t.big) {
+                bool ok = false;
+                BigInt bv = bigFromString(t.lexeme, ok);
+                if (!ok) throw ParseError(t.line, "bigint literal is too large (over 100000 digits)");
+                return std::make_shared<LiteralExpr>(Value::Big(std::move(bv)), t.line);
+            }
             return std::make_shared<LiteralExpr>(Value::Num(t.num), t.line);
         }
         if (check(Tok::String)) {
@@ -9705,10 +11344,13 @@ private:
             bool ok = true;
             if (!check(Tok::RParen)) {
                 while (true) {
+                    bool variadic = false;
+                    if (check(Tok::DotDotDot)) { advance(); variadic = true; }
                     if (!check(Tok::Ident)) { ok = false; break; }
                     Token name = advance();
                     Param p;
                     p.name = name.lexeme;
+                    p.variadic = variadic;
                     if (check(Tok::Colon)) {
                         advance();
                         if (!check(Tok::Ident)) { ok = false; break; }
@@ -9935,6 +11577,8 @@ private:
 // back to it last, so the std/ folder that sits beside the binary works
 // from any project folder — no copying std/ or running from the repo root.
 static std::string g_exeDir;
+static std::map<std::string, std::string> g_embeddedFiles;
+static std::string g_embeddedMain;
 
 static bool isRegularFile(const std::string& p) {
     struct stat st;
@@ -10013,6 +11657,46 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
         }
     }
 
+    // Standalone apps carry their modules inside the executable.
+    if (g_embeddedFiles.count(path)) {
+        auto cached = moduleCache.find(path);
+        if (cached != moduleCache.end()) return cached->second;
+        if (loadingModules.count(path))
+            throw RuntimeError(line, "circular import of module '" + path + "'");
+        EnvPtr modEnv = gcMake<Env>(GcKind::Env, builtins);
+        dirStack.push_back(".");
+        fileStack.push_back(path);
+        loadingModules.insert(path);
+        try {
+            Lexer lex(g_embeddedFiles[path]);
+            Parser parser(lex.scan());
+            auto prog = parser.parseProgram();
+            size_t deferMark = defers.size();
+            try {
+                for (auto& st : prog) st->exec(modEnv, *this);
+            } catch (...) {
+                while (defers.size() > deferMark) {
+                    auto d = defers.back(); defers.pop_back();
+                    try { d.second->exec(d.first, *this); } catch (...) {}
+                }
+                throw;
+            }
+            while (defers.size() > deferMark) {
+                auto d = defers.back(); defers.pop_back();
+                d.second->exec(d.first, *this);
+            }
+        } catch (...) {
+            dirStack.pop_back(); fileStack.pop_back();
+            loadingModules.erase(path);
+            throw;
+        }
+        dirStack.pop_back(); fileStack.pop_back();
+        loadingModules.erase(path);
+        moduleCache[path] = modEnv;
+        modulePaths[modEnv.get()] = path;
+        return modEnv;
+    }
+
     std::string full;
     for (const std::string& c : candidates) {
         if (!isRegularFile(c)) continue; // a folder is not a module
@@ -10050,7 +11734,7 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
     if (slash != std::string::npos && slash > 0) dir = full.substr(0, slash);
     else if (slash == 0) dir = "/";
 
-    EnvPtr modEnv = std::make_shared<Env>(builtins);
+    EnvPtr modEnv = gcMake<Env>(GcKind::Env, builtins);
     dirStack.push_back(dir);
     fileStack.push_back(full);
     loadingModules.insert(full);
@@ -10058,7 +11742,25 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
         Lexer lex(src);
         Parser parser(lex.scan());
         auto prog = parser.parseProgram();
-        for (auto& s : prog) s->exec(modEnv, *this);
+        {
+            size_t deferMark = defers.size();
+            try {
+                for (auto& s : prog) s->exec(modEnv, *this);
+            } catch (...) {
+                while (defers.size() > deferMark) {
+                    auto d = defers.back(); defers.pop_back();
+                    try { d.second->exec(d.first, *this); } catch (...) {}
+                }
+                throw;
+            }
+            std::exception_ptr deferError = nullptr;
+            while (defers.size() > deferMark) {
+                auto d = defers.back(); defers.pop_back();
+                try { d.second->exec(d.first, *this); }
+                catch (...) { if (!deferError) deferError = std::current_exception(); }
+            }
+            if (deferError) std::rethrow_exception(deferError);
+        }
     } catch (const ParseError& e) {
         loadingModules.erase(full);
         dirStack.pop_back();
@@ -10486,6 +12188,882 @@ static std::string formatSource(const std::string& src) {
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Standalone apps: `vela build app.vel --name MyApp [--icon icon.png]`
+// copies this executable and appends a bundle holding the program and
+// every file it imports (imports rewritten to bundle keys). Running
+// the copy finds the bundle in its own tail and runs the program —
+// no Vela install, no std/ folder, works from any folder.
+// ---------------------------------------------------------------------------
+static std::string readWholeFile(const std::string& path, bool& ok) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { ok = false; return ""; }
+    std::stringstream ss; ss << in.rdbuf();
+    ok = true;
+    return ss.str();
+}
+
+// If this executable carries an app bundle, load it and return true.
+static bool loadEmbeddedApp(const std::string& exePath) {
+    bool ok = false;
+    std::string bytes = readWholeFile(exePath, ok);
+    if (!ok || bytes.size() < 32) return false;
+    const std::string marker = "\nVELA-APP-END ";
+    size_t at = bytes.rfind(marker);
+    if (at == std::string::npos) return false;
+    long long payloadLen = std::atoll(bytes.c_str() + at + marker.size());
+    if (payloadLen <= 0 || (size_t)payloadLen > at) return false;
+    std::string payload = bytes.substr(at - (size_t)payloadLen, (size_t)payloadLen);
+    if (payload.rfind("VELAAPP1\n", 0) != 0) return false;
+    size_t pos = 9;
+    while (pos < payload.size()) {
+        size_t nl = payload.find('\n', pos);
+        if (nl == std::string::npos) break;
+        std::string header = payload.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (header.rfind("main ", 0) == 0) {
+            g_embeddedMain = header.substr(5);
+        } else if (header.rfind("file ", 0) == 0) {
+            size_t sp = header.rfind(' ');
+            if (sp == std::string::npos) return false;
+            std::string key = header.substr(5, sp - 5);
+            long long len = std::atoll(header.c_str() + sp + 1);
+            if (len < 0 || pos + (size_t)len > payload.size()) return false;
+            g_embeddedFiles[key] = payload.substr(pos, (size_t)len);
+            pos += (size_t)len;
+            if (pos < payload.size() && payload[pos] == '\n') pos++;
+        } else {
+            return false;
+        }
+    }
+    return !g_embeddedMain.empty() &&
+           g_embeddedFiles.count(g_embeddedMain) > 0;
+}
+
+static std::vector<std::string> importPathsIn(const std::string& src) {
+    std::vector<std::string> out;
+    try {
+        Lexer lex(src);
+        auto toks = lex.scan();
+        for (size_t i = 0; i < toks.size(); i++) {
+            if (toks[i].type != Tok::Import) continue;
+            for (size_t j = i + 1; j < toks.size() && j < i + 12; j++) {
+                if (toks[j].type == Tok::String) { out.push_back(toks[j].str); break; }
+                if (toks[j].type == Tok::Semi) break;
+            }
+        }
+    } catch (const ParseError&) {
+        // The build step reports the parse error itself.
+    }
+    return out;
+}
+
+static int buildApp(int argc, char** argv) {
+    // vela build <app.vel> [--name Name] [--icon icon.png] [-o path]
+    std::string appPath, name, icon, outPath;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--name" && i + 1 < argc) name = argv[++i];
+        else if (a == "--icon" && i + 1 < argc) icon = argv[++i];
+        else if (a == "-o" && i + 1 < argc) outPath = argv[++i];
+        else if (appPath.empty()) appPath = a;
+        else {
+            std::cerr << "error: unexpected argument '" << a << "'\n";
+            return 1;
+        }
+    }
+    if (appPath.empty()) {
+        std::cerr << "error: vela build needs a program: "
+                     "vela build app.vel --name MyApp [--icon icon.png]\n";
+        return 1;
+    }
+    bool ok = false;
+    std::string mainSrc = readWholeFile(appPath, ok);
+    if (!ok) {
+        std::cerr << "error: cannot open " << appPath << "\n";
+        return 1;
+    }
+    if (name.empty()) {
+        std::string base = appPath;
+        size_t slash = base.find_last_of("/\\");
+        if (slash != std::string::npos) base = base.substr(slash + 1);
+        size_t dot = base.rfind('.');
+        if (dot != std::string::npos) base = base.substr(0, dot);
+        name = base;
+    }
+    if (outPath.empty()) outPath = name;
+#if defined(_WIN32)
+    if (outPath.size() < 4 || outPath.substr(outPath.size() - 4) != ".exe")
+        outPath += ".exe";
+#endif
+
+    // Collect the program and everything it imports, transitively.
+    // Each file gets a bundle key; import lines are rewritten to it.
+    std::map<std::string, std::string> bundle;       // key -> source
+    std::map<std::string, std::string> keyForFile;   // canonical -> key
+    std::vector<std::pair<std::string, std::string>> queue; // file, dir
+    auto dirOf = [](const std::string& p) {
+        size_t slash = p.find_last_of('/');
+        return slash == std::string::npos ? std::string(".")
+                                          : p.substr(0, slash);
+    };
+    std::string mainFull = canonicalPath(appPath);
+    keyForFile[mainFull] = "bundle/main.vel";
+    queue.push_back({mainFull, dirOf(mainFull)});
+    size_t nextKey = 0;
+    while (!queue.empty()) {
+        auto [file, dir] = queue.back();
+        queue.pop_back();
+        std::string key = keyForFile[file];
+        if (bundle.count(key)) continue;
+        bool readOk = false;
+        std::string src = readWholeFile(file, readOk);
+        if (!readOk) {
+            std::cerr << "error: cannot read " << file << "\n";
+            return 1;
+        }
+        // Parse-check every bundled file before shipping it.
+        try {
+            Lexer lex(src); Parser parser(lex.scan()); parser.parseProgram();
+        } catch (const ParseError& e) {
+            std::cerr << "error: " << file << " line " << e.line << ": "
+                      << e.what() << "\n";
+            return 1;
+        }
+        for (const std::string& imp : importPathsIn(src)) {
+            std::vector<std::string> candidates;
+            if (!imp.empty() && imp[0] == '/') candidates.push_back(imp);
+            else {
+                candidates.push_back(dir + "/" + imp);
+                candidates.push_back(imp);
+                if (const char* vp = std::getenv("VELA_PATH")) {
+                    std::string rest = vp;
+                    while (!rest.empty()) {
+                        size_t colon = rest.find(':');
+                        std::string d = rest.substr(0, colon);
+                        if (!d.empty()) candidates.push_back(d + "/" + imp);
+                        if (colon == std::string::npos) break;
+                        rest = rest.substr(colon + 1);
+                    }
+                }
+                if (!g_exeDir.empty()) candidates.push_back(g_exeDir + "/" + imp);
+                candidates.push_back("packages/" + imp);
+            }
+            std::string found;
+            for (auto& c : candidates)
+                if (isRegularFile(c)) { found = canonicalPath(c); break; }
+            if (found.empty()) {
+                std::cerr << "error: " << file << " imports '" << imp
+                          << "' but that file was not found\n";
+                return 1;
+            }
+            if (!keyForFile.count(found)) {
+                keyForFile[found] =
+                    "bundle/mod" + std::to_string(nextKey++) + ".vel";
+                queue.push_back({found, dirOf(found)});
+            }
+            // Rewrite this import line to the bundle key.
+            std::string quoted = "\"" + imp + "\"";
+            std::string replacement = "\"" + keyForFile[found] + "\"";
+            size_t pos = 0;
+            while ((pos = src.find(quoted, pos)) != std::string::npos) {
+                size_t lineStart = src.rfind('\n', pos);
+                std::string line = src.substr(
+                    lineStart == std::string::npos ? 0 : lineStart + 1,
+                    pos - (lineStart == std::string::npos ? 0 : lineStart + 1));
+                if (line.find("import") != std::string::npos) {
+                    src.replace(pos, quoted.size(), replacement);
+                    pos += replacement.size();
+                } else {
+                    pos += quoted.size();
+                }
+            }
+        }
+        bundle[key] = src;
+    }
+
+    std::string payload = "VELAAPP1\nmain bundle/main.vel\n";
+    for (auto& kv : bundle) {
+        payload += "file " + kv.first + " " +
+                   std::to_string(kv.second.size()) + "\n";
+        payload += kv.second;
+        payload += "\n";
+    }
+
+    // Copy this executable (minus any bundle it already carries).
+    std::string selfPath = argv[0] ? argv[0] : "vela";
+#if defined(__linux__)
+    { char buf[4096]; ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+      if (n > 0) { buf[n] = '\0'; selfPath = buf; } }
+#endif
+    bool selfOk = false;
+    std::string selfBytes = readWholeFile(selfPath, selfOk);
+    if (!selfOk) {
+        std::cerr << "error: cannot read the vela executable at " << selfPath << "\n";
+        return 1;
+    }
+    {
+        const std::string marker = "\nVELA-APP-END ";
+        size_t at = selfBytes.rfind(marker);
+        if (at != std::string::npos) {
+            long long len = std::atoll(selfBytes.c_str() + at + marker.size());
+            if (len > 0 && (size_t)len <= at &&
+                selfBytes.compare(at - (size_t)len, 9, "VELAAPP1\n") == 0)
+                selfBytes = selfBytes.substr(0, at - (size_t)len);
+        }
+    }
+    {
+        std::ofstream out(outPath, std::ios::binary);
+        if (!out) {
+            std::cerr << "error: cannot write " << outPath << "\n";
+            return 1;
+        }
+        out << selfBytes << payload
+            << "\nVELA-APP-END " << payload.size() << "\n";
+        if (!out) {
+            std::cerr << "error: writing " << outPath << " failed\n";
+            return 1;
+        }
+    }
+#if !defined(_WIN32)
+    ::chmod(outPath.c_str(), 0755);
+#endif
+    std::cout << "built " << outPath << " (" << bundle.size()
+              << " Vela files inside, runs without a Vela install)\n";
+
+    if (!icon.empty()) {
+        bool iconOk = false;
+        std::string iconBytes = readWholeFile(icon, iconOk);
+        if (!iconOk) {
+            std::cerr << "error: cannot open icon " << icon << "\n";
+            return 1;
+        }
+#if defined(__linux__)
+        std::string iconOut = outPath + ".png";
+        { std::ofstream o(iconOut, std::ios::binary); o << iconBytes; }
+        std::string absOut = canonicalPath(outPath);
+        std::string absIcon = canonicalPath(iconOut);
+        std::string desktopPath = outPath + ".desktop";
+        std::ofstream desk(desktopPath);
+        desk << "[Desktop Entry]\nType=Application\nName=" << name
+             << "\nExec=" << absOut << "\nIcon=" << absIcon
+             << "\nTerminal=false\nCategories=Utility;\n";
+        ::chmod(desktopPath.c_str(), 0755);
+        std::cout << "icon: " << iconOut << " + " << desktopPath
+                  << " (double-click the .desktop file; move both "
+                     "together if you move the app)\n";
+#elif defined(_WIN32)
+        std::cout << "icon note: Windows .exe icons are set with a "
+                     "resource editor (e.g. Resource Hacker) or at "
+                     "compile time with windres; the app itself is "
+                     "ready. See docs.\n";
+#else
+        std::cout << "icon note: on macOS, wrap the app in a .app "
+                     "folder with Contents/Resources and an "
+                     "Info.plist naming the icon. See docs.\n";
+#endif
+    }
+#if !defined(_WIN32)
+    if (outPath.size() >= 4 && outPath.substr(outPath.size() - 4) == ".exe")
+        std::cout << "note: this is a " 
+#if defined(__APPLE__)
+                  << "macOS"
+#else
+                  << "Linux"
+#endif
+                  << " program with an .exe name — it will not run on "
+                     "Windows. Build on Windows (or cross-compile "
+                     "vela.cpp with mingw-w64) for a real Windows .exe; "
+                     "then `vela build` there makes Windows apps.\n";
+#endif
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Language server: `vela lsp` speaks LSP over stdio for editors.
+// Diagnostics (parse errors with the same plain hints), completion
+// (keywords, builtins, names in the file, std module members after
+// "Alias."), document symbols, formatting, hover. Full-document sync.
+// ---------------------------------------------------------------------------
+struct LspJson {
+    enum Kind { Null, Bool, Num, Str, Arr, Obj } kind = Null;
+    bool b = false;
+    double n = 0;
+    std::string s;
+    std::vector<LspJson> arr;
+    std::vector<std::pair<std::string, LspJson>> obj;
+    static LspJson str(const std::string& v) { LspJson j; j.kind = Str; j.s = v; return j; }
+    static LspJson num(double v) { LspJson j; j.kind = Num; j.n = v; return j; }
+    static LspJson boolean(bool v) { LspJson j; j.kind = Bool; j.b = v; return j; }
+    static LspJson array() { LspJson j; j.kind = Arr; return j; }
+    static LspJson object() { LspJson j; j.kind = Obj; return j; }
+    const LspJson* get(const std::string& key) const {
+        if (kind != Obj) return nullptr;
+        for (auto& kv : obj) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+    std::string getStr(const std::string& key, const std::string& fallback = "") const {
+        const LspJson* v = get(key);
+        return v && v->kind == Str ? v->s : fallback;
+    }
+    void set(const std::string& key, LspJson value) {
+        obj.push_back({key, std::move(value)});
+    }
+};
+
+static void lspWriteJson(std::string& out, const LspJson& j) {
+    switch (j.kind) {
+        case LspJson::Null: out += "null"; break;
+        case LspJson::Bool: out += j.b ? "true" : "false"; break;
+        case LspJson::Num: {
+            if (j.n == std::floor(j.n) && std::abs(j.n) < 1e15)
+                out += std::to_string((long long)j.n);
+            else out += numToString(j.n);
+            break;
+        }
+        case LspJson::Str: {
+            out += '"';
+            for (unsigned char c : j.s) {
+                switch (c) {
+                    case '"': out += "\\\""; break;
+                    case '\\': out += "\\\\"; break;
+                    case '\n': out += "\\n"; break;
+                    case '\r': out += "\\r"; break;
+                    case '\t': out += "\\t"; break;
+                    default:
+                        if (c < 0x20) {
+                            char buf[8];
+                            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                            out += buf;
+                        } else out += (char)c;
+                }
+            }
+            out += '"';
+            break;
+        }
+        case LspJson::Arr: {
+            out += '[';
+            for (size_t i = 0; i < j.arr.size(); i++) {
+                if (i) out += ',';
+                lspWriteJson(out, j.arr[i]);
+            }
+            out += ']';
+            break;
+        }
+        case LspJson::Obj: {
+            out += '{';
+            for (size_t i = 0; i < j.obj.size(); i++) {
+                if (i) out += ',';
+                lspWriteJson(out, LspJson::str(j.obj[i].first));
+                out += ':';
+                lspWriteJson(out, j.obj[i].second);
+            }
+            out += '}';
+            break;
+        }
+    }
+}
+
+struct LspParser {
+    const std::string& s;
+    size_t pos = 0;
+    explicit LspParser(const std::string& text) : s(text) {}
+    void ws() { while (pos < s.size() && std::isspace((unsigned char)s[pos])) pos++; }
+    bool eat(char c) {
+        ws();
+        if (pos < s.size() && s[pos] == c) { pos++; return true; }
+        return false;
+    }
+    std::string parseString() {
+        std::string out;
+        if (!eat('"')) return out;
+        while (pos < s.size() && s[pos] != '"') {
+            char c = s[pos++];
+            if (c == '\\' && pos < s.size()) {
+                char e = s[pos++];
+                switch (e) {
+                    case 'n': out += '\n'; break;
+                    case 't': out += '\t'; break;
+                    case 'r': out += '\r'; break;
+                    case 'b': out += '\b'; break;
+                    case 'f': out += '\f'; break;
+                    case 'u': {
+                        unsigned code = 0;
+                        for (int i = 0; i < 4 && pos < s.size(); i++) {
+                            char h = s[pos++];
+                            code *= 16;
+                            if (h >= '0' && h <= '9') code += h - '0';
+                            else if (h >= 'a' && h <= 'f') code += h - 'a' + 10;
+                            else if (h >= 'A' && h <= 'F') code += h - 'A' + 10;
+                        }
+                        if (code >= 0xD800 && code <= 0xDBFF &&
+                            pos + 6 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
+                            pos += 2;
+                            unsigned low = 0;
+                            for (int i = 0; i < 4 && pos < s.size(); i++) {
+                                char h = s[pos++];
+                                low *= 16;
+                                if (h >= '0' && h <= '9') low += h - '0';
+                                else if (h >= 'a' && h <= 'f') low += h - 'a' + 10;
+                                else if (h >= 'A' && h <= 'F') low += h - 'A' + 10;
+                            }
+                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                        }
+                        if (code < 0x80) out += (char)code;
+                        else if (code < 0x800) {
+                            out += (char)(0xC0 | (code >> 6));
+                            out += (char)(0x80 | (code & 0x3F));
+                        } else if (code < 0x10000) {
+                            out += (char)(0xE0 | (code >> 12));
+                            out += (char)(0x80 | ((code >> 6) & 0x3F));
+                            out += (char)(0x80 | (code & 0x3F));
+                        } else {
+                            out += (char)(0xF0 | (code >> 18));
+                            out += (char)(0x80 | ((code >> 12) & 0x3F));
+                            out += (char)(0x80 | ((code >> 6) & 0x3F));
+                            out += (char)(0x80 | (code & 0x3F));
+                        }
+                        break;
+                    }
+                    default: out += e; break;
+                }
+            } else out += c;
+        }
+        if (pos < s.size()) pos++; // closing quote
+        return out;
+    }
+    LspJson parse() {
+        ws();
+        if (pos >= s.size()) return LspJson();
+        char c = s[pos];
+        if (c == '{') {
+            pos++;
+            LspJson j = LspJson::object();
+            if (eat('}')) return j;
+            while (true) {
+                std::string key = parseString();
+                eat(':');
+                j.set(key, parse());
+                if (eat('}')) break;
+                eat(',');
+            }
+            return j;
+        }
+        if (c == '[') {
+            pos++;
+            LspJson j = LspJson::array();
+            if (eat(']')) return j;
+            while (true) {
+                j.arr.push_back(parse());
+                if (eat(']')) break;
+                eat(',');
+            }
+            return j;
+        }
+        if (c == '"') return LspJson::str(parseString());
+        if (s.compare(pos, 4, "true") == 0) { pos += 4; return LspJson::boolean(true); }
+        if (s.compare(pos, 5, "false") == 0) { pos += 5; return LspJson::boolean(false); }
+        if (s.compare(pos, 4, "null") == 0) { pos += 4; return LspJson(); }
+        const char* begin = s.c_str() + pos;
+        char* end = nullptr;
+        double v = std::strtod(begin, &end);
+        if (end) pos += (size_t)(end - begin);
+        return LspJson::num(v);
+    }
+};
+
+static void lspSend(const LspJson& j) {
+    std::string body;
+    lspWriteJson(body, j);
+    std::cout << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+    std::cout.flush();
+}
+
+static std::vector<std::string> lspLines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::string cur;
+    for (char c : text) {
+        if (c == '\n') { lines.push_back(cur); cur.clear(); }
+        else if (c != '\r') cur += c;
+    }
+    lines.push_back(cur);
+    return lines;
+}
+
+// Top-level names a file declares: name(args) ==>, name :=, name <-,
+// record/enum/trait Name. Line-based on purpose: works mid-typing.
+static std::vector<std::pair<std::string, int>> lspDeclaredNames(
+        const std::string& text) {
+    std::vector<std::pair<std::string, int>> out;
+    auto lines = lspLines(text);
+    for (size_t i = 0; i < lines.size(); i++) {
+        const std::string& line = lines[i];
+        if (line.empty() || line[0] == ' ' || line[0] == '\t') continue;
+        size_t p = 0;
+        auto word = [&]() {
+            size_t start = p;
+            while (p < line.size() &&
+                   (std::isalnum((unsigned char)line[p]) || line[p] == '_')) p++;
+            return line.substr(start, p - start);
+        };
+        std::string first = word();
+        if (first.empty()) continue;
+        if (first == "record" || first == "enum" || first == "trait") {
+            while (p < line.size() && line[p] == ' ') p++;
+            std::string name = word();
+            if (!name.empty()) out.push_back({name, (int)i});
+            continue;
+        }
+        std::string rest = p < line.size() ? line.substr(p) : "";
+        size_t q = rest.find_first_not_of(" \t");
+        std::string tail = q == std::string::npos ? "" : rest.substr(q);
+        if (tail.rfind("(", 0) == 0 || tail.rfind(":=", 0) == 0 ||
+            tail.rfind("<-", 0) == 0)
+            out.push_back({first, (int)i});
+    }
+    return out;
+}
+
+static int runLsp() {
+    std::map<std::string, std::string> docs; // uri -> text
+    bool shutdown = false;
+
+    auto publishDiagnostics = [&](const std::string& uri) {
+        LspJson note = LspJson::object();
+        note.set("jsonrpc", LspJson::str("2.0"));
+        note.set("method", LspJson::str("textDocument/publishDiagnostics"));
+        LspJson params = LspJson::object();
+        params.set("uri", LspJson::str(uri));
+        LspJson diags = LspJson::array();
+        auto it = docs.find(uri);
+        if (it != docs.end()) {
+            try {
+                Lexer lex(it->second);
+                Parser parser(lex.scan());
+                parser.parseProgram();
+            } catch (const ParseError& e) {
+                auto lines = lspLines(it->second);
+                int lineNo = std::max(0, e.line - 1);
+                int lineLen = lineNo < (int)lines.size()
+                                  ? (int)lines[lineNo].size() : 0;
+                LspJson range = LspJson::object();
+                LspJson start = LspJson::object();
+                start.set("line", LspJson::num(lineNo));
+                start.set("character", LspJson::num(0));
+                LspJson end = LspJson::object();
+                end.set("line", LspJson::num(lineNo));
+                end.set("character", LspJson::num(lineLen));
+                range.set("start", start);
+                range.set("end", end);
+                std::string message = e.what();
+                std::string hint = hintFor(message);
+                if (!hint.empty()) message += "\nHow to fix: " + hint;
+                LspJson diag = LspJson::object();
+                diag.set("range", range);
+                diag.set("severity", LspJson::num(1));
+                diag.set("source", LspJson::str("vela"));
+                diag.set("message", LspJson::str(message));
+                diags.arr.push_back(diag);
+            }
+        }
+        params.set("diagnostics", diags);
+        note.set("params", params);
+        lspSend(note);
+    };
+
+    std::string headerLine;
+    while (true) {
+        long long contentLength = -1;
+        while (std::getline(std::cin, headerLine)) {
+            if (!headerLine.empty() && headerLine.back() == '\r')
+                headerLine.pop_back();
+            if (headerLine.empty()) break;
+            if (headerLine.rfind("Content-Length:", 0) == 0)
+                contentLength = std::atoll(headerLine.c_str() + 15);
+        }
+        if (std::cin.eof() || contentLength < 0) return shutdown ? 0 : 1;
+        std::string body((size_t)contentLength, '\0');
+        std::cin.read(&body[0], contentLength);
+        if (std::cin.gcount() < contentLength) return 1;
+        LspParser parser(body);
+        LspJson msg = parser.parse();
+        std::string method = msg.getStr("method");
+        const LspJson* id = msg.get("id");
+        const LspJson* params = msg.get("params");
+
+        auto reply = [&](LspJson result) {
+            if (!id) return;
+            LspJson r = LspJson::object();
+            r.set("jsonrpc", LspJson::str("2.0"));
+            r.set("id", *id);
+            r.set("result", std::move(result));
+            lspSend(r);
+        };
+        auto replyError = [&](int code, const std::string& message) {
+            if (!id) return;
+            LspJson r = LspJson::object();
+            r.set("jsonrpc", LspJson::str("2.0"));
+            r.set("id", *id);
+            LspJson err = LspJson::object();
+            err.set("code", LspJson::num(code));
+            err.set("message", LspJson::str(message));
+            r.set("error", err);
+            lspSend(r);
+        };
+
+        if (method == "initialize") {
+            LspJson caps = LspJson::object();
+            caps.set("textDocumentSync", LspJson::num(1)); // full
+            LspJson completion = LspJson::object();
+            LspJson triggers = LspJson::array();
+            triggers.arr.push_back(LspJson::str("."));
+            completion.set("triggerCharacters", triggers);
+            caps.set("completionProvider", completion);
+            caps.set("documentSymbolProvider", LspJson::boolean(true));
+            caps.set("documentFormattingProvider", LspJson::boolean(true));
+            caps.set("hoverProvider", LspJson::boolean(true));
+            LspJson serverInfo = LspJson::object();
+            serverInfo.set("name", LspJson::str("vela lsp"));
+            serverInfo.set("version", LspJson::str("1.1.0"));
+            LspJson result = LspJson::object();
+            result.set("capabilities", caps);
+            result.set("serverInfo", serverInfo);
+            reply(result);
+        } else if (method == "initialized" || method == "$/cancelRequest") {
+            // no reply
+        } else if (method == "shutdown") {
+            shutdown = true;
+            reply(LspJson());
+        } else if (method == "exit") {
+            return shutdown ? 0 : 1;
+        } else if (method == "textDocument/didOpen" ||
+                   method == "textDocument/didChange" ||
+                   method == "textDocument/didSave") {
+            if (params) {
+                const LspJson* doc = params->get("textDocument");
+                std::string uri = doc ? doc->getStr("uri") : "";
+                std::string text = doc ? doc->getStr("text") : "";
+                if (method == "textDocument/didChange") {
+                    const LspJson* changes = params->get("contentChanges");
+                    if (changes && !changes->arr.empty())
+                        text = changes->arr.back().getStr("text");
+                }
+                if (!uri.empty() && !(method == "textDocument/didSave" &&
+                                      text.empty())) {
+                    docs[uri] = text;
+                    publishDiagnostics(uri);
+                } else if (!uri.empty()) {
+                    publishDiagnostics(uri);
+                }
+            }
+        } else if (method == "textDocument/didClose") {
+            if (params) {
+                const LspJson* doc = params->get("textDocument");
+                std::string uri = doc ? doc->getStr("uri") : "";
+                docs.erase(uri);
+                publishDiagnostics(uri);
+            }
+        } else if (method == "textDocument/completion") {
+            LspJson items = LspJson::array();
+            std::string uri, prefixLine;
+            int lineNo = 0, character = 0;
+            if (params) {
+                const LspJson* doc = params->get("textDocument");
+                uri = doc ? doc->getStr("uri") : "";
+                const LspJson* pos = params->get("position");
+                if (pos) {
+                    const LspJson* l = pos->get("line");
+                    const LspJson* c = pos->get("character");
+                    if (l) lineNo = (int)l->n;
+                    if (c) character = (int)c->n;
+                }
+            }
+            std::string text = docs.count(uri) ? docs[uri] : "";
+            auto lines = lspLines(text);
+            if (lineNo < (int)lines.size())
+                prefixLine = lines[lineNo].substr(
+                    0, std::min(character, (int)lines[lineNo].size()));
+            auto addItem = [&](const std::string& label, int kind,
+                               const std::string& detail) {
+                LspJson item = LspJson::object();
+                item.set("label", LspJson::str(label));
+                item.set("kind", LspJson::num(kind));
+                if (!detail.empty()) item.set("detail", LspJson::str(detail));
+                items.arr.push_back(item);
+            };
+            // "Alias." completes that module's exported names.
+            std::string alias;
+            {
+                size_t dot = prefixLine.rfind('.');
+                if (dot != std::string::npos && dot > 0) {
+                    size_t start = dot;
+                    while (start > 0 &&
+                           (std::isalnum((unsigned char)prefixLine[start - 1]) ||
+                            prefixLine[start - 1] == '_')) start--;
+                    alias = prefixLine.substr(start, dot - start);
+                }
+            }
+            bool aliasDone = false;
+            if (!alias.empty()) {
+                // Find: import "path" as Alias;
+                for (auto& line : lines) {
+                    size_t asAt = line.find(" as " + alias);
+                    size_t q1 = line.find('"');
+                    size_t q2 = q1 == std::string::npos
+                                    ? q1 : line.find('"', q1 + 1);
+                    if (asAt == std::string::npos || q2 == std::string::npos)
+                        continue;
+                    std::string path = line.substr(q1 + 1, q2 - q1 - 1);
+                    std::vector<std::string> candidates = {
+                        path, g_exeDir + "/" + path};
+                    // uri folder + path
+                    std::string uriPath = uri;
+                    if (uriPath.rfind("file://", 0) == 0)
+                        uriPath = uriPath.substr(7);
+                    size_t slash = uriPath.rfind('/');
+                    if (slash != std::string::npos)
+                        candidates.push_back(uriPath.substr(0, slash) + "/" + path);
+                    for (auto& cand : candidates) {
+                        bool ok = false;
+                        std::string modText = readWholeFile(cand, ok);
+                        if (!ok) continue;
+                        for (auto& decl : lspDeclaredNames(modText))
+                            if (decl.first.empty() || decl.first[0] != '_')
+                                addItem(decl.first, 3, path);
+                        aliasDone = true;
+                        break;
+                    }
+                    break;
+                }
+            }
+            if (!aliasDone) {
+                static const char* keywords[] = {
+                    "when", "else", "loop", "repeat", "from", "to",
+                    "through", "in", "bail", "skip", "assert", "is",
+                    "throw", "try", "catch", "record", "new", "match",
+                    "import", "as", "enum", "defer", "by", "until",
+                    "unless", "trait", "impl", "for", "draw", "true",
+                    "false", "nil", "and", "or", "not", nullptr};
+                for (int i = 0; keywords[i]; i++)
+                    addItem(keywords[i], 14, "keyword");
+                Interpreter interp;
+                for (auto& entry : interp.builtins->vars.entries)
+                    addItem(entry.first, 3, "builtin");
+                for (auto& decl : lspDeclaredNames(text))
+                    addItem(decl.first, 6, "this file");
+            }
+            reply(items);
+        } else if (method == "textDocument/documentSymbol") {
+            LspJson symbols = LspJson::array();
+            std::string uri;
+            if (params) {
+                const LspJson* doc = params->get("textDocument");
+                uri = doc ? doc->getStr("uri") : "";
+            }
+            std::string text = docs.count(uri) ? docs[uri] : "";
+            auto lines = lspLines(text);
+            for (auto& decl : lspDeclaredNames(text)) {
+                LspJson range = LspJson::object();
+                LspJson start = LspJson::object();
+                start.set("line", LspJson::num(decl.second));
+                start.set("character", LspJson::num(0));
+                LspJson end = LspJson::object();
+                end.set("line", LspJson::num(decl.second));
+                end.set("character", LspJson::num(
+                    decl.second < (int)lines.size()
+                        ? (int)lines[decl.second].size() : 0));
+                range.set("start", start);
+                range.set("end", end);
+                LspJson sym = LspJson::object();
+                sym.set("name", LspJson::str(decl.first));
+                sym.set("kind", LspJson::num(12));
+                sym.set("range", range);
+                sym.set("selectionRange", range);
+                symbols.arr.push_back(sym);
+            }
+            reply(symbols);
+        } else if (method == "textDocument/formatting") {
+            std::string uri;
+            if (params) {
+                const LspJson* doc = params->get("textDocument");
+                uri = doc ? doc->getStr("uri") : "";
+            }
+            std::string text = docs.count(uri) ? docs[uri] : "";
+            std::string formatted = formatSource(text);
+            LspJson edits = LspJson::array();
+            if (formatted != text) {
+                auto lines = lspLines(text);
+                LspJson range = LspJson::object();
+                LspJson start = LspJson::object();
+                start.set("line", LspJson::num(0));
+                start.set("character", LspJson::num(0));
+                LspJson end = LspJson::object();
+                end.set("line", LspJson::num((int)lines.size()));
+                end.set("character", LspJson::num(0));
+                range.set("start", start);
+                range.set("end", end);
+                LspJson edit = LspJson::object();
+                edit.set("range", range);
+                edit.set("newText", LspJson::str(formatted));
+                edits.arr.push_back(edit);
+            }
+            reply(edits);
+        } else if (method == "textDocument/hover") {
+            std::string uri;
+            int lineNo = 0, character = 0;
+            if (params) {
+                const LspJson* doc = params->get("textDocument");
+                uri = doc ? doc->getStr("uri") : "";
+                const LspJson* pos = params->get("position");
+                if (pos) {
+                    const LspJson* l = pos->get("line");
+                    const LspJson* c = pos->get("character");
+                    if (l) lineNo = (int)l->n;
+                    if (c) character = (int)c->n;
+                }
+            }
+            std::string text = docs.count(uri) ? docs[uri] : "";
+            auto lines = lspLines(text);
+            std::string word;
+            if (lineNo < (int)lines.size()) {
+                const std::string& line = lines[lineNo];
+                int start = std::min(character, (int)line.size());
+                while (start > 0 &&
+                       (std::isalnum((unsigned char)line[start - 1]) ||
+                        line[start - 1] == '_')) start--;
+                int end = start;
+                while (end < (int)line.size() &&
+                       (std::isalnum((unsigned char)line[end]) ||
+                        line[end] == '_')) end++;
+                word = line.substr(start, end - start);
+            }
+            if (word.empty()) {
+                reply(LspJson());
+            } else {
+                std::string detail = "Vela name";
+                Interpreter interp;
+                bool isBuiltin = false;
+                for (auto& entry : interp.builtins->vars.entries)
+                    if (entry.first == word) isBuiltin = true;
+                if (isBuiltin) detail = "Vela builtin function";
+                for (auto& decl : lspDeclaredNames(text))
+                    if (decl.first == word)
+                        detail = "declared in this file, line " +
+                                 std::to_string(decl.second + 1);
+                LspJson contents = LspJson::object();
+                contents.set("kind", LspJson::str("markdown"));
+                contents.set("value", LspJson::str(
+                    "**" + word + "** — " + detail));
+                LspJson result = LspJson::object();
+                result.set("contents", contents);
+                reply(result);
+            }
+        } else if (id) {
+            replyError(-32601, "method not supported by vela lsp: " + method);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     {
         // Folder containing this executable, for the import fallback above.
@@ -10504,6 +13082,21 @@ int main(int argc, char** argv) {
         if (slash != std::string::npos)
             g_exeDir = slash == 0 ? "/" : exe.substr(0, slash);
     }
+    // A standalone app (vela build) runs its bundled program; any
+    // arguments belong to the program.
+    {
+        std::string selfPath = argv[0] ? argv[0] : "";
+#if defined(__linux__)
+        char buf[4096];
+        ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (n > 0) { buf[n] = '\0'; selfPath = buf; }
+#endif
+        if (!selfPath.empty() && loadEmbeddedApp(selfPath)) {
+            for (int i = 1; i < argc; i++) g_programArgs.push_back(argv[i]);
+            return runSource(g_embeddedFiles[g_embeddedMain], false, ".",
+                             g_embeddedMain);
+        }
+    }
     // Verbs: check / test / -e / - (stdin)
     if (argc >= 2) {
         std::string verb = argv[1];
@@ -10512,6 +13105,8 @@ int main(int argc, char** argv) {
             if (!in) return false;
             std::stringstream ss; ss << in.rdbuf(); out = ss.str(); return true;
         };
+        if (verb == "build") return buildApp(argc, argv);
+        if (verb == "lsp") return runLsp();
         if (verb == "fmt") {
             bool checkOnly = false;
             std::vector<std::string> files;
@@ -10554,7 +13149,36 @@ int main(int argc, char** argv) {
             return bad ? 1 : 0;
         }
         if (verb == "pkg") {
+            // Packages: fetch code from outside into packages/, like
+            // pip/npm do — but there is no central Vela registry yet,
+            // so you give the address (a git repo or a .zip/.tar.gz
+            // file). vela.lock records exactly what was fetched.
             std::string sub = argc >= 3 ? argv[2] : "";
+            auto shellQuote = [](const std::string& s) {
+                std::string out = "'";
+                for (char c : s) {
+                    if (c == '\'') out += "'\\''";
+                    else out += c;
+                }
+                return out + "'";
+            };
+            auto runCmd = [&](const std::string& cmd) {
+                return std::system(cmd.c_str());
+            };
+            auto lockAppend = [&](const std::string& name,
+                                  const std::string& source,
+                                  const std::string& revision) {
+                std::string lock;
+                readFile("vela.lock", lock);
+                std::string kept;
+                std::istringstream in(lock);
+                std::string line;
+                while (std::getline(in, line))
+                    if (line.rfind(name + " ", 0) != 0) kept += line + "\n";
+                kept += name + " " + source + " " + revision + "\n";
+                std::ofstream out("vela.lock");
+                out << kept;
+            };
             if (sub == "init") {
                 std::string name = argc >= 4 ? argv[3] : "my-vela-project";
                 if (isRegularFile("vela.toml")) { std::cerr << "error: vela.toml already exists\n"; return 1; }
@@ -10564,33 +13188,209 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (sub == "add") {
-                if (argc < 5) { std::cerr << "error: vela pkg add <name> <local-path>\n"; return 1; }
-                std::string manifest;
-                if (!readFile("vela.toml", manifest)) {
-                    std::cerr << "error: no vela.toml here — run: vela pkg init\n"; return 1;
+                // vela pkg add <git-url|https://...zip> [name]
+                // vela pkg add <name> <local-path>
+                if (argc < 4) {
+                    std::cerr << "error: vela pkg add <git-url> [name]\n"
+                                 "       vela pkg add <name> <local-path>\n";
+                    return 1;
                 }
-                {
+                std::string first = argv[3];
+                bool looksLikeUrl =
+                    first.rfind("http://", 0) == 0 ||
+                    first.rfind("https://", 0) == 0 ||
+                    first.rfind("git@", 0) == 0 ||
+                    first.rfind("file://", 0) == 0 ||
+                    (first.size() > 4 &&
+                     first.substr(first.size() - 4) == ".git");
+                if (!looksLikeUrl) {
+                    if (argc < 5) {
+                        std::cerr << "error: vela pkg add <name> <local-path> "
+                                     "(or give a git/https address)\n";
+                        return 1;
+                    }
+                    std::string manifest;
+                    if (!readFile("vela.toml", manifest)) {
+                        std::cerr << "error: no vela.toml here — run: vela pkg init\n";
+                        return 1;
+                    }
                     struct stat st;
                     if (::stat(argv[4], &st) != 0) {
-                        std::cerr << "error: dependency path does not exist: " << argv[4] << "\n"; return 1;
+                        std::cerr << "error: dependency path does not exist: " << argv[4] << "\n";
+                        return 1;
+                    }
+                    if (manifest.find("[dependencies]") == std::string::npos)
+                        manifest += "\n[dependencies]\n";
+                    manifest += std::string(argv[3]) + " = \"" + argv[4] + "\"\n";
+                    std::ofstream out("vela.toml"); out << manifest;
+                    std::cout << "added " << argv[3] << " = " << argv[4] << "\n";
+                    return 0;
+                }
+                std::string name = argc >= 5 ? argv[4] : "";
+                if (name.empty()) {
+                    std::string base = first;
+                    while (!base.empty() && base.back() == '/') base.pop_back();
+                    size_t slash = base.find_last_of("/:");
+                    if (slash != std::string::npos) base = base.substr(slash + 1);
+                    for (const char* suffix : {".git", ".tar.gz", ".tgz", ".zip"})
+                        if (base.size() > std::strlen(suffix) &&
+                            base.substr(base.size() - std::strlen(suffix)) == suffix)
+                            base = base.substr(0, base.size() - std::strlen(suffix));
+                    name = base;
+                }
+                for (char c : name)
+                    if (!std::isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') {
+                        std::cerr << "error: package name '" << name
+                                  << "' must use letters, digits, - _ .\n";
+                        return 1;
+                    }
+                std::string dest = "packages/" + name;
+                struct stat st;
+                if (::stat(dest.c_str(), &st) == 0) {
+                    std::cerr << "error: " << dest << " already exists — "
+                                 "vela pkg remove " << name << " first, or "
+                                 "vela pkg update " << name << "\n";
+                    return 1;
+                }
+                runCmd("mkdir -p packages");
+                bool isArchive =
+                    first.size() > 4 &&
+                    (first.substr(first.size() - 4) == ".zip" ||
+                     first.substr(first.size() - 7) == ".tar.gz" ||
+                     first.substr(first.size() - 4) == ".tgz");
+                std::string revision = "-";
+                if (isArchive) {
+                    std::string archive = "packages/" + name + ".download";
+                    std::string fetch = "curl -fL --output " + shellQuote(archive) +
+                                        " " + shellQuote(first);
+                    if (runCmd(fetch) != 0) {
+                        std::cerr << "error: downloading " << first
+                                  << " failed (needs curl and network)\n";
+                        return 1;
+                    }
+                    runCmd("mkdir -p " + shellQuote(dest));
+                    std::string unpack = first.size() > 4 &&
+                            first.substr(first.size() - 4) == ".zip"
+                        ? "unzip -q -o " + shellQuote(archive) + " -d " + shellQuote(dest)
+                        : "tar -xzf " + shellQuote(archive) + " -C " + shellQuote(dest);
+                    if (runCmd(unpack) != 0) {
+                        std::cerr << "error: unpacking " << first
+                                  << " failed (needs unzip/tar)\n";
+                        return 1;
+                    }
+                    std::remove(archive.c_str());
+                } else {
+                    std::string clone = "git clone --depth 1 " +
+                                        shellQuote(first) + " " + shellQuote(dest);
+                    if (runCmd(clone) != 0) {
+                        std::cerr << "error: git clone of " << first
+                                  << " failed (needs git and network)\n";
+                        return 1;
+                    }
+                    std::string revFile = dest + "/.vela-revision";
+                    runCmd("git -C " + shellQuote(dest) +
+                           " rev-parse HEAD > " + shellQuote(revFile) + " 2>/dev/null");
+                    std::string rev;
+                    if (readFile(revFile, rev)) {
+                        size_t nl = rev.find('\n');
+                        revision = rev.substr(0, nl);
+                    }
+                    std::remove(revFile.c_str());
+                }
+                lockAppend(name, first, revision);
+                std::cout << "fetched " << name << " into " << dest
+                          << " (recorded in vela.lock)\n"
+                          << "use it: import \"packages/" << name
+                          << "/<file>.vel\" as " << name << ";\n";
+                return 0;
+            }
+            if (sub == "remove") {
+                if (argc < 4) { std::cerr << "error: vela pkg remove <name>\n"; return 1; }
+                std::string name = argv[3];
+                for (char c : name)
+                    if (!std::isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') {
+                        std::cerr << "error: bad package name '" << name << "'\n";
+                        return 1;
+                    }
+                std::string dest = "packages/" + name;
+                struct stat st;
+                if (::stat(dest.c_str(), &st) != 0) {
+                    std::cerr << "error: no package at " << dest << "\n";
+                    return 1;
+                }
+                runCmd("rm -rf " + shellQuote(dest));
+                std::string lock;
+                if (readFile("vela.lock", lock)) {
+                    std::string kept;
+                    std::istringstream in(lock);
+                    std::string line;
+                    while (std::getline(in, line))
+                        if (line.rfind(name + " ", 0) != 0) kept += line + "\n";
+                    std::ofstream out("vela.lock");
+                    out << kept;
+                }
+                std::cout << "removed " << name << "\n";
+                return 0;
+            }
+            if (sub == "update") {
+                std::string only = argc >= 4 ? argv[3] : "";
+                std::string lock;
+                if (!readFile("vela.lock", lock) || lock.empty()) {
+                    std::cerr << "error: nothing in vela.lock to update\n";
+                    return 1;
+                }
+                std::istringstream in(lock);
+                std::string line;
+                int updated = 0, failed = 0;
+                while (std::getline(in, line)) {
+                    std::istringstream parts(line);
+                    std::string name, source, revision;
+                    if (!(parts >> name >> source >> revision)) continue;
+                    if (!only.empty() && only != name) continue;
+                    std::string dest = "packages/" + name;
+                    struct stat st;
+                    if (::stat((dest + "/.git").c_str(), &st) != 0) {
+                        std::cout << name << ": not a git package, "
+                                     "remove and add it again to update\n";
+                        continue;
+                    }
+                    if (runCmd("git -C " + shellQuote(dest) + " pull --ff-only") == 0) {
+                        std::string revFile = dest + "/.vela-revision";
+                        runCmd("git -C " + shellQuote(dest) +
+                               " rev-parse HEAD > " + shellQuote(revFile) + " 2>/dev/null");
+                        std::string rev;
+                        if (readFile(revFile, rev))
+                            lockAppend(name, source, rev.substr(0, rev.find('\n')));
+                        std::remove(revFile.c_str());
+                        updated++;
+                    } else {
+                        std::cerr << "error: updating " << name << " failed\n";
+                        failed++;
                     }
                 }
-                if (manifest.find("[dependencies]") == std::string::npos)
-                    manifest += "\n[dependencies]\n";
-                manifest += std::string(argv[3]) + " = \"" + argv[4] + "\"\n";
-                std::ofstream out("vela.toml"); out << manifest;
-                std::cout << "added " << argv[3] << " = " << argv[4] << "\n";
-                return 0;
+                std::cout << updated << " updated, " << failed << " failed\n";
+                return failed ? 1 : 0;
             }
             if (sub == "list") {
-                std::string manifest;
-                if (!readFile("vela.toml", manifest)) {
-                    std::cerr << "error: no vela.toml here — run: vela pkg init\n"; return 1;
+                std::string lock;
+                bool any = false;
+                if (readFile("vela.lock", lock) && !lock.empty()) {
+                    std::cout << "fetched packages (vela.lock):\n" << lock;
+                    any = true;
                 }
-                std::cout << manifest;
+                std::string manifest;
+                if (readFile("vela.toml", manifest)) {
+                    std::cout << manifest;
+                    any = true;
+                }
+                if (!any)
+                    std::cout << "no packages yet — vela pkg add <git-url>\n";
                 return 0;
             }
-            std::cerr << "error: vela pkg init [name] | vela pkg add <name> <local-path> | vela pkg list\n";
+            std::cerr << "error: vela pkg init [name]\n"
+                         "       vela pkg add <git-url|archive-url> [name]\n"
+                         "       vela pkg add <name> <local-path>\n"
+                         "       vela pkg list | update [name] | remove <name>\n";
             return 1;
         }
         if (verb == "check") {
@@ -10706,6 +13506,8 @@ int main(int argc, char** argv) {
                       << "  vela -                     run a program read from stdin\n"
                       << "  vela fmt <file.vel> [--check]  format in place (idempotent)\n"
                       << "  vela pkg init|add|list     local package manifest (vela.toml)\n"
+                      << "  vela build app.vel --name MyApp [--icon icon.png]  standalone app\n"
+                      << "  vela lsp                   language server for editors (stdio)\n"
                       << "  --profile                  print per-function calls/seconds after running\n"
                       << "  --tokens             dump lexer tokens and exit\n"
                       << "  --version            print version and exit\n"

@@ -1,0 +1,36 @@
+// A window app written in Vela: a counter with a name box.
+//
+// Run from the repository root (needs a desktop display):
+//     ./vela projects/counter-app/main.vel
+//
+// Build it into a standalone app you can double-click:
+//     ./vela build projects/counter-app/main.vel --name Counter
+// That makes ./Counter — no Vela install needed to run it.
+
+import "../../std/gui.vel" as Gui;
+
+win := Gui.window("Vela Counter", 420, 420);
+
+count <- 0;
+shown := win.label("shown", "0");
+name := win.entry("name", "friend");
+greeting := win.label("greeting", "Hello, friend!");
+
+win.button("plus", "Add one", () ==> {
+    count <- count + 1;
+    shown.show(str(count));
+    greeting.show("Hello, " + name.read() + "!");
+});
+
+win.button("reset", "Start again", () ==> {
+    count <- 0;
+    shown.show("0");
+});
+
+board := win.canvas("board", 360, 140);
+board.box(10, 10, 350, 130, "#5c6b3c");
+board.circle(90, 70, 34, "#b4552d");
+board.line(150, 110, 330, 30, "#26221c");
+board.words(240, 120, "drawn by Vela");
+
+win.wait();

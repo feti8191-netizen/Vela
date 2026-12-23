@@ -149,7 +149,7 @@ These write `.bmp` files into the current directory.
 | [92_ai_tiny_gpt.vel](92_ai_tiny_gpt.vel) | Tiny GPT (attention/transformer) learns and generates text |
 | [93_ai_training_tools.vel](93_ai_training_tools.vel) | Stratified split, loader, scheduler, clipping, metrics, freeze, transform |
 
-## Tools (94–97)
+## Tools (94–99)
 
 | File | Shows |
 |------|-------|
@@ -157,3 +157,5 @@ These write `.bmp` files into the current directory.
 | [95_data_tools.vel](95_data_tools.vel) | CSV, dates, SHA-256/password hashing, URL, logging |
 | [96_streams_cli.vel](96_streams_cli.vel) | Lazy streams, CLI parsing, test runner |
 | [97_tasks_sqlite.vel](97_tasks_sqlite.vel) | Cooperative tasks + channels, real SQLite database |
+| [98_big_numbers.vel](98_big_numbers.vel) | Exact big integers (`2n ** 200`), `...rest`/spread, top-level defer, cycle collector |
+| [99_web_and_terminal.vel](99_web_and_terminal.vel) | Web templates/escaping/page reading, terminal colour/bars/tables (full apps in `projects/`) |

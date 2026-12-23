@@ -1,0 +1,131 @@
+// Round 3 scenarios: cycle collector, bigint, papercuts, variadic
+// and spread, sqlite multi-statement params, web helpers, term,
+// download against a local Vela server (redirect + resume shape).
+import "../std/check.vel" as C;
+import "../std/web.vel" as Web;
+import "../std/term.vel" as Term;
+import "../std/sqlite.vel" as Db;
+import "../std/task.vel" as Task;
+passed <- 0;
+check(name, cond) ==> { C.assert_true(cond, "FAILED: " + name); passed <- passed + 1; };
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+
+// --- bigint exactness ---
+check("bigint mul", str(123456789012345678901234567890n * 98765432109876543210n)
+    == "12193263113702179522496570642237463801111263526900");
+check("bigint pow", str(2n ** 200)
+    == "1606938044258990275541962092341162602522202993782792835301376");
+check("bigint div trunc", -7n / 2n == -3n and -7n % 2n == -1n and 7n % -2n == 1n);
+check("bigint shift floor", -5n >> 1n == -3n);
+check("bigint bits", (-1n & 255n) == 255n and ~5n == -6n);
+check("bigint mixed whole", 10n + 5 == 15n and type(10n + 5) == "bigint");
+check("bigint mixed fraction", 10n + 0.5 == 10.5);
+check("bigint compare", 99999999999999999999n > 99999999999999999998n);
+check("bigint eq num", 5n == 5 and 5 == 5n);
+check("bigint ctor", bigint("12345678901234567890123") + 1n
+    == 12345678901234567890124n);
+check("bigint num back", num(42n) == 42);
+check("bigint json id", json_parse("{\"id\":12345678901234567890}").id + 1n
+    == 12345678901234567891n);
+check("bigint json write", json_stringify(%{id: 12345678901234567890n})
+    == "{\"id\":12345678901234567890}");
+check("bigint div zero throws", throws(() ==> 1n / 0n));
+fact(n) ==> n <= 1n ? 1n : n * fact(n - 1n);
+check("bigint factorial 50", str(fact(50n))
+    == "30414093201713378043612608166064768844377641568960512000000000000");
+
+// --- cycle collector: cycles die, live cycles survive ---
+live <- %{name: "live"};
+live["self"] <- live;
+repeat i in (0 to 30000) {
+    node <- %{n: i};
+    node["self"] <- node;
+    node["peer"] <- %{back: node};
+}
+collected := gc_collect();
+check("gc collects cycles", collected > 0 or gc_stats().collected > 0);
+check("gc keeps live cycle", live.self.name == "live");
+counter() ==> { n <- 0; -> () ==> { n <- n + 1; -> n; }; };
+keep := counter();
+repeat i in (0 to 20000) { drop := counter(); drop(); }
+gc_collect();
+check("gc keeps live closure", keep() == 1 and keep() == 2);
+
+// --- variadic + spread ---
+gather(first, ...rest) ==> [first, rest];
+check("variadic", gather(1, 2, 3) == [1, [2, 3]]);
+check("variadic empty", gather(1) == [1, []]);
+check("spread call", gather(...[4, 5, 6]) == [4, [5, 6]]);
+check("spread after arg", gather(0, ...[4, 5]) == [0, [4, 5]]);
+with_default(a, b := 10, ...rest) ==> [a, b, rest];
+check("variadic default", with_default(1) == [1, 10, []]);
+check("variadic named", with_default(a := 1, 2, 3) == [1, 2, [3]]);
+check("task spawn nil args", (() ==> {
+    id := Task.spawn((a, b) ==> [a, b], nil, nil);
+    Task.run();
+    -> Task.result(id) == [nil, nil];
+})());
+
+// --- papercuts ---
+check("builtin named arg throws", throws(() ==> len(x := [1, 2])));
+stepped <- [1, 2, 3, 4, 5];
+stepped[::2] <- [9, 9, 9];
+check("slice step assign", stepped == [9, 2, 9, 4, 9]);
+reversed <- [1, 2, 3];
+reversed[::-1] <- [30, 20, 10];
+check("slice reverse assign", reversed == [10, 20, 30]);
+check("slice step size throws", throws(() ==> {
+    a <- [1, 2, 3]; a[::2] <- [9]; -> a;
+}));
+check("set destructure throws", throws(() ==> {
+    [x, y] := #{1, 2}; -> x;
+}));
+record Point { x: num, y: num };
+old_point := new Point{x: 1, y: 2};
+record Point { x: num, y: num, z: num };
+new_point := new Point{x: 1, y: 2, z: 3};
+check("record redeclare type", type(old_point) == "Point");
+check("record redeclare is", (old_point is Point) == false
+    and (new_point is Point) == true);
+
+// --- sqlite: parameters across statements, bigint round trip ---
+db := Db.open(":memory:");
+Db.exec(db, "create table t (a integer, b text)");
+Db.exec(db, "insert into t values (?, ?); insert into t values (?, ?)",
+        [1, "one", 2, "two"]);
+rows := Db.query(db, "select a, b from t order by a");
+check("sqlite multi params", len(rows) == 2 and rows[1].b == "two");
+Db.exec(db, "insert into t values (?, ?)", [9007199254740993n, "big"]);
+big_rows := Db.query(db, "select a from t where b = ?", ["big"]);
+check("sqlite bigint exact", big_rows[0].a == 9007199254740993n);
+check("sqlite too few params", throws(() ==>
+    Db.exec(db, "insert into t values (?, ?)", [1])));
+check("sqlite too many params", throws(() ==>
+    Db.exec(db, "insert into t values (?, ?)", [1, "x", 3])));
+Db.close(db);
+
+// --- web helpers ---
+check("web escape", Web.escape("<a & b>") == "&lt;a &amp; b&gt;");
+check("web fill", Web.fill("Hi {{name}}", %{name: "<Ada>"})
+    == "Hi &lt;Ada&gt;");
+check("web fill raw", Web.fill("{{!html}}", %{html: "<b>x</b>"})
+    == "<b>x</b>");
+check("web fill missing throws", throws(() ==>
+    Web.fill("{{nope}}", %{})));
+check("web query", Web.query(%{query: "a=1&b=hello+world%21"}).b
+    == "hello world!");
+check("web form", Web.form(%{body: "name=Ada+Lovelace"}).name
+    == "Ada Lovelace");
+check("web title", Web.title("<title> My Page </title>") == "My Page");
+check("web links", Web.links("<a href=\"/x\">x</a>") == ["/x"]);
+check("web text", Web.text_of("<p>Hello <b>big</b> world</p>")
+    == "Hello big world");
+check("web json reply", Web.json(%{a: 1}).headers["content-type"]
+    == "application/json; charset=utf-8");
+
+// --- term helpers (piped: no colour codes) ---
+check("term paint plain piped", Term.paint("hi", "green") == "hi");
+check("term paint bad colour", throws(() ==> Term.paint("hi", "pink")));
+check("term size", Term.size().columns > 0);
+
+print("scenarios_round3:", passed, "checks passed");

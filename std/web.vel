@@ -1,0 +1,283 @@
+// std/web — build a website with Vela: pages, JSON answers, files.
+//
+// Import:  import "std/web.vel" as Web;
+//
+//     site := Web.site();
+//     site.page("/", (req) ==> "<h1>Hello from Vela</h1>");
+//     site.page("/hello/:name", (req) ==>
+//         "<h1>Hello " + Web.escape(req.params.name) + "</h1>");
+//     site.answer("GET", "/api/time", (req) ==> Web.json(%{now: time()}));
+//     site.files("/static", "public");
+//     site.serve(8080);
+//
+// Then open http://127.0.0.1:8080/ in a browser. The page's own
+// JavaScript can fetch() the /api/... answers and update the page —
+// Vela is the backend, HTML/CSS/JS are what the browser shows.
+//
+// Words used here:
+//   page(path, handler)        answer GET requests for path
+//   answer(method, path, fn)   answer any method ("GET", "POST", ...)
+//   files(prefix, folder)      serve files from a folder under prefix
+//   serve(port)                start answering (blocks until stopped)
+// A path piece starting with : captures one piece of the address
+// into req.params. Handlers receive req = %{method, path, query,
+// headers, body, params} and return text (an HTML page), a reply
+// from Web.json / Web.reply / Web.redirect, or nil for "not found".
+// Handler errors answer 500 and the site keeps serving.
+
+_http_serve := http_serve;
+
+// escape(text) — make text safe to put inside HTML.
+escape(text) ==> {
+    _out <- str(text);
+    _out <- replace(_out, "&", "&amp;");
+    _out <- replace(_out, "<", "&lt;");
+    _out <- replace(_out, ">", "&gt;");
+    _out <- replace(_out, "\"", "&quot;");
+    -> _out;
+};
+
+// fill(template, values) — "{{name}}" becomes escape(values.name);
+// "{{!name}}" inserts the value as-is (only for HTML you built).
+fill(template, values) ==> {
+    _out <- "";
+    _rest <- template;
+    loop {
+        _open := index_of(_rest, "{{");
+        when _open < 0 { _out <- _out + _rest; bail; }
+        _close := index_of(_rest, "}}");
+        when _close < _open { throw "web.fill: '{{' without a closing '}}'"; }
+        _out <- _out + _rest[0:_open];
+        _name <- trim(_rest[_open + 2:_close]);
+        _raw <- starts_with(_name, "!");
+        when _raw { _name <- trim(_name[1:]); }
+        when not has(values, _name) {
+            throw "web.fill: no value named '" + _name + "'";
+        }
+        _out <- _out + (_raw ? str(values[_name]) : escape(values[_name]));
+        _rest <- _rest[_close + 2:];
+    }
+    -> _out;
+};
+
+// reply(status, body, content_type) — a full answer with its status.
+reply(status, body, content_type := "text/html; charset=utf-8") ==> %{
+    status: status,
+    headers: %{"content-type": content_type},
+    body: str(body)
+};
+
+// json(value) — answer with JSON, for fetch() calls from the page.
+json(value) ==> reply(200, json_stringify(value), "application/json; charset=utf-8");
+
+// redirect(address) — send the browser to another address.
+redirect(address) ==> %{
+    status: 302,
+    headers: %{"content-type": "text/html; charset=utf-8", location: address},
+    body: ""
+};
+
+// not_found(message) — a plain 404 answer.
+not_found(message := "not found") ==>
+    reply(404, message, "text/plain; charset=utf-8");
+
+// query(req) — the ?a=1&b=2 part as a map. form(req) — a posted
+// form body as a map. body_json(req) — a posted JSON body as a value.
+query(req) ==> _pairs(req.query);
+form(req) ==> _pairs(req.body);
+body_json(req) ==> json_parse(req.body);
+
+_pairs(text) ==> {
+    _out <- %{};
+    when text == "" { -> _out; }
+    repeat pair in split(text, "&") {
+        _eq := index_of(pair, "=");
+        when _eq < 0 {
+            _out[_decode(pair)] <- "";
+        } else {
+            _out[_decode(pair[0:_eq])] <- _decode(pair[_eq + 1:]);
+        }
+    }
+    -> _out;
+};
+
+_decode(text) ==> {
+    _out <- "";
+    _i <- 0;
+    until _i >= len(text) {
+        _c := text[_i];
+        when _c == "+" {
+            _out <- _out + " ";
+            _i <- _i + 1;
+        } else when _c == "%" and _i + 2 < len(text) {
+            _hex := lower(text[_i + 1:_i + 3]);
+            _digits := "0123456789abcdef";
+            _hi := index_of(_digits, _hex[0]);
+            _lo := index_of(_digits, _hex[1]);
+            when _hi >= 0 and _lo >= 0 {
+                _out <- _out + chr(_hi * 16 + _lo);
+                _i <- _i + 3;
+            } else {
+                _out <- _out + _c;
+                _i <- _i + 1;
+            }
+        } else {
+            _out <- _out + _c;
+            _i <- _i + 1;
+        }
+    }
+    -> _out;
+};
+
+// --- reading pages other people wrote -------------------------------
+
+// title(html) — the text inside <title>...</title>, or "".
+title(html) ==> {
+    _lower := lower(html);
+    _a := index_of(_lower, "<title");
+    when _a < 0 { -> ""; }
+    _b := index_of(_lower[_a:], "</title>");
+    when _b < 0 { -> ""; }
+    _found <- html[_a + 6:_a + _b];
+    when _found == nil { -> ""; }
+    _gt := index_of(_found, ">");
+    when _gt >= 0 { _found <- _found[_gt + 1:]; }
+    -> trim(_found);
+};
+
+// links(html) — every href="..." address, in page order.
+links(html) ==> {
+    _out <- [];
+    _rest <- html;
+    loop {
+        _at := index_of(lower(_rest), "href=");
+        when _at < 0 { bail; }
+        _rest <- _rest[_at + 5:];
+        when len(_rest) > 0 and (_rest[0] == "\"" or _rest[0] == "'") {
+            _quote := _rest[0];
+            _end := index_of(_rest[1:], _quote);
+            when _end < 0 { bail; }
+            push(_out, _rest[1:_end + 1]);
+            _rest <- _rest[_end + 2:];
+        }
+    }
+    -> _out;
+};
+
+// text_of(html) — the readable words: tags removed, spacing tidied.
+text_of(html) ==> {
+    _out <- "";
+    _inside <- false;
+    repeat i in (0 to len(html)) {
+        _c := html[i];
+        when _c == "<" { _inside <- true; _out <- _out + " "; }
+        else when _c == ">" { _inside <- false; }
+        else when not _inside { _out <- _out + _c; }
+    }
+    _words <- [];
+    repeat word in split(replace(replace(_out, "\n", " "), "\t", " "), " ") {
+        when word != "" { push(_words, word); }
+    }
+    -> join(_words, " ");
+};
+
+
+// --- the site itself ------------------------------------------------
+
+_content_types := %{
+    html: "text/html; charset=utf-8",
+    css: "text/css; charset=utf-8",
+    js: "text/javascript; charset=utf-8",
+    json: "application/json; charset=utf-8",
+    txt: "text/plain; charset=utf-8",
+    svg: "image/svg+xml",
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    ico: "image/x-icon",
+    woff2: "font/woff2"
+};
+
+// site() — a new website. Add pages, then serve(port).
+site() ==> {
+    _routes <- [];
+    _folders <- [];
+
+    _add := (method, path, handler) ==> {
+        when type(handler) != "fn" {
+            throw "web: the handler for " + path + " must be a function";
+        }
+        push(_routes, %{method: upper(method), path: path, handler: handler});
+        -> true;
+    };
+
+    _match := (pattern, path) ==> {
+        _want := split(pattern, "/");
+        _got := split(path, "/");
+        when len(_want) != len(_got) { -> nil; }
+        _params <- %{};
+        repeat i in (0 to len(_want)) {
+            when starts_with(_want[i], ":") {
+                _params[_want[i][1:]] <- _decode(_got[i]);
+            } else when _want[i] != _got[i] {
+                -> nil;
+            }
+        }
+        -> _params;
+    };
+
+    _serve_file := (folder, rest) ==> {
+        // Never let an address climb out of the served folder.
+        repeat piece in split(rest, "/") {
+            when piece == ".." or contains(piece, "\\") {
+                -> not_found("not found");
+            }
+        }
+        _path := folder + "/" + rest;
+        when not file_exists(_path) { -> not_found("not found: " + rest); }
+        _dot <- -1;
+        repeat i in (0 to len(rest)) {
+            when rest[i] == "." { _dot <- i; }
+        }
+        _kind := _dot >= 0 ? lower(rest[_dot + 1:]) : "";
+        _type := has(_content_types, _kind)
+            ? _content_types[_kind]
+            : "application/octet-stream";
+        -> reply(200, read_file(_path), _type);
+    };
+
+    _handle := (req) ==> {
+        repeat route in _routes {
+            when route.method == req.method {
+                _params := _match(route.path, req.path);
+                when _params != nil {
+                    req["params"] <- _params;
+                    -> route.handler(req);
+                }
+            }
+        }
+        repeat entry in _folders {
+            when starts_with(req.path, entry.prefix + "/") {
+                -> _serve_file(entry.folder,
+                               req.path[len(entry.prefix) + 1:]);
+            }
+        }
+        -> not_found("not found: " + req.path);
+    };
+
+    -> %{
+        page: (path, handler) ==> _add("GET", path, handler),
+        answer: (method, path, handler) ==> _add(method, path, handler),
+        files: (prefix, folder) ==> {
+            push(_folders, %{prefix: prefix, folder: folder});
+            -> true;
+        },
+        // serve(port, most := 0) — answer until stopped; most > 0
+        // answers that many requests then returns (for tests).
+        serve: (port, most := 0) ==> {
+            print("Serving at http://127.0.0.1:" + str(port) + "/  (Ctrl+C stops)");
+            -> _http_serve(port, _handle, most);
+        }
+    };
+};

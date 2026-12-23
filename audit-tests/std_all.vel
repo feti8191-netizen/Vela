@@ -1,5 +1,5 @@
 // =====================================================================
-// Vela std smoke + behaviour suite — all 58 std modules, exercised.
+// Vela std smoke + behaviour suite — all 61 std modules, exercised.
 //
 // WHY THIS FILE EXISTS
 // This file used to only IMPORT each module and print how many names
@@ -573,8 +573,9 @@ check("regex: groups + safe",
       RegexModule.matches("^(a+)+$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab") == false);
 done("regex", RegexModule);
 import "std/http.vel" as HttpModule;
-check("http: https honest error", throws(() ==>
-      HttpModule.get("https://example.com")));
+check("http: download exists", type(HttpModule.download) == "fn");
+// https itself is exercised against a real endpoint in the round-3
+// verification, not here: this suite must pass offline.
 done("http", HttpModule);
 
 
@@ -648,6 +649,19 @@ check("sqlite: query", SqliteModule.query(sql_db, "select n from t")[0].n == 42)
 SqliteModule.close(sql_db);
 done("sqlite", SqliteModule);
 
-// Every one of the 58 modules must have been exercised above.
-check("std_all: all 58 modules exercised", modules_done == 58);
+import "std/web.vel" as WebModule;
+check("web: fill escapes", WebModule.fill("Hi {{n}}", %{n: "<Ada>"}) == "Hi &lt;Ada&gt;");
+check("web: title/links", WebModule.title("<title>T</title>") == "T"
+    and WebModule.links("<a href=\"/x\">x</a>") == ["/x"]);
+done("web", WebModule);
+import "std/term.vel" as TermModule;
+check("term: paint piped plain", TermModule.paint("hi", "green") == "hi");
+check("term: size", TermModule.size().columns > 0);
+done("term", TermModule);
+import "std/gui.vel" as GuiModule;
+check("gui: window is a function", type(GuiModule.window) == "fn");
+done("gui", GuiModule);
+
+// Every one of the 61 modules must have been exercised above.
+check("std_all: all 61 modules exercised", modules_done == 61);
 print("std_all:", passed, "checks passed across", modules_done, "modules");
