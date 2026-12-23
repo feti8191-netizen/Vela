@@ -1,0 +1,68 @@
+// common.vel — shared story tokenizer + text maker for train/chat.
+// Pure Vela. Words and sentence punctuation are tokens, so the
+// model can learn real sentences: "tom" "saw" "a" "dog" "."
+
+_letters := %{"a": true, "b": true, "c": true, "d": true, "e": true,
+              "f": true, "g": true, "h": true, "i": true, "j": true,
+              "k": true, "l": true, "m": true, "n": true, "o": true,
+              "p": true, "q": true, "r": true, "s": true, "t": true,
+              "u": true, "v": true, "w": true, "x": true, "y": true,
+              "z": true, "0": true, "1": true, "2": true, "3": true,
+              "4": true, "5": true, "6": true, "7": true, "8": true,
+              "9": true};
+_punct := %{".": true, ",": true, "!": true, "?": true, "\"": true};
+
+tokenize_story(text) ==> {
+    tokens <- [];
+    word <- "";
+    i <- 0;
+    // chars() once: indexing a long string in a loop is slow.
+    cs := chars(lower(text));
+    total := len(cs);
+    until i >= total {
+        ch := cs[i];
+        // The dataset separates stories with <|endoftext|>.
+        when ch == "<" and join(cs[i:i + 13], "") == "<|endoftext|>" {
+            when len(word) > 0 { push(tokens, word); word <- ""; }
+            push(tokens, "<end>");
+            i <- i + 13;
+        } else when has(_letters, ch) or (ch == "'" and len(word) > 0) {
+            word <- word + ch;
+            i <- i + 1;
+        } else {
+            when len(word) > 0 { push(tokens, word); word <- ""; }
+            when has(_punct, ch) { push(tokens, ch); }
+            i <- i + 1;
+        }
+    }
+    when len(word) > 0 { push(tokens, word); }
+    -> tokens;
+};
+
+// Turn tokens back into readable story text: no space before
+// punctuation, capital letter after ". " and at the start.
+detokenize(tokens) ==> {
+    out <- "";
+    capital_next <- true;
+    repeat token in tokens {
+        when token == "<end>" or token == "<unk>" {
+            // Story boundary / unknown word: not printed.
+        } else when has(_punct, token) and token != "\"" {
+            out <- out + token;
+            when token != "," { capital_next <- true; }
+        } else when token == "\"" {
+            out <- out + " \"";
+        } else {
+            word <- token;
+            when capital_next and len(word) > 0 {
+                word <- upper(word[0]) + word[1:len(word)];
+                capital_next <- false;
+            }
+            when len(out) > 0 and not ends_with(out, "\"") {
+                out <- out + " ";
+            }
+            out <- out + word;
+        }
+    }
+    -> out;
+};

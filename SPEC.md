@@ -1068,7 +1068,7 @@ nothing), `load_optimizer`, `checkpoint_info`, weights-only
 `state_of`/`load_state` (strict or partial). Metrics:
 classification precision/recall/F1, roc_auc, regression MAE/RMSE/R².
 Gradients are verified against finite differences in
-`audit-tests/scenarios_ai.vel` (135 checks); examples 82–93 train
+`audit-tests/scenarios_ai.vel` (136 checks); examples 82–93 train
 XOR, moons, regression, digits, CSV flowers, text, a simulation
 controller, a CNN, a tiny GPT, and the training ecosystem to
 measured accuracy. Known limits: float64 tensors only (no

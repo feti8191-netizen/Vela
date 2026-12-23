@@ -478,7 +478,7 @@ root so `std/...` imports resolve:
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
 ./vela audit-tests/scenarios_math.vel         # 113 checks
 ./vela audit-tests/scenarios_system.vel       # 82 checks
-./vela audit-tests/scenarios_ai.vel           # 135 checks: tensors, autograd, training, checkpoints, layers
+./vela audit-tests/scenarios_ai.vel           # 136 checks: tensors, autograd, training, checkpoints, layers
 ```
 
 `audit_suite.vel` pins individual promises that once broke (crashes,

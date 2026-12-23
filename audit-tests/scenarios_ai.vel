@@ -475,6 +475,13 @@ check("tiny gpt checkpoint identical",
       gpt.forward([1, 2, 3]).value);
 check("generate_gpt extends sequence",
       len(AI.generate_gpt(gpt, [1, 2], 5, 0)) == 7);
+// Causal mask: changing a FUTURE token must not change earlier
+// logits, or the model cheats in training and generates garbage.
+gpt_a := AI.without_grad(() ==> gpt.forward([1, 2, 3, 4]));
+gpt_b := AI.without_grad(() ==> gpt.forward([1, 2, 3, 11]));
+check("tiny gpt is causal (no future peeking)",
+      gpt_a.value[2] == gpt_b.value[2] and
+      gpt_a.value[3] != gpt_b.value[3]);
 
 // ------------------------------------------------------------------
 // 15. Training ecosystem: clipping, schedules, metrics, loaders.

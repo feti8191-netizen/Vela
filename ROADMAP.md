@@ -26,7 +26,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   31 sections), `std_all.vel` (88 behaviour checks over all 35 std
   modules), and six `scenarios_*.vel` suites of whole small programs
   with exact expected outputs (core 7 programs/46 checks, text 131,
-  collections 194, math 113, system 82, ai 135).
+  collections 194, math 113, system 82, ai 136).
 
 ## Working today
 
@@ -40,7 +40,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   bit-exact `.vela-model` checkpoints with optimizer resume,
   schedulers/clipping/early stopping/metrics, simulation example.
   Examples 81–93 train to measured accuracy; gradients are
-  finite-difference checked (scenarios_ai 135 checks). Remaining
+  finite-difference checked (scenarios_ai 136 checks). Remaining
   honestly: GPU execution **unverified on GPU hardware** (deferred
   by the user; no GPU on the dev machine), float64-only tensors
   (no dtypes/views/strides/mixed precision — native work), conv

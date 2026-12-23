@@ -6,6 +6,16 @@ the scenario suites pass before a change is recorded here).
 
 ## Unreleased
 
+Story AI (2026-12-23): `projects/story-ai/` — a tiny GPT story
+chatbot in pure Vela, trained on a 250-story TinyStories subset
+(CDLA-Sharing-1.0, Eldan & Li). Building it found and fixed two
+real holes: tiny_gpt attention had **no causal mask** (the model
+cheated by reading future words; loss looked great, generation was
+garbage — now causal, regression-checked), and autograd training
+**leaked ~8 MB/step** (named nested backward closures form
+reference cycles; now inline lambdas + graph freeing, OOM near
+step 950 → stable). scenarios_ai 136 checks.
+
 Vela AI round 2 (2026-12-23): own data, saved brains, and every
 hole a PyTorch/NumPy comparison audit found, closed.
 

@@ -1,0 +1,95 @@
+// chat.vel — talk to the story brain in pure Vela.
+//
+// Run from the repo root (train first, see README.md):
+//   ./vela projects/story-ai/chat.vel          interactive chat
+//   ./vela projects/story-ai/chat.vel demo     3 fixed-prompt stories
+//
+// Type the start of a story, the brain continues it word by word.
+// Type "quit" to stop. It is a tiny model trained on simple
+// stories, so expect simple, sometimes silly English — not ChatGPT.
+
+import "std/ai.vel" as AI;
+import "common.vel" as Story;
+
+brain_path := "projects/story-ai/story-brain.vela-model";
+info := AI.checkpoint_info(brain_path);
+model := AI.load(brain_path);
+vocab := info.metadata.vocab;
+context := info.metadata.context;
+stoi := %{};
+i <- 0;
+until i >= len(vocab) { stoi[vocab[i]] <- i; i <- i + 1; }
+unk_id <- -1;
+when has(stoi, "<unk>") { unk_id <- stoi["<unk>"]; }
+end_id <- -1;
+when has(stoi, "<end>") { end_id <- stoi["<end>"]; }
+
+print("Story brain loaded:", info.parameters, "parameters,",
+      len(vocab), "words, trained", info.metadata.steps, "steps.");
+
+// Generate `count` new words after the prompt, sampling with a
+// little randomness and a penalty for repeating recent words.
+tell_story(prompt, count) ==> {
+    prompt_tokens := Story.tokenize_story(prompt);
+    ids <- [];
+    repeat token in prompt_tokens {
+        when has(stoi, token) { push(ids, stoi[token]); }
+        else { push(ids, unk_id); }
+    }
+    when len(ids) == 0 { ids <- [stoi["once"], stoi["upon"], stoi["a"], stoi["time"]]; }
+    made <- 0;
+    until made >= count {
+        window <- ids;
+        when len(window) > context {
+            window <- ids[len(ids) - context:len(ids)];
+        }
+        logits := AI.without_grad(() ==> model.forward(window));
+        row := to_list(logits.value[shape(logits.value)[0] - 1]);
+        // Never say <unk>. Light anti-loop penalty only: common
+        // grammar words (a, the, was...) must stay free to repeat,
+        // or sentences fall apart — measured, not guessed.
+        when unk_id >= 0 { row[unk_id] <- row[unk_id] - 100; }
+        // Do not end the story after one sentence.
+        when end_id >= 0 and made < 50 { row[end_id] <- row[end_id] - 100; }
+        common := %{"a": true, "the": true, "was": true, "and": true,
+                    "to": true, "he": true, "she": true, "it": true,
+                    "they": true, "in": true, "on": true, "with": true,
+                    ".": true, ",": true, "had": true, "said": true};
+        back <- 1;
+        until back > 10 or back > len(ids) {
+            recent := ids[len(ids) - back];
+            when not has(common, vocab[recent]) {
+                row[recent] <- row[recent] - 0.25;
+            }
+            back <- back + 1;
+        }
+        next_id := AI.sample(tensor(row), 0.65, 10);
+        when next_id == end_id { made <- count; }
+        else { push(ids, next_id); made <- made + 1; }
+    }
+    words <- [];
+    repeat id in ids { push(words, vocab[id]); }
+    -> Story.detokenize(words);
+};
+
+when len(args()) > 0 and args()[0] == "demo" {
+    set_seed(7);
+    print("");
+    print(tell_story("Once upon a time, there was a little dog", 90));
+    print("");
+    print(tell_story("Once upon a time, a girl named Lily", 90));
+    print("");
+    print(tell_story("Tom had a red ball", 90));
+} else {
+    print("Type the start of a story. Type quit to stop.");
+    loop {
+        prompt := ask("You: ");
+        when prompt == nil or trim(lower(prompt)) == "quit" { stop; }
+        when len(trim(prompt)) > 0 {
+            print("");
+            print(tell_story(prompt, 90));
+            print("");
+        }
+    }
+    print("Bye!");
+}

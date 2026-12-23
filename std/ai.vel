@@ -160,24 +160,22 @@ _ai_reduce_to(grad_tensor, shape_want) ==> {
 add(a, b) ==> {
     _ai_need("add", a); _ai_need("add", b);
     _ai_out_value := a.value + b.value;
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out_value, [a, b], (g) ==> {
         _ai_accumulate(a, _ai_reduce_to(g, shape(a.value)));
         _ai_accumulate(b, _ai_reduce_to(g, shape(b.value)));
         -> true;
-    };
-    -> _ai_node(_ai_out_value, [a, b], _ai_backward);
+    });
 };
 
 // sub(a, b) — elementwise subtract with broadcasting.
 sub(a, b) ==> {
     _ai_need("sub", a); _ai_need("sub", b);
     _ai_out_value := a.value - b.value;
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out_value, [a, b], (g) ==> {
         _ai_accumulate(a, _ai_reduce_to(g, shape(a.value)));
         _ai_accumulate(b, _ai_reduce_to(0 - g, shape(b.value)));
         -> true;
-    };
-    -> _ai_node(_ai_out_value, [a, b], _ai_backward);
+    });
 };
 
 // mul(a, b) — elementwise multiply with broadcasting (not matmul;
@@ -185,32 +183,29 @@ sub(a, b) ==> {
 mul(a, b) ==> {
     _ai_need("mul", a); _ai_need("mul", b);
     _ai_out_value := a.value * b.value;
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out_value, [a, b], (g) ==> {
         _ai_accumulate(a, _ai_reduce_to(g * b.value, shape(a.value)));
         _ai_accumulate(b, _ai_reduce_to(g * a.value, shape(b.value)));
         -> true;
-    };
-    -> _ai_node(_ai_out_value, [a, b], _ai_backward);
+    });
 };
 
 // div(a, b) — elementwise divide with broadcasting.
 div(a, b) ==> {
     _ai_need("div", a); _ai_need("div", b);
     _ai_out_value := a.value / b.value;
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out_value, [a, b], (g) ==> {
         _ai_accumulate(a, _ai_reduce_to(g / b.value, shape(a.value)));
         _ai_accumulate(b, _ai_reduce_to(0 - g * a.value / (b.value * b.value),
                                          shape(b.value)));
         -> true;
-    };
-    -> _ai_node(_ai_out_value, [a, b], _ai_backward);
+    });
 };
 
 // neg(a) — flip every sign.
 neg(a) ==> {
     _ai_need("neg", a);
-    _ai_backward(g) ==> { _ai_accumulate(a, 0 - g); -> true; };
-    -> _ai_node(0 - a.value, [a], _ai_backward);
+    -> _ai_node(0 - a.value, [a], (g) ==> { _ai_accumulate(a, 0 - g); -> true; });
 };
 
 // matmul(a, b) — matrix multiply, the engine of every layer:
@@ -219,7 +214,7 @@ neg(a) ==> {
 matmul(a, b) ==> {
     _ai_need("matmul", a); _ai_need("matmul", b);
     _ai_out_value := a.value @ b.value;
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out_value, [a, b], (g) ==> {
         _ai_a2 <- a.value;
         _ai_b2 <- b.value;
         _ai_g2 <- g;
@@ -244,29 +239,26 @@ matmul(a, b) ==> {
             _ai_accumulate(b, _ai_reshape_tensor(_ai_db, shape(b.value)));
         }
         -> true;
-    };
-    -> _ai_node(_ai_out_value, [a, b], _ai_backward);
+    });
 };
 
 // transpose(a) — swap the last two axes (rows become columns).
 transpose(a) ==> {
     _ai_need("transpose", a);
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_transpose_tensor(a.value, ndim(a.value) - 2, ndim(a.value) - 1),
+                [a], (g) ==> {
         _ai_accumulate(a, _ai_transpose_tensor(g, ndim(g) - 2, ndim(g) - 1));
         -> true;
-    };
-    -> _ai_node(_ai_transpose_tensor(a.value, ndim(a.value) - 2, ndim(a.value) - 1),
-                [a], _ai_backward);
+    });
 };
 
 // reshape(a, shape) — same numbers, new shape; -1 infers one size.
 reshape(a, shape_want) ==> {
     _ai_need("reshape", a);
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_reshape_tensor(a.value, shape_want), [a], (g) ==> {
         _ai_accumulate(a, _ai_reshape_tensor(g, shape(a.value)));
         -> true;
-    };
-    -> _ai_node(_ai_reshape_tensor(a.value, shape_want), [a], _ai_backward);
+    });
 };
 
 // relu(a) — keep positives, zero negatives. The workhorse
@@ -274,23 +266,21 @@ reshape(a, shape_want) ==> {
 relu(a) ==> {
     _ai_need("relu", a);
     _ai_out_value := _ai_relu_tensor(a.value);
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out_value, [a], (g) ==> {
         _ai_mask := _ai_relu_tensor(sign(a.value));
         _ai_accumulate(a, g * _ai_mask);
         -> true;
-    };
-    -> _ai_node(_ai_out_value, [a], _ai_backward);
+    });
 };
 
 // sigmoid(a) — squash to 0..1, for probabilities and gates.
 sigmoid(a) ==> {
     _ai_need("sigmoid", a);
     _ai_out_value := _ai_sigmoid_tensor(a.value);
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out_value, [a], (g) ==> {
         _ai_accumulate(a, g * _ai_out_value * (1 - _ai_out_value));
         -> true;
-    };
-    -> _ai_node(_ai_out_value, [a], _ai_backward);
+    });
 };
 
 // tanh_act(a) — squash to -1..1. (Named tanh_act because tanh is
@@ -298,11 +288,10 @@ sigmoid(a) ==> {
 tanh_act(a) ==> {
     _ai_need("tanh_act", a);
     _ai_out_value := _ai_tanh(a.value);
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out_value, [a], (g) ==> {
         _ai_accumulate(a, g * (1 - _ai_out_value * _ai_out_value));
         -> true;
-    };
-    -> _ai_node(_ai_out_value, [a], _ai_backward);
+    });
 };
 
 // gelu(a) — smooth relu used by modern transformers (tanh form).
@@ -311,14 +300,13 @@ gelu(a) ==> {
     _ai_x := a.value;
     _ai_inner := 0.7978845608028654 * (_ai_x + 0.044715 * _ai_x * _ai_x * _ai_x);
     _ai_out_value := 0.5 * _ai_x * (1 + _ai_tanh(_ai_inner));
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out_value, [a], (g) ==> {
         _ai_t := _ai_tanh(_ai_inner);
         _ai_dinner := 0.7978845608028654 * (1 + 3 * 0.044715 * _ai_x * _ai_x);
         _ai_deriv := 0.5 * (1 + _ai_t) + 0.5 * _ai_x * (1 - _ai_t * _ai_t) * _ai_dinner;
         _ai_accumulate(a, g * _ai_deriv);
         -> true;
-    };
-    -> _ai_node(_ai_out_value, [a], _ai_backward);
+    });
 };
 
 // exp_act(a) / log_act(a) / sqrt_act(a) — elementwise math with
@@ -329,16 +317,14 @@ exp_act(a) ==> {
         throw "exp_act: input above 709 overflows to inf — subtract the max first (softmax/log_softmax do this for you)";
     }
     _ai_out_value := _ai_exp(a.value);
-    _ai_backward(g) ==> { _ai_accumulate(a, g * _ai_out_value); -> true; };
-    -> _ai_node(_ai_out_value, [a], _ai_backward);
+    -> _ai_node(_ai_out_value, [a], (g) ==> { _ai_accumulate(a, g * _ai_out_value); -> true; });
 };
 log_act(a) ==> {
     _ai_need("log_act", a);
     when numel(a.value) > 0 and tensor_min(a.value) <= 0 {
         throw "log_act: log of zero or a negative number is undefined — clip inputs above 0 first, e.g. AI.clip_act(x, 0.000001, 1000000)";
     }
-    _ai_backward(g) ==> { _ai_accumulate(a, g / a.value); -> true; };
-    -> _ai_node(_ai_log(a.value), [a], _ai_backward);
+    -> _ai_node(_ai_log(a.value), [a], (g) ==> { _ai_accumulate(a, g / a.value); -> true; });
 };
 sqrt_act(a) ==> {
     _ai_need("sqrt_act", a);
@@ -346,29 +332,26 @@ sqrt_act(a) ==> {
         throw "sqrt_act: sqrt of a negative number is undefined — check the input, or add a small eps";
     }
     _ai_out_value := _ai_sqrt(a.value);
-    _ai_backward(g) ==> { _ai_accumulate(a, g / (2 * _ai_out_value)); -> true; };
-    -> _ai_node(_ai_out_value, [a], _ai_backward);
+    -> _ai_node(_ai_out_value, [a], (g) ==> { _ai_accumulate(a, g / (2 * _ai_out_value)); -> true; });
 };
 
 // sum_all(a) — add every number into one scalar.
 sum_all(a) ==> {
     _ai_need("sum_all", a);
-    _ai_backward(g) ==> {
+    -> _ai_node(tensor(sum(a.value), device(a.value)), [a], (g) ==> {
         _ai_accumulate(a, broadcast_to(g, shape(a.value)));
         -> true;
-    };
-    -> _ai_node(tensor(sum(a.value), device(a.value)), [a], _ai_backward);
+    });
 };
 
 // mean_all(a) — average every number into one scalar.
 mean_all(a) ==> {
     _ai_need("mean_all", a);
     _ai_n := numel(a.value);
-    _ai_backward(g) ==> {
+    -> _ai_node(tensor(mean(a.value), device(a.value)), [a], (g) ==> {
         _ai_accumulate(a, broadcast_to(g / _ai_n, shape(a.value)));
         -> true;
-    };
-    -> _ai_node(tensor(mean(a.value), device(a.value)), [a], _ai_backward);
+    });
 };
 
 // sum_axis(a, axis) — sum along one axis, keeping the axis as 1
@@ -377,11 +360,10 @@ sum_axis(a, axis) ==> {
     _ai_need("sum_axis", a);
     _ai_ax <- axis;
     when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
-    _ai_backward(g) ==> {
+    -> _ai_node(sum(a.value, _ai_ax, true), [a], (g) ==> {
         _ai_accumulate(a, broadcast_to(g, shape(a.value)));
         -> true;
-    };
-    -> _ai_node(sum(a.value, _ai_ax, true), [a], _ai_backward);
+    });
 };
 
 // mean_axis(a, axis) — mean along one axis, keeping the axis as 1.
@@ -390,11 +372,10 @@ mean_axis(a, axis) ==> {
     _ai_ax <- axis;
     when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
     _ai_n := shape(a.value)[_ai_ax];
-    _ai_backward(g) ==> {
+    -> _ai_node(mean(a.value, _ai_ax, true), [a], (g) ==> {
         _ai_accumulate(a, broadcast_to(g / _ai_n, shape(a.value)));
         -> true;
-    };
-    -> _ai_node(mean(a.value, _ai_ax, true), [a], _ai_backward);
+    });
 };
 
 // softmax(a, axis := nil) — turn scores into probabilities along an axis:
@@ -405,12 +386,11 @@ softmax(a, axis := nil) ==> {
     when axis == nil { _ai_ax <- ndim(a.value) - 1; }
     when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
     _ai_out_value := _ai_softmax_tensor(a.value, _ai_ax);
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out_value, [a], (g) ==> {
         _ai_dot := sum(g * _ai_out_value, _ai_ax, true);
         _ai_accumulate(a, _ai_out_value * (g - _ai_dot));
         -> true;
-    };
-    -> _ai_node(_ai_out_value, [a], _ai_backward);
+    });
 };
 
 // ---------------------------------------------------------------------
@@ -428,7 +408,11 @@ backward(loss, keep_graph := false) ==> {
     }
     _ai_order <- [];
     _ai_seen <- #{};
-    _ai_visit(node) ==> {
+    // Mutable holder, cleared at the end: a named nested function
+    // captures its own environment, forming a reference cycle that
+    // retained the whole graph (~8 MB/step leak, OOM near step 950).
+    _ai_visit <- nil;
+    _ai_visit <- (node) ==> {
         when node.id in _ai_seen { -> true; }
         _ai_seen <- set_add(_ai_seen, node.id);
         repeat _ai_parent in node.parents { _ai_visit(_ai_parent); }
@@ -457,6 +441,20 @@ backward(loss, keep_graph := false) ==> {
         }
         _ai_i <- _ai_i - 1;
     }
+    when not keep_graph {
+        // Free the graph: backward closures capture their parents,
+        // so keeping parents/backward on every node forms reference
+        // cycles the interpreter cannot collect — training leaked
+        // ~8 MB per step on a tiny GPT and died near step 950.
+        // Leaf parameters keep value+grad for the optimizer.
+        repeat _ai_n in _ai_order {
+            _ai_n["parents"] <- [];
+            _ai_n["backward"] <- nil;
+        }
+    }
+    _ai_visit <- nil;
+    _ai_order <- [];
+    _ai_seen <- #{};
     -> true;
 };
 
@@ -595,14 +593,13 @@ cross_entropy(logits, labels, label_smoothing := 0, weights := nil, ignore := ni
     }
     _ai_loss_value <- mean((_ai_log_sum_exp - _ai_true_score) *
                            _ai_row_weight) * _ai_n / _ai_weight_total;
-    _ai_backward(g) ==> {
+    -> _ai_node(tensor(_ai_loss_value, device(logits.value)),
+                [logits], (g) ==> {
         _ai_probs := _ai_softmax_tensor(logits.value, 1);
         _ai_grad := (_ai_probs - _ai_one_hot) * _ai_row_weight / _ai_weight_total;
         _ai_accumulate(logits, g * _ai_grad);
         -> true;
-    };
-    -> _ai_node(tensor(_ai_loss_value, device(logits.value)),
-                [logits], _ai_backward);
+    });
 };
 
 // ---------------------------------------------------------------------
@@ -1240,7 +1237,8 @@ _ai_arch_of(model) ==> {
             push(_ai_arch, %{"kind": "max_pool2d", "size": _ai_layer.size});
         } else when _ai_layer.kind == "attention" {
             push(_ai_arch, %{"kind": "attention", "dim": _ai_layer.dim,
-                             "heads": _ai_layer.heads});
+                             "heads": _ai_layer.heads,
+                             "causal": _ai_layer.causal});
         } else when _ai_layer.kind == "rnn" or _ai_layer.kind == "gru" {
             push(_ai_arch, %{"kind": _ai_layer.kind,
                              "input_size": _ai_layer.input_size,
@@ -1254,7 +1252,8 @@ _ai_arch_of(model) ==> {
         } else when _ai_layer.kind == "transformer" {
             push(_ai_arch, %{"kind": "transformer", "dim": _ai_layer.dim,
                              "heads": _ai_layer.heads,
-                             "hidden": _ai_layer.hidden});
+                             "hidden": _ai_layer.hidden,
+                             "causal": _ai_layer.causal});
         } else when _ai_layer.kind == "custom" {
             throw "save: a custom AI.layer(...) cannot be checkpointed by architecture (its forward is a function) — save weights with AI.state_of(model, path) and restore with AI.load_state(model, path)";
         } else {
@@ -1447,7 +1446,7 @@ _ai_build_from_arch(arch, device_name) ==> {
         }
         else when _ai_spec.kind == "max_pool2d" { push(_ai_layers, max_pool2d(_ai_spec.size)); }
         else when _ai_spec.kind == "attention" {
-            push(_ai_layers, attention_layer(_ai_spec.dim, _ai_spec.heads, device_name));
+            push(_ai_layers, attention_layer(_ai_spec.dim, _ai_spec.heads, device_name, _ai_spec.causal == true));
         }
         else when _ai_spec.kind == "rnn" {
             push(_ai_layers, rnn_layer(_ai_spec.input_size, _ai_spec.hidden_size, device_name));
@@ -1466,7 +1465,8 @@ _ai_build_from_arch(arch, device_name) ==> {
         }
         else when _ai_spec.kind == "transformer" {
             push(_ai_layers, transformer_block(_ai_spec.dim, _ai_spec.heads,
-                                               _ai_spec.hidden, device_name));
+                                               _ai_spec.hidden, device_name,
+                                               _ai_spec.causal == true));
         }
         else when _ai_spec.kind == "tiny_gpt" {
             push(_ai_layers, tiny_gpt(_ai_spec.vocab, _ai_spec.dim,
@@ -2717,7 +2717,8 @@ embedding_lookup(emb, ids) ==> {
         }
         push(_ai_rows, to_list(_ai_weight.value[_ai_id]));
     }
-    _ai_backward(g) ==> {
+    -> _ai_node(tensor(_ai_rows, device(_ai_weight.value)),
+                [_ai_weight], (g) ==> {
         _ai_grad <- zeros(shape(_ai_weight.value), device(_ai_weight.value));
         _ai_i <- 0;
         repeat _ai_id in _ai_id_list {
@@ -2726,9 +2727,7 @@ embedding_lookup(emb, ids) ==> {
         }
         _ai_accumulate(_ai_weight, _ai_grad);
         -> true;
-    };
-    -> _ai_node(tensor(_ai_rows, device(_ai_weight.value)),
-                [_ai_weight], _ai_backward);
+    });
 };
 
 // conv2d(in_channels, out_channels, kernel, device := nil) —
@@ -2848,7 +2847,7 @@ max_pool2d(size := 2) ==> {
         }
         _ai_out := _ai_reshape_tensor(tensor(_ai_flat_out, device(x.value)),
                                       [_ai_shape[0], _ai_oh, _ai_ow, _ai_shape[3]]);
-        _ai_backward(g) ==> {
+        -> _ai_node(_ai_out, [x], (g) ==> {
             _ai_flat_grad <- [];
             _ai_total <- numel(x.value);
             _ai_i <- 0;
@@ -2863,8 +2862,7 @@ max_pool2d(size := 2) ==> {
             _ai_accumulate(x, _ai_reshape_tensor(
                 tensor(_ai_flat_grad, device(x.value)), _ai_shape));
             -> true;
-        };
-        -> _ai_node(_ai_out, [x], _ai_backward);
+        });
     };
     -> _ai_layer;
 };
@@ -2886,11 +2884,10 @@ permute(a, axes) ==> {
         push(_ai_inverse, index_of(axes, _ai_i));
         _ai_i <- _ai_i + 1;
     }
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_forward_value, [a], (g) ==> {
         _ai_accumulate(a, _ai_permute_tensor(g, _ai_inverse));
         -> true;
-    };
-    -> _ai_node(_ai_forward_value, [a], _ai_backward);
+    });
 };
 
 _ai_permute_tensor(t, axes) ==> {
@@ -2953,13 +2950,12 @@ slice_axis(a, axis, start, end_at) ==> {
               str(_ai_shape[_ai_ax]);
     }
     _ai_out := _ai_slice_tensor(a.value, _ai_ax, start, end_at);
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out, [a], (g) ==> {
         _ai_grad := _ai_write_slice(zeros(_ai_shape, device(a.value)),
                                     g, _ai_ax, start);
         _ai_accumulate(a, _ai_grad);
         -> true;
-    };
-    -> _ai_node(_ai_out, [a], _ai_backward);
+    });
 };
 
 slice_rows(a, start, end_at) ==> slice_axis(a, 0, start, end_at);
@@ -3057,7 +3053,7 @@ gather_rows(a, indices) ==> {
         }
         push(_ai_rows, to_list(a.value[_ai_i]));
     }
-    _ai_backward(g) ==> {
+    -> _ai_node(tensor(_ai_rows, device(a.value)), [a], (g) ==> {
         _ai_grad <- zeros(shape(a.value), device(a.value));
         _ai_i <- 0;
         repeat _ai_row in indices {
@@ -3066,8 +3062,7 @@ gather_rows(a, indices) ==> {
         }
         _ai_accumulate(a, _ai_grad);
         -> true;
-    };
-    -> _ai_node(tensor(_ai_rows, device(a.value)), [a], _ai_backward);
+    });
 };
 
 // ---------------------------------------------------------------------
@@ -3077,22 +3072,43 @@ gather_rows(a, indices) ==> {
 // scaled_dot_product_attention(q, k, v) — the heart of every
 // transformer: softmax(q @ k^T / sqrt(d)) @ v. q/k/v are
 // [batch, heads, seq, head_dim] variables (or [seq, dim]).
-scaled_dot_product_attention(q, k, v) ==> {
+scaled_dot_product_attention(q, k, v, causal := false) ==> {
     _ai_d := shape(q.value)[ndim(q.value) - 1];
-    _ai_scores := div(matmul(q, transpose(k)),
+    _ai_scores <- div(matmul(q, transpose(k)),
                       constant(tensor(sqrt(_ai_d))));
+    when causal {
+        // Causal mask: position i may only look at positions <= i.
+        // Without it a language model cheats during training by
+        // reading the next word from the future — loss looks great,
+        // generation is garbage. (Found training Story AI.)
+        _ai_seq := shape(_ai_scores.value)[ndim(_ai_scores.value) - 1];
+        _ai_rows <- [];
+        _ai_i <- 0;
+        until _ai_i >= _ai_seq {
+            _ai_row <- [];
+            _ai_j <- 0;
+            until _ai_j >= _ai_seq {
+                when _ai_j > _ai_i { push(_ai_row, -1000000000); }
+                else { push(_ai_row, 0); }
+                _ai_j <- _ai_j + 1;
+            }
+            push(_ai_rows, _ai_row);
+            _ai_i <- _ai_i + 1;
+        }
+        _ai_scores <- add(_ai_scores, constant(tensor(_ai_rows)));
+    }
     -> matmul(softmax(_ai_scores, ndim(_ai_scores.value) - 1), v);
 };
 
 // attention_layer(dim, heads, device := nil) — multi-head
 // self-attention over [batch, seq, dim]. dim must divide by heads.
-attention_layer(dim, heads, device_name := nil) ==> {
+attention_layer(dim, heads, device_name := nil, causal := false) ==> {
     when dim % heads != 0 {
         throw "attention_layer: dim " + str(dim) +
               " must divide evenly by heads " + str(heads);
     }
     _ai_layer := %{"kind": "attention", "dim": dim, "heads": heads,
-                   "training": true,
+                   "causal": causal, "training": true,
                    "q": linear(dim, dim, device_name),
                    "k": linear(dim, dim, device_name),
                    "v": linear(dim, dim, device_name),
@@ -3106,13 +3122,16 @@ attention_layer(dim, heads, device_name := nil) ==> {
         _ai_batch := shape(x.value)[0];
         _ai_seq := shape(x.value)[1];
         _ai_head_dim := dim / heads;
-        _ai_split_heads(t) ==> permute(
+        // Mutable holder cleared after use (named nested functions
+        // form reference cycles that leak the graph every step).
+        _ai_split_heads <- (t) ==> permute(
             reshape(t, [_ai_batch, _ai_seq, heads, _ai_head_dim]),
             [0, 2, 1, 3]);
         _ai_q := _ai_split_heads(_ai_layer.q.forward(x));
         _ai_k := _ai_split_heads(_ai_layer.k.forward(x));
         _ai_v := _ai_split_heads(_ai_layer.v.forward(x));
-        _ai_attended := scaled_dot_product_attention(_ai_q, _ai_k, _ai_v);
+        _ai_split_heads <- nil;
+        _ai_attended := scaled_dot_product_attention(_ai_q, _ai_k, _ai_v, causal);
         _ai_merged := reshape(permute(_ai_attended, [0, 2, 1, 3]),
                               [_ai_batch, _ai_seq, dim]);
         -> _ai_layer.out.forward(_ai_merged);
@@ -3123,11 +3142,11 @@ attention_layer(dim, heads, device_name := nil) ==> {
 // transformer_block(dim, heads, hidden := nil, device := nil) —
 // one GPT-style block: x + attention(layer_norm(x)), then
 // x + mlp(layer_norm(x)). Stack them for a tiny language model.
-transformer_block(dim, heads, hidden := nil, device_name := nil) ==> {
+transformer_block(dim, heads, hidden := nil, device_name := nil, causal := false) ==> {
     when hidden == nil { hidden <- dim * 4; }
     _ai_block := %{"kind": "transformer", "dim": dim, "heads": heads,
-                   "hidden": hidden, "training": true,
-                   "attention": attention_layer(dim, heads, device_name),
+                   "hidden": hidden, "causal": causal, "training": true,
+                   "attention": attention_layer(dim, heads, device_name, causal),
                    "norm1": layer_norm(dim, nil, device_name),
                    "norm2": layer_norm(dim, nil, device_name),
                    "mlp": sequential([linear(dim, hidden, device_name),
@@ -3160,7 +3179,7 @@ tiny_gpt(vocab, dim, heads, blocks, context, device_name := nil) ==> {
                    "head": linear(dim, vocab, device_name)};
     _ai_stack <- [];
     repeat blocks times {
-        push(_ai_stack, transformer_block(dim, heads, nil, device_name));
+        push(_ai_stack, transformer_block(dim, heads, nil, device_name, true));
     }
     _ai_model["stack"] <- _ai_stack;
     _ai_model["forward"] <- (ids) ==> {
@@ -3259,49 +3278,44 @@ gru_layer(input_size, hidden_size, device_name := nil) ==> {
 // power(a, n) — elementwise a^n with gradient.
 power(a, n) ==> {
     _ai_need("power", a);
-    _ai_backward(g) ==> {
+    -> _ai_node(a.value ** n, [a], (g) ==> {
         _ai_accumulate(a, g * n * (a.value ** (n - 1)));
         -> true;
-    };
-    -> _ai_node(a.value ** n, [a], _ai_backward);
+    });
 };
 
 // abs_act / clip_act / leaky_relu / silu — activations with grads.
 abs_act(a) ==> {
     _ai_need("abs_act", a);
-    _ai_backward(g) ==> { _ai_accumulate(a, g * sign(a.value)); -> true; };
-    -> _ai_node(abs(a.value), [a], _ai_backward);
+    -> _ai_node(abs(a.value), [a], (g) ==> { _ai_accumulate(a, g * sign(a.value)); -> true; });
 };
 
 clip_act(a, low, high) ==> {
     _ai_need("clip_act", a);
-    _ai_backward(g) ==> {
+    -> _ai_node(clip(a.value, low, high), [a], (g) ==> {
         _ai_mask := _ai_relu_tensor(sign(a.value - low)) * _ai_relu_tensor(sign(high - a.value));
         _ai_accumulate(a, g * _ai_mask);
         -> true;
-    };
-    -> _ai_node(clip(a.value, low, high), [a], _ai_backward);
+    });
 };
 
 leaky_relu(a, slope := 0.01) ==> {
     _ai_need("leaky_relu", a);
     _ai_out := _ai_relu_tensor(a.value) + slope * (a.value - _ai_relu_tensor(a.value));
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out, [a], (g) ==> {
         _ai_mask := _ai_relu_tensor(sign(a.value)) + slope * _ai_relu_tensor(sign(0 - a.value));
         _ai_accumulate(a, g * _ai_mask);
         -> true;
-    };
-    -> _ai_node(_ai_out, [a], _ai_backward);
+    });
 };
 
 silu(a) ==> {
     _ai_need("silu", a);
     _ai_sig := _ai_sigmoid_tensor(a.value);
-    _ai_backward(g) ==> {
+    -> _ai_node(a.value * _ai_sig, [a], (g) ==> {
         _ai_accumulate(a, g * _ai_sig * (1 + a.value * (1 - _ai_sig)));
         -> true;
-    };
-    -> _ai_node(a.value * _ai_sig, [a], _ai_backward);
+    });
 };
 
 // concat_vars(vars, axis := 0) — join variables along an axis
@@ -3310,7 +3324,7 @@ concat_vars(vars, axis := 0) ==> {
     _ai_values <- [];
     repeat _ai_v in vars { _ai_need("concat_vars", _ai_v); push(_ai_values, _ai_v.value); }
     _ai_out := concat(_ai_values, axis);
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out, vars, (g) ==> {
         _ai_start <- 0;
         repeat _ai_v in vars {
             _ai_size := shape(_ai_v.value)[axis];
@@ -3319,8 +3333,7 @@ concat_vars(vars, axis := 0) ==> {
             _ai_start <- _ai_start + _ai_size;
         }
         -> true;
-    };
-    -> _ai_node(_ai_out, vars, _ai_backward);
+    });
 };
 
 // where_var(mask, a, b) — pick from a where mask is 1, else b.
@@ -3330,12 +3343,11 @@ where_var(mask, a, b) ==> {
     _ai_m <- mask;
     when mask is arr { _ai_m <- tensor(mask); }
     _ai_out := _ai_m * a.value + (1 - _ai_m) * b.value;
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out, [a, b], (g) ==> {
         _ai_accumulate(a, _ai_reduce_to(g * _ai_m, shape(a.value)));
         _ai_accumulate(b, _ai_reduce_to(g * (1 - _ai_m), shape(b.value)));
         -> true;
-    };
-    -> _ai_node(_ai_out, [a, b], _ai_backward);
+    });
 };
 
 // log_softmax(a, axis := nil) — stable log-probabilities.
@@ -3346,12 +3358,11 @@ log_softmax(a, axis := nil) ==> {
     _ai_max := tensor_max(a.value, _ai_ax, true);
     _ai_shifted := a.value - _ai_max;
     _ai_out := _ai_shifted - _ai_log(sum(_ai_exp(_ai_shifted), _ai_ax, true));
-    _ai_backward(g) ==> {
+    -> _ai_node(_ai_out, [a], (g) ==> {
         _ai_probs := _ai_softmax_tensor(a.value, _ai_ax);
         _ai_accumulate(a, g - _ai_probs * sum(g, _ai_ax, true));
         -> true;
-    };
-    -> _ai_node(_ai_out, [a], _ai_backward);
+    });
 };
 
 // var_axis / std_axis — spread along an axis, with gradients.
@@ -3380,12 +3391,11 @@ binary_cross_entropy(logits, targets) ==> {
     _ai_loss_value := mean(clip(_ai_x, 0, 1000000) - _ai_x * _ai_target +
                            _ai_log(1 + _ai_exp(0 - abs(_ai_x))));
     _ai_n := numel(_ai_x);
-    _ai_backward(g) ==> {
+    -> _ai_node(tensor(_ai_loss_value, device(_ai_x)), [logits], (g) ==> {
         _ai_grad := (_ai_sigmoid_tensor(_ai_x) - _ai_target) / _ai_n;
         _ai_accumulate(logits, g * _ai_grad);
         -> true;
-    };
-    -> _ai_node(tensor(_ai_loss_value, device(_ai_x)), [logits], _ai_backward);
+    });
 };
 
 // mae / huber — regression losses that forgive outliers more
@@ -3414,12 +3424,11 @@ huber(pred, target, delta := 1) ==> {
     _ai_mask := _ai_relu_tensor(sign(delta - _ai_abs));
     _ai_loss_value := mean(_ai_mask * _ai_quad + (1 - _ai_mask) * _ai_linear);
     _ai_n := numel(_ai_diff);
-    _ai_backward(g) ==> {
+    -> _ai_node(tensor(_ai_loss_value, device(pred.value)), [pred], (g) ==> {
         _ai_grad := clip(_ai_diff, 0 - delta, delta) / _ai_n;
         _ai_accumulate(pred, g * _ai_grad);
         -> true;
-    };
-    -> _ai_node(tensor(_ai_loss_value, device(pred.value)), [pred], _ai_backward);
+    });
 };
 
 // l2_penalty(params, strength) — weight decay as a loss term you

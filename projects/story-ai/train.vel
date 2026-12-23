@@ -1,0 +1,100 @@
+// train.vel — train a tiny GPT story brain in pure Vela.
+//
+// Run from the repo root:
+//   make
+//   ./vela projects/story-ai/train.vel            (full training)
+//   ./vela projects/story-ai/train.vel 300        (quick 300 steps)
+//   ./vela projects/story-ai/train.vel 500 resume (train 500 more)
+//
+// It reads data/tinystories-small.txt (250 TinyStories), builds a
+// word vocabulary, trains AI.tiny_gpt to predict the next word,
+// prints the loss as it learns, and saves the brain to
+// projects/story-ai/story-brain.vela-model (weights + vocabulary).
+// Then talk to it:  ./vela projects/story-ai/chat.vel
+
+import "std/ai.vel" as AI;
+import "common.vel" as Story;
+
+set_seed(42);
+
+// How many training steps? Full run by default, or pass a number.
+steps <- 2500;
+when len(args()) > 0 { steps <- num(args()[0]); }
+
+print("Reading stories...");
+text := AI.load_text("projects/story-ai/data/tinystories-small.txt");
+tokens := Story.tokenize_story(text);
+print("tokens:", len(tokens));
+
+// Vocabulary: the 750 most common words/punctuation. Rare words
+// become <unk> so the brain stays small and fast.
+vocab_data := AI.build_vocab(tokens, 3, 750);
+vocab <- vocab_data.vocab;
+when not has(vocab_data.stoi, "<unk>") {
+    push(vocab, "<unk>");
+    vocab_data.stoi["<unk>"] <- len(vocab) - 1;
+}
+unk_id := vocab_data.stoi["<unk>"];
+ids := AI.encode_tokens(tokens, vocab_data, unk_id);
+print("vocabulary:", len(vocab), "words");
+
+// The brain: word embedding + position embedding + 2 transformer
+// blocks (attention) + word head. Context = last 40 words.
+context := 40;
+already <- 0;
+model <- nil;
+when len(args()) > 1 and args()[1] == "resume" {
+    info := AI.checkpoint_info("projects/story-ai/story-brain.vela-model");
+    already <- info.metadata.steps;
+    model <- AI.load("projects/story-ai/story-brain.vela-model");
+    set_seed(42 + already);
+    print("Resuming brain trained", already, "steps");
+} else {
+    model <- AI.tiny_gpt(len(vocab), 48, 4, 2, context);
+}
+print(AI.summary(model));
+params := AI.params_of(model);
+opt := AI.adam(params, 0.006);
+sched := AI.lr_scheduler(opt, steps, 0.0006, "cosine", 50);
+
+print("Training for", steps, "steps (loss should go down)...");
+loss_sum <- 0;
+first_loss <- nil;
+step <- 0;
+until step >= steps {
+    start := floor(random() * (len(ids) - context - 1));
+    window := ids[start:start + context];
+    targets := ids[start + 1:start + context + 1];
+    AI.zero_grad(params);
+    loss := AI.cross_entropy(model.forward(window), targets);
+    AI.backward(loss);
+    AI.clip_grad_norm(params, 1);
+    opt.step();
+    sched.step();
+    loss_sum <- loss_sum + item(loss.value);
+    when first_loss == nil { first_loss <- item(loss.value); }
+    when (step + 1) % 100 == 0 {
+        print("step", step + 1, "/", steps,
+              "average loss", loss_sum / 100);
+        loss_sum <- 0;
+    }
+    // Save a usable brain every 500 steps, so stopping early
+    // still leaves a model chat.vel can load.
+    when (step + 1) % 500 == 0 and step + 1 < steps {
+        AI.save(model, "projects/story-ai/story-brain.vela-model", nil,
+                %{"vocab": vocab, "context": context,
+                  "kind": "story_gpt", "steps": already + step + 1,
+                  "data": "TinyStories small subset"});
+        print("  checkpoint saved at step", step + 1);
+    }
+    step <- step + 1;
+}
+print("first loss:", first_loss);
+
+// Save weights + vocabulary (not optimizer state: it triples the
+// file and chat does not need it).
+AI.save(model, "projects/story-ai/story-brain.vela-model", nil,
+        %{"vocab": vocab, "context": context, "kind": "story_gpt",
+          "steps": already + steps, "data": "TinyStories small subset"});
+print("Saved brain: projects/story-ai/story-brain.vela-model");
+print("Now run: ./vela projects/story-ai/chat.vel");

@@ -71,3 +71,6 @@ Testing/
 /vela
 *.bmp
 *.ppm
+
+# trained model checkpoints (big, regenerate with train.vel)
+*.vela-model
