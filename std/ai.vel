@@ -749,7 +749,8 @@ _ai_params_raw(model) ==> {
         }
         -> _ai_params;
     }
-    -> [];
+    throw "params_of: unknown layer kind '" + str(model.kind) +
+          "' — build custom layers with AI.layer(params, forward) so their parameters are declared, not silently skipped";
 };
 
 // params_of(model) — every trainable variable, deduplicated: a
@@ -1172,11 +1173,17 @@ _ai_tensor_record(t) ==> {
          "values": to_list(t), "exact": _ai_exact};
 };
 
-_ai_checksum(arch_text, records) ==> {
-    _ai_h <- 7;
-    repeat _ai_ch in chars(arch_text) {
-        _ai_h <- (_ai_h * 131 + len(_ai_ch) + 17) % 2147483647;
+_ai_text_hash(text, seed) ==> {
+    _ai_charset := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789{}[]\":,._-+/=<>!@#$%^&*()|;? \n\t";
+    _ai_h <- seed;
+    repeat _ai_ch in chars(text) {
+        _ai_h <- (_ai_h * 131 + index_of(chars(_ai_charset), _ai_ch) + 17) % 2147483647;
     }
+    -> _ai_h;
+};
+
+_ai_checksum(arch_text, records) ==> {
+    _ai_h <- _ai_text_hash(arch_text, 7);
     repeat _ai_rec in records {
         repeat _ai_dim in _ai_rec.shape {
             _ai_h <- (_ai_h * 131 + _ai_dim + 3) % 2147483647;
@@ -1300,7 +1307,10 @@ _ai_checkpoint(model, optimizer, metadata) ==> {
          "weights": _ai_weights,
          "optimizer": _ai_optimizer_record(optimizer),
          "metadata": metadata,
-         "checksum": _ai_checksum(json_stringify(_ai_arch), _ai_weights)};
+         "checksum": _ai_checksum(
+             json_stringify(_ai_arch) +
+             json_stringify(_ai_optimizer_record(optimizer)) +
+             json_stringify(metadata), _ai_weights)};
 };
 
 // save(model, path, optimizer := nil, metadata := nil) — write the
@@ -1390,8 +1400,13 @@ _ai_read_checkpoint(path) ==> {
                   str(len(_ai_w.exact)) + " — the file is corrupted; re-save the model";
         }
     }
-    when _ai_ck.checksum != _ai_checksum(json_stringify(_ai_ck.architecture),
-                                         _ai_ck.weights) {
+    _ai_expected := _ai_checksum(
+        json_stringify(_ai_ck.architecture) +
+        json_stringify(_ai_ck.optimizer) +
+        json_stringify(_ai_ck.metadata), _ai_ck.weights);
+    _ai_legacy := _ai_checksum(json_stringify(_ai_ck.architecture),
+                               _ai_ck.weights);
+    when _ai_ck.checksum != _ai_expected and _ai_ck.checksum != _ai_legacy {
         throw "load: checkpoint checksum does not match — the file was edited or corrupted; re-save the model instead of trusting these weights";
     }
     -> _ai_ck;
@@ -3995,9 +4010,9 @@ transform_records(dataset, records) ==> {
         push(_ai_x_rows, _ai_out);
         when has(_ai_row, dataset.label_name) and
              not _ai_missing(_ai_row[dataset.label_name]) {
-            _ai_label := _ai_row[dataset.label_name];
+            _ai_label <- _ai_row[dataset.label_name];
             when dataset.label_names != nil {
-                _ai_idx := index_of(dataset.label_names, str(_ai_label));
+                _ai_idx <- index_of(dataset.label_names, str(_ai_label));
                 when _ai_idx < 0 {
                     throw "transform_records: label '" + str(_ai_label) +
                           "' was never seen in training (labels: " +
@@ -4020,3 +4035,491 @@ transform_records(dataset, records) ==> {
 // transform_csv(dataset, text) — transform_records for CSV text.
 transform_csv(dataset, text) ==>
     transform_records(dataset, parse_csv_records(text, true));
+
+// ---------------------------------------------------------------------
+// Ecosystem round 3: recipes (no leakage), honest evaluation
+// ---------------------------------------------------------------------
+
+// read_table(path, label := nil) — raw CSV records, NO fitting:
+// split first, fit the recipe on train only, then apply. Fitting
+// medians/categories on all rows leaks the test set into training.
+read_table(path, label := nil) ==> {
+    _ai_records <- nil;
+    try { _ai_records <- parse_csv_records(read_file(path), true); }
+    catch _ai_e { throw "read_table: cannot read \"" + path + "\""; }
+    _ai_label <- label;
+    when _ai_label == nil {
+        _ai_label <- keys(_ai_records[0])[len(keys(_ai_records[0])) - 1];
+    }
+    -> %{"records": _ai_records, "label": _ai_label, "path": path};
+};
+
+// split_rows(table_or_records, train_ratio := 0.8, stratify := true,
+//            seed := nil) — split raw records BEFORE any fitting.
+split_rows(table_or_records, train_ratio := 0.8, stratify := true,
+           seed := nil) ==> {
+    when seed != nil { set_seed(seed); }
+    _ai_records <- table_or_records;
+    _ai_label <- nil;
+    when table_or_records is map and has(table_or_records, "records") {
+        _ai_records <- table_or_records.records;
+        _ai_label <- table_or_records.label;
+    }
+    _ai_order <- _ai_shuffle_indices(len(_ai_records));
+    when stratify and _ai_label != nil {
+        _ai_by <- %{};
+        repeat _ai_i in _ai_order {
+            _ai_key <- str(_ai_records[_ai_i][_ai_label]);
+            when not has(_ai_by, _ai_key) { _ai_by[_ai_key] <- []; }
+            push(_ai_by[_ai_key], _ai_i);
+        }
+        _ai_order <- [];
+        repeat _ai_key in keys(_ai_by) {
+            repeat _ai_i in _ai_by[_ai_key] { push(_ai_order, _ai_i); }
+        }
+        // stratified cut: take ratio from each class block
+        _ai_train <- []; _ai_test <- [];
+        repeat _ai_key in keys(_ai_by) {
+            _ai_group := _ai_by[_ai_key];
+            _ai_cut := floor(len(_ai_group) * train_ratio);
+            _ai_pos <- 0;
+            repeat _ai_i in _ai_group {
+                when _ai_pos < _ai_cut { push(_ai_train, _ai_records[_ai_i]); }
+                else { push(_ai_test, _ai_records[_ai_i]); }
+                _ai_pos <- _ai_pos + 1;
+            }
+        }
+        -> %{"train": _ai_train, "test": _ai_test, "label": _ai_label};
+    }
+    _ai_cut <- floor(len(_ai_records) * train_ratio);
+    _ai_train <- []; _ai_test <- [];
+    _ai_pos <- 0;
+    repeat _ai_i in _ai_order {
+        when _ai_pos < _ai_cut { push(_ai_train, _ai_records[_ai_i]); }
+        else { push(_ai_test, _ai_records[_ai_i]); }
+        _ai_pos <- _ai_pos + 1;
+    }
+    -> %{"train": _ai_train, "test": _ai_test, "label": _ai_label};
+};
+
+// fit_recipe(train_records, label, features := nil) — learn the
+// encoding (medians, categories, label names) from TRAIN ONLY.
+// apply_recipe(recipe, records) encodes anything else identically.
+fit_recipe(train_records, label, features := nil) ==>
+    dataset_from_records(train_records, label, features);
+
+apply_recipe(recipe, records, unseen := "zeros") ==> {
+    _ai_out <- transform_records(recipe, records);
+    when unseen == "error" and _ai_out.unseen_categories > 0 {
+        throw "apply_recipe: " + str(_ai_out.unseen_categories) +
+              " unseen categories — new values the training data never had";
+    }
+    -> _ai_out;
+};
+
+// describe_data(dataset) — per-feature report + warnings, so
+// leakage columns and cardinality explosions are visible.
+describe_data(dataset) ==> {
+    _ai_lines <- ["rows: " + str(dataset.rows) +
+                  " used: " + str(dataset.used_rows) +
+                  " dropped: " + str(dataset.dropped_rows) +
+                  " missing filled: " + str(dataset.missing_values)];
+    repeat _ai_step in dataset.plan {
+        when _ai_step.kind == "number" {
+            push(_ai_lines, _ai_step.name + ": number, median " +
+                 str(_ai_step.median));
+        } else {
+            push(_ai_lines, _ai_step.name + ": category, " +
+                 str(len(_ai_step.values)) + " values " +
+                 str(_ai_step.values));
+            when len(_ai_step.values) > 50 {
+                push(_ai_lines, "  WARNING: high cardinality — one-hot " +
+                     "explosion; consider dropping or hashing this column");
+            }
+        }
+    }
+    when has(dataset, "warnings") {
+        repeat _ai_w in dataset.warnings {
+            push(_ai_lines, "WARNING: " + _ai_w);
+        }
+    }
+    -> join(_ai_lines, "\n");
+};
+
+// split_by_group(x, y, groups, train_ratio := 0.8) — whole groups
+// (patients, customers) stay on one side: no identity leakage.
+// split_by_time(x, y, train_ratio) — order preserved, no shuffle:
+// never train on the future.
+split_by_group(x, y, groups, train_ratio := 0.8) ==> {
+    _ai_unique <- [];
+    repeat _ai_g in groups {
+        when not contains(_ai_unique, _ai_g) { push(_ai_unique, _ai_g); }
+    }
+    _ai_order <- _ai_shuffle_indices(len(_ai_unique));
+    _ai_cut := floor(len(_ai_unique) * train_ratio);
+    _ai_train_groups <- [];
+    _ai_pos <- 0;
+    repeat _ai_i in _ai_order {
+        when _ai_pos < _ai_cut { push(_ai_train_groups, _ai_unique[_ai_i]); }
+        _ai_pos <- _ai_pos + 1;
+    }
+    _ai_train_idx <- []; _ai_test_idx <- [];
+    _ai_y_train <- []; _ai_y_test <- [];
+    _ai_i <- 0;
+    repeat _ai_g in groups {
+        when contains(_ai_train_groups, _ai_g) {
+            push(_ai_train_idx, _ai_i); push(_ai_y_train, y[_ai_i]);
+        } else {
+            push(_ai_test_idx, _ai_i); push(_ai_y_test, y[_ai_i]);
+        }
+        _ai_i <- _ai_i + 1;
+    }
+    -> %{"x_train": _ai_take_rows(x, _ai_train_idx), "y_train": _ai_y_train,
+         "x_test": _ai_take_rows(x, _ai_test_idx), "y_test": _ai_y_test};
+};
+
+split_by_time(x, y, train_ratio := 0.8) ==> {
+    _ai_cut := floor(shape(x)[0] * train_ratio);
+    _ai_train_idx <- []; _ai_test_idx <- [];
+    _ai_y_train <- []; _ai_y_test <- [];
+    _ai_i <- 0;
+    until _ai_i >= shape(x)[0] {
+        when _ai_i < _ai_cut {
+            push(_ai_train_idx, _ai_i); push(_ai_y_train, y[_ai_i]);
+        } else {
+            push(_ai_test_idx, _ai_i); push(_ai_y_test, y[_ai_i]);
+        }
+        _ai_i <- _ai_i + 1;
+    }
+    -> %{"x_train": _ai_take_rows(x, _ai_train_idx), "y_train": _ai_y_train,
+         "x_test": _ai_take_rows(x, _ai_test_idx), "y_test": _ai_y_test};
+};
+
+// folds(x, y, k := 5) — k train/test splits for cross-validation.
+// cross_validate(make_model, x, y, k, epochs, lr) — train a fresh
+// model per fold, return mean test accuracy: one honest number
+// instead of one lucky split.
+folds(x, y, k := 5) ==> {
+    _ai_order <- _ai_shuffle_indices(shape(x)[0]);
+    _ai_out <- [];
+    _ai_fold <- 0;
+    until _ai_fold >= k {
+        _ai_train_idx <- []; _ai_test_idx <- [];
+        _ai_y_train <- []; _ai_y_test <- [];
+        _ai_pos <- 0;
+        repeat _ai_i in _ai_order {
+            when _ai_pos % k == _ai_fold {
+                push(_ai_test_idx, _ai_i); push(_ai_y_test, y[_ai_i]);
+            } else {
+                push(_ai_train_idx, _ai_i); push(_ai_y_train, y[_ai_i]);
+            }
+            _ai_pos <- _ai_pos + 1;
+        }
+        push(_ai_out, %{"x_train": _ai_take_rows(x, _ai_train_idx),
+                        "y_train": _ai_y_train,
+                        "x_test": _ai_take_rows(x, _ai_test_idx),
+                        "y_test": _ai_y_test});
+        _ai_fold <- _ai_fold + 1;
+    }
+    -> _ai_out;
+};
+
+cross_validate(make_model, x, y, k := 5, epochs := 100, lr := 0.01) ==> {
+    _ai_scores <- [];
+    repeat _ai_fold in folds(x, y, k) {
+        _ai_model := make_model();
+        _ai_params := params_of(_ai_model);
+        _ai_opt <- adam(_ai_params, lr);
+        train(epochs, () ==> cross_entropy(
+            _ai_model.forward(constant(_ai_fold.x_train)), _ai_fold.y_train),
+            _ai_opt, _ai_params, 0);
+        push(_ai_scores, accuracy(
+            predict_model(_ai_model, _ai_fold.x_test), _ai_fold.y_test));
+    }
+    -> %{"scores": _ai_scores, "mean_accuracy": mean(tensor(_ai_scores))};
+};
+
+// probabilities(logits) — softmax rows, named honestly.
+// log_loss(logits, labels) — penalizes confident wrongness.
+// report(logits, labels, classes) — printable classification report.
+// best_threshold(scores, labels) — F1-best binary cutoff.
+probabilities(logits) ==> {
+    _ai_logits <- logits;
+    when is_variable(logits) { _ai_logits <- logits.value; }
+    -> _ai_softmax_tensor(_ai_logits, 1);
+};
+
+log_loss(logits, labels) ==> {
+    _ai_probs := probabilities(logits);
+    _ai_total <- 0;
+    _ai_i <- 0;
+    repeat _ai_label in labels {
+        _ai_p <- _ai_probs[_ai_i][_ai_label];
+        when _ai_p < 0.000000000001 { _ai_p <- 0.000000000001; }
+        _ai_total <- _ai_total - log(_ai_p);
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_total / len(labels);
+};
+
+report(logits, labels, classes) ==> {
+    _ai_m := classification_metrics(logits, labels, classes);
+    _ai_lines <- ["accuracy: " + str(_ai_m.accuracy) +
+                  "  macro F1: " + str(_ai_m.macro_f1)];
+    _ai_c <- 0;
+    until _ai_c >= classes {
+        push(_ai_lines, "class " + str(_ai_c) +
+             " precision " + str(_ai_m.precision[_ai_c]) +
+             " recall " + str(_ai_m.recall[_ai_c]) +
+             " f1 " + str(_ai_m.f1[_ai_c]));
+        _ai_c <- _ai_c + 1;
+    }
+    -> join(_ai_lines, "\n");
+};
+
+best_threshold(scores, labels) ==> {
+    _ai_best <- 0.5; _ai_best_f1 <- -1;
+    _ai_t <- 0.05;
+    until _ai_t >= 1 {
+        _ai_tp <- 0; _ai_fp <- 0; _ai_fn <- 0;
+        _ai_i <- 0;
+        repeat _ai_label in labels {
+            _ai_pred <- 0;
+            when scores[_ai_i] >= _ai_t { _ai_pred <- 1; }
+            when _ai_pred == 1 and _ai_label == 1 { _ai_tp <- _ai_tp + 1; }
+            when _ai_pred == 1 and _ai_label == 0 { _ai_fp <- _ai_fp + 1; }
+            when _ai_pred == 0 and _ai_label == 1 { _ai_fn <- _ai_fn + 1; }
+            _ai_i <- _ai_i + 1;
+        }
+        _ai_f1 <- 0;
+        when 2 * _ai_tp + _ai_fp + _ai_fn > 0 {
+            _ai_f1 <- 2 * _ai_tp / (2 * _ai_tp + _ai_fp + _ai_fn);
+        }
+        when _ai_f1 > _ai_best_f1 { _ai_best_f1 <- _ai_f1; _ai_best <- _ai_t; }
+        _ai_t <- _ai_t + 0.05;
+    }
+    -> %{"threshold": _ai_best, "f1": _ai_best_f1};
+};
+
+// class_weights(labels) — balanced weights for cross_entropy.
+// oversample(x, y) — duplicate minority rows (TRAIN split only!).
+class_weights(labels) ==> {
+    _ai_counts <- %{};
+    repeat _ai_label in labels {
+        _ai_key <- str(_ai_label);
+        when not has(_ai_counts, _ai_key) { _ai_counts[_ai_key] <- 0; }
+        _ai_counts[_ai_key] <- _ai_counts[_ai_key] + 1;
+    }
+    _ai_weights <- [];
+    _ai_c <- 0;
+    until _ai_c >= len(keys(_ai_counts)) {
+        push(_ai_weights, len(labels) /
+             (len(keys(_ai_counts)) * _ai_counts[str(_ai_c)]));
+        _ai_c <- _ai_c + 1;
+    }
+    -> _ai_weights;
+};
+
+oversample(x, y) ==> {
+    _ai_by <- %{};
+    _ai_i <- 0;
+    repeat _ai_label in y {
+        _ai_key <- str(_ai_label);
+        when not has(_ai_by, _ai_key) { _ai_by[_ai_key] <- []; }
+        push(_ai_by[_ai_key], _ai_i);
+        _ai_i <- _ai_i + 1;
+    }
+    _ai_max <- 0;
+    repeat _ai_key in keys(_ai_by) {
+        when len(_ai_by[_ai_key]) > _ai_max { _ai_max <- len(_ai_by[_ai_key]); }
+    }
+    _ai_idx <- []; _ai_labels <- [];
+    repeat _ai_key in keys(_ai_by) {
+        _ai_group := _ai_by[_ai_key];
+        _ai_i <- 0;
+        until _ai_i >= _ai_max {
+            _ai_pick := _ai_group[_ai_i % len(_ai_group)];
+            push(_ai_idx, _ai_pick);
+            push(_ai_labels, y[_ai_pick]);
+            _ai_i <- _ai_i + 1;
+        }
+    }
+    -> %{"x": _ai_take_rows(x, _ai_idx), "y": _ai_labels};
+};
+
+// train_model(model, x, y, optimizer, epochs, valid := nil,
+//             patience := nil, clip := nil, scheduler := nil) —
+// full training with validation accuracy, early stopping that
+// RESTORES the best weights, clipping, and scheduling.
+train_model(model, x, y, optimizer, epochs, valid := nil,
+            patience := nil, clip := nil, scheduler := nil) ==> {
+    _ai_params := params_of(model);
+    _ai_history <- [];
+    _ai_best_loss <- nil;
+    _ai_best_weights <- nil;
+    _ai_bad <- 0;
+    _ai_epoch <- 1;
+    until _ai_epoch > epochs {
+        zero_grad(_ai_params);
+        _ai_loss := cross_entropy(model.forward(constant(x)), y);
+        backward(_ai_loss);
+        when clip != nil { clip_grad_norm(_ai_params, clip); }
+        optimizer.step();
+        when scheduler != nil { scheduler.step(); }
+        _ai_entry := %{"epoch": _ai_epoch, "loss": item(_ai_loss.value)};
+        when valid != nil {
+            _ai_entry["val_accuracy"] <- accuracy(
+                predict_model(model, valid.x), valid.y);
+        }
+        push(_ai_history, _ai_entry);
+        when patience != nil {
+            when _ai_best_loss == nil or
+                 item(_ai_loss.value) < _ai_best_loss {
+                _ai_best_loss <- item(_ai_loss.value);
+                _ai_best_weights <- [];
+                repeat _ai_p in _ai_params {
+                    push(_ai_best_weights, clone(_ai_p.value));
+                }
+                _ai_bad <- 0;
+            } else {
+                _ai_bad <- _ai_bad + 1;
+                when _ai_bad >= patience {
+                    _ai_i <- 0;
+                    repeat _ai_p in _ai_params {
+                        _ai_p["value"] <- _ai_best_weights[_ai_i];
+                        _ai_i <- _ai_i + 1;
+                    }
+                    push(_ai_history, %{"early_stopped": true,
+                                        "best_loss": _ai_best_loss});
+                    -> _ai_history;
+                }
+            }
+        }
+        _ai_epoch <- _ai_epoch + 1;
+    }
+    -> _ai_history;
+};
+
+// find_lr(make_model, x, y, steps := 30) — LR range test: train
+// briefly while raising LR exponentially, return the curve so the
+// steepest-descent region is visible instead of guessed.
+find_lr(make_model, x, y, steps := 30) ==> {
+    _ai_model := make_model();
+    _ai_params := params_of(_ai_model);
+    _ai_opt <- adam(_ai_params, 0.0001);
+    _ai_curve <- [];
+    _ai_step <- 0;
+    until _ai_step >= steps {
+        _ai_opt["lr"] <- 0.0001 * pow(1.35, _ai_step);
+        zero_grad(_ai_params);
+        _ai_loss := cross_entropy(_ai_model.forward(constant(x)), y);
+        backward(_ai_loss);
+        _ai_opt.step();
+        push(_ai_curve, %{"lr": _ai_opt.lr, "loss": item(_ai_loss.value)});
+        _ai_step <- _ai_step + 1;
+    }
+    -> _ai_curve;
+};
+
+// resume(path) — one call back into training: model + optimizer
+// (state restored) + metadata/epoch.
+resume(path) ==> {
+    _ai_info := checkpoint_info(path);
+    _ai_model := load(path);
+    _ai_opt <- nil;
+    when _ai_info.has_optimizer {
+        _ai_opt <- adam(params_of(_ai_model), 0.001);
+        try { load_optimizer(_ai_opt, path); } catch _ai_e {
+            _ai_opt <- sgd(params_of(_ai_model), 0.001);
+            load_optimizer(_ai_opt, path);
+        }
+    }
+    -> %{"model": _ai_model, "optimizer": _ai_opt,
+         "metadata": _ai_info.metadata, "info": _ai_info};
+};
+
+// pad_sequences(seqs, pad_id := 0) — variable-length token lists
+// to a rectangular tensor + lengths + mask for sequence models.
+// tfidf(texts, vocab_data := nil) — bag-of-words weighted by
+// rarity: common words count less.
+pad_sequences(seqs, pad_id := 0) ==> {
+    _ai_max <- 0;
+    repeat _ai_seq in seqs {
+        when len(_ai_seq) > _ai_max { _ai_max <- len(_ai_seq); }
+    }
+    _ai_rows <- []; _ai_lengths <- []; _ai_mask <- [];
+    repeat _ai_seq in seqs {
+        _ai_row <- []; _ai_m <- [];
+        _ai_i <- 0;
+        until _ai_i >= _ai_max {
+            when _ai_i < len(_ai_seq) {
+                push(_ai_row, _ai_seq[_ai_i]); push(_ai_m, 1);
+            } else {
+                push(_ai_row, pad_id); push(_ai_m, 0);
+            }
+            _ai_i <- _ai_i + 1;
+        }
+        push(_ai_rows, _ai_row);
+        push(_ai_mask, _ai_m);
+        push(_ai_lengths, len(_ai_seq));
+    }
+    -> %{"x": tensor(_ai_rows), "lengths": _ai_lengths,
+         "mask": tensor(_ai_mask)};
+};
+
+tfidf(texts, vocab_data := nil) ==> {
+    _ai_bow := bag_of_words(texts, nil, vocab_data);
+    _ai_counts := _ai_bow.x;
+    _ai_n := shape(_ai_counts)[0];
+    _ai_df <- sum(_ai_relu_tensor(sign(_ai_counts)), 0, true);
+    _ai_idf <- log((1 + _ai_n) / (1 + _ai_df)) + 1;
+    _ai_tf <- _ai_counts / sum(_ai_counts, 1, true);
+    -> %{"x": _ai_tf * _ai_idf, "vocab": _ai_bow.vocab,
+         "stoi": _ai_bow.stoi};
+};
+
+// minmax_scaler / robust_scaler — alternatives to standardizer
+// for skewed or outlier-heavy features. Same fit/apply shape.
+fit_minmax(x) ==> %{"min": tensor_min(x, 0, true),
+                    "range": tensor_max(x, 0, true) - tensor_min(x, 0, true)};
+apply_minmax(x, scaler) ==> {
+    _ai_range <- scaler.range;
+    _ai_safe <- _ai_range + _ai_relu_tensor(sign(0 - _ai_range)) + 
+                (1 - _ai_relu_tensor(sign(abs(_ai_range))));
+    -> (x - scaler.min) / _ai_safe;
+};
+
+// knn_predict(x_train, y_train, x_test, k := 3) — the baseline
+// every model must beat before it earns its complexity.
+knn_predict(x_train, y_train, x_test, k := 3) ==> {
+    _ai_out <- [];
+    _ai_i <- 0;
+    until _ai_i >= shape(x_test)[0] {
+        _ai_distances <- [];
+        _ai_j <- 0;
+        until _ai_j >= shape(x_train)[0] {
+            _ai_diff := x_test[_ai_i] - x_train[_ai_j];
+            push(_ai_distances, [sum(_ai_diff * _ai_diff), y_train[_ai_j]]);
+            _ai_j <- _ai_j + 1;
+        }
+        _ai_sorted := sorted(_ai_distances, (a, b) ==> a[0] - b[0]);
+        _ai_votes <- %{};
+        _ai_t <- 0;
+        until _ai_t >= k {
+            _ai_key := str(_ai_sorted[_ai_t][1]);
+            when not has(_ai_votes, _ai_key) { _ai_votes[_ai_key] <- 0; }
+            _ai_votes[_ai_key] <- _ai_votes[_ai_key] + 1;
+            _ai_t <- _ai_t + 1;
+        }
+        _ai_best <- nil; _ai_best_votes <- -1;
+        repeat _ai_key in keys(_ai_votes) {
+            when _ai_votes[_ai_key] > _ai_best_votes {
+                _ai_best_votes <- _ai_votes[_ai_key];
+                _ai_best <- num(_ai_key);
+            }
+        }
+        push(_ai_out, _ai_best);
+        _ai_i <- _ai_i + 1;
+    }
+    -> _ai_out;
+};

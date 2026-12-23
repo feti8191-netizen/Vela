@@ -14,7 +14,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 - **89/89 numbered examples pass** (01–65 language/std, 70–80 art,
   81–93 tensors/AI, plus a helper module and examples/data/), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **35 standard-library modules** in `std/` — 348 public functions,
+- **35 standard-library modules** in `std/` — 371 public functions,
   each module header documenting its contract (bad input throws a
   named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.
@@ -26,13 +26,13 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   31 sections), `std_all.vel` (88 behaviour checks over all 35 std
   modules), and six `scenarios_*.vel` suites of whole small programs
   with exact expected outputs (core 7 programs/46 checks, text 131,
-  collections 194, math 113, system 82, ai 127).
+  collections 194, math 113, system 82, ai 135).
 
 ## Working today
 
 - **AI stack (2026-12-23, rounds 1–2)** — native tensor type
   (broadcasting, `@` matmul incl. batched, reductions, devices),
-  `std/tensor.vel` helpers, and `std/ai.vel` (143 functions):
+  `std/tensor.vel` helpers, and `std/ai.vel` (166 functions):
   autograd with detach/no-grad/freeze and consumed-graph guards,
   MLP/CNN/embedding/attention/transformer/tiny-GPT/RNN/GRU layers
   with train/eval mode, own-data loaders (CSV/JSON/JSONL/TXT/
@@ -40,7 +40,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   bit-exact `.vela-model` checkpoints with optimizer resume,
   schedulers/clipping/early stopping/metrics, simulation example.
   Examples 81–93 train to measured accuracy; gradients are
-  finite-difference checked (scenarios_ai 127 checks). Remaining
+  finite-difference checked (scenarios_ai 135 checks). Remaining
   honestly: GPU execution **unverified on GPU hardware** (deferred
   by the user; no GPU on the dev machine), float64-only tensors
   (no dtypes/views/strides/mixed precision — native work), conv

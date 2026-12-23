@@ -307,7 +307,7 @@ print(AI.predict(AI.predict_model(loaded,
       AI.apply_standardizer(split.x_test, scaler))));
 ```
 
-`std/ai.vel` (143 functions) also has CSV/JSON/JSONL/TXT/PGM-PPM
+`std/ai.vel` (166 functions) also has CSV/JSON/JSONL/TXT/PGM-PPM
 loaders with categorical encoding and missing-value handling,
 char/word text datasets + generation, checkpoints with optimizer
 resume, conv/pooling, embeddings, multi-head attention, a
@@ -383,14 +383,14 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 35 modules in `std/`, written in Vela — 348 public functions (table below) |
-| AI | Native tensors + `std/ai.vel` (143 functions): autograd, MLP/CNN/embedding/attention/transformer/tiny-GPT/RNN/GRU, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, schedulers/clipping/metrics |
+| Standard library | 35 modules in `std/`, written in Vela — 371 public functions (table below) |
+| AI | Native tensors + `std/ai.vel` (166 functions): autograd, MLP/CNN/embedding/attention/transformer/tiny-GPT/RNN/GRU, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, schedulers/clipping/metrics |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
 ### Standard library — all 35 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively. 348 public functions in total;
+import single functions selectively. 371 public functions in total;
 each module file opens with a header that is the detailed contract
 for its functions. The shared rule: **bad input throws a message
 naming the function** — wrong types, negative/fractional counts, and
@@ -478,7 +478,7 @@ root so `std/...` imports resolve:
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
 ./vela audit-tests/scenarios_math.vel         # 113 checks
 ./vela audit-tests/scenarios_system.vel       # 82 checks
-./vela audit-tests/scenarios_ai.vel           # 127 checks: tensors, autograd, training, checkpoints, layers
+./vela audit-tests/scenarios_ai.vel           # 135 checks: tensors, autograd, training, checkpoints, layers
 ```
 
 `audit_suite.vel` pins individual promises that once broke (crashes,
@@ -546,7 +546,7 @@ match what you just read.
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
 | `examples/` | 77 example programs (01–65 language/std, 70–80 art, plus a helper module) |
-| `std/` | 35 standard-library modules written in Vela (348 public functions) |
+| `std/` | 35 standard-library modules written in Vela (371 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |

@@ -39,9 +39,9 @@ hole a PyTorch/NumPy comparison audit found, closed.
   mse shape check, input validation widening.
 - Examples 86–93 (CSV train+save, load+predict, text generation,
   simulation controller, data formats, CNN, tiny GPT, training
-  tools) with `examples/data/`; scenarios_ai 64 → 127 checks;
-  std_all 88 checks; standard library 35 modules / 348 public
-  functions (`std/ai.vel` 143).
+  tools) with `examples/data/`; scenarios_ai 64 → 135 checks;
+  std_all 88 checks; standard library 35 modules / 371 public
+  functions (`std/ai.vel` 166).
 
 Vela AI (2026-12-23): tensors, autograd, and neural-net training in
 Vela's own syntax — PyTorch-shaped, honestly scoped.

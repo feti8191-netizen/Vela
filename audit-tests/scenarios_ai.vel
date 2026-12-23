@@ -338,8 +338,8 @@ check("truncated checkpoint throws",
 ck_text := read_file("/tmp/vela-test-model.vela-model");
 write_file("/tmp/vela-test-edited.vela-model",
            replace(ck_text, "\"epoch\":60", "\"epoch\":61"));
-check("metadata edit still loads (checksum covers weights)",
-      AI.load("/tmp/vela-test-edited.vela-model") != nil);
+check("metadata edit caught by full-coverage checksum",
+      throws(() ==> AI.load("/tmp/vela-test-edited.vela-model")));
 check("missing checkpoint throws",
       throws(() ==> AI.load("/tmp/vela-no-such-file.vela-model")));
 
@@ -534,5 +534,37 @@ check("sample top_k greedy-equivalent",
       AI.sample(tensor([0.0, 10.0]), 1, 1) == 1);
 check("augmentation flip", AI.flip_images(tensor([[1, 2, 3, 4]]), 2) ==
       tensor([[2, 1, 4, 3]]));
+
+
+// ------------------------------------------------------------------
+// 16. Ecosystem: recipe leakage guard, CV, report, resume.
+table16 := AI.read_table("examples/data/flowers.csv", "species");
+parts16 := AI.split_rows(table16, 0.8, true, 42);
+recipe16 := AI.fit_recipe(parts16.train, "species");
+test16 := AI.apply_recipe(recipe16, parts16.test, "error");
+check("recipe fit on train only, applied to test",
+      shape(test16.x) == [18, 4] and test16.unseen_categories == 0);
+check("describe_data reports columns",
+      contains(AI.describe_data(recipe16), "petal_length"));
+check("report + log_loss + threshold",
+      contains(AI.report(tensor([[2, 0], [0, 2]]), [0, 1], 2), "macro F1") and
+      AI.log_loss(tensor([[2, 0], [0, 2]]), [0, 1]) < 0.2 and
+      AI.best_threshold([0.1, 0.9], [0, 1]).f1 == 1);
+check("class weights + oversample balance",
+      AI.class_weights([0, 0, 0, 1])[1] == 2 and
+      shape(AI.oversample(tensor([[0], [1], [2], [3]]), [0, 0, 0, 1]).x) == [6, 1]);
+check("pad_sequences + tfidf + knn baseline",
+      AI.pad_sequences([[1, 2, 3], [4]]).lengths == [3, 1] and
+      shape(AI.tfidf(["vela sail", "wind vela"]).x)[0] == 2 and
+      AI.knn_predict(tensor([[0, 0], [5, 5]]), [0, 1],
+                     tensor([[0.1, 0.1]]), 1) == [0]);
+check("unknown layer params throw, not silent []",
+      throws(() ==> AI.params_of(%{"kind": "mystery"})));
+check("group/time splits keep structure",
+      len(AI.split_by_time(ck_x, ck_y, 0.5).y_train) == 2 and
+      len(AI.folds(ck_x, ck_y, 2)) == 2);
+resume16 := AI.resume("/tmp/vela-test-model.vela-model");
+check("resume returns model+optimizer+metadata",
+      resume16.metadata.epoch == 60 and resume16.optimizer != nil);
 
 print("scenarios_ai:", passed, "checks passed");
