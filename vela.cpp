@@ -124,6 +124,7 @@ struct Token {
     std::string lexeme;
     double num = 0.0;
     bool big = false; // 123n arbitrary-precision literal
+    bool dec = false; // 12.30d exact decimal literal
     std::string str;
     int line = 1;
 };
@@ -323,6 +324,15 @@ private:
               (std::isalnum((unsigned char)src[pos + 1]) || src[pos + 1] == '_'))) {
             pos++;
             t.big = true;
+            t.line = l;
+            return t;
+        }
+        // 12.30d: exact decimal literal (money-safe, scale preserved).
+        if (pos < src.size() && src[pos] == 'd' &&
+            !(pos + 1 < src.size() &&
+              (std::isalnum((unsigned char)src[pos + 1]) || src[pos + 1] == '_'))) {
+            pos++;
+            t.dec = true;
             t.line = l;
             return t;
         }
@@ -765,8 +775,122 @@ static BigInt bigShiftRight(const BigInt& a, long long n) {
     return bigNeg(bigAdd(shifted, one));
 }
 
+
+// Exact decimal: coefficient (bigint) + scale (digits after point).
+// 0.1d + 0.2d == 0.3d exactly; scale is preserved for money (1.20d
+// prints 1.20). Division rounds half-even to 12 places past the
+// larger operand scale; decimal_round(x, places) rounds explicitly.
+struct DecVal { BigInt coeff; int scale = 0; };
+static BigInt bigPow10(int n) {
+    bool ok = false;
+    BigInt ten; ten.sign = 1; ten.mag = {10};
+    return bigPow(ten, n, ok);
+}
+static DecVal decParse(const std::string& text, bool& ok) {
+    ok = false;
+    std::string t = text;
+    size_t b0 = t.find_first_not_of(" \t\r\n");
+    size_t e0 = t.find_last_not_of(" \t\r\n");
+    if (b0 == std::string::npos) return DecVal{};
+    t = t.substr(b0, e0 - b0 + 1);
+    long long exp10 = 0;
+    size_t epos = t.find_first_of("eE");
+    if (epos != std::string::npos) {
+        std::string ex = t.substr(epos + 1);
+        t = t.substr(0, epos);
+        try { size_t used = 0; exp10 = std::stoll(ex, &used); if (used != ex.size()) return DecVal{}; }
+        catch (...) { return DecVal{}; }
+        if (exp10 > 100000 || exp10 < -100000) return DecVal{};
+    }
+    int sign = 1; size_t i = 0;
+    if (i < t.size() && (t[i] == '-' || t[i] == '+')) { if (t[i] == '-') sign = -1; i++; }
+    std::string digits; int scale = 0; bool dot = false, any = false;
+    for (; i < t.size(); i++) {
+        if (t[i] == '.' && !dot) { dot = true; continue; }
+        if (!std::isdigit((unsigned char)t[i])) return DecVal{};
+        digits += t[i]; any = true;
+        if (dot) scale++;
+    }
+    if (!any || digits.size() > 100000) return DecVal{};
+    scale -= (int)exp10;
+    bool bok = false;
+    BigInt coeff = bigFromString(digits, bok);
+    if (!bok) return DecVal{};
+    if (coeff.sign != 0) coeff.sign = sign;
+    if (scale < 0) { coeff = bigMul(coeff, bigPow10(-scale)); scale = 0; }
+    ok = true;
+    return DecVal{coeff, scale};
+}
+static std::string decToString(const DecVal& d) {
+    std::string digits = bigToString(d.coeff);
+    bool neg = !digits.empty() && digits[0] == '-';
+    if (neg) digits = digits.substr(1);
+    if (d.scale == 0) return (neg ? "-" : "") + digits;
+    if ((int)digits.size() <= d.scale)
+        digits = std::string((size_t)(d.scale - (int)digits.size() + 1), '0') + digits;
+    std::string out = digits.substr(0, digits.size() - (size_t)d.scale) + "." +
+                      digits.substr(digits.size() - (size_t)d.scale);
+    return (neg ? "-" : "") + out;
+}
+static DecVal decAlign(const DecVal& d, int scale) {
+    if (d.scale >= scale) return d;
+    return DecVal{bigMul(d.coeff, bigPow10(scale - d.scale)), scale};
+}
+static int decCmp(const DecVal& a, const DecVal& b) {
+    int sc = std::max(a.scale, b.scale);
+    return bigCmp(decAlign(a, sc).coeff, decAlign(b, sc).coeff);
+}
+static DecVal decRound(const DecVal& d, int places) {
+    if (places < 0) places = 0;
+    if (d.scale <= places) return decAlign(d, places);
+    int drop = d.scale - places;
+    BigInt divisor = bigPow10(drop);
+    BigInt mag = d.coeff; int sign = mag.sign; mag.sign = mag.sign ? 1 : 0;
+    BigInt q, r;
+    bigDivModMag(mag, divisor, q, r);
+    // half-even: compare 2r with divisor
+    BigInt twoR = bigAdd(r, r);
+    int c = bigCmpMag(twoR, divisor);
+    bool up = c > 0 || (c == 0 && !q.mag.empty() && (q.mag[0] & 1u));
+    if (up) { BigInt one; one.sign = 1; one.mag = {1}; q = bigAdd(q, one); }
+    q.sign = q.mag.empty() ? 0 : sign;
+    return DecVal{q, places};
+}
+static DecVal decDiv(const DecVal& a, const DecVal& b, bool& ok) {
+    ok = false;
+    if (b.coeff.sign == 0) return DecVal{};
+    int places = std::max(a.scale, b.scale) + 12;
+    // coeff = a.coeff * 10^(b.scale+places) / (b.coeff * 10^a.scale)
+    DecVal num{bigMul(a.coeff, bigPow10(b.scale + places)), 0};
+    DecVal den{bigMul(b.coeff, bigPow10(a.scale)), 0};
+    BigInt q, r;
+    BigInt nm = num.coeff, dm = den.coeff;
+    int sign = nm.sign * dm.sign;
+    nm.sign = nm.sign ? 1 : 0; dm.sign = 1;
+    bigDivModMag(nm, dm, q, r);
+    BigInt twoR = bigAdd(r, r);
+    int c = bigCmpMag(twoR, dm);
+    bool up = c > 0 || (c == 0 && !q.mag.empty() && (q.mag[0] & 1u));
+    if (up) { BigInt one; one.sign = 1; one.mag = {1}; q = bigAdd(q, one); }
+    q.sign = q.mag.empty() ? 0 : sign;
+    ok = true;
+    // trim trailing zeros beyond the operands' own scale
+    DecVal out{q, places};
+    int keep = std::max(a.scale, b.scale);
+    if (out.coeff.sign == 0) out.scale = keep;
+    while (out.scale > keep && out.coeff.sign != 0) {
+        BigInt qq, rr; BigInt ten; ten.sign = 1; ten.mag = {10};
+        BigInt m = out.coeff; int sg = m.sign; m.sign = 1;
+        bigDivModMag(m, ten, qq, rr);
+        if (rr.sign != 0) break;
+        qq.sign = qq.mag.empty() ? 0 : sg;
+        out.coeff = qq; out.scale--;
+    }
+    return out;
+}
+
 struct Value {
-    enum class Kind { Nil, Num, Str, Bool, Arr, Map, Range, Func, Native, Tensor, Big };
+    enum class Kind { Nil, Num, Str, Bool, Arr, Map, Range, Func, Native, Tensor, Big, Dec };
 
     Kind kind = Kind::Nil;
     double n = 0.0;
@@ -780,6 +904,7 @@ struct Value {
     std::shared_ptr<NativeFunction> native;
     std::shared_ptr<TensorData> tensor;
     std::shared_ptr<BigInt> big;
+    int decScale = 0; // Kind::Dec: digits after the point
 
     Value() = default;
 
@@ -794,6 +919,7 @@ struct Value {
     static Value Native(std::shared_ptr<NativeFunction> f);
     static Value Tensor(std::shared_ptr<TensorData> t);
     static Value Big(BigInt v);
+    static Value Dec(DecVal v);
 
     bool isNil() const { return kind == Kind::Nil; }
     std::string toString(bool nested = false) const;
@@ -826,6 +952,14 @@ Value Value::Big(BigInt v) {
     x.big = std::make_shared<BigInt>(std::move(v));
     return x;
 }
+Value Value::Dec(DecVal v) {
+    Value x; x.kind = Kind::Dec;
+    x.decScale = v.scale;
+    x.big = std::make_shared<BigInt>(std::move(v.coeff));
+    return x;
+}
+static DecVal decOf(const Value& v) { return DecVal{*v.big, v.decScale}; }
+static bool toDecimal(const Value& v, DecVal& out); // defined after numToString
 
 // Unguessable per-process proof that a set was really constructed as a
 // set: a user map %{"__set": true} must not spoof the set type.
@@ -1463,9 +1597,40 @@ static bool gcRunning = false;
 
 static long long gcCollect(); // defined below, after gcMake
 
+// Iteratively dismantle deep containers: shared_ptr destruction of a
+// 150k-deep nested list recursed and segfaulted on drop. Children are
+// moved to a worklist and released one level at a time; shared/cyclic
+// children (use_count > 1) are left for the cycle collector.
+static void dismantleValue(Value v, std::vector<Value>& work) {
+    if (v.kind == Value::Kind::Arr && v.arr && v.arr.use_count() == 1) {
+        for (auto& e : *v.arr) work.push_back(std::move(e));
+        v.arr->clear();
+    } else if (v.kind == Value::Kind::Map && v.map && v.map.use_count() == 1) {
+        for (auto& kv : *v.map) work.push_back(std::move(kv.second));
+        v.map->clear();
+    }
+}
+template <typename T>
+static void gcDeleter(T* raw) {
+    std::vector<Value> work;
+    if constexpr (std::is_same<T, std::vector<Value>>::value) {
+        for (auto& e : *raw) work.push_back(std::move(e));
+        raw->clear();
+    } else if constexpr (std::is_same<T, std::map<std::string, Value>>::value) {
+        for (auto& kv : *raw) work.push_back(std::move(kv.second));
+        raw->clear();
+    }
+    delete raw;
+    while (!work.empty()) {
+        Value v = std::move(work.back());
+        work.pop_back();
+        dismantleValue(std::move(v), work);
+    }
+}
 template <typename T, typename... Args>
 static std::shared_ptr<T> gcMake(GcKind kind, Args&&... args) {
-    auto p = std::make_shared<T>(std::forward<Args>(args)...);
+    auto p = std::shared_ptr<T>(new T(std::forward<Args>(args)...),
+                                &gcDeleter<T>);
     gcRegistry().push_back({std::weak_ptr<void>(p), kind});
     if (++gcAllocTotal >= gcNextCollectAt && !gcRunning) gcCollect();
     return p;
@@ -1666,6 +1831,21 @@ struct Interpreter {
     std::unordered_map<std::string, Value> guiCallbacks;
     long long guiCallbackSeq = 0;
 
+    // Debugger (vela debug): breakpoints/step/next/locals/stack.
+    bool debugOn = false;
+    std::unordered_set<int> debugBreaks;
+    int debugStep = 0; // 0 run, 1 step into, 2 step over
+    int debugStepDepth = 0;
+    std::vector<std::string> debugLines;
+    std::vector<std::string> funcFiles;
+    void debugHook(int line, const EnvPtr& env);
+    // Event loop timers (after/every/run_loop).
+    struct Timer { long long id; std::chrono::steady_clock::time_point due;
+                   long long repeatMs; Value fn; bool cancelled = false; };
+    std::vector<Timer> timers;
+    long long nextTimerId = 1;
+    bool loopStopped = false;
+
     Interpreter();
     void run(const std::vector<StmtPtr>& program);
     Value call(const Value& callee, std::vector<Value>& args, int line);
@@ -1676,6 +1856,9 @@ struct Interpreter {
 static thread_local Interpreter* g_activeInterp = nullptr;
 static std::vector<std::string> g_programArgs;
 static bool g_profile = false;
+static bool g_debug = false;
+static std::unordered_set<int> g_debugBreaks;
+struct DebugQuit {};
 
 
 // ---------------------------------------------------------------------------
@@ -1694,6 +1877,16 @@ static std::string numToString(double v) {
     return oss.str();
 }
 
+static bool toDecimal(const Value& v, DecVal& out) {
+    if (v.kind == Value::Kind::Dec) { out = decOf(v); return true; }
+    if (v.kind == Value::Kind::Big) { out = DecVal{*v.big, 0}; return true; }
+    if (v.kind == Value::Kind::Num && std::isfinite(v.n)) {
+        bool ok = false;
+        out = decParse(numToString(v.n), ok);
+        return ok;
+    }
+    return false;
+}
 static std::string quoteString(const std::string& s) {
     std::string r = "\"";
     for (char c : s) {
@@ -1856,6 +2049,7 @@ static std::string valueToString(const Value& root, bool nested) {
             case Value::Kind::Native: out = "<native fn>"; return true;
             case Value::Kind::Tensor: out = tensorToString(*v.tensor); return true;
             case Value::Kind::Big: out = bigToString(*v.big); return true;
+            case Value::Kind::Dec: out = decToString(decOf(v)); return true;
             default: return false; // Arr / Map expand into frames
         }
     };
@@ -1971,6 +2165,7 @@ std::string Value::toString(bool nested) const {
         case Kind::Nil:  return "nil";
         case Kind::Num:  return numToString(n);
         case Kind::Big:  return bigToString(*big);
+        case Kind::Dec:  return decToString(decOf(*this));
         case Kind::Bool: return b ? "true" : "false";
         case Kind::Str:  return nested ? quoteString(s) : s;
         default:         return valueToString(*this, nested);
@@ -1993,6 +2188,12 @@ static bool valuesEqual(const Value& a0, const Value& b0) {
         auto [a, b] = work.back();
         work.pop_back();
         if (a.kind != b.kind) {
+            DecVal da, db;
+            if ((a.kind == Value::Kind::Dec || b.kind == Value::Kind::Dec) &&
+                toDecimal(a, da) && toDecimal(b, db)) {
+                if (decCmp(da, db) != 0) return false;
+                continue;
+            }
             // 5 == 5n: a whole number equals the same bigint exactly.
             if ((a.kind == Value::Kind::Big && b.kind == Value::Kind::Num) ||
                 (a.kind == Value::Kind::Num && b.kind == Value::Kind::Big)) {
@@ -2047,6 +2248,9 @@ static bool valuesEqual(const Value& a0, const Value& b0) {
             case Value::Kind::Big:
                 if (bigCmp(*a.big, *b.big) != 0) return false;
                 break;
+            case Value::Kind::Dec:
+                if (decCmp(decOf(a), decOf(b)) != 0) return false;
+                break;
             case Value::Kind::Tensor:
                 if (a.tensor->shape != b.tensor->shape) return false;
                 if (a.tensor->data.size() != b.tensor->data.size()) return false;
@@ -2068,6 +2272,7 @@ static bool truthy(const Value& v) {
         case Value::Kind::Map:  return !v.map->empty();
         case Value::Kind::Tensor: return !v.tensor->data.empty();
         case Value::Kind::Big: return v.big->sign != 0;
+        case Value::Kind::Dec: return v.big->sign != 0;
         default: return true;
     }
 }
@@ -2097,6 +2302,7 @@ static std::string typeName(const Value& v) {
         case Value::Kind::Native: return "fn";
         case Value::Kind::Tensor: return "tensor";
         case Value::Kind::Big: return "bigint";
+        case Value::Kind::Dec: return "decimal";
     }
     return "?";
 }
@@ -2147,6 +2353,20 @@ static std::string setKey(const Value& v, int depth = 0) {
                 return setKey(asNum, depth);
             }
             return "bigint\x1f" + bigToString(*v.big);
+        }
+        case Value::Kind::Dec: {
+            DecVal d = decOf(v);
+            if (d.coeff.sign == 0) return setKey(Value::Num(0), depth);
+            while (d.scale > 0 && d.coeff.sign != 0) {
+                BigInt q, r; BigInt ten; ten.sign = 1; ten.mag = {10};
+                BigInt m = d.coeff; int sg = m.sign; m.sign = 1;
+                bigDivModMag(m, ten, q, r);
+                if (r.sign != 0) break;
+                q.sign = q.mag.empty() ? 0 : sg;
+                d.coeff = q; d.scale--;
+            }
+            if (d.scale == 0) return setKey(Value::Big(d.coeff), depth);
+            return "decimal\x1f" + decToString(d);
         }
         case Value::Kind::Arr: {
             std::string out = "arr\x1f[";
@@ -2214,6 +2434,7 @@ static void checkType(const Value& v, const std::string& type, int line, bool is
     else if (type == "fn" || type == "function")   ok = v.kind == Value::Kind::Func || v.kind == Value::Kind::Native;
     else if (type == "nil")  ok = v.kind == Value::Kind::Nil;
     else if (type == "bigint") ok = v.kind == Value::Kind::Big;
+    else if (type == "decimal") ok = v.kind == Value::Kind::Dec;
     else if (type == "tensor") ok = v.kind == Value::Kind::Tensor;
     else ok = (typeName(v) == type); // record / enum type names
 
@@ -2832,6 +3053,28 @@ static Value tensorBinary(const std::string& op, const Value& a, const Value& b,
     if (device == "gpu")
         throw RuntimeError(line, "GPU tensor operation '" + op +
                                      "' could not run on the GPU backend");
+    // Contiguous fast paths: same shape, or scalar broadcast. The
+    // general path below recomputes coordinates per element.
+    if (ta->shape == tb->shape || ta->shape.empty() || tb->shape.empty()) {
+        const double* __restrict__ pa = ta->data.data();
+        const double* __restrict__ pb = tb->data.data();
+        double* __restrict__ po = out.data();
+        bool aScalar = ta->shape.empty(), bScalar = tb->shape.empty();
+        auto run = [&](auto fn) {
+            if (aScalar) { double x = pa[0]; for (long long i = 0; i < total; i++) po[i] = fn(x, pb[i]); }
+            else if (bScalar) { double y = pb[0]; for (long long i = 0; i < total; i++) po[i] = fn(pa[i], y); }
+            else for (long long i = 0; i < total; i++) po[i] = fn(pa[i], pb[i]);
+        };
+        if (op == "+") run([](double x, double y) { return x + y; });
+        else if (op == "-") run([](double x, double y) { return x - y; });
+        else if (op == "*") run([](double x, double y) { return x * y; });
+        else if (op == "/") run([](double x, double y) { return x / y; });
+        else if (op == "%") run([](double x, double y) { return std::fmod(x, y); });
+        else if (op == "**") run([](double x, double y) { return std::pow(x, y); });
+        else goto general_path;
+        return makeTensor(oshape, std::move(out), device);
+    }
+    general_path:
     auto stridesFor = [&](const std::vector<long long>& s) {
         std::vector<long long> st(oshape.size(), 0);
         auto real = tensorStrides(s);
@@ -3086,11 +3329,75 @@ static std::vector<long long> parseShapeArg(const Value& v, const std::string& w
 }
 
 static Value applyBinary(const std::string& op, const Value& a, const Value& b, int line) {
+    // Numeric fast path: the common case pays no dispatch cascade.
+    if (a.kind == Value::Kind::Num && b.kind == Value::Kind::Num &&
+        op.size() <= 2) {
+        double x = a.n, y = b.n;
+        if (op == "+") return Value::Num(x + y);
+        if (op == "-") return Value::Num(x - y);
+        if (op == "*") return Value::Num(x * y);
+        if (op == "/") {
+            if (y == 0.0) throw RuntimeError(line, "division by zero");
+            return Value::Num(x / y);
+        }
+        if (op == "%") {
+            if (y == 0.0) throw RuntimeError(line, "modulo by zero");
+            return Value::Num(std::fmod(x, y));
+        }
+        if (op == "**") return Value::Num(std::pow(x, y));
+        if (op == "<") return Value::Bool(x < y);
+        if (op == "<=") return Value::Bool(x <= y);
+        if (op == ">") return Value::Bool(x > y);
+        if (op == ">=") return Value::Bool(x >= y);
+        if (op == "==") return Value::Bool(x == y);
+        if (op == "!=") return Value::Bool(x != y);
+    }
     if (op == "@") return tensorMatmul(a, b, line);
     if ((a.kind == Value::Kind::Tensor || b.kind == Value::Kind::Tensor) &&
         (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**") &&
         a.kind != Value::Kind::Str && b.kind != Value::Kind::Str)
         return tensorBinary(op, a, b, line);
+    if ((a.kind == Value::Kind::Dec || b.kind == Value::Kind::Dec) &&
+        op != "in" && op != "==" && op != "!=" &&
+        a.kind != Value::Kind::Str && b.kind != Value::Kind::Str) {
+        DecVal x, y;
+        if (!toDecimal(a, x) || !toDecimal(b, y))
+            throw RuntimeError(line, "operator '" + op + "' expects numbers (got " +
+                                         typeName(a) + " and " + typeName(b) + ")");
+        int sc = std::max(x.scale, y.scale);
+        if (op == "+") return Value::Dec(DecVal{bigAdd(decAlign(x, sc).coeff, decAlign(y, sc).coeff), sc});
+        if (op == "-") return Value::Dec(DecVal{bigSub(decAlign(x, sc).coeff, decAlign(y, sc).coeff), sc});
+        if (op == "*") return Value::Dec(DecVal{bigMul(x.coeff, y.coeff), x.scale + y.scale});
+        if (op == "/") {
+            bool ok = false;
+            DecVal r = decDiv(x, y, ok);
+            if (!ok) throw RuntimeError(line, "division by zero");
+            return Value::Dec(r);
+        }
+        if (op == "%") {
+            if (y.coeff.sign == 0) throw RuntimeError(line, "modulo by zero");
+            BigInt q, r;
+            bigDivModMag(decAlign(x, sc).coeff, decAlign(y, sc).coeff, q, r);
+            r.sign = r.mag.empty() ? 0 : x.coeff.sign;
+            return Value::Dec(DecVal{r, sc});
+        }
+        if (op == "**") {
+            if (decCmp(y, decRound(y, 0)) != 0)
+                throw RuntimeError(line, "decimal ** needs a whole-number exponent — use num(x) ** num(y) for fractional powers");
+            double yd = std::strtod(decToString(y).c_str(), nullptr);
+            if (yd < 0 || yd > 10000)
+                throw RuntimeError(line, "decimal exponent out of range (0 to 10000)");
+            DecVal r{BigInt{1, {1}}, 0};
+            for (long long i = 0; i < (long long)yd; i++)
+                r = DecVal{bigMul(r.coeff, x.coeff), r.scale + x.scale};
+            return Value::Dec(r);
+        }
+        if (op == "<")  return Value::Bool(decCmp(x, y) < 0);
+        if (op == "<=") return Value::Bool(decCmp(x, y) <= 0);
+        if (op == ">")  return Value::Bool(decCmp(x, y) > 0);
+        if (op == ">=") return Value::Bool(decCmp(x, y) >= 0);
+        throw RuntimeError(line, "operator '" + op + "' does not work on decimals — convert with num(...) or bigint(...) first");
+    }
     if ((a.kind == Value::Kind::Big || b.kind == Value::Kind::Big) &&
         op != "in" && op != "==" && op != "!=" &&
         a.kind != Value::Kind::Str && b.kind != Value::Kind::Str) {
@@ -3483,6 +3790,7 @@ Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     Value v = operand->eval(env, I);
     if (op == "-") {
         if (v.kind == Value::Kind::Big) return Value::Big(bigNeg(*v.big));
+        if (v.kind == Value::Kind::Dec) return Value::Dec(DecVal{bigNeg(*v.big), v.decScale});
         if (v.kind == Value::Kind::Tensor)
             return tensorUnary(*v.tensor, 0, [](double x) { return -x; });
         if (v.kind != Value::Kind::Num) throw RuntimeError(line, "unary '-' expects a number or a tensor");
@@ -4431,7 +4739,7 @@ Value TernaryExpr::eval(const EnvPtr& env, Interpreter& I) {
 Value BlockStmt::exec(const EnvPtr& env, Interpreter& I) {
     // line == -1 means flat block (destructuring) — share parent env
     if (line == -1) {
-        for (const auto& s : stmts) s->exec(env, I);
+        for (const auto& s : stmts) { I.debugHook(s->line, env); s->exec(env, I); }
         return Value::Nil();
     }
     EnvPtr child = gcMake<Env>(GcKind::Env, env);
@@ -4450,7 +4758,7 @@ Value BlockStmt::exec(const EnvPtr& env, Interpreter& I) {
         return firstError;
     };
     try {
-        for (const auto& s : stmts) s->exec(child, I);
+        for (const auto& s : stmts) { I.debugHook(s->line, child); s->exec(child, I); }
     } catch (const ReturnSignal&) {
         // Returning is not an error: a defer error replaces the return.
         if (auto e = runDefers()) std::rethrow_exception(e);
@@ -5391,7 +5699,10 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
          profiling ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}, profiling};
     funcDepth++;
     try {
-        if (fn->body) fn->body->exec(callEnv, *this);
+        funcFiles.push_back(fn->sourceFile);
+        try { if (fn->body) fn->body->exec(callEnv, *this); }
+        catch (...) { funcFiles.pop_back(); throw; }
+        funcFiles.pop_back();
     } catch (TailCallSignal& t) {
         funcDepth--;
         callStack.pop_back();
@@ -5433,6 +5744,64 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
     return result;
 }
 
+void Interpreter::debugHook(int line, const EnvPtr& env) {
+    if (!debugOn || line <= 0) return;
+    if (!fileStack.empty()) return; // module loading: not main file
+    if (!funcFiles.empty() && !funcFiles.back().empty()) return;
+    bool hit = debugBreaks.count(line) > 0;
+    bool stepHit = debugStep == 1 || (debugStep == 2 && funcDepth <= debugStepDepth);
+    if (!hit && !stepHit) return;
+    debugStep = 0;
+    std::string src = (line - 1 < (int)debugLines.size()) ? debugLines[line - 1] : "";
+    size_t a = src.find_first_not_of(" \t");
+    if (a != std::string::npos) src = src.substr(a);
+    std::cout << "break line " << line << ": " << src << "\n";
+    while (true) {
+        std::cout << "vela-debug> " << std::flush;
+        std::string cmd;
+        if (!std::getline(std::cin, cmd)) { debugOn = false; return; }
+        std::istringstream in(cmd);
+        std::string word, arg;
+        in >> word >> arg;
+        if (word == "continue" || word == "c" || word.empty()) return;
+        if (word == "step" || word == "s") { debugStep = 1; return; }
+        if (word == "next" || word == "n") { debugStep = 2; debugStepDepth = funcDepth; return; }
+        if (word == "quit" || word == "q") throw DebugQuit{};
+        if (word == "break" || word == "b") {
+            int n = std::atoi(arg.c_str());
+            if (n > 0) { debugBreaks.insert(n); std::cout << "breakpoint at line " << n << "\n"; }
+            else std::cout << "use: break <line>\n";
+            continue;
+        }
+        if (word == "locals" || word == "l") {
+            std::map<std::string, Value> seen;
+            for (Env* e = env.get(); e && e != builtins.get(); e = e->parent.get())
+                for (auto& kv : e->vars)
+                    if (!seen.count(kv.first) && kv.first.rfind("__", 0) != 0 &&
+                        kv.second.kind != Value::Kind::Native)
+                        seen[kv.first] = kv.second;
+            if (seen.empty()) std::cout << "  (no locals yet)\n";
+            for (auto& kv : seen)
+                std::cout << "  " << kv.first << " = " << kv.second.toString(true) << "\n";
+            continue;
+        }
+        if (word == "print" || word == "p") {
+            Value* v = arg.empty() ? nullptr : env->lookup(arg);
+            if (v && v->kind != Value::Kind::Native)
+                std::cout << arg << " = " << v->toString(true) << "\n";
+            else std::cout << "no variable '" << arg << "' here\n";
+            continue;
+        }
+        if (word == "stack") {
+            if (callStack.empty()) std::cout << "  (top level)\n";
+            for (auto it = callStack.rbegin(); it != callStack.rend(); ++it)
+                std::cout << "  " << it->format() << "\n";
+            continue;
+        }
+        std::cout << "commands: break <line> | step | next | continue | locals | print <name> | stack | quit\n";
+    }
+}
+
 void Interpreter::run(const std::vector<StmtPtr>& program) {
     size_t deferMark = defers.size();
     auto runTopDefers = [&]() -> std::exception_ptr {
@@ -5446,7 +5815,7 @@ void Interpreter::run(const std::vector<StmtPtr>& program) {
         return firstError;
     };
     try {
-        for (const auto& s : program) s->exec(global, *this);
+        for (const auto& s : program) { debugHook(s->line, global); s->exec(global, *this); }
     } catch (...) {
         // Top-level defer runs even when the program fails.
         std::exception_ptr orig = std::current_exception();
@@ -6218,6 +6587,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         const Value& v = args[0];
         if (v.kind == Value::Kind::Num) return v;
         if (v.kind == Value::Kind::Big) return Value::Num(bigToDouble(*v.big));
+        if (v.kind == Value::Kind::Dec) return Value::Num(std::strtod(decToString(decOf(v)).c_str(), nullptr));
         if (v.kind == Value::Kind::Bool) return Value::Num(v.b ? 1.0 : 0.0);
         if (v.kind == Value::Kind::Str) {
             try {
@@ -6266,12 +6636,51 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         throw RuntimeError(0, "cannot convert " + typeName(v) + " to bigint");
     });
 
+    def("byte_len", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "byte_len expects a string");
+        return Value::Num((double)args[0].s.size());
+    });
+    def("canonical_path", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "canonical_path expects a path string");
+        char* rp = realpath(args[0].s.c_str(), nullptr);
+        if (!rp) return Value::Nil();
+        std::string out = rp;
+        free(rp);
+        return Value::Str(out);
+    });
+    def("decimal", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1) throw RuntimeError(0, "decimal expects 1 argument — example: decimal(\"12.30\")");
+        const Value& v = args[0];
+        DecVal d;
+        if (toDecimal(v, d)) return Value::Dec(d);
+        if (v.kind == Value::Kind::Str) {
+            bool ok = false;
+            d = decParse(v.s, ok);
+            if (ok) return Value::Dec(d);
+        }
+        throw RuntimeError(0, "cannot convert " + typeName(v) + " to decimal — example: decimal(\"12.30\")");
+    });
+    def("decimal_round", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[1].kind != Value::Kind::Num)
+            throw RuntimeError(0, "decimal_round expects (value, places) — example: decimal_round(price, 2)");
+        DecVal d;
+        if (!toDecimal(args[0], d))
+            throw RuntimeError(0, "decimal_round expects a decimal first");
+        double pl = args[1].n;
+        if (pl != std::floor(pl) || pl < 0 || pl > 1000)
+            throw RuntimeError(0, "decimal_round places must be a whole number from 0 to 1000");
+        return Value::Dec(decRound(d, (int)pl));
+    });
+
     // Soft conversion: returns nil instead of throwing on failure
     def("try_num", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1) throw RuntimeError(0, "try_num expects 1 argument");
         const Value& v = args[0];
         if (v.kind == Value::Kind::Num) return v;
         if (v.kind == Value::Kind::Big) return Value::Num(bigToDouble(*v.big));
+        if (v.kind == Value::Kind::Dec) return Value::Num(std::strtod(decToString(decOf(v)).c_str(), nullptr));
         if (v.kind == Value::Kind::Bool) return Value::Num(v.b ? 1.0 : 0.0);
         if (v.kind == Value::Kind::Nil) return Value::Nil();
         if (v.kind == Value::Kind::Str) {
@@ -6412,6 +6821,18 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         }
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "sum expects an array or a tensor");
+        bool anyDec = false;
+        for (const auto& v : *args[0].arr) if (v.kind == Value::Kind::Dec) anyDec = true;
+        if (anyDec) {
+            DecVal total{BigInt{}, 0};
+            for (const auto& v : *args[0].arr) {
+                DecVal d;
+                if (!toDecimal(v, d)) throw RuntimeError(0, "sum expects an array of numbers");
+                int sc = std::max(total.scale, d.scale);
+                total = DecVal{bigAdd(decAlign(total, sc).coeff, decAlign(d, sc).coeff), sc};
+            }
+            return Value::Dec(total);
+        }
         double total = 0.0;
         bool anyBig = false;
         BigInt bigTotal;
@@ -6686,7 +7107,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                 if (v.kind == Value::Kind::Num && std::isnan(v.n))
                     throw RuntimeError(0, "sorted cannot order nan — nan is neither smaller nor larger than any number; remove it or pass a compare function");
                 if (v.kind != Value::Kind::Num && v.kind != Value::Kind::Str &&
-                    v.kind != Value::Kind::Big)
+                    v.kind != Value::Kind::Big && v.kind != Value::Kind::Dec)
                     throw RuntimeError(0, "sorted expects all numbers or all strings (got " + typeName(v) + ") — pass a compare function for other values");
                 bool vText = v.kind == Value::Kind::Str;
                 bool firstText = (*out)[0].kind == Value::Kind::Str;
@@ -6695,6 +7116,10 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             }
             std::sort(out->begin(), out->end(), [](const Value& a, const Value& b) {
                 if (a.kind == Value::Kind::Str) return a.s < b.s;
+                DecVal da, db;
+                if ((a.kind == Value::Kind::Dec || b.kind == Value::Kind::Dec) &&
+                    toDecimal(a, da) && toDecimal(b, db))
+                    return decCmp(da, db) < 0;
                 if (a.kind == Value::Kind::Big && b.kind == Value::Kind::Big)
                     return bigCmp(*a.big, *b.big) < 0;
                 if (a.kind == Value::Kind::Big) {
@@ -7058,6 +7483,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 case Value::Kind::Nil: return "null";
                 case Value::Kind::Bool: return v.b ? "true" : "false";
                 case Value::Kind::Big: return bigToString(*v.big);
+                case Value::Kind::Dec: return decToString(decOf(v));
                 case Value::Kind::Num: {
                     // JSON has no nan/inf; writing null silently changed
                     // the data. Fail loudly instead.
@@ -8362,6 +8788,18 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "http_request expects (method, url, body, headers, timeout_ms)");
         std::string method = args[0].s, url = args[1].s;
+        auto hasCrlf = [](const std::string& x) {
+            return x.find('\r') != std::string::npos ||
+                   x.find('\n') != std::string::npos;
+        };
+        if (hasCrlf(method) || hasCrlf(url) ||
+            method.find(' ') != std::string::npos)
+            throw RuntimeError(0, "http_request: method and url must not contain spaces or line breaks");
+        if (args.size() >= 4 && args[3].kind == Value::Kind::Map)
+            for (auto& kv : *args[3].map)
+                if (hasCrlf(kv.first) ||
+                    (kv.second.kind == Value::Kind::Str && hasCrlf(kv.second.s)))
+                    throw RuntimeError(0, "http_request: header names and values must not contain line breaks");
         std::string body;
         bool hasBody = args.size() >= 3 && args[2].kind == Value::Kind::Str;
         if (hasBody) body = args[2].s;
@@ -8775,13 +9213,18 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 auto rit = reasons.find(status);
                 std::string resp = "HTTP/1.1 " + std::to_string(status) + " " +
                     (rit == reasons.end() ? "Status" : rit->second) + "\r\n";
-                resp += "Content-Type: " + ctype + "\r\n";
+                auto clean = [](std::string x) {
+                    std::string y;
+                    for (char ch : x) if (ch != '\r' && ch != '\n') y += ch;
+                    return y;
+                };
+                resp += "Content-Type: " + clean(ctype) + "\r\n";
                 resp += "Content-Length: " + std::to_string(respBody.size()) + "\r\n";
                 resp += "Connection: close\r\n";
                 if (extra) for (auto& kv : *extra)
                     if (kv.second.kind == Value::Kind::Str &&
                         kv.first != "content-type" && kv.first != "content-length")
-                        resp += kv.first + ": " + kv.second.s + "\r\n";
+                        resp += clean(kv.first) + ": " + clean(kv.second.s) + "\r\n";
                 resp += "\r\n" + respBody;
                 size_t sent = 0;
                 while (sent < resp.size()) {
@@ -10105,6 +10548,70 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Arr(out);
     });
 
+    // ---- Event loop: timers + run_loop (async without threads) ----
+    def("after", [this](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[0].kind != Value::Kind::Num ||
+            (args[1].kind != Value::Kind::Func && args[1].kind != Value::Kind::Native))
+            throw RuntimeError(0, "after expects (milliseconds, function) — example: after(100, () ==> print(\"hi\"));");
+        if (args[0].n < 0 || !std::isfinite(args[0].n))
+            throw RuntimeError(0, "after milliseconds must be a finite number >= 0");
+        long long id = nextTimerId++;
+        timers.push_back(Timer{id, std::chrono::steady_clock::now() +
+            std::chrono::milliseconds((long long)args[0].n), 0, args[1], false});
+        return Value::Num((double)id);
+    });
+    def("every", [this](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[0].kind != Value::Kind::Num ||
+            (args[1].kind != Value::Kind::Func && args[1].kind != Value::Kind::Native))
+            throw RuntimeError(0, "every expects (milliseconds, function) — example: every(1000, tick);");
+        if (args[0].n < 1 || !std::isfinite(args[0].n))
+            throw RuntimeError(0, "every milliseconds must be a finite number >= 1");
+        long long id = nextTimerId++;
+        timers.push_back(Timer{id, std::chrono::steady_clock::now() +
+            std::chrono::milliseconds((long long)args[0].n),
+            (long long)args[0].n, args[1], false});
+        return Value::Num((double)id);
+    });
+    def("cancel_timer", [this](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Num)
+            throw RuntimeError(0, "cancel_timer expects a timer id from after/every");
+        for (auto& t : timers)
+            if (t.id == (long long)args[0].n && !t.cancelled) {
+                t.cancelled = true; return Value::Bool(true);
+            }
+        return Value::Bool(false);
+    });
+    def("loop_stop", [this](std::vector<Value>&) -> Value {
+        loopStopped = true; return Value::Nil();
+    });
+    def("run_loop", [this](std::vector<Value>&) -> Value {
+        loopStopped = false;
+        while (!loopStopped) {
+            timers.erase(std::remove_if(timers.begin(), timers.end(),
+                [](const Timer& t) { return t.cancelled; }), timers.end());
+            if (timers.empty()) break;
+            auto now = std::chrono::steady_clock::now();
+            size_t best = 0;
+            for (size_t i = 1; i < timers.size(); i++)
+                if (timers[i].due < timers[best].due) best = i;
+            if (timers[best].due > now) {
+                std::this_thread::sleep_for(timers[best].due - now);
+                continue;
+            }
+            Timer t = timers[best];
+            timers.erase(timers.begin() + (long)best);
+            if (t.repeatMs > 0) {
+                Timer again = t;
+                again.due = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(t.repeatMs);
+                timers.push_back(again);
+            }
+            std::vector<Value> noArgs;
+            call(t.fn, noArgs, 0);
+        }
+        return Value::Nil();
+    });
+
     // ---- SQLite via dlopen (no link dependency; honest error if absent) ----
     def("sqlite_open", [this](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
@@ -11312,6 +11819,12 @@ private:
     ExprPtr primary() {
         if (check(Tok::Number)) {
             Token t = advance();
+            if (t.dec) {
+                bool ok = false;
+                DecVal dv = decParse(t.lexeme, ok);
+                if (!ok) throw ParseError(t.line, "decimal literal is too large");
+                return std::make_shared<LiteralExpr>(Value::Dec(dv), t.line);
+            }
             if (t.big) {
                 bool ok = false;
                 BigInt bv = bigFromString(t.lexeme, ok);
@@ -12068,6 +12581,19 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
     setSource(srcClean);
     Interpreter I;
     I.profiling = g_profile;
+    if (g_debug) {
+        I.debugOn = true;
+        I.debugBreaks = g_debugBreaks;
+        std::string cur;
+        for (char c : srcClean) {
+            if (c == '\n') { I.debugLines.push_back(cur); cur.clear(); }
+            else cur += c;
+        }
+        I.debugLines.push_back(cur);
+        std::cout << "Vela debugger — " << I.debugBreaks.size()
+                  << " breakpoint(s). Commands: break <line>, step, next, "
+                     "continue, locals, print <name>, stack, quit\n";
+    }
     if (!mainPath.empty()) I.loadingModules.insert(mainPath);
     g_activeInterp = &I;
     try {
@@ -12092,6 +12618,10 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
             for (auto& r : rows)
                 std::cerr << "  " << r.first << "  " << r.second.first << "  " << r.second.second << "\n";
         }
+        g_activeInterp = nullptr;
+        return 0;
+    } catch (const DebugQuit&) {
+        std::cout << "debugger stopped the program\n";
         g_activeInterp = nullptr;
         return 0;
     } catch (const ParseError& e) {
@@ -12227,10 +12757,112 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
 
 
 // ---------------------------------------------------------------------------
-// Formatter: reindents by block depth, trims trailing space, collapses
-// blank-line runs, ensures a final newline. It never rewrites tokens,
-// strings or comments, so semantics are preserved by construction and
-// formatting twice gives the same text (idempotent).
+// Formatter: reindents by block depth and normalizes spacing around
+// operators/commas (token-aware: strings and comments are untouched),
+// trims trailing space, collapses blank-line runs, ensures a final
+// newline. Spacing-only changes preserve semantics by construction
+// and formatting twice gives the same text (idempotent).
+static std::string formatLineSpacing(const std::string& t) {
+    // Split off a trailing // comment (outside strings).
+    std::string code = t, comment;
+    bool inStr = false;
+    for (size_t i = 0; i + 1 < t.size(); i++) {
+        if (inStr) { if (t[i] == '\\') i++; else if (t[i] == '"') inStr = false; continue; }
+        if (t[i] == '"') inStr = true;
+        else if (t[i] == '/' && t[i + 1] == '/') { code = t.substr(0, i); comment = t.substr(i); break; }
+    }
+    while (!code.empty() && (code.back() == ' ' || code.back() == '\t')) code.pop_back();
+    static const char* ops[] = {":=", "<-", "==>", "=>", "->", "==", "!=", "<=", ">=",
+                                "&&", "||", "|>", "+=", "-=", "*=", "/=", "%=",
+                                "??", "**", "<<", ">>", "..=", ".."};
+    std::string out;
+    auto lastNonSpace = [&]() -> char {
+        for (size_t i = out.size(); i-- > 0;) if (out[i] != ' ') return out[i];
+        return 0;
+    };
+    auto needSpaceBefore = [&](char prev) {
+        return prev && prev != '(' && prev != '[' && prev != '{' && prev != ' ';
+    };
+    for (size_t i = 0; i < code.size();) {
+        char c = code[i];
+        if (c == '/' && i + 1 < code.size() && code[i + 1] == '*') {
+            size_t j = code.find("*/", i + 2);
+            j = j == std::string::npos ? code.size() : j + 2;
+            out += code.substr(i, j - i); i = j; continue;
+        }
+        if ((c == '%' || c == '#') && i + 1 < code.size() && code[i + 1] == '{') {
+            { char prev = lastNonSpace();
+              while (!out.empty() && out.back() == ' ') out.pop_back();
+              if (needSpaceBefore(prev) && prev != '=') out += ' '; }
+            out += c; out += '{'; i += 2; continue;
+        }
+        if (std::isdigit((unsigned char)c)) { // number token verbatim
+            size_t j = i;
+            while (j < code.size() && std::isdigit((unsigned char)code[j])) j++;
+            if (j + 1 < code.size() && code[j] == '.' &&
+                std::isdigit((unsigned char)code[j + 1])) {
+                j++;
+                while (j < code.size() && std::isdigit((unsigned char)code[j])) j++;
+            }
+            if (j < code.size() && (code[j] == 'e' || code[j] == 'E')) {
+                size_t k = j + 1;
+                if (k < code.size() && (code[k] == '+' || code[k] == '-')) k++;
+                if (k < code.size() && std::isdigit((unsigned char)code[k])) {
+                    while (k < code.size() && std::isdigit((unsigned char)code[k])) k++;
+                    j = k;
+                }
+            }
+            if (j < code.size() && (code[j] == 'n' || code[j] == 'd')) j++;
+            out += code.substr(i, j - i); i = j; continue;
+        }
+        if (c == '"') { // string literal: copy verbatim
+            size_t j = i + 1;
+            while (j < code.size()) { if (code[j] == '\\') j += 2; else if (code[j] == '"') { j++; break; } else j++; }
+            out += code.substr(i, j - i); i = j; continue;
+        }
+        if (c == ' ' || c == '\t') {
+            if (!out.empty() && out.back() != ' ' && out.back() != '(' && out.back() != '[')
+                out += ' ';
+            i++; continue;
+        }
+        if (code.compare(i, 3, "...") == 0) { out += "..."; i += 3; continue; }
+        bool matched = false;
+        for (const char* op : ops) {
+            size_t n = std::strlen(op);
+            if (code.compare(i, n, op) == 0) {
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                if (needSpaceBefore(lastNonSpace())) out += ' ';
+                out += op; out += ' ';
+                i += n; matched = true; break;
+            }
+        }
+        if (matched) continue;
+        if (c == ',' ) { while (!out.empty() && out.back() == ' ') out.pop_back(); out += ", "; i++; continue; }
+        if (c == ';') { out += ';'; i++; continue; }
+        if ((c == '+' || c == '-' || c == '*' || c == '/' || c == '%' ||
+             c == '<' || c == '>' || c == '=') &&
+            (std::isalnum((unsigned char)lastNonSpace()) || lastNonSpace() == ')' ||
+             lastNonSpace() == ']' || lastNonSpace() == '"' || lastNonSpace() == '}')) {
+            // binary operator (unary +/- after '(' ',' '=' etc. stays tight)
+            while (!out.empty() && out.back() == ' ') out.pop_back();
+            out += ' ';
+            out += c; out += ' '; i++; continue;
+        }
+        if (c == ')' || c == ']' || c == '}') {
+            char prev = lastNonSpace();
+            while (!out.empty() && out.back() == ' ') out.pop_back();
+            if (c == '}' && prev == ';') out += ' ';
+            out += c; i++; continue;
+        }
+        out += c; i++;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (!comment.empty()) {
+        if (!out.empty()) out += "  ";
+        out += comment;
+    }
+    return out;
+}
 static std::string formatSource(const std::string& src) {
     std::vector<std::string> lines;
     std::string cur;
@@ -12252,13 +12884,15 @@ static std::string formatSource(const std::string& src) {
             continue;
         }
         blankRun = 0;
-        if (inString || inBlockComment) {
+        if (t.rfind("#!", 0) == 0 && out.empty()) {
+            out += t + "\n";
+        } else if (inString || inBlockComment) {
             out += raw + "\n"; // inside a literal/comment: untouched
         } else {
             int indent = brace + ((paren > 0 || bracket > 0) ? 1 : 0);
             if (!t.empty() && (t[0] == '}' || t[0] == ')' || t[0] == ']')) indent--;
             if (indent < 0) indent = 0;
-            out += std::string((size_t)indent * 4, ' ') + t + "\n";
+            out += std::string((size_t)indent * 4, ' ') + formatLineSpacing(t) + "\n";
         }
         // update depth/state scanning this line
         for (size_t i = 0; i < raw.size(); i++) {
@@ -13210,6 +13844,32 @@ int main(int argc, char** argv) {
             if (!in) return false;
             std::stringstream ss; ss << in.rdbuf(); out = ss.str(); return true;
         };
+        if (verb == "debug") {
+            std::string file;
+            for (int i = 2; i < argc; i++) {
+                std::string a = argv[i];
+                if (a == "--break" && i + 1 < argc) {
+                    int n = std::atoi(argv[++i]);
+                    if (n <= 0) { std::cerr << "error: --break needs a line number above 0\n"; return 1; }
+                    g_debugBreaks.insert(n);
+                } else if (a.rfind("--break=", 0) == 0) {
+                    int n = std::atoi(a.c_str() + 8);
+                    if (n <= 0) { std::cerr << "error: --break needs a line number above 0\n"; return 1; }
+                    g_debugBreaks.insert(n);
+                }
+                else if (file.empty()) file = a;
+                else g_programArgs.push_back(a);
+            }
+            if (file.empty()) { std::cerr << "error: vela debug needs a file: vela debug program.vel --break 5\n"; return 1; }
+            std::string src;
+            if (!readFile(file, src)) { std::cerr << "error: cannot open " << file << "\n"; return 1; }
+            g_debug = true;
+            if (g_debugBreaks.empty()) g_debugBreaks.insert(1);
+            std::string dir = ".";
+            auto slash = file.find_last_of("/\\");
+            if (slash != std::string::npos) dir = file.substr(0, slash);
+            return runSource(src, false, dir, file);
+        }
         if (verb == "build") return buildApp(argc, argv);
         if (verb == "lsp") return runLsp();
         if (verb == "fmt") {
@@ -13284,6 +13944,97 @@ int main(int argc, char** argv) {
                 std::ofstream out("vela.lock");
                 out << kept;
             };
+
+            // Local registry: an index.txt (VELA_REGISTRY dir, else
+            // ./registry, else ~/.vela/registry) with lines:
+            //   name version source [dep@constraint,dep2@constraint]
+            // source is a local folder or git/https address. This is
+            // the design a hosted registry would serve; no central
+            // registry exists yet and none is faked.
+            struct RegEntry { std::string name, version, source, deps; };
+            auto registryEntries = [&]() {
+                std::vector<RegEntry> out;
+                std::vector<std::string> dirs;
+                if (const char* e = std::getenv("VELA_REGISTRY")) dirs.push_back(e);
+                dirs.push_back("registry");
+                if (const char* h = std::getenv("HOME"))
+                    dirs.push_back(std::string(h) + "/.vela/registry");
+                for (auto& d : dirs) {
+                    std::string text;
+                    if (!readFile(d + "/index.txt", text)) continue;
+                    std::istringstream in(text);
+                    std::string line;
+                    while (std::getline(in, line)) {
+                        if (line.empty() || line[0] == '#') continue;
+                        std::istringstream parts(line);
+                        RegEntry e;
+                        if (parts >> e.name >> e.version >> e.source) {
+                            parts >> e.deps;
+                            out.push_back(e);
+                        }
+                    }
+                    if (!out.empty()) break;
+                }
+                return out;
+            };
+            auto parseVer = [](const std::string& v, long long out[3]) {
+                out[0] = out[1] = out[2] = 0;
+                std::istringstream in(v);
+                std::string part; int i = 0;
+                while (std::getline(in, part, '.') && i < 3)
+                    out[i++] = std::atoll(part.c_str());
+            };
+            auto verCmp = [&](const std::string& a, const std::string& b) {
+                long long x[3], y[3]; parseVer(a, x); parseVer(b, y);
+                for (int i = 0; i < 3; i++)
+                    if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+                return 0;
+            };
+            std::function<bool(const std::string&, const std::string&)> satisfies =
+                [&](const std::string& version, const std::string& con) {
+                if (con.empty() || con == "*") return true;
+                if (con.rfind("^", 0) == 0) {
+                    std::string base = con.substr(1);
+                    long long b[3]; parseVer(base, b);
+                    std::string hi = b[0] > 0
+                        ? std::to_string(b[0] + 1) + ".0.0"
+                        : "0." + std::to_string(b[1] + 1) + ".0";
+                    return verCmp(version, base) >= 0 && verCmp(version, hi) < 0;
+                }
+                if (con.rfind("~", 0) == 0) {
+                    std::string base = con.substr(1);
+                    long long b[3]; parseVer(base, b);
+                    std::string hi = std::to_string(b[0]) + "." +
+                                     std::to_string(b[1] + 1) + ".0";
+                    return verCmp(version, base) >= 0 && verCmp(version, hi) < 0;
+                }
+                for (const char* op : {">=", "<=", ">", "<", "="}) {
+                    size_t n = std::strlen(op);
+                    if (con.rfind(op, 0) == 0) {
+                        int c = verCmp(version, con.substr(n));
+                        std::string o = op;
+                        if (o == ">=") return c >= 0;
+                        if (o == "<=") return c <= 0;
+                        if (o == ">") return c > 0;
+                        if (o == "<") return c < 0;
+                        return c == 0;
+                    }
+                }
+                return verCmp(version, con) == 0;
+            };
+            if (sub == "search") {
+                auto entries = registryEntries();
+                if (entries.empty()) {
+                    std::cerr << "error: no registry index found — set VELA_REGISTRY "
+                                 "to a folder holding index.txt (see SPEC)\n";
+                    return 1;
+                }
+                std::string term = argc >= 4 ? argv[3] : "";
+                for (auto& e : entries)
+                    if (term.empty() || e.name.find(term) != std::string::npos)
+                        std::cout << e.name << " " << e.version << "  " << e.source << "\n";
+                return 0;
+            }
             if (sub == "init") {
                 std::string name = argc >= 4 ? argv[3] : "my-vela-project";
                 if (isRegularFile("vela.toml")) { std::cerr << "error: vela.toml already exists\n"; return 1; }
@@ -13308,6 +14059,91 @@ int main(int argc, char** argv) {
                     first.rfind("file://", 0) == 0 ||
                     (first.size() > 4 &&
                      first.substr(first.size() - 4) == ".git");
+
+                bool registryForm = !looksLikeUrl &&
+                    first.find('@') != std::string::npos && argc < 5;
+                if (registryForm) {
+                    auto entries = registryEntries();
+                    if (entries.empty()) {
+                        std::cerr << "error: no registry index found — set VELA_REGISTRY "
+                                     "to a folder holding index.txt (see SPEC)\n";
+                        return 1;
+                    }
+                    // Solve: collect constraints per name, pick the
+                    // highest version satisfying all, repeat until the
+                    // dependency closure is stable or conflicts.
+                    std::map<std::string, std::vector<std::string>> wants;
+                    auto addWant = [&](const std::string& spec) {
+                        size_t at = spec.rfind('@');
+                        std::string n = at == std::string::npos ? spec : spec.substr(0, at);
+                        std::string c = at == std::string::npos ? "*" : spec.substr(at + 1);
+                        wants[n].push_back(c);
+                    };
+                    addWant(first);
+                    std::map<std::string, RegEntry> chosen;
+                    for (int round = 0; round < 64; round++) {
+                        bool changed = false;
+                        for (auto& kv : wants) {
+                            const RegEntry* best = nullptr;
+                            for (auto& e : entries) {
+                                if (e.name != kv.first) continue;
+                                bool ok = true;
+                                for (auto& c : kv.second)
+                                    if (!satisfies(e.version, c)) ok = false;
+                                if (ok && (!best || verCmp(e.version, best->version) > 0))
+                                    best = &e;
+                            }
+                            if (!best) {
+                                std::cerr << "error: no version of " << kv.first
+                                          << " satisfies";
+                                for (auto& c : kv.second) std::cerr << " " << c;
+                                std::cerr << " in the registry index\n";
+                                return 1;
+                            }
+                            if (!chosen.count(kv.first) ||
+                                chosen[kv.first].version != best->version) {
+                                chosen[kv.first] = *best;
+                                changed = true;
+                                if (!best->deps.empty() && best->deps != "-") {
+                                    std::istringstream din(best->deps);
+                                    std::string dep;
+                                    while (std::getline(din, dep, ','))
+                                        if (!dep.empty()) addWant(dep);
+                                }
+                            }
+                        }
+                        if (!changed) break;
+                    }
+                    runCmd("mkdir -p packages");
+                    for (auto& kv : chosen) {
+                        std::string dest = "packages/" + kv.first;
+                        struct stat st2;
+                        if (::stat(dest.c_str(), &st2) == 0) {
+                            std::cout << kv.first << " " << kv.second.version
+                                      << " already in packages/\n";
+                            continue;
+                        }
+                        std::string src = kv.second.source;
+                        int rc;
+                        if (src.rfind("http://", 0) == 0 ||
+                            src.rfind("https://", 0) == 0 ||
+                            src.rfind("git@", 0) == 0 ||
+                            (src.size() > 4 && src.substr(src.size() - 4) == ".git"))
+                            rc = runCmd("git clone --depth 1 " + shellQuote(src) +
+                                        " " + shellQuote(dest));
+                        else
+                            rc = runCmd("cp -r " + shellQuote(src) + " " + shellQuote(dest));
+                        if (rc != 0) {
+                            std::cerr << "error: fetching " << kv.first
+                                      << " from " << src << " failed\n";
+                            return 1;
+                        }
+                        lockAppend(kv.first, src, kv.second.version);
+                        std::cout << "fetched " << kv.first << " "
+                                  << kv.second.version << " into " << dest << "\n";
+                    }
+                    return 0;
+                }
                 if (!looksLikeUrl) {
                     if (argc < 5) {
                         std::cerr << "error: vela pkg add <name> <local-path> "
@@ -13495,7 +14331,8 @@ int main(int argc, char** argv) {
             std::cerr << "error: vela pkg init [name]\n"
                          "       vela pkg add <git-url|archive-url> [name]\n"
                          "       vela pkg add <name> <local-path>\n"
-                         "       vela pkg list | update [name] | remove <name>\n";
+                         "       vela pkg add <name>@<constraint>  (local registry index)\n"
+                         "       vela pkg search [term] | list | update [name] | remove <name>\n";
             return 1;
         }
         if (verb == "check") {
@@ -13613,6 +14450,7 @@ int main(int argc, char** argv) {
                       << "  vela pkg init|add|list     local package manifest (vela.toml)\n"
                       << "  vela build app.vel --name MyApp [--icon icon.png]  standalone app\n"
                       << "  vela lsp                   language server for editors (stdio)\n"
+                      << "  vela debug <file.vel> --break N  debugger (step/next/locals/stack)\n"
                       << "  --profile                  print per-function calls/seconds after running\n"
                       << "  --tokens             dump lexer tokens and exit\n"
                       << "  --version            print version and exit\n"

@@ -111,7 +111,7 @@ download(url, path, opts := %{}) ==> {
             // The server sent the whole file (it ignored the piece
             // request, or this is the first piece): start fresh.
             write_file(path, _r.body);
-            _done <- len(_r.body);
+            _done <- byte_len(_r.body);
             _total <- _done;
             when _progress != nil { _progress(_done, _total); }
             bail;
@@ -129,10 +129,10 @@ download(url, path, opts := %{}) ==> {
         } else {
             append_file(path, _r.body);
         }
-        _done <- _done + len(_r.body);
+        _done <- _done + byte_len(_r.body);
         when _progress != nil { _progress(_done, _total); }
         when _total != nil and _done >= _total { bail; }
-        when len(_r.body) < 262144 { bail; }
+        when byte_len(_r.body) < 262144 { bail; }
     }
     when _sha != nil {
         _actual := sha256_file(path);

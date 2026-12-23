@@ -6,6 +6,25 @@ the scenario suites pass before a change is recorded here).
 
 ## Unreleased
 
+Round 4 (2026-12-23): debugger, exact decimal money, event loop,
+registry solving, token-aware formatter.
+
+### Added
+
+- **Debugger**: `vela debug program.vel --break N` — step/next/
+  continue/locals/print/stack/quit, main file.
+- **Exact decimal**: `12.30d` literals, `decimal("19.99")`,
+  `decimal_round(x, places)` half-even, exact + - * / % ** and
+  comparisons, sum/sorted/JSON aware. Example 100.
+- **Event loop**: `after`/`every`/`cancel_timer`/`run_loop`/
+  `loop_stop` timer async (cooperative, no races).
+- **Local registry**: `VELA_REGISTRY` index.txt, `vela pkg search`,
+  `vela pkg add name@^1.0.0` with constraint solving over the
+  dependency closure. No central registry is faked.
+- **Formatter**: token-aware spacing around operators/commas
+  (strings/comments untouched), still idempotent.
+
+
 Sail Focus (2026-12-23): a beautiful window app, and the styling
 words it needed.
 

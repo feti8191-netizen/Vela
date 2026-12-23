@@ -1,0 +1,16 @@
+// Exact decimal money, and the event loop.
+// Run: ./vela examples/100_decimal_debug_loop.vel
+// Debug it: ./vela debug examples/100_decimal_debug_loop.vel --break 8
+
+price := decimal("19.99");
+tax := decimal_round(price * 0.05d, 2);
+total := price + tax;
+print("price", price);
+print("tax  ", tax);
+print("total", total);
+print(0.1d + 0.2d == 0.3d);
+
+after(20, () ==> print("later"));
+after(5, () ==> print("soon"));
+run_loop();
+print("done");

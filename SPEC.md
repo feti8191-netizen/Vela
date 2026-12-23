@@ -846,7 +846,7 @@ expression results are echoed when non-`nil`. Commands: `.help`, `.vars`
 (hides natives, constants, and `__` names), `.type <expr>`,
 `.load <file>`, `.clear`, and `exit`/`quit`.
 
-## 13. Built-in functions (192)
+## 13. Built-in functions (199)
 
 All 192 natives, plus the constants `PI`, `E`, `TAU`, `INF`, are immutable
 globals. Natives validate their own arguments; arity checking is
@@ -1211,6 +1211,25 @@ character and truncate fractional widths, §13.4.)
   values with no honest text key (`nil`, lists, maps, sets,
   functions), so inverting never silently drops an entry.
 
+### Round 4 additions (2026-12-23)
+
+- **Decimal**: `12.30d` literal / `decimal("19.99")`; exact
+  coefficient+scale, scale preserved in printing, `decimal_round`
+  half-even, division half-even to 12 places past operand scale.
+  Mixing with plain numbers converts the number by its printed form;
+  mixing with bigint is exact. `type(x)` is `"decimal"`.
+- **Debugger**: `vela debug file.vel --break N` (repeatable);
+  commands `break/step/next/continue/locals/print/stack/quit`;
+  main file only.
+- **Event loop**: `after(ms, fn)`, `every(ms, fn)`,
+  `cancel_timer(id)`, `run_loop()`, `loop_stop()`. Cooperative:
+  callbacks run one at a time on the calling thread.
+- **Registry**: `VELA_REGISTRY` folder with `index.txt`
+  (`name version source [dep@constraint,...]`);
+  `vela pkg search`, `vela pkg add name@^1.0.0` solves `^`/`~`/
+  `>=`/`<=`/`>`/`<`/exact constraints over the dependency closure,
+  highest satisfying version wins, conflicts are errors.
+
 ## 15. Limits and known defects
 
 Normative limits first, then current defects. A defect listed here is a
@@ -1224,7 +1243,7 @@ the broken behaviour.
 | Parser nesting | Extremely deep nesting (thousands of parentheses/brackets/blocks) is a clean parse error ("code is nested too deeply"), never a crash; exact thresholds are implementation detail |
 | Value nesting | Printing and `==`/`!=` are iterative with no depth limit (100000-deep values work; cyclic values print with `[...]` / `%{...}` and compare by shape) |
 | JSON depth | `json_stringify`/`json_parse` reject nesting deeper than 200 (this is also how cycles surface) |
-| Numbers | IEEE-754 doubles only; exact integers to 2^53; 15-significant-digit printing, integer form below 1e15 (§2.2) |
+| Numbers | Plain numbers are IEEE-754 doubles; `123n` bigint and `12.30d` decimal are exact at any size (§2.2) |
 | Bitwise | Whole numbers in signed 64-bit range; shifts 0..62; `<<` rejects negative base and overflow; `>>` arithmetic (§4.2) |
 | Strings | UTF-8 by code point for `len`/index/slice/`chars`/`substr`/`reverse`/iteration; invalid bytes are single characters; identifiers ASCII only; case mapping limited to ASCII/Latin-1/Greek/Cyrillic (§7.3) |
 | Canvas | 1..8192 per side, one global canvas, BMP/PPM export (§11) |

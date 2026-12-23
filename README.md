@@ -582,9 +582,9 @@ import into one executable with your name (and icon on Linux):
 ./Counter            # runs anywhere, no Vela install needed
 ```
 
-On Windows, build Vela there first (or cross-compile `vela.cpp` with
-mingw-w64), then `vela build app.vel --name MyApp` makes `MyApp.exe`;
-set its icon with a resource editor. A Linux build named `.exe` is
+On Windows use WSL for now: a native mingw build does not compile
+yet (POSIX APIs need shims — ROADMAP item 11), so `MyApp.exe` is not
+available until that port lands. A Linux build named `.exe` is
 still a Linux program — `vela build` says so instead of pretending.
 
 **Terminal apps** (`std/term.vel` + `std/cli.vel`) — colour, progress
@@ -613,6 +613,22 @@ vela pkg remove their-vela-lib
 
 There is no central Vela registry yet — you give the address, like
 `pip install git+https://...`. Fetched code lands in `packages/`.
+A **local registry index** also works: point `VELA_REGISTRY` at a
+folder holding `index.txt` (lines: `name version source
+[dep@constraint,...]`), then `vela pkg search` and
+`vela pkg add alpha@^1.0.0` solve versions (`^`, `~`, `>=`, exact)
+and fetch the whole dependency closure. That is the design a hosted
+registry would serve; none is faked.
+
+**Exact decimal money** — a number ending in `d` never floats:
+`0.1d + 0.2d == 0.3d`, `decimal("19.99")`, scale preserved
+(`1.20d` prints `1.20`), `decimal_round(price, 2)` rounds half-even.
+Division rounds half-even to 12 places past the operand scale.
+
+**Debugger + event loop** — `vela debug app.vel --break 5` pauses
+there (`step`, `next`, `locals`, `print name`, `stack`, `continue`,
+`quit`). `after(ms, fn)`, `every(ms, fn)`, `cancel_timer(id)` and
+`run_loop()` give timer-driven async without threads.
 
 **Exact big integers** — a number ending in `n` never rounds:
 `2n ** 200`, `fact(50n)`, JSON ids stay exact. `...rest` collects
@@ -636,10 +652,12 @@ verifies real certificates, and editors can use `vela lsp`
 - **Cooperative tasks, not parallel threads.** One task runs at a
   time (channels hand control over), so there are no data races — and
   no multi-core speedup yet.
-- **No central package registry, debugger, or FFI** yet. `vela pkg`
-  fetches from addresses you give; `vela lsp` covers editors.
+- **No central package registry or FFI** yet. `vela pkg` fetches
+  from addresses or a local registry index; the debugger covers the
+  main file (module internals are not stepped into yet).
 - **Numbers:** plain numbers are doubles (`9007199254740993` rounds);
-  write `9007199254740993n` for exact big integers.
+  write `9007199254740993n` for exact big integers and `19.99d` for
+  exact decimal money.
 - **Window apps** need the Tk libraries and a display (verified on
   Linux/X11 + Xvfb; Windows/macOS unverified). **HTTPS** needs OpenSSL
   on the system and says so plainly when it is missing.

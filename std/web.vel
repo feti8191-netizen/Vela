@@ -236,6 +236,14 @@ site() ==> {
         }
         _path := folder + "/" + rest;
         when not file_exists(_path) { -> not_found("not found: " + rest); }
+        // A symlink inside the folder must not lead outside it.
+        _root := canonical_path(folder);
+        _real := canonical_path(_path);
+        when _root == nil or _real == nil or
+             not (_real == _root or starts_with(_real, _root + "/")) {
+            -> not_found("not found: " + rest);
+        }
+        when fs_stat(_path).kind == "dir" { -> not_found("not found: " + rest); }
         _dot <- -1;
         repeat i in (0 to len(rest)) {
             when rest[i] == "." { _dot <- i; }

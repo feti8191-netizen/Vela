@@ -1,0 +1,87 @@
+// Round 4 scenarios: exact decimals (12.30d) and the timer loop
+// (after / every / cancel_timer / run_loop). Passing checks only —
+// known round-4 bugs live in the probe report, not here.
+import "../std/check.vel" as C;
+passed <- 0;
+check(name, cond) ==> { C.assert_true(cond, "FAILED: " + name); passed <- passed + 1; };
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+
+// --- decimal literals keep their scale (money-safe printing) ---
+price := 12.30d;
+check("decimal type", type(price) == "decimal" and price is decimal);
+check("decimal scale prints", str(price) == "12.30");
+check("decimal whole prints plain", str(12d) == "12");
+check("decimal exact add", 0.1d + 0.2d == 0.3d);
+check("decimal add scale", str(1.20d + 1.3d) == "2.50");
+check("decimal sub", 5.00d - 0.01d == 4.99d);
+check("decimal mul whole scale", str(1.20d * 3) == "3.60");
+check("decimal mul scale", str(1.20d * 1.5d) == "1.800");
+check("decimal div", str(1.00d / 2d) == "0.50");
+check("decimal div repeating", str(10d / 3d) == "3.333333333333");
+check("decimal div zero throws", throws(() ==> 1d / 0d));
+check("decimal modulo sign", -5.5d % 2d == -1.5d and 5.5d % -2d == 1.5d);
+check("decimal pow whole", 2d ** 10d == 1024d);
+check("decimal pow fractional throws", throws(() ==> 2d ** 1.5d));
+check("decimal compare", 1.10d > 1.09d and 2.50d == 2.5d);
+check("decimal eq num and bigint", 1.0d == 1 and 1.0d == 1n);
+check("decimal truthiness", (not 0.00d) and 0.01d);
+check("decimal ctor from text", decimal("12.30") == price
+    and str(decimal("12.30")) == "12.30");
+check("decimal ctor exponent text", decimal("1.2300e3") == 1230d);
+check("decimal ctor bad text throws", throws(() ==> decimal("12.30.40")));
+check("decimal from bigint", decimal(123n) == 123d);
+check("decimal to num", num(price) == 12.3);
+check("decimal round half even", decimal_round(2.5d, 0) == 2d
+    and decimal_round(3.5d, 0) == 4d
+    and decimal_round(-2.5d, 0) == -2d);
+check("decimal round money", str(decimal_round(1.015d, 2)) == "1.02"
+    and str(decimal_round(1.005d, 2)) == "1.00");
+check("decimal round pads scale", str(decimal_round(1.2d, 5)) == "1.20000");
+check("decimal sorted mixed", sorted([2.5d, 1, 10n, -1.5d])
+    == [-1.5d, 1, 2.5d, 10n]);
+check("decimal sum", sum([0.1d, 0.2d, 1]) == 1.3d);
+check("decimal json keeps scale",
+    json_stringify(%{p: price}) == "{\"p\":12.30}");
+check("decimal in text", "p=" + price == "p=12.30");
+check("decimal big money exact",
+    999999999999999999999.99d + 0.01d == 1000000000000000000000.00d);
+
+// --- timer loop: after / run_loop basics ---
+order <- [];
+after(30, () ==> push(order, "c30"));
+after(10, () ==> push(order, "a10"));
+after(10, () ==> push(order, "b10"));
+after(0, () ==> {
+    push(order, "zero");
+    after(0, () ==> push(order, "nested"));
+});
+run_loop();
+check("loop fires in due order", order == ["zero", "nested", "a10", "b10", "c30"]);
+
+ticks <- 0;
+tick_id <- every(5, () ==> {
+    ticks <- ticks + 1;
+    when ticks >= 3 { cancel_timer(tick_id); }
+});
+run_loop();
+check("every repeats until cancelled", ticks == 3);
+
+fired <- false;
+cancel_id := after(5, () ==> { fired <- true; });
+check("cancel_timer reports true", cancel_timer(cancel_id));
+run_loop();
+check("cancelled timer never fires", not fired);
+check("cancel unknown id is false", cancel_timer(99999) == false);
+check("after negative throws", throws(() ==> after(-1, () ==> {})));
+check("after needs function", throws(() ==> after(1, "nope")));
+
+ran_after_stop <- [];
+after(0, () ==> { push(ran_after_stop, "stopper"); loop_stop(); });
+after(0, () ==> push(ran_after_stop, "later"));
+run_loop();
+check("loop_stop pauses the loop", ran_after_stop == ["stopper"]);
+run_loop();
+check("run_loop resumes remaining timers",
+    ran_after_stop == ["stopper", "later"]);
+
+print("scenarios_round4:", passed, "checks passed");

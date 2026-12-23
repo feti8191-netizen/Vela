@@ -182,9 +182,9 @@ checkable, and the examples staying green is a condition of every item.
 
 | Item | Status |
 |------|--------|
-| Package manager | Local manifest shipped 2026-12-23 (`vela pkg init/add/list`, `vela.toml` local deps + `packages/`); no registry/network installs yet |
-| Debugger / profiler | Profiler shipped 2026-12-23 (`--profile`, `profile_start/stop`); debugger not yet |
-| Concurrency — async, channels, threads | Cooperative tasks + bounded channels shipped 2026-12-23 (`std/task.vel`); no preemptive threads/async IO yet |
+| Package manager | Local manifest + fetch + local registry index with version solving shipped 2026-12-23; no hosted central registry yet |
+| Debugger / profiler | Profiler + CLI debugger shipped 2026-12-23 (`vela debug --break N`, step/next/locals/stack; main file) |
+| Concurrency — async, channels, threads | Cooperative tasks, channels and timer event loop (`after`/`every`/`run_loop`) shipped 2026-12-23; no preemptive parallel threads yet (shared interpreter state makes them unsafe today) |
 | HTTPS / TLS | Not yet (plain HTTP client shipped 2026-12-23; TLS needs a dependency decision) |
 | FFI to native libraries | Not yet |
 | Full formal SPEC for every edge | In progress as a draft (`SPEC.md`); see Near item 5 |
@@ -193,15 +193,14 @@ checkable, and the examples staying green is a condition of every item.
 
 - Interpreted tree-walking: no compile-to-binary step, and performance is
   bounded accordingly until the bytecode VM lands.
-- Cooperative tasks only (one runs at a time); no preemptive threads or async IO.
-- No registry package manager, FFI, debugger, or LSP yet. Formatter, profiler, and local packages shipped 2026-12-23.
-  HTTP is plain `http://` only; no TLS.
-- Numbers are doubles (large integers lose precision); recursion is
+- Cooperative tasks + timer event loop only; no preemptive parallel threads.
+- No hosted registry or FFI yet. Formatter, profiler, LSP, debugger,
+  local packages with registry solving, and HTTPS shipped 2026-12-23.
+- Plain numbers are doubles; `123n` bigint and `12.30d` decimal are
+  exact. Recursion is
   capped at call depth 2000 with a clean error, but tail calls run
   in constant stack.
-- No cycle collector: cyclic values and closures bound in the scope
-  they capture leak until the program ends. (Exported mutable module
-  variables are live bindings since 2026-12-23.)
+- Cycle collector shipped 2026-12-23 (`gc_collect()`/`gc_stats()`).
 - POSIX build only (Linux/macOS/WSL); no native Windows build.
 - Imports resolve beside the importing file, then the working
   directory, then `VELA_PATH`, then beside the executable; `std/` is
