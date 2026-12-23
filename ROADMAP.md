@@ -11,8 +11,8 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **95/95 numbered examples pass** (01–65 language/std, 70–80 art,
-  81–93 tensors/AI, 94–99 tools/apps, plus a helper module), including
+- **97/97 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–93 tensors/AI, 94–101 tools/apps/exact numbers, plus a helper module), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
 - **61 standard-library modules** in `std/` — 639 public functions,
   each module header documenting its contract (bad input throws a
@@ -22,8 +22,8 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   (WSL is the Windows path).
 - Tests today: the examples act as smoke tests, and the real
   regression gate is committed in `audit-tests/` with documented run
-  commands (README Tests section): `audit_suite.vel` (203 checks in
-  31 sections), `std_all.vel` (116 behaviour checks over all 61 std
+  commands (README Tests section): `audit_suite.vel` (217 checks in
+  32 sections), `std_all.vel` (116 behaviour checks over all 61 std
   modules), and nine `scenarios_*.vel` suites of whole small programs
   with exact expected outputs (856 checks total).
 
@@ -113,7 +113,7 @@ checkable, and the examples staying green is a condition of every item.
 1. **Keep all examples and suites green.** (The test gate itself is
    now committed in `audit-tests/` with documented commands — see the
    status snapshot.)
-   Acceptance: 77/77 examples and every `audit-tests/` suite pass from
+   Acceptance: all numbered examples and every `audit-tests/` suite pass from
    a clean build, so a fresh clone can verify the interpreter without
    tribal knowledge.
 2. **Errors like a real language, everywhere.**

@@ -1,0 +1,40 @@
+// Exact numbers are real numbers, everywhere.
+// Run: ./vela examples/101_exact_numbers.vel
+//
+// A small shop that prices in exact decimal money and counts stock
+// in exact bigint. Every place a plain number works — abs, floor,
+// min/max, indexes, slices, ranges, repeat counts, match patterns —
+// the exact kinds work too, and stay exact.
+
+// Money: abs/floor/round/min/max never detour through double.
+price := decimal("19.99");
+discount := decimal("2.50");
+print("pay", max(price - discount, 0d));  // 17.49
+print("whole dollars", floor(price));  // 19
+print("rounded", round(price));  // 20
+print("change owed", abs(0d - discount));  // 2.50
+print("quarter of a dollar", 4d ** -1);  // 0.25, exact
+
+// Stock counts are bigint; they index and slice like plain numbers.
+shelf := ["sail", "rope", "lamp", "map"];
+stock := 2n;
+print("third item", shelf[stock]);  // lamp
+print("first two", shelf[0n:stock]);  // [sail, rope]
+print("gcd of crates", gcd(12n, 18n));  // 6
+
+// Repeat counts and ranges accept exact numbers too.
+repeat 2n times { print("ring the bell"); }
+repeat 2d times { print("open the door"); }
+repeat i in (0n to 3n) { print("aisle", i); }
+
+// Match patterns with exact literals match their real value.
+describe(n) ==> match n {
+    2n => "a pair",
+    3.5d => "three and a half",
+    _ => "something else",
+};
+print(describe(2), "|", describe(3.5), "|", describe(9));
+
+// An empty set is falsy, like [], %{}, "" and 0.
+when #{} { print("never"); } else { print("empty set is falsy"); }
+print("range contains 3?", contains(1 to 5, 3));

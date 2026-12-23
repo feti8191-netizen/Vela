@@ -895,16 +895,21 @@ expectation.
 ### 13.3 Math
 
 One-argument functions `sqrt sin cos tan asin acos atan log log2 log10 exp
-abs floor ceil round sign` take a number; domain errors yield `nan`/`inf`,
-never throw. Angles are radians; `log` is natural.
+abs floor ceil round sign` take a number — plain, `bigint`, or `decimal`;
+domain errors yield `nan`/`inf`, never throw. `abs`/`floor`/`ceil`/
+`round`/`sign` stay exact (`abs(-1.5d)` is `1.5d`, `floor(19.99d)` is
+`19d`); approximate functions convert exact kinds to double. Angles are
+radians; `log` is natural. Exact numbers also work as indexes, slice
+bounds/steps, range bounds/steps, repeat counts, match-pattern literals,
+tensor shapes/elements, and timer/`substr`/`chunks`/`windows` sizes.
 
 | Signature | Behaviour |
 |-----------|-----------|
 | `pow(a, b)` | `a ** b` |
 | `atan2(y, x)` | Two-argument arctangent |
-| `min(a, b)` / `max(a, b)` | Exactly 2 numbers; `nan` propagates by position |
-| `gcd(a, b)` / `lcm(a, b)` | Truncate fractional args (`gcd(4.5, 1.5)` is 1) |
-| `is_prime(n)` | Truncates (`is_prime(2.5)` is true) |
+| `min(a, b)` / `max(a, b)` | Exactly 2 numbers (any kind, compared exactly, winning kind kept); `nan` propagates by position |
+| `gcd(a, b)` / `lcm(a, b)` | Truncate fractional plain args (`gcd(4.5, 1.5)` is 1); whole exact kinds stay exact (`gcd(12n, 18n)` is `6n`) |
+| `is_prime(n)` | Truncates (`is_prime(2.5)` is true); accepts exact kinds; over 10^12 throws instead of hanging |
 | `random()` | Uniform in [0, 1); seeded from OS entropy, no seed API; extra args throw |
 
 ### 13.4 Strings
@@ -1215,7 +1220,8 @@ character and truncate fractional widths, §13.4.)
 
 - **Decimal**: `12.30d` literal / `decimal("19.99")`; exact
   coefficient+scale, scale preserved in printing, `decimal_round`
-  half-even, division half-even to 12 places past operand scale.
+  half-even, division half-even to 12 places past operand scale;
+  negative whole powers are exact reciprocals (`2d ** -2` is `0.25`).
   Mixing with plain numbers converts the number by its printed form;
   mixing with bigint is exact. `type(x)` is `"decimal"`.
 - **Debugger**: `vela debug file.vel --break N` (repeatable);
@@ -1262,14 +1268,12 @@ Known defects in the current implementation:
 | Marker leaks | `keys(#{1, 2})` includes `"__set"` and internal member keys; `values(#{1})` is `[true, 1]`; `len` of an enum payload counts tag + positional + named fields; `keys`/`len` of a record include `"__record"` and methods (§7.2) |
 | Error caret | Always at the first non-whitespace character of the line, not the error column (§10.2) |
 | Module error lines | Module load errors name the module and line; module-function errors show the call-site line plus the module file/line in the message, but the source snippet shown is still the main file's (§9, §10.2) |
-| Empty-set truthiness | `#{}` is truthy while `#{ } is empty` is true (§2.4) |
 | Range printing | Range printing drops step/fractions (§7.5); `len`, spread, and `repeat` agree on the count |
 | Named arguments | Names silently ignored for built-in natives (enum constructors bind by name and validate); named arguments break method calls (§6.2) |
 | Top-level `defer` | Never runs (no enclosing block) (§5.2) |
 | Multiline-string hint | Strings may span lines, but the unterminated-string hint claims they cannot (§1.5) |
 | Duplicate declarations | Redeclaring a function/record/enum/trait replaces it; duplicate fields/variants/methods/trait methods are accepted silently. A declaration cannot overwrite a `:=`/`<-` variable in the same scope — that errors. After a record is redeclared, old instances fail `is` against the new shape (§8.1) |
 | Fractional truncation | Inconsistent: indexing throws on fractions, while slices, `chunks`/`windows` size, `pad_*` width, `gcd`/`lcm`/`is_prime`, `substr` length, and art coordinates truncate (§4.5, §13) |
-| `contains` vs `in` | `contains(range, x)` throws while `x in range` works (§4.4) |
 | Interpolation | `"${"in"}"` is a parse error; interpolated expressions cannot contain string literals (§1.5) |
 | Native arity | Extra arguments to some natives are silently ignored; `exit("x")` exits 0; `sleep(-1)` is a no-op (§13) |
 | `str()`-key collisions | `group_by` keys by `str()` of the callback result, so `1` and `"1"` collide (§13.5). (std/bag no longer has this defect: its keys are typed, §14) |

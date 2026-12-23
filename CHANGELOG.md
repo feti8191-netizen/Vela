@@ -6,6 +6,33 @@ the scenario suites pass before a change is recorded here).
 
 ## Unreleased
 
+Deep session (2026-12-23 evening): exact numbers are real numbers.
+
+### Fixed
+
+- **Silent wrong answers**: `repeat 2n times` / `repeat 2d times`
+  ran zero times, and a match pattern `2n =>` matched `0` —
+  suffixed literal tokens carry `num == 0` and two parser paths
+  read it. Both now build the real literal value.
+- **Empty set truthiness**: `#{}` was truthy while `[]`, `%{}`,
+  `""` and `0` are falsy (the set's internal marker counted as a
+  member). Empty sets are falsy now.
+- **`contains(range, x)`** threw while `x in range` worked; ranges
+  and tensors now answer `contains` exactly like `in`.
+
+### Added
+
+- **Exact numbers everywhere a number works**: `abs`/`floor`/
+  `ceil`/`round`/`sign`/`min`/`max`/`pow`/`gcd`/`lcm` keep the
+  exact kind (`abs(-1.5d)` is `1.5d`, `gcd(12n, 18n)` is `6n`);
+  approximate math (`sqrt`/`sin`/`log`/...) accepts bigint/decimal
+  and converts; indexes, slices, ranges, repeat counts, tensor
+  shapes/elements, `substr`/`chunks`/`windows`, timers and
+  `decimal_round` places accept exact kinds. `2d ** -2` is exactly
+  `0.25`. Example 101; audit suite 217 checks in 32 sections;
+  97/97 numbered examples.
+
+
 Round 4 (2026-12-23): debugger, exact decimal money, event loop,
 registry solving, token-aware formatter.
 

@@ -796,4 +796,73 @@ when not gpu_available() {
           gpu_info().available == false);
 }
 
+// =====================================================================
+// 32. Exact numbers are real numbers (2026-12-23 deep session)
+// bigint/decimal used to be second-class: abs/floor/min/max/index/
+// slice/range/repeat rejected them, `repeat 2n times` and a match
+// pattern `2n =>` silently meant 0 (suffixed tokens carry num == 0),
+// and an empty set was truthy while []/%{}/""/0 are falsy. Exactness
+// must survive: abs(-1.5d) is decimal, gcd(12n, 18n) is bigint.
+// =====================================================================
+check("exact: abs/floor/ceil/round/sign keep the exact kind",
+      abs(-5n) == 5n and type(abs(-5n)) == "bigint" and
+      abs(-1.5d) == 1.5d and type(abs(-1.5d)) == "decimal" and
+      floor(19.99d) == 19d and floor(-1.1d) == -2d and
+      ceil(1.1d) == 2d and round(2.5d) == 3d and round(-2.5d) == -3d and
+      floor(3n) == 3n and sign(-2d) == -1 and sign(0n) == 0);
+check("exact: min/max compare exactly and keep the winning kind",
+      min(2d, 1d) == 1d and type(min(2d, 1d)) == "decimal" and
+      max(2, 1.5d) == 2 and min(5n, 3) == 3 and
+      min(9007199254740993n, 9007199254740992) == 9007199254740992);
+check("exact: approximate math accepts exact kinds",
+      sqrt(4n) == 2 and sqrt(4d) == 2 and sin(0d) == 0 and exp(0n) == 1 and
+      pow(2d, 3) == 8d and pow(2n, 10) == 1024n and atan2(0n, 1d) == 0);
+check("exact: decimal negative powers are exact reciprocals",
+      2d ** -2 == 0.25d and 4d ** -1 == 0.25d and 0.5d ** -2 == 4d and
+      throws(() ==> 0d ** -1));
+audit_xs <- [10, 20, 30, 40];
+check("exact: indexes and slices accept bigint/decimal",
+      audit_xs[1n] == 20 and audit_xs[2.0d] == 30 and audit_xs[-1n] == 40 and
+      audit_xs[1n:3n] == [20, 30] and audit_xs[::2d] == [10, 30] and
+      "abc"[1n] == "b" and throws(() ==> audit_xs[1.5d]));
+audit_xs[0n:1n] <- [99];
+check("exact: slice assignment bounds accept bigint", audit_xs[0] == 99);
+audit_rings <- 0;
+repeat 2n times { audit_rings <- audit_rings + 1; }
+repeat 2d times { audit_rings <- audit_rings + 1; }
+repeat (2n) times { audit_rings <- audit_rings + 1; }
+check("exact: repeat counts run the real number of times", audit_rings == 6);
+audit_aisles <- [];
+repeat i in (0n to 3n) { push(audit_aisles, i); }
+check("exact: range bounds/step accept bigint/decimal",
+      audit_aisles == [0, 1, 2] and len(1d through 3d) == 3 and
+      [...(0n to 3n)] == [0, 1, 2]);
+audit_describe(n) ==> match n {
+    2n => "pair",
+    3.5d => "three-half",
+    0 => "zero",
+    _ => "other",
+};
+check("exact: match patterns 2n/3.5d match 2 and 3.5, not 0",
+      audit_describe(2) == "pair" and audit_describe(3.5) == "three-half" and
+      audit_describe(0) == "zero" and audit_describe(9) == "other");
+check("exact: gcd/lcm/is_prime stay exact",
+      gcd(12n, 18n) == 6n and type(gcd(12n, 18n)) == "bigint" and
+      lcm(4n, 6n) == 12n and gcd(12d, 18d) == 6d and
+      is_prime(7n) and not is_prime(9d));
+check("exact: substr/chunks/windows/decimal_round places",
+      substr("abcdef", 1n, 2d) == "bc" and
+      chunks([1, 2, 3, 4], 2n) == [[1, 2], [3, 4]] and
+      windows([1, 2, 3], 2d) == [[1, 2], [2, 3]] and
+      decimal_round(1.234d, 2n) == 1.23d);
+check("exact: tensor shapes, elements, index, assignment",
+      zeros([2n, 2d]) == tensor([[0, 0], [0, 0]]) and
+      tensor([1n, 2d])[1n] == 2);
+check("set: empty set is falsy like [] and %{}",
+      not #{} and not not #{1} and (#{ } is empty));
+check("contains: ranges and tensors agree with in",
+      contains(1 to 5, 3) and not contains(1 to 5, 5) and
+      contains(1 through 5, 5) and 3n in (1 to 5) and
+      contains(tensor([1, 3]), 3n));
+
 print("audit suite:", passed, "checks passed");

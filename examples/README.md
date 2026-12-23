@@ -1,7 +1,7 @@
 # Vela examples
 
-77 `.vel` files: 76 numbered examples (`01`–`65`, `70`–`80`; there are no
-`66`–`69`) plus `utils_mod.vel`, the helper module imported by
+98 `.vel` files: 97 numbered examples (`01`–`65`, `70`–`101`; there are
+no `66`–`69`) plus `utils_mod.vel`, the helper module imported by
 `21_modules.vel`.
 
 ## Running them
@@ -149,7 +149,7 @@ These write `.bmp` files into the current directory.
 | [92_ai_tiny_gpt.vel](92_ai_tiny_gpt.vel) | Tiny GPT (attention/transformer) learns and generates text |
 | [93_ai_training_tools.vel](93_ai_training_tools.vel) | Stratified split, loader, scheduler, clipping, metrics, freeze, transform |
 
-## Tools (94–99)
+## Tools and exact numbers (94–101)
 
 | File | Shows |
 |------|-------|
@@ -159,3 +159,5 @@ These write `.bmp` files into the current directory.
 | [97_tasks_sqlite.vel](97_tasks_sqlite.vel) | Cooperative tasks + channels, real SQLite database |
 | [98_big_numbers.vel](98_big_numbers.vel) | Exact big integers (`2n ** 200`), `...rest`/spread, top-level defer, cycle collector |
 | [99_web_and_terminal.vel](99_web_and_terminal.vel) | Web templates/escaping/page reading, terminal colour/bars/tables (full apps in `projects/`) |
+| [100_decimal_debug_loop.vel](100_decimal_debug_loop.vel) | Exact decimal money, event-loop timers, debugger entry point |
+| [101_exact_numbers.vel](101_exact_numbers.vel) | Exact bigint/decimal everywhere a number works: math, indexes, ranges, repeat, match |

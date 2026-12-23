@@ -1887,6 +1887,86 @@ static bool toDecimal(const Value& v, DecVal& out) {
     }
     return false;
 }
+
+// Exact numbers are real numbers: every place a plain num works as a
+// number (math builtins, indexes, slices, ranges, repeat counts), a
+// bigint or decimal works too — exactness is preserved where the
+// operation is exact (abs/floor/min/...), and only genuinely
+// approximate operations (sin/log/sqrt/...) convert to double.
+static bool isNumeric(const Value& v) {
+    return v.kind == Value::Kind::Num || v.kind == Value::Kind::Big ||
+           v.kind == Value::Kind::Dec;
+}
+static double numericToDouble(const Value& v) {
+    if (v.kind == Value::Kind::Num) return v.n;
+    if (v.kind == Value::Kind::Big) return bigToDouble(*v.big);
+    return std::strtod(decToString(decOf(v)).c_str(), nullptr);
+}
+// Exact comparison across num/bigint/decimal. Caller handles nan
+// (toDecimal rejects non-finite nums, so inf compares by double).
+static int numericCmp(const Value& a, const Value& b) {
+    DecVal x, y;
+    if (toDecimal(a, x) && toDecimal(b, y)) return decCmp(x, y);
+    double dx = numericToDouble(a), dy = numericToDouble(b);
+    return dx < dy ? -1 : dx > dy ? 1 : 0;
+}
+// Whole-number value clamped to +-4e18 (so bounds checks, not casts,
+// decide). Returns false when the value has a fractional part or is
+// non-finite; exact kinds are checked exactly, never via double.
+static bool numericWholeClamped(const Value& v, long long& out) {
+    const long long LIM = 4000000000000000000LL;
+    if (v.kind == Value::Kind::Num) {
+        if (!std::isfinite(v.n) || v.n != std::floor(v.n)) return false;
+        out = v.n > (double)LIM ? LIM : v.n < -(double)LIM ? -LIM
+                                                           : (long long)v.n;
+        return true;
+    }
+    BigInt whole;
+    if (v.kind == Value::Kind::Big) {
+        whole = *v.big;
+    } else if (v.kind == Value::Kind::Dec) {
+        DecVal d = decOf(v);
+        if (d.scale == 0) {
+            whole = d.coeff;
+        } else {
+            BigInt q, r;
+            BigInt mag = d.coeff; int sg = mag.sign; mag.sign = mag.sign ? 1 : 0;
+            bigDivModMag(mag, bigPow10(d.scale), q, r);
+            if (r.sign != 0) return false;
+            q.sign = q.mag.empty() ? 0 : sg;
+            whole = q;
+        }
+    } else {
+        return false;
+    }
+    std::string text = bigToString(whole);
+    bool neg = !text.empty() && text[0] == '-';
+    std::string digits = neg ? text.substr(1) : text;
+    if (digits.size() > 19) { out = neg ? -LIM : LIM; return true; }
+    unsigned long long mag = 0;
+    for (char c : digits) mag = mag * 10 + (unsigned long long)(c - '0');
+    if (mag > (unsigned long long)LIM) { out = neg ? -LIM : LIM; return true; }
+    out = neg ? -(long long)mag : (long long)mag;
+    return true;
+}
+// floor/ceil/round (half away from zero, like round() on nums) for a
+// decimal, staying decimal at scale 0 — money never detours via double.
+static DecVal decToWhole(const DecVal& d, const std::string& mode) {
+    if (d.scale == 0) return d;
+    BigInt mag = d.coeff; int sg = mag.sign; mag.sign = mag.sign ? 1 : 0;
+    BigInt q, r;
+    BigInt divisor = bigPow10(d.scale);
+    bigDivModMag(mag, divisor, q, r);
+    bool up = false;
+    if (r.sign != 0) {
+        if (mode == "floor") up = sg < 0;
+        else if (mode == "ceil") up = sg > 0;
+        else up = bigCmpMag(bigAdd(r, r), divisor) >= 0; // round
+    }
+    if (up) { BigInt one; one.sign = 1; one.mag = {1}; q = bigAdd(q, one); }
+    q.sign = q.mag.empty() ? 0 : sg;
+    return DecVal{q, 0};
+}
 static std::string quoteString(const std::string& s) {
     std::string r = "\"";
     for (char c : s) {
@@ -2269,7 +2349,12 @@ static bool truthy(const Value& v) {
         case Value::Kind::Num:  return v.n != 0.0;
         case Value::Kind::Str:  return !v.s.empty();
         case Value::Kind::Arr:  return !v.arr->empty();
-        case Value::Kind::Map:  return !v.map->empty();
+        case Value::Kind::Map:
+            // A set's map always holds its __set marker, so an empty
+            // set looked non-empty (truthy) while [], %{}, "" and 0
+            // are falsy. Count members, not internal keys.
+            if (isSetMap(v)) return v.map->size() > 1;
+            return !v.map->empty();
         case Value::Kind::Tensor: return !v.tensor->data.empty();
         case Value::Kind::Big: return v.big->sign != 0;
         case Value::Kind::Dec: return v.big->sign != 0;
@@ -2445,10 +2530,40 @@ static void checkType(const Value& v, const std::string& type, int line, bool is
     }
 }
 
-static long long toIndex(double d, int line) {
-    if (!std::isfinite(d)) throw RuntimeError(line, "index must be a finite number");
-    if (d != std::floor(d)) throw RuntimeError(line, "index must be a whole number");
-    return static_cast<long long>(d);
+// Truncating whole value (slice bounds/steps truncate fractions for
+// nums today; exact kinds follow the same rule, checked exactly).
+static bool numericTruncClamped(const Value& v, long long& out) {
+    if (v.kind == Value::Kind::Dec) {
+        DecVal d = decOf(v);
+        if (d.scale == 0) return numericWholeClamped(v, out);
+        BigInt q, r;
+        BigInt mag = d.coeff; int sg = mag.sign; mag.sign = mag.sign ? 1 : 0;
+        bigDivModMag(mag, bigPow10(d.scale), q, r);
+        q.sign = q.mag.empty() ? 0 : sg;
+        return numericWholeClamped(Value::Big(q), out);
+    }
+    if (v.kind == Value::Kind::Num) {
+        if (!std::isfinite(v.n)) return false;
+        const long long LIM = 4000000000000000000LL;
+        out = v.n > (double)LIM ? LIM : v.n < -(double)LIM ? -LIM
+                                                           : (long long)v.n;
+        return true;
+    }
+    return numericWholeClamped(v, out);
+}
+
+// Index from any numeric kind: xs[1n] and xs[1.0d] mean xs[1]; a
+// fractional decimal/bigint index errors exactly like a fractional num.
+static long long indexValue(const Value& idx, int line, const std::string& what) {
+    if (!isNumeric(idx))
+        throw RuntimeError(line, what + " index must be a number");
+    long long i = 0;
+    if (!numericWholeClamped(idx, i)) {
+        if (idx.kind == Value::Kind::Num && !std::isfinite(idx.n))
+            throw RuntimeError(line, "index must be a finite number");
+        throw RuntimeError(line, "index must be a whole number");
+    }
+    return i;
 }
 
 // Bitwise operands must be whole numbers in 64-bit range. Casting a
@@ -3252,7 +3367,7 @@ static Value tensorFromValue(const Value& v, const std::string& device, int line
         if (v.tensor->device == device) return v;
         return makeTensor(v.tensor->shape, v.tensor->data, device);
     }
-    if (v.kind == Value::Kind::Num) return makeTensor({}, {v.n}, device);
+    if (isNumeric(v)) return makeTensor({}, {numericToDouble(v)}, device);
     if (v.kind != Value::Kind::Arr)
         throw RuntimeError(line, "tensor(...) expects a number or nested arrays of "
                                      "numbers, got " + typeName(v) +
@@ -3260,11 +3375,11 @@ static Value tensorFromValue(const Value& v, const std::string& device, int line
     std::vector<long long> shape;
     std::vector<double> data;
     std::function<void(const Value&, size_t)> walk = [&](const Value& x, size_t depth) {
-        if (x.kind == Value::Kind::Num) {
+        if (isNumeric(x)) {
             if (depth != shape.size())
                 throw RuntimeError(line, "tensor(...) arrays must be rectangular — "
                                              "every row needs the same shape");
-            data.push_back(x.n);
+            data.push_back(numericToDouble(x));
             return;
         }
         if (x.kind != Value::Kind::Arr)
@@ -3298,17 +3413,17 @@ static Value tensorToList(const TensorData& t) {
 static std::vector<long long> parseShapeArg(const Value& v, const std::string& what, int line) {
     std::vector<long long> shape;
     auto one = [&](const Value& x) {
-        if (x.kind != Value::Kind::Num || x.n != std::floor(x.n) ||
-            !std::isfinite(x.n) || x.n < -1)
+        long long entry = 0;
+        if (!isNumeric(x) || !numericWholeClamped(x, entry) || entry < -1)
             throw RuntimeError(line, what + " shape entries must be whole numbers "
                                           "(or -1 to infer one dimension), got " +
                                           x.toString(false));
-        if (x.n > 100000000.0)
+        if (entry > 100000000LL)
             throw RuntimeError(line, what + " shape entry " + x.toString(false) +
                                           " is too large (one dimension is capped at 100 million)");
-        shape.push_back(static_cast<long long>(x.n));
+        shape.push_back(entry);
     };
-    if (v.kind == Value::Kind::Num) one(v);
+    if (isNumeric(v)) one(v);
     else if (v.kind == Value::Kind::Arr) {
         if (v.arr->size() > 8)
             throw RuntimeError(line, what + " supports at most 8 dimensions");
@@ -3385,11 +3500,22 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
             if (decCmp(y, decRound(y, 0)) != 0)
                 throw RuntimeError(line, "decimal ** needs a whole-number exponent — use num(x) ** num(y) for fractional powers");
             double yd = std::strtod(decToString(y).c_str(), nullptr);
-            if (yd < 0 || yd > 10000)
-                throw RuntimeError(line, "decimal exponent out of range (0 to 10000)");
+            if (yd < -10000 || yd > 10000)
+                throw RuntimeError(line, "decimal exponent out of range (-10000 to 10000)");
             DecVal r{BigInt{1, {1}}, 0};
-            for (long long i = 0; i < (long long)yd; i++)
+            long long times = yd < 0 ? -(long long)yd : (long long)yd;
+            for (long long i = 0; i < times; i++)
                 r = DecVal{bigMul(r.coeff, x.coeff), r.scale + x.scale};
+            if (yd < 0) {
+                // 2d ** -2 is exactly 0.25: reciprocal via the same
+                // division rule as /, never a double detour.
+                if (x.coeff.sign == 0)
+                    throw RuntimeError(line, "0 to a negative power is division by zero — guard the base first, e.g.  when x != 0 { ... }");
+                bool ok = false;
+                DecVal inv = decDiv(DecVal{BigInt{1, {1}}, 0}, r, ok);
+                if (!ok) throw RuntimeError(line, "division by zero");
+                return Value::Dec(inv);
+            }
             return Value::Dec(r);
         }
         if (op == "<")  return Value::Bool(decCmp(x, y) < 0);
@@ -3482,10 +3608,11 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
     }
     if (op == "in") {
         if (b.kind == Value::Kind::Tensor) {
-            if (a.kind != Value::Kind::Num)
+            if (!isNumeric(a))
                 throw RuntimeError(line, "'in' on a tensor expects a number on the left — example: 3 in tensor([1, 3])");
+            double want = numericToDouble(a);
             for (double d : b.tensor->data)
-                if (d == a.n) return Value::Bool(true);
+                if (d == want) return Value::Bool(true);
             return Value::Bool(false);
         }
         // value in collection (readable membership)
@@ -3503,15 +3630,16 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
                 return Value::Bool(b.map->count(a.s) > 0);
             return Value::Bool(false);
         }
-        if (b.kind == Value::Kind::Range && a.kind == Value::Kind::Num) {
+        if (b.kind == Value::Kind::Range && isNumeric(a)) {
+            double av = numericToDouble(a);
             double step = b.rangeStep == 0 ? 1.0 : b.rangeStep;
             double lo = std::min(b.rangeStart, b.rangeEnd);
             double hi = std::max(b.rangeStart, b.rangeEnd);
-            bool inside = b.rangeIncl ? (a.n >= lo && a.n <= hi)
-                                      : (step > 0 ? (a.n >= lo && a.n < hi)
-                                                  : (a.n > lo && a.n <= hi));
+            bool inside = b.rangeIncl ? (av >= lo && av <= hi)
+                                      : (step > 0 ? (av >= lo && av < hi)
+                                                  : (av > lo && av <= hi));
             if (!inside) return Value::Bool(false);
-            double k = (a.n - b.rangeStart) / step;
+            double k = (av - b.rangeStart) / step;
             return Value::Bool(std::abs(k - std::round(k)) < 1e-9);
         }
         throw RuntimeError(line, "'in' expects a list, string, map, set, or range on the right — example: 3 in nums");
@@ -3597,8 +3725,7 @@ static Value indexGet(const Value& obj, const Value& idx, int line) {
         const TensorData& t = *obj.tensor;
         if (t.shape.empty())
             throw RuntimeError(line, "a scalar tensor cannot be indexed — use item(t) for its number");
-        if (idx.kind != Value::Kind::Num) throw RuntimeError(line, "tensor index must be a number");
-        long long i = toIndex(idx.n, line);
+        long long i = indexValue(idx, line, "tensor");
         long long n = t.shape[0];
         if (i < 0) i += n;
         if (i < 0 || i >= n)
@@ -3614,16 +3741,14 @@ static Value indexGet(const Value& obj, const Value& idx, int line) {
                           std::move(sub), t.device);
     }
     if (obj.kind == Value::Kind::Arr) {
-        if (idx.kind != Value::Kind::Num) throw RuntimeError(line, "array index must be a number");
-        long long i = toIndex(idx.n, line);
+        long long i = indexValue(idx, line, "array");
         long long n = static_cast<long long>(obj.arr->size());
         if (i < 0) i += n;
         if (i < 0 || i >= n) throw RuntimeError(line, "array index out of bounds (valid indices are 0 .. length-1, or negative from the end)");
         return (*obj.arr)[static_cast<size_t>(i)];
     }
     if (obj.kind == Value::Kind::Str) {
-        if (idx.kind != Value::Kind::Num) throw RuntimeError(line, "string index must be a number");
-        long long i = toIndex(idx.n, line);
+        long long i = indexValue(idx, line, "string");
         auto chars = utf8Chars(obj.s);
         long long n = static_cast<long long>(chars.size());
         if (i < 0) i += n;
@@ -3660,8 +3785,7 @@ static void indexSet(Value& obj, const Value& idx, const Value& val, int line) {
         TensorData& t = *obj.tensor;
         if (t.shape.empty())
             throw RuntimeError(line, "a scalar tensor cannot be index-assigned");
-        if (idx.kind != Value::Kind::Num) throw RuntimeError(line, "tensor index must be a number");
-        long long i = toIndex(idx.n, line);
+        long long i = indexValue(idx, line, "tensor");
         long long n = t.shape[0];
         if (i < 0) i += n;
         if (i < 0 || i >= n)
@@ -3669,10 +3793,10 @@ static void indexSet(Value& obj, const Value& idx, const Value& val, int line) {
                                          tensorShapeText(t.shape));
         long long block = tensorNumel(t.shape) / (n == 0 ? 1 : n);
         if (t.shape.size() == 1) {
-            if (val.kind != Value::Kind::Num)
+            if (!isNumeric(val))
                 throw RuntimeError(line, "assigning into a 1-D tensor expects a number, got " +
                                              typeName(val));
-            t.data[static_cast<size_t>(i)] = val.n;
+            t.data[static_cast<size_t>(i)] = numericToDouble(val);
             return;
         }
         const TensorData& src = needTensor(val, "tensor row assignment", line);
@@ -3685,8 +3809,7 @@ static void indexSet(Value& obj, const Value& idx, const Value& val, int line) {
         return;
     }
     if (obj.kind == Value::Kind::Arr) {
-        if (idx.kind != Value::Kind::Num) throw RuntimeError(line, "array index must be a number");
-        long long i = toIndex(idx.n, line);
+        long long i = indexValue(idx, line, "array");
         long long n = static_cast<long long>(obj.arr->size());
         if (i < 0) i += n;
         if (i < 0 || i >= n) throw RuntimeError(line, "array index out of bounds (valid indices are 0 .. length-1, or negative from the end)");
@@ -4147,25 +4270,20 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
     long long stepVal = 1;
     if (step) {
         Value stv = step->eval(env, I);
-        if (stv.kind != Value::Kind::Num) throw RuntimeError(line, "slice step must be number");
-        if (!std::isfinite(stv.n))
+        if (!isNumeric(stv)) throw RuntimeError(line, "slice step must be number");
+        if (!numericTruncClamped(stv, stepVal))
             throw RuntimeError(line, "slice step must be a finite number");
-        stepVal = stv.n > 4e18 ? 4000000000000000000LL
-                : stv.n < -4e18 ? -4000000000000000000LL
-                : static_cast<long long>(stv.n);
         if (stepVal == 0) throw RuntimeError(line, "slice step cannot be 0");
     }
     auto resolve = [&](ExprPtr& ep, long long def, long long n) -> long long {
         if (!ep) return def;
         Value v = ep->eval(env, I);
-        if (v.kind != Value::Kind::Num) throw RuntimeError(line, "slice index must be number");
-        if (!std::isfinite(v.n))
-            throw RuntimeError(line, "slice index must be a finite number");
+        if (!isNumeric(v)) throw RuntimeError(line, "slice index must be number");
         // Clamp instead of casting: [1,2,3][0:1e20] is the whole list,
         // not [] from an overflowing cast.
-        long long i = v.n > 4e18 ? 4000000000000000000LL
-                    : v.n < -4e18 ? -4000000000000000000LL
-                    : static_cast<long long>(v.n);
+        long long i = 0;
+        if (!numericTruncClamped(v, i))
+            throw RuntimeError(line, "slice index must be a finite number");
         if (i < 0) i += n;
         return i;
     };
@@ -4436,7 +4554,8 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
     // so the check never fired. A matching record/enum value above still
     // returns true even if its type was declared in another module.
     static const char* builtins[] = {"num", "str", "bool", "arr", "array", "map",
-                                     "set", "range", "fn", "function", "nil", "any", "tensor"};
+                                     "set", "range", "fn", "function", "nil", "any", "tensor",
+                                     "bigint", "decimal"};
     bool known = false;
     for (const char* b : builtins) if (this->typeName == b) known = true;
     if (!known && I.recordTypes.count(this->typeName)) known = true;
@@ -4448,7 +4567,7 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
     }
     if (!known)
         throw RuntimeError(line, "unknown type '" + this->typeName + "' in 'is' check — built-in types are " +
-                                     "num, str, bool, arr, map, set, range, fn, nil, tensor (or a record/enum you declared); " +
+                                     "num, bigint, decimal, str, bool, arr, map, set, range, fn, nil, tensor (or a record/enum you declared); " +
                                      "check the spelling");
     return Value::Bool(false);
 }
@@ -4465,17 +4584,18 @@ Value StringInterpExpr::eval(const EnvPtr& env, Interpreter& I) {
 Value RangeExpr::eval(const EnvPtr& env, Interpreter& I) {
     Value s = start->eval(env, I);
     Value e = end->eval(env, I);
-    if (s.kind != Value::Kind::Num || e.kind != Value::Kind::Num)
+    if (!isNumeric(s) || !isNumeric(e))
         throw RuntimeError(line, "range bounds must be numbers");
     double st = 1.0;
     if (step) {
         Value sv = step->eval(env, I);
-        if (sv.kind != Value::Kind::Num) throw RuntimeError(line, "range step must be a number");
-        st = sv.n;
+        if (!isNumeric(sv)) throw RuntimeError(line, "range step must be a number");
+        st = numericToDouble(sv);
     }
     if (st == 0.0) throw RuntimeError(line, "range step cannot be 0");
-    if (!std::isfinite(s.n) || !std::isfinite(e.n) || !std::isfinite(st)) throw RuntimeError(line, "range bounds must be finite");
-    return Value::Range(s.n, e.n, inclusive, st);
+    double sd = numericToDouble(s), ed = numericToDouble(e);
+    if (!std::isfinite(sd) || !std::isfinite(ed) || !std::isfinite(st)) throw RuntimeError(line, "range bounds must be finite");
+    return Value::Range(sd, ed, inclusive, st);
 }
 
 Value PipeExpr::eval(const EnvPtr& env, Interpreter& I) {
@@ -4946,17 +5066,16 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
         long long stepVal = 1;
         if (se->step) {
             Value stv = se->step->eval(env, I);
-            if (stv.kind != Value::Kind::Num || !std::isfinite(stv.n))
+            if (!isNumeric(stv) || !numericTruncClamped(stv, stepVal))
                 throw RuntimeError(line, "slice step must be a finite number");
-            stepVal = static_cast<long long>(stv.n);
             if (stepVal == 0) throw RuntimeError(line, "slice step cannot be 0");
         }
         auto resolveIdx = [&](ExprPtr& ep, long long def) -> long long {
             if (!ep) return def;
             Value vv = ep->eval(env, I);
-            if (vv.kind != Value::Kind::Num || !std::isfinite(vv.n))
+            long long i = 0;
+            if (!isNumeric(vv) || !numericTruncClamped(vv, i))
                 throw RuntimeError(line, "slice index must be a finite number");
-            long long i = static_cast<long long>(vv.n);
             if (i < 0) i += n;
             return i;
         };
@@ -5040,15 +5159,15 @@ Value DrawStmt::exec(const EnvPtr& env, Interpreter& I) {
 Value ForRangeStmt::exec(const EnvPtr& env, Interpreter& I) {
     Value sv = start->eval(env, I);
     Value ev = end->eval(env, I);
-    if (sv.kind != Value::Kind::Num || ev.kind != Value::Kind::Num) {
+    if (!isNumeric(sv) || !isNumeric(ev)) {
         throw RuntimeError(line, "range bounds must be numbers");
     }
-    double s = sv.n, e = ev.n;
+    double s = numericToDouble(sv), e = numericToDouble(ev);
     double st = 1.0;
     if (step) {
         Value stv = step->eval(env, I);
-        if (stv.kind != Value::Kind::Num) throw RuntimeError(line, "range step must be a number");
-        st = stv.n;
+        if (!isNumeric(stv)) throw RuntimeError(line, "range step must be a number");
+        st = numericToDouble(stv);
         if (st == 0.0) throw RuntimeError(line, "range step cannot be 0");
     }
     if (!std::isfinite(s) || !std::isfinite(e) || !std::isfinite(st)) {
@@ -6663,13 +6782,13 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         throw RuntimeError(0, "cannot convert " + typeName(v) + " to decimal — example: decimal(\"12.30\")");
     });
     def("decimal_round", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[1].kind != Value::Kind::Num)
+        if (args.size() != 2 || !isNumeric(args[1]))
             throw RuntimeError(0, "decimal_round expects (value, places) — example: decimal_round(price, 2)");
         DecVal d;
         if (!toDecimal(args[0], d))
             throw RuntimeError(0, "decimal_round expects a decimal first");
-        double pl = args[1].n;
-        if (pl != std::floor(pl) || pl < 0 || pl > 1000)
+        long long pl = 0;
+        if (!numericWholeClamped(args[1], pl) || pl < 0 || pl > 1000)
             throw RuntimeError(0, "decimal_round places must be a whole number from 0 to 1000");
         return Value::Dec(decRound(d, (int)pl));
     });
@@ -6942,17 +7061,12 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
 
     def("substr", [](std::vector<Value>& args) -> Value {
         if (args.size() != 3 || args[0].kind != Value::Kind::Str ||
-            args[1].kind != Value::Kind::Num || args[2].kind != Value::Kind::Num)
+            !isNumeric(args[1]) || !isNumeric(args[2]))
             throw RuntimeError(0, "substr expects a string, start, and length");
-        if (!std::isfinite(args[1].n) || !std::isfinite(args[2].n))
+        long long start = 0, len = 0;
+        if (!numericTruncClamped(args[1], start) ||
+            !numericTruncClamped(args[2], len))
             throw RuntimeError(0, "substr start and length must be finite numbers");
-        auto clampLL = [](double d) {
-            return d > 4e18 ? 4000000000000000000LL
-                 : d < -4e18 ? -4000000000000000000LL
-                 : static_cast<long long>(d);
-        };
-        long long start = clampLL(args[1].n);
-        long long len = clampLL(args[2].n);
         auto uchars = utf8Chars(args[0].s);
         long long n = static_cast<long long>(uchars.size());
         if (start < 0) start += n;
@@ -6982,9 +7096,34 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                                                "move it with to_device(t, \"cpu\") first");
                 return tensorUnary(*args[0].tensor, gpuCode, fn);
             }
-            if (args.size() != 1 || args[0].kind != Value::Kind::Num)
+            if (args.size() != 1 || !isNumeric(args[0]))
                 throw RuntimeError(0, nm + " expects a number or a tensor");
-            return Value::Num(fn(args[0].n));
+            // Exact kinds stay exact where the operation is exact:
+            // abs(-1.5d) is 1.5d, floor(19.99d) is 19d, abs(-5n) is 5n.
+            // Only approximate functions (sin/log/sqrt/...) convert.
+            if (args[0].kind == Value::Kind::Big) {
+                if (nm == "abs") {
+                    BigInt r = *args[0].big;
+                    if (r.sign < 0) r.sign = 1;
+                    return Value::Big(r);
+                }
+                if (nm == "floor" || nm == "ceil" || nm == "round")
+                    return args[0];
+                if (nm == "sign")
+                    return Value::Num((double)args[0].big->sign);
+            }
+            if (args[0].kind == Value::Kind::Dec) {
+                DecVal d = decOf(args[0]);
+                if (nm == "abs") {
+                    if (d.coeff.sign < 0) d.coeff.sign = 1;
+                    return Value::Dec(d);
+                }
+                if (nm == "floor" || nm == "ceil" || nm == "round")
+                    return Value::Dec(decToWhole(d, nm));
+                if (nm == "sign")
+                    return Value::Num((double)d.coeff.sign);
+            }
+            return Value::Num(fn(numericToDouble(args[0])));
         });
     };
 
@@ -7012,27 +7151,36 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     addMath1("cosh",  [](double x) { return std::cosh(x); });
 
     def("pow", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
+        if (args.size() != 2 || !isNumeric(args[0]) || !isNumeric(args[1]))
             throw RuntimeError(0, "pow expects 2 numbers");
+        // Exact base + whole exponent stays exact, like **.
+        if (args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
+            return applyBinary("**", args[0], args[1], 0);
         return Value::Num(std::pow(args[0].n, args[1].n));
     });
 
     def("atan2", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
+        if (args.size() != 2 || !isNumeric(args[0]) || !isNumeric(args[1]))
             throw RuntimeError(0, "atan2 expects 2 numbers");
-        return Value::Num(std::atan2(args[0].n, args[1].n));
+        return Value::Num(std::atan2(numericToDouble(args[0]), numericToDouble(args[1])));
     });
 
     def("min", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
+        if (args.size() != 2 || !isNumeric(args[0]) || !isNumeric(args[1]))
             throw RuntimeError(0, "min expects 2 numbers");
-        return Value::Num(std::min(args[0].n, args[1].n));
+        // Exact comparison, winning value keeps its kind (money stays
+        // decimal); nan propagates by position, as before.
+        if (args[0].kind == Value::Kind::Num && std::isnan(args[0].n)) return args[0];
+        if (args[1].kind == Value::Kind::Num && std::isnan(args[1].n)) return args[1];
+        return numericCmp(args[0], args[1]) <= 0 ? args[0] : args[1];
     });
 
     def("max", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
+        if (args.size() != 2 || !isNumeric(args[0]) || !isNumeric(args[1]))
             throw RuntimeError(0, "max expects 2 numbers");
-        return Value::Num(std::max(args[0].n, args[1].n));
+        if (args[0].kind == Value::Kind::Num && std::isnan(args[0].n)) return args[0];
+        if (args[1].kind == Value::Kind::Num && std::isnan(args[1].n)) return args[1];
+        return numericCmp(args[0], args[1]) >= 0 ? args[0] : args[1];
     });
 
     def("random", [this](std::vector<Value>& args) -> Value {
@@ -7060,7 +7208,10 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                 return Value::Bool(args[0].map->count(args[1].s) > 0);
             return Value::Bool(false);
         }
-        throw RuntimeError(0, "contains expects an array, string, map, or set");
+        // Ranges and tensors answer contains() exactly like `in`.
+        if (args[0].kind == Value::Kind::Range || args[0].kind == Value::Kind::Tensor)
+            return applyBinary("in", args[1], args[0], 0);
+        throw RuntimeError(0, "contains expects an array, string, map, set, range, or tensor");
     });
 
     def("sorted", [this](std::vector<Value>& args) -> Value {
@@ -7875,12 +8026,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
 
     def("chunks", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Arr || args[1].kind != Value::Kind::Num)
+        if (args.size() != 2 || args[0].kind != Value::Kind::Arr || !isNumeric(args[1]))
             throw RuntimeError(0, "chunks expects (array, size)");
-        if (!std::isfinite(args[1].n) || args[1].n < 1 ||
-            args[1].n != std::floor(args[1].n))
+        long long sizeLL = 0;
+        if (!numericWholeClamped(args[1], sizeLL) || sizeLL < 1)
             throw RuntimeError(0, "chunks size must be a whole number > 0");
-        size_t n = static_cast<size_t>(args[1].n);
+        size_t n = static_cast<size_t>(sizeLL);
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (size_t i = 0; i < args[0].arr->size(); i += n) {
             auto chunk = gcMake<std::vector<Value>>(GcKind::Arr);
@@ -7935,28 +8086,86 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         while (b != 0) { long double t = std::fmod(a, b); a = b; b = t; }
         return a;
     };
-    def("gcd", [gcdImpl](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
+    // Exact kinds get exact gcd/lcm: gcd(12n, 18n) is 6n at any size,
+    // never a double detour. A fractional partner keeps the old
+    // floor-then-gcd num behaviour via gcdImpl.
+    auto bigGcd = [](BigInt a, BigInt b) {
+        if (a.sign < 0) a.sign = 1;
+        if (b.sign < 0) b.sign = 1;
+        while (b.sign != 0) {
+            BigInt q, r;
+            bigDivModMag(a, b, q, r);
+            a = b; b = r;
+        }
+        return a;
+    };
+    auto wholeBig = [](const Value& v, BigInt& out) -> bool {
+        if (v.kind == Value::Kind::Big) { out = *v.big; return true; }
+        if (v.kind == Value::Kind::Dec) {
+            DecVal d = decOf(v);
+            if (decCmp(d, decToWhole(d, "floor")) != 0) return false;
+            out = decToWhole(d, "floor").coeff;
+            return true;
+        }
+        if (v.kind == Value::Kind::Num) {
+            bool ok = false;
+            out = bigFromDouble(v.n, ok);
+            return ok;
+        }
+        return false;
+    };
+    def("gcd", [gcdImpl, bigGcd, wholeBig](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || !isNumeric(args[0]) || !isNumeric(args[1]))
             throw RuntimeError(0, "gcd expects two numbers");
-        return Value::Num(static_cast<double>(gcdImpl(args[0].n, args[1].n, "gcd")));
+        BigInt x, y;
+        if ((args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num) &&
+            wholeBig(args[0], x) && wholeBig(args[1], y)) {
+            BigInt g = bigGcd(x, y);
+            if (args[0].kind == Value::Kind::Dec || args[1].kind == Value::Kind::Dec)
+                return Value::Dec(DecVal{g, 0});
+            return Value::Big(g);
+        }
+        return Value::Num(static_cast<double>(
+            gcdImpl(numericToDouble(args[0]), numericToDouble(args[1]), "gcd")));
     });
 
-    def("lcm", [gcdImpl](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num)
+    def("lcm", [gcdImpl, bigGcd, wholeBig](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || !isNumeric(args[0]) || !isNumeric(args[1]))
             throw RuntimeError(0, "lcm expects two numbers");
-        long double g = gcdImpl(args[0].n, args[1].n, "lcm");
+        BigInt x, y;
+        if ((args[0].kind != Value::Kind::Num || args[1].kind != Value::Kind::Num) &&
+            wholeBig(args[0], x) && wholeBig(args[1], y)) {
+            if (x.sign == 0 || y.sign == 0) {
+                if (args[0].kind == Value::Kind::Dec || args[1].kind == Value::Kind::Dec)
+                    return Value::Dec(DecVal{BigInt{}, 0});
+                return Value::Big(BigInt{});
+            }
+            BigInt g = bigGcd(x, y);
+            BigInt q, r;
+            BigInt xm = x; xm.sign = 1;
+            bigDivModMag(xm, g, q, r);
+            BigInt ym = y; ym.sign = 1;
+            BigInt out = bigMul(q, ym);
+            if (args[0].kind == Value::Kind::Dec || args[1].kind == Value::Kind::Dec)
+                return Value::Dec(DecVal{out, 0});
+            return Value::Big(out);
+        }
+        double xd = numericToDouble(args[0]), yd = numericToDouble(args[1]);
+        long double g = gcdImpl(xd, yd, "lcm");
         if (g == 0) return Value::Num(0);
-        long double r = std::fabs(static_cast<long double>(args[0].n)) / g *
-                        std::fabs(static_cast<long double>(args[1].n));
+        long double r = std::fabs(static_cast<long double>(xd)) / g *
+                        std::fabs(static_cast<long double>(yd));
         if (r > static_cast<long double>(std::numeric_limits<double>::max()))
             throw RuntimeError(0, "lcm result is too large to represent");
         return Value::Num(static_cast<double>(r));
     });
 
     def("is_prime", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || args[0].kind != Value::Kind::Num)
+        if (args.size() != 1 || !isNumeric(args[0]))
             throw RuntimeError(0, "is_prime expects a number");
-        long long n = static_cast<long long>(args[0].n);
+        long long n = 0;
+        if (!numericTruncClamped(args[0], n) || n > 1000000000000LL)
+            throw RuntimeError(0, "is_prime: that number is too large to test by trial division (limit 1000000000000)");
         if (n < 2) return Value::Bool(false);
         if (n < 4) return Value::Bool(true);
         if (n % 2 == 0 || n % 3 == 0) return Value::Bool(false);
@@ -8336,9 +8545,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Nil();
     });
     def("sleep", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || args[0].kind != Value::Kind::Num)
+        if (args.size() != 1 || !isNumeric(args[0]))
             throw RuntimeError(0, "sleep expects seconds (number)");
-        double sec = args[0].n;
+        double sec = numericToDouble(args[0]);
+        if (!std::isfinite(sec))
+            throw RuntimeError(0, "sleep seconds must be a finite number");
         if (sec < 0) sec = 0;
         usleep(static_cast<useconds_t>(sec * 1e6));
         return Value::Nil();
@@ -8405,10 +8616,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
 
     def("windows", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Arr || args[1].kind != Value::Kind::Num)
+        if (args.size() != 2 || args[0].kind != Value::Kind::Arr || !isNumeric(args[1]))
             throw RuntimeError(0, "windows expects (array, size)");
-        long long n = static_cast<long long>(args[1].n);
-        if (n <= 0) throw RuntimeError(0, "windows size must be > 0");
+        long long n = 0;
+        if (!numericTruncClamped(args[1], n) || n <= 0)
+            throw RuntimeError(0, "windows size must be > 0");
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         long long len = static_cast<long long>(args[0].arr->size());
         for (long long i = 0; i + n <= len; i++) {
@@ -10550,33 +10762,37 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
 
     // ---- Event loop: timers + run_loop (async without threads) ----
     def("after", [this](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Num ||
+        if (args.size() != 2 || !isNumeric(args[0]) ||
             (args[1].kind != Value::Kind::Func && args[1].kind != Value::Kind::Native))
             throw RuntimeError(0, "after expects (milliseconds, function) — example: after(100, () ==> print(\"hi\"));");
-        if (args[0].n < 0 || !std::isfinite(args[0].n))
+        double ms = numericToDouble(args[0]);
+        if (ms < 0 || !std::isfinite(ms))
             throw RuntimeError(0, "after milliseconds must be a finite number >= 0");
         long long id = nextTimerId++;
         timers.push_back(Timer{id, std::chrono::steady_clock::now() +
-            std::chrono::milliseconds((long long)args[0].n), 0, args[1], false});
+            std::chrono::milliseconds((long long)ms), 0, args[1], false});
         return Value::Num((double)id);
     });
     def("every", [this](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Num ||
+        if (args.size() != 2 || !isNumeric(args[0]) ||
             (args[1].kind != Value::Kind::Func && args[1].kind != Value::Kind::Native))
             throw RuntimeError(0, "every expects (milliseconds, function) — example: every(1000, tick);");
-        if (args[0].n < 1 || !std::isfinite(args[0].n))
+        double ms = numericToDouble(args[0]);
+        if (ms < 1 || !std::isfinite(ms))
             throw RuntimeError(0, "every milliseconds must be a finite number >= 1");
         long long id = nextTimerId++;
         timers.push_back(Timer{id, std::chrono::steady_clock::now() +
-            std::chrono::milliseconds((long long)args[0].n),
-            (long long)args[0].n, args[1], false});
+            std::chrono::milliseconds((long long)ms),
+            (long long)ms, args[1], false});
         return Value::Num((double)id);
     });
     def("cancel_timer", [this](std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || args[0].kind != Value::Kind::Num)
+        if (args.size() != 1 || !isNumeric(args[0]))
             throw RuntimeError(0, "cancel_timer expects a timer id from after/every");
+        long long wantId = 0;
+        if (!numericTruncClamped(args[0], wantId)) return Value::Bool(false);
         for (auto& t : timers)
-            if (t.id == (long long)args[0].n && !t.cancelled) {
+            if (t.id == wantId && !t.cancelled) {
                 t.cancelled = true; return Value::Bool(true);
             }
         return Value::Bool(false);
@@ -11454,14 +11670,33 @@ private:
         }
         if (check(Tok::Number)) {
             Token numTok = advance();
-            if (numTok.num < 0 || numTok.num != std::floor(numTok.num))
-                throw ParseError(numTok.line, "repeat N times needs a whole number of times — example: repeat 5 times { ... }");
+            // Suffixed literals (2n / 2d) carry num == 0 in the token;
+            // reading num here made `repeat 2n times` silently run
+            // zero times. Build the real literal value instead.
+            Value countVal;
+            if (numTok.dec) {
+                bool ok = false;
+                DecVal dv = decParse(numTok.lexeme, ok);
+                if (!ok) throw ParseError(numTok.line, "decimal literal is too large");
+                if (decCmp(dv, decToWhole(dv, "floor")) != 0)
+                    throw ParseError(numTok.line, "repeat N times needs a whole number of times — example: repeat 5 times { ... }");
+                countVal = Value::Dec(dv);
+            } else if (numTok.big) {
+                bool ok = false;
+                BigInt bv = bigFromString(numTok.lexeme, ok);
+                if (!ok) throw ParseError(numTok.line, "bigint literal is too large (over 100000 digits)");
+                countVal = Value::Big(std::move(bv));
+            } else {
+                if (numTok.num < 0 || numTok.num != std::floor(numTok.num))
+                    throw ParseError(numTok.line, "repeat N times needs a whole number of times — example: repeat 5 times { ... }");
+                countVal = Value::Num(numTok.num);
+            }
             if (!(check(Tok::Ident) && peek().lexeme == "times"))
                 throw ParseError(peek().line, "expected 'times' after number — example: repeat 5 times { ... }");
             advance(); // times
             auto body = block();
             auto start = std::make_shared<LiteralExpr>(Value::Num(0), l);
-            auto end = std::make_shared<LiteralExpr>(Value::Num(numTok.num), l);
+            auto end = std::make_shared<LiteralExpr>(countVal, l);
             return std::make_shared<ForRangeStmt>("__times", start, end, false, body, l, nullptr);
         }
 
@@ -12112,7 +12347,21 @@ private:
         if (check(Tok::Number)) {
             Token t = advance();
             p.kind = Pattern::PKind::Literal;
-            p.literal = Value::Num(t.num);
+            // Suffixed literals carry num == 0; `match x { 2n => ... }`
+            // must match 2, not 0.
+            if (t.dec) {
+                bool ok = false;
+                DecVal dv = decParse(t.lexeme, ok);
+                if (!ok) throw ParseError(t.line, "decimal literal is too large");
+                p.literal = Value::Dec(dv);
+            } else if (t.big) {
+                bool ok = false;
+                BigInt bv = bigFromString(t.lexeme, ok);
+                if (!ok) throw ParseError(t.line, "bigint literal is too large (over 100000 digits)");
+                p.literal = Value::Big(std::move(bv));
+            } else {
+                p.literal = Value::Num(t.num);
+            }
             return p;
         }
         if (check(Tok::String)) {

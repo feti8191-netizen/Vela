@@ -495,7 +495,7 @@ The regression suites live in `audit-tests/`; run them from the repo
 root so `std/...` imports resolve:
 
 ```bash
-./vela audit-tests/audit_suite.vel            # 203 checks in 31 sections
+./vela audit-tests/audit_suite.vel            # 217 checks in 32 sections
 ./vela audit-tests/std_all.vel                # 111 behaviour checks, all 46 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
