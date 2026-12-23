@@ -1,0 +1,255 @@
+// Sail Focus — a gentle focus timer, 100% Vela.
+//
+// Run from the repository root (needs a desktop display):
+//     ./vela projects/sail-focus/main.vel
+//
+// Pick one thing, set the sail, and work until the timer lands.
+// Tasks and finished sails are remembered between visits
+// (sail-focus.json beside where you run it).
+//
+// Build it into a standalone app you can double-click:
+//     ./vela build projects/sail-focus/main.vel --name SailFocus
+
+import "../../std/gui.vel" as Gui;
+import "../../std/store.vel" as Store;
+import "../../std/text.vel" as T;
+
+// ---- palette: pink scrapbook -------------------------------------
+paper := "#fafafa";
+ink := "#1c1a1a";
+pink := "#ff8fab";
+pink_soft := "#ffe3ec";
+pink_deep := "#e75480";
+mint := "#b8e6c9";
+sky := "#bde0fe";
+butter := "#ffe5a8";
+muted := "#8a8585";
+
+demo <- len(args()) > 0 and args()[0] == "demo";
+
+// ---- remembered state ---------------------------------------------
+db := Store.open(demo ? "sail-focus-demo.json" : "sail-focus.json");
+tasks <- Store.get(db, "tasks", ["Write the first page"]);
+done <- Store.get(db, "done", 0);
+minutes <- Store.get(db, "minutes", 25);
+
+remember() ==> {
+    Store.put(db, "tasks", tasks);
+    Store.put(db, "done", done);
+    Store.put(db, "minutes", minutes);
+};
+
+// ---- timer state ----------------------------------------------------
+total <- minutes * 60;
+left <- total;
+sailing <- false;
+
+clock(seconds) ==> {
+    m := floor(seconds / 60);
+    s := seconds % 60;
+    -> T.pad_left(str(m), 2, "0") + ":" + T.pad_left(str(s), 2, "0");
+};
+
+// ---- window ---------------------------------------------------------
+win := Gui.window("Sail Focus", 560, 724, paper);
+
+board := win.canvas("board", 512, 176,
+    %{bg: pink_soft, highlight: 0}, "", "-padx 24 -pady 18");
+
+draw_board() ==> {
+    board.clear();
+    // dotted scrapbook grid
+    repeat row in (0 to 13) {
+        repeat col in (0 to 17) {
+            board.circle(24 + col * 30, 18 + row * 13, 1.6, "#f4b8c9");
+        }
+    }
+    // sun + clouds
+    board.circle(448, 42, 24, butter, 0);
+    board.circle(292, 40, 15, "white", 0);
+    board.circle(316, 34, 19, "white", 0);
+    board.circle(342, 42, 13, "white", 0);
+    // the sail: it crosses the board as the timer runs down
+    progress := total > 0 ? 1 - left / total : 0;
+    x := 196 + progress * 210;
+    board.shape([x, 34, x, 108, x + 58, 108], pink, 0);
+    board.shape([x - 6, 52, x - 6, 108, x - 44, 108], "white", 0);
+    board.line(x, 30, x, 116, ink, 3);
+    board.shape([x - 52, 116, x + 66, 116, x + 48, 132, x - 34, 132],
+                ink, 0);
+    board.circle(x + 8, 124, 4, pink, 0);
+    // waves
+    repeat wave in (0 to 9) {
+        wx := 36 + wave * 56;
+        board.line(wx, 150, wx + 18, 142, sky, 4);
+        board.line(wx + 18, 142, wx + 36, 150, sky, 4);
+    }
+    board.words(36, 24, "SAIL", ink, 30, "w", "Helvetica", "bold");
+    board.words(38, 52, "focus, gently.", pink_deep, 13, "w",
+                "DejaVu Sans Mono", "bold");
+    board.words(476, 158, str(done) + " sails landed", "#9c5a70", 10, "e",
+                "DejaVu Sans Mono");
+};
+
+win.label("kicker", "ONE THING AT A TIME",
+    %{bg: paper, fg: muted, font_family: "DejaVu Sans Mono",
+      font_size: 10, font_weight: "bold"}, "", "-padx 24 -pady 2");
+
+timer := win.label("timer", clock(left),
+    %{bg: paper, fg: ink, font_family: "Helvetica", font_size: 56,
+      font_weight: "bold"}, "", "-padx 24 -pady 0");
+
+status := win.label("status", "Ready when you are.",
+    %{bg: paper, fg: pink_deep, font_family: "Helvetica",
+      font_size: 13, font_weight: "bold"}, "", "-padx 24 -pady 2");
+
+task_entry := win.entry("task_entry", "",
+    %{bg: "white", fg: ink, font_family: "Helvetica", font_size: 14,
+      relief: "solid", border: 1, highlight: 1,
+      highlight_bg: "#e8e2e2", highlight_color: pink,
+      insert_bg: pink_deep, width: 38},
+    "", "-padx 24 -pady 10 -fill x");
+
+task_list := win.label("task_list", "",
+    %{bg: "white", fg: ink, font_family: "Helvetica", font_size: 13,
+      relief: "solid", border: 1, highlight: 0, padx: 14, pady: 10,
+      anchor: "w", justify: "left", width: 44},
+    "", "-padx 24 -pady 4 -fill x");
+
+show_tasks() ==> {
+    when len(tasks) == 0 {
+        task_list.show("No tasks yet — add one above.");
+    } else {
+        lines <- "";
+        repeat i in (0 to len(tasks)) {
+            mark := i == 0 ? "▸ " : "   ";
+            lines <- lines + mark + tasks[i];
+            when i < len(tasks) - 1 { lines <- lines + "\n"; }
+        }
+        task_list.show(lines);
+    }
+};
+
+row := win.frame("row", %{bg: paper}, "", "-padx 24 -pady 10 -fill x");
+
+start_button := win.button("start", "Set sail  ▶", () ==> {
+    sailing <- not sailing;
+    start_button.show(sailing ? "Pause  ❚❚" : "Set sail  ▶");
+    status.show(sailing ? "Sailing… one thing at a time."
+                        : "Paused. The wind waits.");
+}, %{bg: pink, fg: "black", active_bg: pink_deep, active_fg: "white",
+     font_family: "Helvetica", font_size: 14, font_weight: "bold",
+     relief: "flat", border: 0, padx: 22, pady: 9, cursor: "hand2"},
+   "row", "-side left -padx 4");
+
+win.button("add", "＋ Add task", () ==> {
+    text <- task_entry.read();
+    when len(text) > 0 {
+        push(tasks, text);
+        task_entry.write("");
+        remember();
+        show_tasks();
+        status.show("Added. It waits its turn.");
+    }
+}, %{bg: mint, fg: "black", active_bg: "#93d8ae",
+     font_family: "Helvetica", font_size: 13, font_weight: "bold",
+     relief: "flat", border: 0, padx: 16, pady: 9, cursor: "hand2"},
+   "row", "-side left -padx 4");
+
+win.button("finish", "Finish first ✓", () ==> {
+    when len(tasks) > 0 {
+        finished := tasks[0];
+        rest <- [];
+        repeat i in (0 to len(tasks)) {
+            when i > 0 { push(rest, tasks[i]); }
+        }
+        tasks <- rest;
+        done <- done + 1;
+        remember();
+        show_tasks();
+        draw_board();
+        status.show("Landed: " + finished + "  ✦");
+    }
+}, %{bg: butter, fg: "black", active_bg: "#ffd97a",
+     font_family: "Helvetica", font_size: 13, font_weight: "bold",
+     relief: "flat", border: 0, padx: 16, pady: 9, cursor: "hand2"},
+   "row", "-side left -padx 4");
+
+win.label("length_kicker", "SAIL LENGTH · MINUTES",
+    %{bg: paper, fg: muted, font_family: "DejaVu Sans Mono",
+      font_size: 10, font_weight: "bold"}, "",
+    "-padx 24 -pady 8 -anchor w");
+
+length_slider := win.slider("length", 5, 60,
+    %{bg: paper, fg: ink, trough: pink, active_bg: pink_deep,
+      highlight: 0, border: 0, length: 460, show_value: 1,
+      width: 16, slider_length: 34,
+      font_family: "DejaVu Sans Mono", font_size: 10},
+    "", "-padx 24 -pady 0 -fill x");
+length_slider.move_to(minutes);
+
+gentle := win.checkbox("gentle", "Gentle landing (soft words at the end)",
+    %{bg: paper, fg: ink, active_bg: paper, select_color: pink,
+      font_family: "Helvetica", font_size: 12, highlight: 0},
+    "", "-padx 24 -pady 8 -anchor w");
+gentle.tick(true);
+
+win.label("foot", "made with Vela ✦  your tasks are remembered",
+    %{bg: paper, fg: muted, font_family: "DejaVu Sans Mono",
+      font_size: 9}, "", "-padx 24 -pady 4");
+
+// ---- the tick ---------------------------------------------------------
+tick() ==> {
+    when sailing and left > 0 {
+        left <- left - 1;
+        timer.show(clock(left));
+        draw_board();
+        when left == 0 {
+            sailing <- false;
+            start_button.show("Set sail  ▶");
+            status.show(gentle.ticked()
+                ? "You landed. Rest a little, sailor. ✦"
+                : "Time. Well sailed.");
+        }
+    }
+    when not sailing {
+        picked <- floor(length_slider.value());
+        when picked != minutes {
+            minutes <- picked;
+            total <- minutes * 60;
+            left <- total;
+            timer.show(clock(left));
+            remember();
+            draw_board();
+        }
+    }
+    win.after(1000, tick);
+};
+
+draw_board();
+show_tasks();
+win.after(1000, tick);
+
+// Demo drive (for screenshots): add a task and set sail by itself.
+when demo {
+    win.after(1600, () ==> {
+        task_entry.write("Train the story AI");
+    });
+    win.after(2300, () ==> {
+        push(tasks, task_entry.read());
+        task_entry.write("");
+        remember();
+        show_tasks();
+        status.show("Added. It waits its turn.");
+    });
+    win.after(3000, () ==> {
+        length_slider.move_to(15);
+    });
+    win.after(3800, () ==> {
+        sailing <- true;
+        start_button.show("Pause  ❚❚");
+        status.show("Sailing… one thing at a time.");
+    });
+}
+
+win.wait();

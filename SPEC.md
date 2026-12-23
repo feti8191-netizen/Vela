@@ -5,7 +5,7 @@ This document is the topical reference for the language as implemented by
 `vela.cpp` (version `Vela 1.1.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
-the 191 built-in functions, the 58-module standard library, and known
+the 192 built-in functions, the 58-module standard library, and known
 limits.
 
 Where implementation and this SPEC disagree, that is a bug in one of them.
@@ -846,9 +846,9 @@ expression results are echoed when non-`nil`. Commands: `.help`, `.vars`
 (hides natives, constants, and `__` names), `.type <expr>`,
 `.load <file>`, `.clear`, and `exit`/`quit`.
 
-## 13. Built-in functions (191)
+## 13. Built-in functions (192)
 
-All 191 natives, plus the constants `PI`, `E`, `TAU`, `INF`, are immutable
+All 192 natives, plus the constants `PI`, `E`, `TAU`, `INF`, are immutable
 globals. Natives validate their own arguments; arity checking is
 per-function and inconsistent — extra arguments to some zero-argument
 natives (e.g. `now(1)`, `args(1)`) and to `json_stringify` are silently

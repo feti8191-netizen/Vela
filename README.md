@@ -666,7 +666,7 @@ verifies real certificates, and editors can use `vela lsp`
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
 | `examples/` | 95 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–99 tools, plus a helper module) |
-| `projects/` | Runnable apps: web-demo (website), counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
+| `projects/` | Runnable apps: web-demo (website), sail-focus + counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
 | `std/` | 61 standard-library modules written in Vela (639 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |

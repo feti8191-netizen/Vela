@@ -8953,6 +8953,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     " widget id must use letters, digits and _ only");
         return v.s;
     };
+    auto guiPath = [guiEval](const std::string& id) -> std::string {
+        std::string path = guiEval("vela_find . " + id);
+        if (path.empty())
+            throw RuntimeError(0, "gui: no widget named '" + id + "'");
+        return path;
+    };
     auto guiRegisterCallback = [&](const Value& fn) -> std::string {
         std::string name = "vela_cb_" + std::to_string(++guiCallbackSeq);
         guiCallbacks[name] = fn;
@@ -9010,6 +9016,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         guiApi.setVar(guiInterp, "::vela_title", title.c_str(), 0);
         guiEval("wm title . $::vela_title");
         guiEval("wm geometry . " + std::to_string(w) + "x" + std::to_string(h));
+        guiEval("proc vela_find {w id} { if {[winfo name $w] eq $id} "
+                "{return $w}; foreach c [winfo children $w] { "
+                "set r [vela_find $c $id]; if {$r ne \"\"} {return $r} }; "
+                "return \"\" }");
         return Value::Bool(true);
     });
     def("gui_widget", [this, guiEval, guiId, guiRegisterCallback](std::vector<Value>& args) -> Value {
@@ -9021,7 +9031,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         std::string id = guiId(args[1], "gui_widget");
         std::string text = args.size() >= 3 && args[2].kind == Value::Kind::Str ? args[2].s : "";
         std::string parent;
-        if (args.size() >= 4 && args[3].kind == Value::Kind::Str) parent = guiId(args[3], "gui_widget parent");
+        if (args.size() >= 5 && args[4].kind == Value::Kind::Str && !args[4].s.empty())
+            parent = guiId(args[4], "gui_widget parent");
+        else if (args.size() >= 4 && args[3].kind == Value::Kind::Str && !args[3].s.empty())
+            parent = guiId(args[3], "gui_widget parent");
         std::string path = (parent.empty() ? "." : "." + parent + ".") + id;
         std::string var = "::vela_text_" + id;
         if (kind == "label" || kind == "button" || kind == "checkbox") {
@@ -9078,7 +9091,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("gui_pack", [guiEval, guiId](std::vector<Value>& args) -> Value {
         if (args.empty()) throw RuntimeError(0, "gui_pack expects a widget id");
         std::string id = guiId(args[0], "gui_pack");
-        std::string parent = args.size() >= 3 && args[2].kind == Value::Kind::Str
+        std::string parent = args.size() >= 3 && args[2].kind == Value::Kind::Str &&
+                                     !args[2].s.empty()
                                  ? guiId(args[2], "gui_pack parent") : "";
         std::string path = (parent.empty() ? "." : "." + parent + ".") + id;
         std::string opts = args.size() >= 2 && args[1].kind == Value::Kind::Str
@@ -9089,26 +9103,81 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         guiEval("pack " + path + " " + opts);
         return Value::Bool(true);
     });
-    def("gui_set_text", [this, guiEval, guiId](std::vector<Value>& args) -> Value {
-        if (args.size() < 2) throw RuntimeError(0, "gui_set_text expects (id, text)");
-        std::string id = guiId(args[0], "gui_set_text");
-        std::string kind = guiEval("winfo class ." + id);
-        std::string var = "::vela_text_" + id;
-        guiApi.setVar(guiInterp, var.c_str(), args[1].toString(false).c_str(), 0);
-        if (kind == "Entry") {
-            guiEval("." + id + " delete 0 end");
-            guiEval("." + id + " insert 0 $" + var);
-        } else {
-            guiEval("." + id + " configure -text $" + var);
+    def("gui_style", [this, guiEval, guiId, guiPath](std::vector<Value>& args) -> Value {
+        // gui_style(id, %{bg: "#fff", fg: "black", font_size: 14, ...})
+        // id "." styles the window itself. Only known style words are
+        // accepted, and every value travels through a Tcl variable, so
+        // style text can never become a command.
+        if (args.size() < 2 || args[1].kind != Value::Kind::Map || !args[1].map)
+            throw RuntimeError(0, "gui_style expects (id, style map) like "
+                                  "gui_style(\"ok\", %{bg: \"#ff8fab\"})");
+        std::string path = ".";
+        if (!(args[0].kind == Value::Kind::Str && args[0].s == "."))
+            path = guiPath(guiId(args[0], "gui_style"));
+        static const std::map<std::string, std::string> options = {
+            {"bg", "-background"}, {"fg", "-foreground"},
+            {"active_bg", "-activebackground"}, {"active_fg", "-activeforeground"},
+            {"relief", "-relief"}, {"border", "-borderwidth"},
+            {"padx", "-padx"}, {"pady", "-pady"},
+            {"width", "-width"}, {"height", "-height"},
+            {"highlight", "-highlightthickness"},
+            {"highlight_bg", "-highlightbackground"},
+            {"highlight_color", "-highlightcolor"},
+            {"insert_bg", "-insertbackground"},
+            {"select_bg", "-selectbackground"},
+            {"trough", "-troughcolor"}, {"anchor", "-anchor"},
+            {"justify", "-justify"}, {"cursor", "-cursor"},
+            {"state", "-state"}, {"disabled_fg", "-disabledforeground"},
+            {"select_color", "-selectcolor"}, {"length", "-length"},
+            {"show_value", "-showvalue"}, {"resolution", "-resolution"},
+            {"slider_length", "-sliderlength"}, {"orient", "-orient"},
+        };
+        std::string fontFamily, fontSize, fontWeight;
+        for (auto& [key, value] : *args[1].map) {
+            if (key == "font_family") { fontFamily = value.toString(false); continue; }
+            if (key == "font_size") { fontSize = value.toString(false); continue; }
+            if (key == "font_weight") { fontWeight = value.toString(false); continue; }
+            auto it = options.find(key);
+            if (it == options.end())
+                throw RuntimeError(0, "gui_style: unknown style word '" + key +
+                    "' (bg, fg, font_family, font_size, font_weight, relief, "
+                    "border, padx, pady, width, height, anchor, justify, ...)");
+            std::string var = "::vela_style_" + key;
+            guiApi.setVar(guiInterp, var.c_str(), value.toString(false).c_str(), 0);
+            guiEval(path + " configure " + it->second + " $" + var);
+        }
+        if (!fontFamily.empty() || !fontSize.empty() || !fontWeight.empty()) {
+            if (fontFamily.empty()) fontFamily = "Helvetica";
+            if (fontSize.empty()) fontSize = "12";
+            std::string font = "{" + fontFamily + "} " + fontSize +
+                               (fontWeight.empty() ? "" : " " + fontWeight);
+            guiApi.setVar(guiInterp, "::vela_style_font", font.c_str(), 0);
+            guiEval(path + " configure -font $::vela_style_font");
         }
         return Value::Bool(true);
     });
-    def("gui_get_text", [guiEval, guiId](std::vector<Value>& args) -> Value {
+    def("gui_set_text", [this, guiEval, guiId, guiPath](std::vector<Value>& args) -> Value {
+        if (args.size() < 2) throw RuntimeError(0, "gui_set_text expects (id, text)");
+        std::string id = guiId(args[0], "gui_set_text");
+        std::string path = guiPath(id);
+        std::string kind = guiEval("winfo class " + path);
+        std::string var = "::vela_text_" + id;
+        guiApi.setVar(guiInterp, var.c_str(), args[1].toString(false).c_str(), 0);
+        if (kind == "Entry") {
+            guiEval(path + " delete 0 end");
+            guiEval(path + " insert 0 $" + var);
+        } else {
+            guiEval(path + " configure -text $" + var);
+        }
+        return Value::Bool(true);
+    });
+    def("gui_get_text", [guiEval, guiId, guiPath](std::vector<Value>& args) -> Value {
         if (args.empty()) throw RuntimeError(0, "gui_get_text expects a widget id");
         std::string id = guiId(args[0], "gui_get_text");
-        std::string kind = guiEval("winfo class ." + id);
-        if (kind == "Entry") return Value::Str(guiEval("." + id + " get"));
-        return Value::Str(guiEval("." + id + " cget -text"));
+        std::string path = guiPath(id);
+        std::string kind = guiEval("winfo class " + path);
+        if (kind == "Entry") return Value::Str(guiEval(path + " get"));
+        return Value::Str(guiEval(path + " cget -text"));
     });
     def("gui_get_value", [this, guiId](std::vector<Value>& args) -> Value {
         if (args.empty()) throw RuntimeError(0, "gui_get_value expects a widget id");
@@ -9118,24 +9187,25 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (!v) throw RuntimeError(0, "gui_get_value: '" + id + "' has no value (checkbox/slider only)");
         return Value::Num(std::strtod(v, nullptr));
     });
-    def("gui_set_value", [this, guiEval, guiId](std::vector<Value>& args) -> Value {
+    def("gui_set_value", [this, guiEval, guiId, guiPath](std::vector<Value>& args) -> Value {
         if (args.size() < 2) throw RuntimeError(0, "gui_set_value expects (id, value)");
         std::string id = guiId(args[0], "gui_set_value");
-        std::string kind = guiEval("winfo class ." + id);
-        if (kind == "Scale") guiEval("." + id + " set " + numToString(args[1].n));
+        std::string path = guiPath(id);
+        std::string kind = guiEval("winfo class " + path);
+        if (kind == "Scale") guiEval(path + " set " + numToString(args[1].n));
         else guiApi.setVar(guiInterp, ("::vela_var_" + id).c_str(),
                            args[1].kind == Value::Kind::Bool
                                ? (args[1].b ? "1" : "0")
                                : numToString(args[1].n).c_str(), 0);
         return Value::Bool(true);
     });
-    def("gui_click", [guiEval, guiId](std::vector<Value>& args) -> Value {
+    def("gui_click", [guiEval, guiId, guiPath](std::vector<Value>& args) -> Value {
         if (args.empty()) throw RuntimeError(0, "gui_click expects a widget id");
         std::string id = guiId(args[0], "gui_click");
-        guiEval("." + id + " invoke");
+        guiEval(guiPath(id) + " invoke");
         return Value::Bool(true);
     });
-    def("gui_canvas_draw", [guiEval, guiId](std::vector<Value>& args) -> Value {
+    def("gui_canvas_draw", [guiEval, guiId, guiPath](std::vector<Value>& args) -> Value {
         // gui_canvas_draw(id, shape, coords_array, color)
         if (args.size() < 3) throw RuntimeError(0, "gui_canvas_draw expects (id, shape, coords, color)");
         std::string id = guiId(args[0], "gui_canvas_draw");
@@ -9151,26 +9221,61 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         for (char c : color)
             if (!std::isalnum((unsigned char)c) && c != '#' && c != ' ')
                 throw RuntimeError(0, "gui_canvas_draw color must be a name like \"red\" or \"#ff8800\"");
+        double width = args.size() >= 5 && args[4].kind == Value::Kind::Num
+                           ? args[4].n : 2;
+        std::string outline = args.size() >= 6 &&
+                args[5].kind == Value::Kind::Str && !args[5].s.empty()
+            ? args[5].s : color;
+        for (char c : outline)
+            if (!std::isalnum((unsigned char)c) && c != '#' && c != ' ')
+                throw RuntimeError(0, "gui_canvas_draw outline must be a color");
         if (shape == "line") {
-            guiEval("." + id + " create line" + coords + " -fill " + color + " -width 2");
+            guiEval(guiPath(id) + " create line" + coords + " -fill " + color +
+                    " -width " + numToString(width) + " -capstyle round");
         } else {
-            guiEval("." + id + " create " + shape + coords +
-                    " -outline " + color + " -fill " + color);
+            guiEval(guiPath(id) + " create " + shape + coords +
+                    " -outline " + outline + " -fill " + color +
+                    " -width " + numToString(width));
         }
         return Value::Bool(true);
     });
-    def("gui_canvas_text", [this, guiEval, guiId](std::vector<Value>& args) -> Value {
+    def("gui_canvas_text", [this, guiEval, guiId, guiPath](std::vector<Value>& args) -> Value {
         if (args.size() < 4) throw RuntimeError(0, "gui_canvas_text expects (id, x, y, text)");
         std::string id = guiId(args[0], "gui_canvas_text");
         guiApi.setVar(guiInterp, "::vela_canvas_text", args[3].toString(false).c_str(), 0);
-        guiEval("." + id + " create text " + numToString(args[1].n) + " " +
-                numToString(args[2].n) + " -text $::vela_canvas_text");
+        std::string color = args.size() >= 5 && args[4].kind == Value::Kind::Str
+                                ? args[4].s : "black";
+        for (char c : color)
+            if (!std::isalnum((unsigned char)c) && c != '#' && c != ' ')
+                throw RuntimeError(0, "gui_canvas_text color must be a color");
+        double size = args.size() >= 6 && args[5].kind == Value::Kind::Num
+                          ? args[5].n : 12;
+        std::string anchor = args.size() >= 7 && args[6].kind == Value::Kind::Str
+                                 ? args[6].s : "center";
+        if (anchor != "center" && anchor != "w" && anchor != "e" &&
+            anchor != "n" && anchor != "s" && anchor != "nw" &&
+            anchor != "ne" && anchor != "sw" && anchor != "se")
+            throw RuntimeError(0, "gui_canvas_text anchor must be center, w, e, n, s, nw, ne, sw or se");
+        std::string family = args.size() >= 8 && args[7].kind == Value::Kind::Str
+                                 ? args[7].s : "Helvetica";
+        std::string weight = args.size() >= 9 && args[8].kind == Value::Kind::Str
+                                 ? args[8].s : "";
+        for (char c : family + weight)
+            if (!std::isalnum((unsigned char)c) && c != ' ' && c != '-')
+                throw RuntimeError(0, "gui_canvas_text font must be plain words");
+        std::string font = "{" + family + "} " + numToString(size) +
+                           (weight.empty() ? "" : " " + weight);
+        guiApi.setVar(guiInterp, "::vela_canvas_font", font.c_str(), 0);
+        guiEval(guiPath(id) + " create text " + numToString(args[1].n) + " " +
+                numToString(args[2].n) + " -text $::vela_canvas_text" +
+                " -fill " + color + " -anchor " + anchor +
+                " -font $::vela_canvas_font");
         return Value::Bool(true);
     });
-    def("gui_canvas_clear", [guiEval, guiId](std::vector<Value>& args) -> Value {
+    def("gui_canvas_clear", [guiEval, guiId, guiPath](std::vector<Value>& args) -> Value {
         if (args.empty()) throw RuntimeError(0, "gui_canvas_clear expects a widget id");
         std::string id = guiId(args[0], "gui_canvas_clear");
-        guiEval("." + id + " delete all");
+        guiEval(guiPath(id) + " delete all");
         return Value::Bool(true);
     });
     def("gui_after", [this, guiEval, guiRegisterCallback](std::vector<Value>& args) -> Value {

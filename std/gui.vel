@@ -5,6 +5,7 @@
 //     win := Gui.window("Counter", 420, 320);
 //     count <- 0;
 //     shown := win.label("shown", "0");
+//     shown.style(%{font_size: 40, font_weight: "bold"});
 //     win.button("plus", "Add one", () ==> {
 //         count <- count + 1;
 //         shown.show(str(count));
@@ -15,8 +16,20 @@
 // widget has a name you choose ("shown", "plus") and answers plain
 // verbs: a label show(text), an entry read() / write(text), a
 // checkbox ticked() / tick(yes), a slider value() / move_to(n),
-// a canvas line/box/circle/words/clear. win.after(ms, fn) runs fn
-// later; win.wait() keeps the window open until it is closed.
+// a canvas line/box/circle/words/clear. Every widget also answers
+// style(map) — colours and fonts in plain Vela words:
+//
+//     %{bg: "#ff8fab", fg: "black", font_family: "Helvetica",
+//       font_size: 14, font_weight: "bold", relief: "flat",
+//       border: 0, padx: 18, pady: 8, anchor: "w"}
+//
+// win.frame(name) makes a row/column holder: pass its name as the
+// last argument when making a widget and it lives inside the frame,
+// so buttons can sit side by side ("side left" pack words). The
+// pack words are the optional last argument of every maker:
+// "-side left -padx 8 -pady 6 -fill x -expand 1 -anchor w".
+// win.after(ms, fn) runs fn later; win.wait() keeps the window
+// open until it is closed.
 //
 // Needs a desktop display and the Tk libraries (libtk8.6) — the
 // same toolkit Python's tkinter uses, reached directly. Without
@@ -26,6 +39,7 @@
 _open := gui_open;
 _widget := gui_widget;
 _pack := gui_pack;
+_style := gui_style;
 _set_text := gui_set_text;
 _get_text := gui_get_text;
 _get_value := gui_get_value;
@@ -39,81 +53,128 @@ _update := gui_update;
 _mainloop := gui_mainloop;
 _close := gui_close;
 
-// window(title, width, height) — open the app window.
-window(title, width := 480, height := 360) ==> {
+// window(title, width, height, bg) — open the app window.
+window(title, width := 480, height := 360, bg := "") ==> {
     _open(title, width, height);
+    when bg != "" { _style(".", %{bg: bg}); }
 
-    _label := (name, text) ==> {
-        _widget("label", name, text);
-        _pack(name, "-padx 12 -pady 6");
+    _label := (name, text, style, parent, pack_words) ==> {
+        _widget("label", name, text, "", parent);
+        _pack(name, pack_words, parent);
+        when style != nil { _style(name, style); }
         -> %{
             show: (new_text) ==> _set_text(name, new_text),
-            read: () ==> _get_text(name)
+            read: () ==> _get_text(name),
+            style: (map) ==> _style(name, map)
         };
     };
 
-    _button := (name, text, on_press) ==> {
-        _widget("button", name, text, on_press);
-        _pack(name, "-padx 12 -pady 6");
+    _button := (name, text, on_press, style, parent, pack_words) ==> {
+        _widget("button", name, text, on_press, parent);
+        _pack(name, pack_words, parent);
+        when style != nil { _style(name, style); }
         -> %{
             show: (new_text) ==> _set_text(name, new_text),
-            press: () ==> _click(name)
+            press: () ==> _click(name),
+            style: (map) ==> _style(name, map)
         };
     };
 
-    _entry := (name, start_text) ==> {
-        _widget("entry", name, start_text);
-        _pack(name, "-padx 12 -pady 6");
+    _entry := (name, start_text, style, parent, pack_words) ==> {
+        _widget("entry", name, start_text, "", parent);
+        _pack(name, pack_words, parent);
+        when style != nil { _style(name, style); }
         -> %{
             read: () ==> _get_text(name),
-            write: (new_text) ==> _set_text(name, new_text)
+            write: (new_text) ==> _set_text(name, new_text),
+            style: (map) ==> _style(name, map)
         };
     };
 
-    _checkbox := (name, text) ==> {
-        _widget("checkbox", name, text);
-        _pack(name, "-padx 12 -pady 6");
+    _checkbox := (name, text, style, parent, pack_words) ==> {
+        _widget("checkbox", name, text, "", parent);
+        _pack(name, pack_words, parent);
+        when style != nil { _style(name, style); }
         -> %{
             ticked: () ==> _get_value(name) != 0,
             tick: (yes) ==> _set_value(name, yes),
-            press: () ==> _click(name)
+            press: () ==> _click(name),
+            style: (map) ==> _style(name, map)
         };
     };
 
-    _slider := (name, low, high) ==> {
-        _widget("slider", name, "", [low, high]);
-        _pack(name, "-padx 12 -pady 6 -fill x");
+    _slider := (name, low, high, style, parent, pack_words) ==> {
+        _widget("slider", name, "", [low, high], parent);
+        _pack(name, pack_words, parent);
+        when style != nil { _style(name, style); }
         -> %{
             value: () ==> _get_value(name),
-            move_to: (n) ==> _set_value(name, n)
+            move_to: (n) ==> _set_value(name, n),
+            style: (map) ==> _style(name, map)
         };
     };
 
-    _canvas := (name, width, height) ==> {
-        _widget("canvas", name, "", [width, height]);
-        _pack(name, "-padx 12 -pady 6");
+    _canvas := (name, width, height, style, parent, pack_words) ==> {
+        _widget("canvas", name, "", [width, height], parent);
+        _pack(name, pack_words, parent);
+        when style != nil { _style(name, style); }
         -> %{
-            line: (x1, y1, x2, y2, color := "black") ==>
-                _draw(name, "line", [x1, y1, x2, y2], color),
-            box: (x1, y1, x2, y2, color := "black") ==>
-                _draw(name, "rectangle", [x1, y1, x2, y2], color),
-            circle: (cx, cy, radius, color := "black") ==>
+            line: (x1, y1, x2, y2, color := "black", width := 2) ==>
+                _draw(name, "line", [x1, y1, x2, y2], color, width),
+            box: (x1, y1, x2, y2, color := "black", width := 1,
+                  outline := "") ==>
+                _draw(name, "rectangle", [x1, y1, x2, y2], color,
+                      width, outline),
+            circle: (cx, cy, radius, color := "black", width := 1,
+                     outline := "") ==>
                 _draw(name, "oval",
                       [cx - radius, cy - radius, cx + radius, cy + radius],
-                      color),
-            words: (x, y, text) ==> _words(name, x, y, text),
-            clear: () ==> _clear(name)
+                      color, width, outline),
+            shape: (points, color := "black", width := 1, outline := "") ==>
+                _draw(name, "polygon", points, color, width, outline),
+            words: (x, y, text, color := "black", size := 12,
+                    anchor := "center", family := "Helvetica",
+                    weight := "") ==>
+                _words(name, x, y, text, color, size, anchor, family,
+                       weight),
+            clear: () ==> _clear(name),
+            style: (map) ==> _style(name, map)
+        };
+    };
+
+    _frame := (name, style, parent, pack_words) ==> {
+        _widget("frame", name, "", "", parent);
+        _pack(name, pack_words, parent);
+        when style != nil { _style(name, style); }
+        -> %{
+            name: name,
+            style: (map) ==> _style(name, map)
         };
     };
 
     -> %{
-        label: (name, text) ==> _label(name, text),
-        button: (name, text, on_press) ==> _button(name, text, on_press),
-        entry: (name, start_text := "") ==> _entry(name, start_text),
-        checkbox: (name, text) ==> _checkbox(name, text),
-        slider: (name, low, high) ==> _slider(name, low, high),
-        canvas: (name, width := 400, height := 300) ==>
-            _canvas(name, width, height),
+        label: (name, text, style := nil, parent := "",
+                pack_words := "-padx 12 -pady 6") ==>
+            _label(name, text, style, parent, pack_words),
+        button: (name, text, on_press, style := nil, parent := "",
+                 pack_words := "-padx 12 -pady 6") ==>
+            _button(name, text, on_press, style, parent, pack_words),
+        entry: (name, start_text := "", style := nil, parent := "",
+                pack_words := "-padx 12 -pady 6") ==>
+            _entry(name, start_text, style, parent, pack_words),
+        checkbox: (name, text, style := nil, parent := "",
+                   pack_words := "-padx 12 -pady 6") ==>
+            _checkbox(name, text, style, parent, pack_words),
+        slider: (name, low, high, style := nil, parent := "",
+                 pack_words := "-padx 12 -pady 6 -fill x") ==>
+            _slider(name, low, high, style, parent, pack_words),
+        canvas: (name, width := 400, height := 300, style := nil,
+                 parent := "", pack_words := "-padx 12 -pady 6") ==>
+            _canvas(name, width, height, style, parent, pack_words),
+        frame: (name, style := nil, parent := "",
+                pack_words := "-padx 12 -pady 6 -fill x") ==>
+            _frame(name, style, parent, pack_words),
+        style: (map) ==> _style(".", map),
         after: (ms, fn) ==> _after(ms, fn),
         refresh: () ==> _update(),
         wait: () ==> _mainloop(),

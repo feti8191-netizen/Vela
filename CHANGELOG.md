@@ -6,6 +6,20 @@ the scenario suites pass before a change is recorded here).
 
 ## Unreleased
 
+Sail Focus (2026-12-23): a beautiful window app, and the styling
+words it needed.
+
+### Added
+
+- **Sail Focus** (`projects/sail-focus/`): a pink-scrapbook focus
+  timer in 100% Vela — canvas-drawn sail that crosses as time runs
+  down, tasks remembered via `std/store.vel`, slider/checkbox/entry.
+- **GUI styling**: every widget answers `style(%{bg, fg, font_family,
+  font_size, font_weight, relief, border, padx, pady, ...})`
+  (`gui_style` native, whitelist words only); `win.frame(...)` rows
+  with side-by-side widgets; canvas `words` with colour/size/anchor/
+  font, `shape` polygons, line widths and outlines.
+
 Keep-working round 3 (2026-12-23): real apps, exact numbers, no leaks.
 
 ### Added
