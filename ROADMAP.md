@@ -11,8 +11,8 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **97/97 numbered examples pass** (01–65 language/std, 70–80 art,
-  81–93 tensors/AI, 94–101 tools/apps/exact numbers, plus a helper module), including
+- **98/98 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–93 tensors/AI, 94–102 tools/apps/exact numbers, plus a helper module), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
 - **61 standard-library modules** in `std/` — 639 public functions,
   each module header documenting its contract (bad input throws a
@@ -22,10 +22,10 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   (WSL is the Windows path).
 - Tests today: the examples act as smoke tests, and the real
   regression gate is committed in `audit-tests/` with documented run
-  commands (README Tests section): `audit_suite.vel` (217 checks in
-  32 sections), `std_all.vel` (116 behaviour checks over all 61 std
-  modules), and nine `scenarios_*.vel` suites of whole small programs
-  with exact expected outputs (856 checks total).
+  commands (README Tests section): `audit_suite.vel` (226 checks in
+  33 sections), `std_all.vel` (116 behaviour checks over all 61 std
+  modules), and ten `scenarios_*.vel` suites of whole small programs
+  with exact expected outputs (895 checks total).
 
 ## Working today
 
@@ -176,7 +176,7 @@ checkable, and the examples staying green is a condition of every item.
 | Item | Decision |
 |------|----------|
 | `vela build` / native compile step | **Removed** — Vela is interpreted by design. `./vela build …` is an error, not a hidden feature. |
-| GPU programming | Out of scope |
+| GPU programming | Deferred by the user (2026-12-23); an OpenCL backend exists behind `tensor(..., "gpu")` but GPU execution is **unverified on GPU hardware** — never claim it works until it runs there |
 
 ## Not yet (undecided — trigger in parentheses)
 
@@ -185,7 +185,7 @@ checkable, and the examples staying green is a condition of every item.
 | Package manager | Local manifest + fetch + local registry index with version solving shipped 2026-12-23; no hosted central registry yet |
 | Debugger / profiler | Profiler + CLI debugger shipped 2026-12-23 (`vela debug --break N`, step/next/locals/stack; main file) |
 | Concurrency — async, channels, threads | Cooperative tasks, channels and timer event loop (`after`/`every`/`run_loop`) shipped 2026-12-23; no preemptive parallel threads yet (shared interpreter state makes them unsafe today) |
-| HTTPS / TLS | Not yet (plain HTTP client shipped 2026-12-23; TLS needs a dependency decision) |
+| HTTPS / TLS | Shipped 2026-12-23 (cert-verified HTTPS + downloads with progress/resume/sha256) |
 | FFI to native libraries | Not yet |
 | Full formal SPEC for every edge | In progress as a draft (`SPEC.md`); see Near item 5 |
 

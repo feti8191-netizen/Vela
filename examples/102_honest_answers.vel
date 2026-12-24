@@ -1,0 +1,41 @@
+// Honest answers: a harbour shop's end-of-day tally.
+// Run: ./vela examples/102_honest_answers.vel
+//
+// Every line here used to risk a silent wrong answer: a method call
+// with a named argument forgot its receiver, a pipe treated named
+// arguments positionally, grouping merged the number 1 with the text
+// "1", a range hid its step when printed, and text inside ${ }
+// could not contain a string. Now each one says what it means.
+
+record Till { takings: num, add(k) ==> self.takings + k}
+
+till := new Till{takings: 40};
+print("till after a named top-up:", till.add(k := 2.50));  // 42.5
+
+// Orders arrive mixed: some paid by card number, some by a text code
+// that happens to look like a number. They are different groups.
+orders := [
+    %{item: "rope", paid: 1},
+    %{item: "lamp", paid: "1"},
+    %{item: "sail", paid: 1},
+    %{item: "map", paid: "cash"},
+];
+by_payment := group_by(orders, (o) ==> o.paid);
+print("card group:", by_payment["num:1"]);  // rope and sail
+print("code group:", by_payment["str:1"]);  // just the lamp
+print("cash group:", by_payment["str:cash"]);  // just the map
+
+// A pipe binds named arguments by name, and spreads expand.
+discount(price, percent, fee) ==> price - price * percent / 100 + fee;
+print("sail price:", 200 |> discount(fee := 5, percent := 10));  // 185
+total3(a, b, c) ==> a + b + c;
+print("crate total:", 10 |> total3(...[20, 30]));  // 60
+
+// Interpolation can hold strings, even nested interpolation.
+shop := "Sail & Rope";
+print("welcome to ${upper("sail & rope")} — ${"run by ${shop}"}");
+
+// A range prints its real step, so logs cannot lie about the walk.
+rounds := 0 to 10 by 2;
+print("watch rounds:", rounds);  // <range 0 to 10 by 2>
+repeat hour in rounds { print("  check the boats at", hour); }

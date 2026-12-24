@@ -6,7 +6,7 @@
 language with its own readable syntax — not a Python clone. Fixed names are
 created with `:=`, changeable names with `<-`, functions are declared with
 `==>`, and conditionals read as `when … { … } else { … }`. It ships as a
-single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 97
+single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 98
 numbered example programs, 61 standard-library modules written in Vela
 itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
@@ -465,11 +465,11 @@ stored value. Most functions return new values; the mutating ones
 
 ## Examples
 
-`examples/` holds 98 `.vel` files: 97 numbered programs plus
+`examples/` holds 99 `.vel` files: 98 numbered programs plus
 `utils_mod.vel`, a helper module used by the module examples. Numbering
 runs 01–65 for language and standard library (there are no 66–69),
-70–80 for visual art, 81–93 for tensors/AI, and 94–99 for the
-grand-sweep tools. Highlights:
+70–80 for visual art, 81–93 for tensors/AI, and 94–102 for the
+grand-sweep tools and exact numbers. Highlights:
 
 - `01_hello.vel` — first program · `02_bindings.vel` — `:=` vs `<-`
 - `03_functions.vel` / `04_lambdas_pipe.vel` — functions, defaults, pipe
@@ -483,7 +483,7 @@ grand-sweep tools. Highlights:
   `85_ai_digits.vel` — train real neural nets (XOR, moons, regression,
   noisy digit pictures)
 
-All 97 numbered examples currently pass. The broad self-check is:
+All 98 numbered examples currently pass. The broad self-check is:
 
 ```bash
 ./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
@@ -495,8 +495,8 @@ The regression suites live in `audit-tests/`; run them from the repo
 root so `std/...` imports resolve:
 
 ```bash
-./vela audit-tests/audit_suite.vel            # 217 checks in 32 sections
-./vela audit-tests/std_all.vel                # 111 behaviour checks, all 46 std modules
+./vela audit-tests/audit_suite.vel            # 226 checks in 33 sections
+./vela audit-tests/std_all.vel                # 116 behaviour checks, all 61 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
@@ -505,6 +505,8 @@ root so `std/...` imports resolve:
 ./vela audit-tests/scenarios_ai.vel           # 136 checks: tensors, autograd, training, checkpoints, layers
 ./vela audit-tests/scenarios_grand.vel        # 77 checks: tail calls, safe regex, csv/date/hash/cli/stream/fs, conv/LSTM/quantize
 ./vela audit-tests/scenarios_keep.vel         # 28 checks: tail positions, markers, forged shapes, tasks, sqlite, profiler
+./vela audit-tests/scenarios_round3.vel       # 49 checks: HTTPS/downloads, web, GUI, standalone build, cycle collector
+./vela audit-tests/scenarios_round4.vel       # 39 checks: debugger, decimal money, event loop, registry solving
 ```
 
 `audit_suite.vel` pins individual promises that once broke (crashes,
@@ -683,7 +685,7 @@ verifies real certificates, and editors can use `vela lsp`
 | `explain.md` | Narrative explanation of behavior |
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
-| `examples/` | 97 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–101 tools/apps/exact numbers, plus a helper module) |
+| `examples/` | 98 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–102 tools/apps/exact numbers, plus a helper module) |
 | `projects/` | Runnable apps: web-demo (website), sail-focus + counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
 | `std/` | 61 standard-library modules written in Vela (639 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |

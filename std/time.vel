@@ -25,7 +25,9 @@ now_sec() ==> now() / 1000;
 //   sleep_ms(0.5) is half a millisecond). The pause is at least the
 //   requested time in practice; the operating system may wake the
 //   program later, never meaningfully earlier. A negative value is
-//   a no-op that returns at once. Throws when ms is not a number.
+//   a no-op that returns at once (this wrapper's documented choice;
+//   the core sleep() builtin throws on negatives instead). Throws
+//   when ms is not a number.
 sleep_ms(ms) ==> {
     when type(ms) != "num" {
         throw "time.sleep_ms expects a number of milliseconds, got " + type(ms);
@@ -33,6 +35,7 @@ sleep_ms(ms) ==> {
     when ms != ms or ms > 86400000 {
         throw "time.sleep_ms expects a finite pause of at most one day (86400000 ms)";
     }
+    when ms <= 0 { -> nil; }
     -> sleep(ms / 1000);
 };
 
@@ -48,5 +51,6 @@ sleep_sec(s) ==> {
     when s != s or s > 86400 {
         throw "time.sleep_sec expects a finite pause of at most one day (86400 s)";
     }
+    when s <= 0 { -> nil; }
     -> sleep(s);
 };

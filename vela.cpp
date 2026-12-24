@@ -402,8 +402,41 @@ private:
         int l = line;
         pos++; // opening quote
         std::string out;
+        // Inside ${ ... } the text is code, copied verbatim for the
+        // parser to re-lex: quotes there start a nested string instead
+        // of ending this one, so "${"in"}" and "${upper("a")}" work.
+        // Brace depth ignores braces inside nested strings.
+        int interpDepth = 0;
         while (pos < src.size()) {
+            if (interpDepth > 0) {
+                char c = src[pos++];
+                out += c;
+                if (c == '\n') line++;
+                else if (c == '"') {
+                    // Nested string: copy raw (escapes included) to its
+                    // closing quote; the inner lexer interprets them.
+                    while (pos < src.size()) {
+                        char d = src[pos++];
+                        out += d;
+                        if (d == '\n') line++;
+                        else if (d == '\\' && pos < src.size()) {
+                            if (src[pos] == '\n') line++;
+                            out += src[pos++];
+                        }
+                        else if (d == '"') break;
+                    }
+                }
+                else if (c == '{') interpDepth++;
+                else if (c == '}') interpDepth--;
+                continue;
+            }
             char c = src[pos++];
+            if (c == '$' && pos < src.size() && src[pos] == '{') {
+                out += c;
+                out += src[pos++];
+                interpDepth = 1;
+                continue;
+            }
             if (c == '"') {
                 Token t; t.type = Tok::String; t.str = out; t.lexeme = out; t.line = l;
                 return t;
@@ -1217,7 +1250,8 @@ struct CallExpr : Expr {
         for (auto& e : a) args.push_back({"", std::move(e), false});
     }
     Value eval(const EnvPtr& env, Interpreter& I) override;
-    void prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut);
+    void prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut,
+                 const Value* pipeValue = nullptr);
 };
 
 struct IndexExpr : Expr {
@@ -2117,11 +2151,18 @@ static std::string valueToString(const Value& root, bool nested) {
             case Value::Kind::Num:  out = numToString(v.n); return true;
             case Value::Kind::Bool: out = v.b ? "true" : "false"; return true;
             case Value::Kind::Str:  out = nestedFlag ? quoteString(v.s) : v.s; return true;
-            case Value::Kind::Range:
-                out = "<range " + std::to_string(static_cast<long long>(v.rangeStart)) +
+            case Value::Kind::Range: {
+                // Print the real bounds and step: (0 to 10 by 2) used to
+                // print "<range 0 to 10>", hiding the step, and fractional
+                // bounds were truncated to whole numbers.
+                out = "<range " + numToString(v.rangeStart) +
                       (v.rangeIncl ? " through " : " to ") +
-                      std::to_string(static_cast<long long>(v.rangeEnd)) + ">";
+                      numToString(v.rangeEnd);
+                double step = v.rangeStep == 0 ? 1.0 : v.rangeStep;
+                if (step != 1.0) out += " by " + numToString(step);
+                out += ">";
                 return true;
+            }
             case Value::Kind::Func:
                 out = (v.func && !v.func->name.empty() && v.func->name != "<lambda>")
                           ? ("<fn " + v.func->name + ">") : "<fn>";
@@ -3932,7 +3973,8 @@ Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
 }
 
 static void syncModuleMap(Value& obj, Interpreter& I);
-void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut) {
+void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut,
+                       const Value* pipeValue) {
     Value calleeVal;
     Value methodSelf;
     bool hasSelf = false;
@@ -3962,6 +4004,11 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
     // Evaluate arguments once, expanding f(...xs) spreads in order.
     struct EArg { std::string name; Value value; };
     std::vector<EArg> eargs;
+    // A piped value is the first positional argument: x |> f(b := 2)
+    // binds x to the first parameter and b by name, and spreads in the
+    // call expand like any other call. The pipe used to bypass this
+    // whole path, silently treating names positionally.
+    if (pipeValue) eargs.push_back({"", *pipeValue});
     for (const auto& a : args) {
         Value v = a.expr->eval(env, I);
         if (a.spread) {
@@ -4048,6 +4095,14 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
         std::vector<bool> filled(fn->params.size(), false);
         std::vector<Value> restVals;
         size_t positional = 0;
+        if (hasSelf && fixedCount > 0) {
+            // Method call with named arguments: b.get(k := 5) must still
+            // receive b as self. Without this the named path forgot the
+            // receiver and reported "missing argument 'self'".
+            vals[0] = methodSelf;
+            filled[0] = true;
+            positional = 1;
+        }
         for (const auto& a : eargs) {
             Value v = a.value;
             if (a.name.empty()) {
@@ -4271,8 +4326,8 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
     if (step) {
         Value stv = step->eval(env, I);
         if (!isNumeric(stv)) throw RuntimeError(line, "slice step must be number");
-        if (!numericTruncClamped(stv, stepVal))
-            throw RuntimeError(line, "slice step must be a finite number");
+        if (!numericWholeClamped(stv, stepVal))
+            throw RuntimeError(line, "slice step must be a whole number — round it first with floor(...) or round(...)");
         if (stepVal == 0) throw RuntimeError(line, "slice step cannot be 0");
     }
     auto resolve = [&](ExprPtr& ep, long long def, long long n) -> long long {
@@ -4282,8 +4337,8 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
         // Clamp instead of casting: [1,2,3][0:1e20] is the whole list,
         // not [] from an overflowing cast.
         long long i = 0;
-        if (!numericTruncClamped(v, i))
-            throw RuntimeError(line, "slice index must be a finite number");
+        if (!numericWholeClamped(v, i))
+            throw RuntimeError(line, "slice index must be a whole number — round it first with floor(...) or round(...)");
         if (i < 0) i += n;
         return i;
     };
@@ -4603,10 +4658,8 @@ Value PipeExpr::eval(const EnvPtr& env, Interpreter& I) {
     Value leftVal = left->eval(env, I);
     // If right is a call, prepend leftVal to its arguments
     if (auto call = dynamic_cast<CallExpr*>(right.get())) {
-        Value callee = call->callee->eval(env, I);
-        std::vector<Value> args;
-        args.push_back(leftVal);
-        for (const auto& a : call->args) args.push_back(a.expr->eval(env, I));
+        Value callee; std::vector<Value> args;
+        call->prepare(env, I, callee, args, &leftVal);
         if (tail && callee.kind == Value::Kind::Func)
             throw TailCallSignal{callee, args, line, {}};
         return I.call(callee, args, line);
@@ -5066,16 +5119,16 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
         long long stepVal = 1;
         if (se->step) {
             Value stv = se->step->eval(env, I);
-            if (!isNumeric(stv) || !numericTruncClamped(stv, stepVal))
-                throw RuntimeError(line, "slice step must be a finite number");
+            if (!isNumeric(stv) || !numericWholeClamped(stv, stepVal))
+                throw RuntimeError(line, "slice step must be a whole number — round it first with floor(...) or round(...)");
             if (stepVal == 0) throw RuntimeError(line, "slice step cannot be 0");
         }
         auto resolveIdx = [&](ExprPtr& ep, long long def) -> long long {
             if (!ep) return def;
             Value vv = ep->eval(env, I);
             long long i = 0;
-            if (!isNumeric(vv) || !numericTruncClamped(vv, i))
-                throw RuntimeError(line, "slice index must be a finite number");
+            if (!isNumeric(vv) || !numericWholeClamped(vv, i))
+                throw RuntimeError(line, "slice index must be a whole number — round it first with floor(...) or round(...)");
             if (i < 0) i += n;
             return i;
         };
@@ -5490,6 +5543,21 @@ Value TryCatchStmt::exec(const EnvPtr& env, Interpreter& I) {
 
 Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     checkDeclaration(env, name, "record", line);
+    for (size_t i = 0; i < fields.size(); i++)
+        for (size_t j = i + 1; j < fields.size(); j++)
+            if (fields[i].first == fields[j].first)
+                throw RuntimeError(line, "record '" + name + "' declares field '" +
+                    fields[i].first + "' twice — keep one of them");
+    for (size_t i = 0; i < methods.size(); i++) {
+        for (const auto& f : fields)
+            if (methods[i]->name == f.first)
+                throw RuntimeError(line, "record '" + name + "' has both a field and a method named '" +
+                    f.first + "' — rename one of them");
+        for (size_t j = i + 1; j < methods.size(); j++)
+            if (methods[i]->name == methods[j]->name)
+                throw RuntimeError(line, "record '" + name + "' declares method '" +
+                    methods[i]->name + "' twice — keep one of them");
+    }
     auto rt = std::make_shared<RecordType>();
     rt->name = name;
     rt->id = I.nextRecordId++;
@@ -5523,6 +5591,17 @@ Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
 
 Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     checkDeclaration(env, name, "enum", line);
+    for (size_t i = 0; i < variants.size(); i++) {
+        for (size_t a = 0; a < variants[i].fields.size(); a++)
+            for (size_t b = a + 1; b < variants[i].fields.size(); b++)
+                if (variants[i].fields[a] == variants[i].fields[b])
+                    throw RuntimeError(line, "enum variant '" + name + "." + variants[i].name +
+                        "' declares field '" + variants[i].fields[a] + "' twice — keep one of them");
+        for (size_t j = i + 1; j < variants.size(); j++)
+            if (variants[i].name == variants[j].name)
+                throw RuntimeError(line, "enum '" + name + "' declares variant '" +
+                    variants[i].name + "' twice — keep one of them");
+    }
     auto& registry = I.enumTypes[name];
     registry.clear();
     for (const auto& vd : variants) registry[vd.name] = vd.fields;
@@ -5573,6 +5652,11 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
 
 Value TraitDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     checkDeclaration(env, name, "trait", line);
+    for (size_t i = 0; i < methods.size(); i++)
+        for (size_t j = i + 1; j < methods.size(); j++)
+            if (methods[i].name == methods[j].name)
+                throw RuntimeError(line, "trait '" + name + "' declares method '" +
+                    methods[i].name + "' twice — keep one of them");
     I.traits[name] = methods;
     I.traitImpls.erase(name); // redeclared trait: old impls were checked against the old shape
     env->define(name, Value::Str(name), true);
@@ -7064,9 +7148,9 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             !isNumeric(args[1]) || !isNumeric(args[2]))
             throw RuntimeError(0, "substr expects a string, start, and length");
         long long start = 0, len = 0;
-        if (!numericTruncClamped(args[1], start) ||
-            !numericTruncClamped(args[2], len))
-            throw RuntimeError(0, "substr start and length must be finite numbers");
+        if (!numericWholeClamped(args[1], start) ||
+            !numericWholeClamped(args[2], len))
+            throw RuntimeError(0, "substr start and length must be whole numbers — round first with floor(...) or round(...)");
         auto uchars = utf8Chars(args[0].s);
         long long n = static_cast<long long>(uchars.size());
         if (start < 0) start += n;
@@ -8080,15 +8164,17 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (!std::isfinite(x) || !std::isfinite(y))
             throw RuntimeError(0, std::string(who) +
                                " expects finite numbers (got inf or nan)");
+        if (x != std::floor(x) || y != std::floor(y))
+            throw RuntimeError(0, std::string(who) +
+                               " expects whole numbers — round first with floor(...) or round(...)");
         long double a = std::fabs(static_cast<long double>(x));
         long double b = std::fabs(static_cast<long double>(y));
-        a = std::floor(a); b = std::floor(b);
         while (b != 0) { long double t = std::fmod(a, b); a = b; b = t; }
         return a;
     };
     // Exact kinds get exact gcd/lcm: gcd(12n, 18n) is 6n at any size,
-    // never a double detour. A fractional partner keeps the old
-    // floor-then-gcd num behaviour via gcdImpl.
+    // never a double detour. Fractional inputs throw (gcdImpl checks):
+    // gcd(12.9, 8.2) used to silently answer for 12 and 8.
     auto bigGcd = [](BigInt a, BigInt b) {
         if (a.sign < 0) a.sign = 1;
         if (b.sign < 0) b.sign = 1;
@@ -8164,7 +8250,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || !isNumeric(args[0]))
             throw RuntimeError(0, "is_prime expects a number");
         long long n = 0;
-        if (!numericTruncClamped(args[0], n) || n > 1000000000000LL)
+        if (!numericWholeClamped(args[0], n))
+            throw RuntimeError(0, "is_prime expects a whole number — round first with floor(...) or round(...)");
+        if (n > 1000000000000LL)
             throw RuntimeError(0, "is_prime: that number is too large to test by trial division (limit 1000000000000)");
         if (n < 2) return Value::Bool(false);
         if (n < 4) return Value::Bool(true);
@@ -8504,9 +8592,19 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
 
     def("exit", [](std::vector<Value>& args) -> Value {
+        // exit("x") used to exit 0 and exit(2.9) silently truncated:
+        // a wrong code is a silent wrong answer to the shell.
         int code = 0;
-        if (args.size() >= 1 && args[0].kind == Value::Kind::Num)
-            code = static_cast<int>(args[0].n);
+        if (args.size() > 1)
+            throw RuntimeError(0, "exit expects at most one argument: exit() or exit(code)");
+        if (args.size() == 1) {
+            long long c = 0;
+            if (!isNumeric(args[0]) || !numericWholeClamped(args[0], c) ||
+                c < 0 || c > 255)
+                throw RuntimeError(0, "exit code must be a whole number from 0 to 255, got " +
+                                          args[0].toString(false));
+            code = static_cast<int>(c);
+        }
         std::exit(code);
         return Value::Nil();
     });
@@ -8550,7 +8648,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         double sec = numericToDouble(args[0]);
         if (!std::isfinite(sec))
             throw RuntimeError(0, "sleep seconds must be a finite number");
-        if (sec < 0) sec = 0;
+        if (sec < 0)
+            throw RuntimeError(0, "sleep seconds cannot be negative, got " +
+                                      numToString(sec));
         usleep(static_cast<useconds_t>(sec * 1e6));
         return Value::Nil();
     });
@@ -8619,8 +8719,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Arr || !isNumeric(args[1]))
             throw RuntimeError(0, "windows expects (array, size)");
         long long n = 0;
-        if (!numericTruncClamped(args[1], n) || n <= 0)
-            throw RuntimeError(0, "windows size must be > 0");
+        if (!numericWholeClamped(args[1], n) || n <= 0)
+            throw RuntimeError(0, "windows size must be a whole number > 0");
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         long long len = static_cast<long long>(args[0].arr->size());
         for (long long i = 0; i + n <= len; i++) {
@@ -8638,7 +8738,23 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         for (auto& v : *args[0].arr) {
             std::vector<Value> a{v};
             Value key = call(args[1], a, 0);
-            std::string ks = key.toString(false);
+            // Typed keys, like std/bag: grouping by str(key) put the
+            // number 1 and the text "1" in one group silently.
+            std::string ks;
+            switch (key.kind) {
+                case Value::Kind::Str:  ks = "str:" + key.s; break;
+                case Value::Kind::Num:
+                    if (!std::isfinite(key.n))
+                        throw RuntimeError(0, "group_by key cannot be inf or nan — it has no honest group name");
+                    ks = "num:" + numToString(key.n); break;
+                case Value::Kind::Bool: ks = std::string("bool:") + (key.b ? "true" : "false"); break;
+                case Value::Kind::Nil:  ks = "nil:"; break;
+                case Value::Kind::Big:  ks = "bigint:" + bigToString(*key.big); break;
+                case Value::Kind::Dec:  ks = "decimal:" + decToString(decOf(key)); break;
+                default:
+                    throw RuntimeError(0, "group_by key must be text, a number, a boolean or nil, got " +
+                                              typeName(key) + " — return a simple label from the function");
+            }
             if (!m->count(ks)) {
                 (*m)[ks] = Value::Arr(gcMake<std::vector<Value>>(GcKind::Arr));
             }
@@ -12101,10 +12217,19 @@ private:
                         current.clear();
                     }
                     std::string inner = t.str.substr(i + 2, j - i - 2);
+                    if (inner.find_first_not_of(" \t\r\n") == std::string::npos)
+                        throw ParseError(t.line, "empty interpolation — put a value inside the braces, e.g. \"hi ${name}\"");
                     Lexer innerLex(inner);
-                    auto innerToks = innerLex.scan();
-                    Parser innerParser(innerToks);
-                    ExprPtr expr = innerParser.parseExpression();
+                    ExprPtr expr;
+                    try {
+                        auto innerToks = innerLex.scan();
+                        Parser innerParser(innerToks);
+                        expr = innerParser.parseExpression();
+                    } catch (const ParseError& e) {
+                        // Inner errors count lines from the interpolation,
+                        // not the file: blame the string's own line.
+                        throw ParseError(t.line, std::string("bad interpolation: ") + e.what());
+                    }
                     parts.push_back({false, "", expr});
                     i = j + 1;
                 } else {
@@ -12750,7 +12875,7 @@ static std::string hintFor(const std::string& msg) {
     if (has("maximum call depth"))
         return "A function is calling itself too deeply — check the stopping condition (the base case).";
     if (has("unterminated string"))
-        return "A \" is missing its closing \". Strings cannot span lines; use \\n for a new line inside text.";
+        return "A \" is missing its closing \". Check the line for an odd number of quotes; use \\n for a new line inside text.";
     if (has("unexpected character"))
         return "Vela does not use this character here. Names use letters, digits and _; check for a stray symbol.";
     if (has("expected ';'"))

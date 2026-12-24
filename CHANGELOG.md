@@ -4,6 +4,54 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## Unreleased
+
+Deep session (2026-12-24 evening): no silent wrong answers, round two.
+Probing found real holes the SPEC's own defect list still named, plus
+two it did not (pipes, duplicate members). Gate: audit 226/226 in 33
+sections, 98/98 numbered examples, std_all 116/61, scenarios 895.
+
+### Fixed
+
+- **Named arguments on method calls** forgot the receiver:
+  `box.add(k := 5)` threw "missing argument 'self'". It now binds
+  `self` from the receiver, like the positional form always did.
+- **Pipes** treated named arguments positionally (reordered names
+  silently swapped values) and never expanded spreads
+  (`1 |> total(...[2, 3])` miscounted). A piped call now goes
+  through the same argument binding as a normal call.
+- **`group_by` merged different kinds**: grouping by `str(key)` put
+  the number `1` and the text `"1"` in one group. Keys are now typed
+  labels like std/bag (`"num:1"`, `"str:1"`, `"bool:true"`, `"nil:"`);
+  a list/map/set/function key throws instead of printing a fake name.
+  Example 16's output changes accordingly (`"str:even"`).
+- **Range printing hid the step**: `str(0 to 10 by 2)` was
+  `"<range 0 to 10>"` and fractional bounds truncated. It now prints
+  the real bounds and step.
+- **Interpolation could not contain a string**: `"${"in"}"` was a
+  parse error. Strings (even nested interpolation) now work inside
+  `${ }`; an empty `${ }` errors clearly on the string's line.
+- **Fractional counts silently truncated**: slice bounds/step,
+  `substr`, `gcd`/`lcm`, `is_prime`, and `windows` size now throw
+  "must be a whole number" like indexing and `chunks` already did.
+- **`exit("x")` exited 0** and `exit(2.9)` truncated; the code must
+  now be a whole number 0–255. Core `sleep(-1)` throws instead of
+  doing nothing (std/time's wrappers keep their documented no-op).
+- **Duplicate members** in one record/enum/trait declaration
+  (two fields, variants, or methods with one name) now throw
+  instead of the second silently replacing the first.
+- The unterminated-string hint no longer claims strings cannot span
+  lines (they can). SPEC §15's defect list was cleaned of entries
+  already fixed (marker leaks, top-level defer, native named
+  arguments, native arity) so it only names real remaining defects.
+
+### Added
+
+- Example 102 (`102_honest_answers.vel`): a harbour shop tally using
+  named-arg methods/pipes, typed `group_by` keys, range step
+  printing, and strings inside interpolation together.
+- Audit section 33 pinning every fix above.
+
 ## v1.2.0 — 2026-12-24
 
 Release collecting the 2026-12-23 rounds since v1.1.0: native tensors

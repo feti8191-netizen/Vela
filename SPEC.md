@@ -66,15 +66,14 @@ Decimal integers and floats with optional exponent: `42`, `3.14`, `1e3`,
 
 - Double quotes only; there are no single-quote strings.
 - A string literal **may span multiple lines literally**; the newlines are
-  part of the string. (The interpreter's unterminated-string hint currently
-  says the opposite — see §15.)
+  part of the string.
 - Escapes: `\n \t \r \b \f \\ \" \0` and `\uXXXX` (surrogate pairs allowed,
   so `"\uD83D\uDE00"` is one character). Any other escape is a parse error,
   never a silently dropped backslash: write `"\\d"` for a regex `\d`.
 - Interpolation: `"${expr}"` inserts `str(expr)`. The interpolated
-  expression may not itself contain a string literal (`"${"in"}"` is a
-  parse error, "unterminated interpolation"). A bare `$x` or `$$` is
-  literal text.
+  expression may contain string literals, even nested interpolation
+  (`"${"x ${name} y"}"`). An empty `${ }` is a parse error naming the
+  string's line. A bare `$x` or `$$` is literal text.
 
 ```vela
 name := "Ada";
@@ -172,8 +171,9 @@ Used by `when`, `unless`, `loop`, `until`, `!`/`not`, `and`/`&&`,
   variants print as the string `Color.Red`.
 - A value that contains itself prints with `[...]` / `%{...}` instead of
   crashing.
-- Ranges print as `<range 1 to 3>`; **step and fractional parts are
-  dropped**, so `str(1.5 to 3.5 by 0.5)` is `<range 1 to 3>` (§15).
+- Ranges print their real bounds and step: `<range 1 to 3>`, and
+  `str(1.5 to 3.5 by 0.5)` is `<range 1.5 to 3.5 by 0.5>` (the step is
+  shown whenever it is not 1).
   Functions print as `<fn name>`, `<fn>` (lambda), or `<native fn>`.
 
 ### 2.7 `type(x)`, `is`, and annotations
@@ -474,11 +474,13 @@ print(greet(who := "Grace", greeting := "Hey"));  // Hey, Grace!
   ones. A required parameter after a defaulted one
   (`f(a := 1, b) ==> [a, b];`) is a clean runtime error at call time —
   defaults must come last.
-- Named arguments `f(name := value)` work for user functions; duplicate or
-  unknown named arguments throw. **Known limits:** for native functions the
-  names are silently ignored (`len(x := [1])` returns 1), and named
-  arguments break method calls (`p.get(k := 5)` throws "missing argument
-  'self'") (§15).
+- Named arguments `f(name := value)` work for user functions, including
+  method calls (`p.get(k := 5)` still receives `p` as `self`) and pipes
+  (`x |> f(b := 2)` binds `x` to the first parameter and `b` by name;
+  spreads in a piped call expand like any other call). Duplicate or
+  unknown named arguments throw. Built-in natives take positional
+  arguments only: `len(x := [1])` throws naming the mistake (enum
+  variant constructors are the exception — they bind by name).
 
 ### 6.3 Closures and methods
 
@@ -495,7 +497,7 @@ explicit `self`. In a record/impl method, `self` is implicit: writing
 ### 6.4 Pipe
 
 `x |> f` means `f(x)`; `x |> f(y)` means `f(x, y)`. Named arguments in a
-piped call are treated positionally.
+piped call bind by name (§6.2), and spreads expand.
 
 ### 6.5 Recursion limit
 
@@ -558,10 +560,9 @@ leak or miscount internal entries in some cases (§15).
 (default `1`, may be fractional or negative, never 0; bounds and step must
 be finite numbers). `range(end)`, `range(start, end)`, and
 `range(start, end, step)` build the same value (always exclusive-end).
-Ranges support `len`, `repeat x in r`, spread, and step-aware `in`.
-**Known limit:** `len` can disagree with the contents for fractional steps
-— `len(0 to 0.9 by 0.3)` is 3 while `[...(0 to 0.9 by 0.3)]` has 4 elements
-— and range printing drops step/fractions (§2.6, §15).
+Ranges support `len`, `repeat x in r`, spread, and step-aware `in`;
+`len`, spread, and `repeat` agree on the count, fractional steps
+included (`len(0 to 0.9 by 0.3)` is 3, matching the spread).
 
 ## 8. Records, enums, traits, and match
 
@@ -871,8 +872,8 @@ expectation.
 | `try_num(x)` | Convert to number; `nil` on failure |
 | `bool(x)` | Truthiness (§2.4) |
 | `args()` | CLI arguments as an array of strings |
-| `exit([code])` | Exit the process; a non-number code exits 0 |
-| `sleep(seconds)` | Pause; negative is a no-op |
+| `exit([code])` | Exit the process; code must be a whole number 0–255 (anything else throws instead of silently exiting 0) |
+| `sleep(seconds)` | Pause; a negative value throws (std/time's wrappers keep their documented no-op) |
 | `now()` | **Milliseconds** since the epoch (std/time's `now_sec` divides by 1000 and returns true seconds, §14) |
 | `platform()` | `"linux"` / `"macos"` / `"windows"`, by compile-time |
 | `getenv(name)` | Environment variable, or `nil` if unset |
@@ -972,7 +973,7 @@ backtracking engines hang.
 | `concat(...)` | Concatenate arrays; non-array arguments are wrapped (`concat("a", "b")` is `["a", "b"]`) |
 | `chunks(xs, n)` / `windows(xs, n)` | Fractional `n` truncates |
 | `partition(xs, f)` | `[matching, rest]` |
-| `group_by(xs, f)` | Map keyed by `str()` of the callback result, so `1` and `"1"` collide |
+| `group_by(xs, f)` | Map keyed by typed label of the callback result (`"num:1"`, `"str:1"`, `"bool:true"`, `"nil:"`, `"bigint:…"`, `"decimal:…"`, like std/bag), so `1` and `"1"` never collide; a list/map/set/function key throws |
 | `range(end)` / `range(start, end)` / `range(start, end, step)` | Range value, exclusive end (§7.5) |
 
 ### 13.6 Sets
@@ -1265,15 +1266,7 @@ Known defects in the current implementation:
 | Defect | Current behaviour |
 |--------|-------------------|
 | Forged marker shapes | Sets/records/enums are maps with `__set`/`__record`/`__tag` marker keys; a hand-written map with those keys is indistinguishable from the real thing, and any user map containing `__set` silently becomes a set. Avoid `__`-prefixed keys (§8.2) |
-| Marker leaks | `keys(#{1, 2})` includes `"__set"` and internal member keys; `values(#{1})` is `[true, 1]`; `len` of an enum payload counts tag + positional + named fields; `keys`/`len` of a record include `"__record"` and methods (§7.2) |
 | Error caret | Always at the first non-whitespace character of the line, not the error column (§10.2) |
 | Module error lines | Module load errors name the module and line; module-function errors show the call-site line plus the module file/line in the message, but the source snippet shown is still the main file's (§9, §10.2) |
-| Range printing | Range printing drops step/fractions (§7.5); `len`, spread, and `repeat` agree on the count |
-| Named arguments | Names silently ignored for built-in natives (enum constructors bind by name and validate); named arguments break method calls (§6.2) |
-| Top-level `defer` | Never runs (no enclosing block) (§5.2) |
-| Multiline-string hint | Strings may span lines, but the unterminated-string hint claims they cannot (§1.5) |
-| Duplicate declarations | Redeclaring a function/record/enum/trait replaces it; duplicate fields/variants/methods/trait methods are accepted silently. A declaration cannot overwrite a `:=`/`<-` variable in the same scope — that errors. After a record is redeclared, old instances fail `is` against the new shape (§8.1) |
-| Fractional truncation | Inconsistent: indexing throws on fractions, while slices, `chunks`/`windows` size, `pad_*` width, `gcd`/`lcm`/`is_prime`, `substr` length, and art coordinates truncate (§4.5, §13) |
-| Interpolation | `"${"in"}"` is a parse error; interpolated expressions cannot contain string literals (§1.5) |
-| Native arity | Extra arguments to some natives are silently ignored; `exit("x")` exits 0; `sleep(-1)` is a no-op (§13) |
-| `str()`-key collisions | `group_by` keys by `str()` of the callback result, so `1` and `"1"` collide (§13.5). (std/bag no longer has this defect: its keys are typed, §14) |
+| Duplicate declarations | Redeclaring a function/record/enum/trait in the same scope replaces it (the REPL relies on this); duplicate fields/variants/methods inside one declaration throw. A declaration cannot overwrite a `:=`/`<-` variable in the same scope — that errors. After a record is redeclared, old instances fail `is` against the new shape (§8.1) |
+| Fractional truncation | Indexing, slices, `chunks`/`windows` size, `pad_*` width, `gcd`/`lcm`/`is_prime`, and `substr` all throw on fractions; art coordinates still truncate (§4.5, §13) |
