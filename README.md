@@ -6,13 +6,13 @@
 language with its own readable syntax — not a Python clone. Fixed names are
 created with `:=`, changeable names with `<-`, functions are declared with
 `==>`, and conditionals read as `when … { … } else { … }`. It ships as a
-single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 95
+single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 97
 numbered example programs, 61 standard-library modules written in Vela
 itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
 training neural nets.
 
-Version **1.1.0** means the language below is implemented and exercised by
+Version **1.2.0** means the language below is implemented and exercised by
 the examples; it does not mean a frozen spec or a package ecosystem — see
 [Honest limits](#honest-limits) and [ROADMAP.md](ROADMAP.md).
 
@@ -326,7 +326,7 @@ physics simulation loop choosing actions.
 | `./vela file.vel [args...]` | Run a program; `args()` returns the extra arguments as an array of strings |
 | `./vela file.vel -- [args...]` | Same, but arguments may start with `-` (without `--`, `--help` / `--version` / `--tokens` anywhere are taken by Vela itself, not passed to your program) |
 | `./vela --tokens file.vel` | Dump lexer tokens (`line<TAB>lexeme`) — a debugging aid |
-| `./vela --version` (or `-V`) | Print version (`Vela 1.1.0`) |
+| `./vela --version` (or `-V`) | Print version (`Vela 1.2.0`) |
 | `./vela --help` (or `-h`) | Print help |
 
 Exit code is `0` on success and `1` on any error (syntax error, runtime
@@ -465,7 +465,7 @@ stored value. Most functions return new values; the mutating ones
 
 ## Examples
 
-`examples/` holds 96 `.vel` files: 95 numbered programs plus
+`examples/` holds 98 `.vel` files: 97 numbered programs plus
 `utils_mod.vel`, a helper module used by the module examples. Numbering
 runs 01–65 for language and standard library (there are no 66–69),
 70–80 for visual art, 81–93 for tensors/AI, and 94–99 for the
@@ -483,7 +483,7 @@ grand-sweep tools. Highlights:
   `85_ai_digits.vel` — train real neural nets (XOR, moons, regression,
   noisy digit pictures)
 
-All 95 numbered examples currently pass. The broad self-check is:
+All 97 numbered examples currently pass. The broad self-check is:
 
 ```bash
 ./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
@@ -683,7 +683,7 @@ verifies real certificates, and editors can use `vela lsp`
 | `explain.md` | Narrative explanation of behavior |
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
-| `examples/` | 95 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–99 tools, plus a helper module) |
+| `examples/` | 97 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–101 tools/apps/exact numbers, plus a helper module) |
 | `projects/` | Runnable apps: web-demo (website), sail-focus + counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
 | `std/` | 61 standard-library modules written in Vela (639 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |

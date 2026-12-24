@@ -4,7 +4,23 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
-## Unreleased
+## v1.2.0 — 2026-12-24
+
+Release collecting the 2026-12-23 rounds since v1.1.0: native tensors
+and the `std/ai.vel` training library (autograd, CNN/RNN/LSTM/
+transformer/tiny GPT, own-data CSV/JSON/TXT training, `AI.save`/
+`AI.load` checkpoints), real HTTPS and file downloads, web server
+(HTML/CSS/JS + JSON API), GUI windows (`std/gui.vel`, Sail Focus
+app), standalone `vela build` apps, SQLite, tasks/channels/event
+loop, cycle collector, exact bigint (`123n`) and decimal money
+(`12.30d`) that work everywhere a number works, safe linear-time
+regex, tail calls, formatter/profiler/LSP/debugger, package fetch
+with local registry version solving, and deep adversarial fixes
+(segfaults, hangs, silent wrong answers). Gate at release: audit
+217/217, 97/97 numbered examples, std_all 116 checks over 61
+modules, 895 scenario checks, malformed fuzz clean. Honest limits:
+GPU execution unverified, native Windows build not yet (WSL),
+tensors float64-only, no hosted package registry.
 
 Deep session (2026-12-23 evening): exact numbers are real numbers.
 

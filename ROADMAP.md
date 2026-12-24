@@ -7,7 +7,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 
 ## Status snapshot (2026-12-23)
 
-- Version **1.1.0** (`./vela --version`). "1.x" means the language in the
+- Version **1.2.0** (`./vela --version`). "1.x" means the language in the
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.

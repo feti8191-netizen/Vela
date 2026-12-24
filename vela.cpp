@@ -13812,7 +13812,7 @@ static int runLsp() {
             caps.set("hoverProvider", LspJson::boolean(true));
             LspJson serverInfo = LspJson::object();
             serverInfo.set("name", LspJson::str("vela lsp"));
-            serverInfo.set("version", LspJson::str("1.1.0"));
+            serverInfo.set("version", LspJson::str("1.2.0"));
             LspJson result = LspJson::object();
             result.set("capabilities", caps);
             result.set("serverInfo", serverInfo);
@@ -14685,7 +14685,7 @@ int main(int argc, char** argv) {
         } else if (a == "--tokens") {
             dumpTokens = true;
         } else if (a == "--version" || a == "-V") {
-            std::cout << "Vela 1.1.0\n";
+            std::cout << "Vela 1.2.0\n";
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::cout << "Vela — interpreted programming language\n"
