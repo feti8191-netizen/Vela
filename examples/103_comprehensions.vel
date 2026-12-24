@@ -1,0 +1,22 @@
+// Comprehensions in Vela words: value first, then repeat clauses.
+// [x * x repeat x in xs when guard] builds a list; %{k: v repeat ...}
+// builds a map; #{...} builds a set. Clauses nest left to right.
+
+squares := [x * x repeat x in 1 through 10 when x % 2 == 0];
+print(squares);                       // [4, 16, 36, 64, 100]
+
+users := [
+    %{id: "ada", tags: ["sail", "code"]},
+    %{id: "omar", tags: ["code", "music"]},
+];
+by_id := %{u.id: u repeat u in users};
+print(keys(by_id));                   // ["ada", "omar"]
+
+all_tags := #{t repeat u in users repeat t in u.tags};
+print(len(all_tags));                 // 3 — code appears once
+
+pairs := [a * 10 + b repeat a in 1 through 3 repeat b in 1 through 2 when b < a];
+print(pairs);                         // [21, 31, 32]
+
+letters := [upper(c) repeat c in "vela"];
+print(join(letters, ""));             // VELA

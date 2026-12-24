@@ -29,6 +29,9 @@ empty() ==> %{};
 //   starting from 0 for a new key. Mutates and returns c.
 //   (The parameter is amount, not by: by is a keyword.)
 inc(c, key, amount := 1) ==> {
+    when not (key is str) {
+        throw "counter.inc: key must be text, got " + type(key);
+    }
     _counter_need_num("inc amount", amount);
     when has(c, key) {
         _counter_need_num("inc existing count for " + str(key), c[key]);
@@ -41,6 +44,9 @@ inc(c, key, amount := 1) ==> {
 // get_count(c, key) — key's count, or 0 when the key was never
 //   counted. Throws when a present value is not a number.
 get_count(c, key) ==> {
+    when not (key is str) {
+        throw "counter.get_count: key must be text, got " + type(key);
+    }
     when has(c, key) {
         _counter_need_num("get_count value for " + str(key), c[key]);
         -> c[key];

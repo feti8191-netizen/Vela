@@ -7,12 +7,12 @@ language with its own readable syntax — not a Python clone. Fixed names are
 created with `:=`, changeable names with `<-`, functions are declared with
 `==>`, and conditionals read as `when … { … } else { … }`. It ships as a
 single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 98
-numbered example programs, 61 standard-library modules written in Vela
+numbered example programs, 69 standard-library modules written in Vela
 itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
 training neural nets.
 
-Version **1.2.0** means the language below is implemented and exercised by
+Version **1.3.0** means the language below is implemented and exercised by
 the examples; it does not mean a frozen spec or a package ecosystem — see
 [Honest limits](#honest-limits) and [ROADMAP.md](ROADMAP.md).
 
@@ -326,7 +326,7 @@ physics simulation loop choosing actions.
 | `./vela file.vel [args...]` | Run a program; `args()` returns the extra arguments as an array of strings |
 | `./vela file.vel -- [args...]` | Same, but arguments may start with `-` (without `--`, `--help` / `--version` / `--tokens` anywhere are taken by Vela itself, not passed to your program) |
 | `./vela --tokens file.vel` | Dump lexer tokens (`line<TAB>lexeme`) — a debugging aid |
-| `./vela --version` (or `-V`) | Print version (`Vela 1.2.0`) |
+| `./vela --version` (or `-V`) | Print version (`Vela 1.3.0`) |
 | `./vela --help` (or `-h`) | Print help |
 
 Exit code is `0` on success and `1` on any error (syntax error, runtime
@@ -383,14 +383,14 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 61 modules in `std/`, written in Vela — 639 public functions (table below) |
+| Standard library | 69 modules in `std/`, written in Vela — 685 public functions (table below) |
 | AI | Native tensors + `std/ai.vel` (169 functions): autograd, MLP/CNN (stride/padding/dilation)/embedding/attention/transformer/tiny-GPT/RNN/GRU/LSTM, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, int8 quantized export, schedulers/clipping/metrics |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
-### Standard library — all 61 modules
+### Standard library — all 69 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively. 639 public functions in total;
+import single functions selectively. 685 public functions in total;
 each module file opens with a header that is the detailed contract
 for its functions. The shared rule: **bad input throws a message
 naming the function** — wrong types, negative/fractional counts, and
@@ -420,7 +420,7 @@ stored value. Most functions return new values; the mutating ones
 | `fs` | Filesystem depth: stat, make_dir, rename/copy, walk, guarded remove_tree |
 | `fmt` | Formatting: sign-aware `num_pad` (`-7` → `"-0007"`), `map_line`, `bracket`, `repeat_str` |
 | `hash` | SHA-256, HMAC, PBKDF2 password hashing, secure tokens, UUIDs |
-| `http` | HTTP client (`get`/`post`/`get_json`/`post_json`); plain http, https errors honestly |
+| `http` | HTTP client (`get`/`post`/`get_json`/`post_json`); http and cert-verified https |
 | `io` | File read/write/append/exists/remove/list (`read` on a directory throws) |
 | `iter` | `foreach`, `filter_map`, `fold`, `enumerate_list` |
 | `json` | `parse` / `stringify` / `stringify_pretty` (indented, for files humans read) |
@@ -687,7 +687,7 @@ verifies real certificates, and editors can use `vela lsp`
 | `ROADMAP.md` | Status and direction |
 | `examples/` | 98 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–102 tools/apps/exact numbers, plus a helper module) |
 | `projects/` | Runnable apps: web-demo (website), sail-focus + counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
-| `std/` | 61 standard-library modules written in Vela (639 public functions) |
+| `std/` | 69 standard-library modules written in Vela (685 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |

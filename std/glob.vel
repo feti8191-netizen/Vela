@@ -1,0 +1,78 @@
+// std/glob — find files by pattern.
+//     import "std/glob.vel" as Glob;
+//     Glob.find("src/**/*.vel")     // ** crosses folders
+//     Glob.find("*.md", "docs")     // * stays in one folder, ? is one char
+// Returns sorted paths. Hidden files are included when the pattern
+// segment starts with a dot.
+
+import "fs.vel" as _Fs;
+
+// matches(pattern, path) -> bool, for one path (no filesystem).
+matches(pattern, path) ==> {
+    _p := split(pattern, "/");
+    _s := split(path, "/");
+    -> _match_parts(_p, 0, _s, 0);
+};
+_match_parts(p, pi, s, si) ==> {
+    when pi >= len(p) { -> si >= len(s); }
+    when p[pi] == "**" {
+        _k <- si;
+        until _k > len(s) {
+            when _match_parts(p, pi + 1, s, _k) { -> true; }
+            _k <- _k + 1;
+        }
+        -> false;
+    }
+    when si >= len(s) { -> false; }
+    when not _match_segment(p[pi], s[si]) { -> false; }
+    -> _match_parts(p, pi + 1, s, si + 1);
+};
+_match_segment(pattern, text) ==> {
+    _pi <- 0; _ti <- 0; _star <- -1; _retry <- 0;
+    until _ti >= len(text) {
+        when _pi < len(pattern) and (pattern[_pi] == "?" or pattern[_pi] == text[_ti]) {
+            _pi <- _pi + 1; _ti <- _ti + 1;
+        } else when _pi < len(pattern) and pattern[_pi] == "*" {
+            _star <- _pi; _retry <- _ti; _pi <- _pi + 1;
+        } else when _star >= 0 {
+            _pi <- _star + 1; _retry <- _retry + 1; _ti <- _retry;
+        } else {
+            -> false;
+        }
+    }
+    until _pi >= len(pattern) {
+        when pattern[_pi] != "*" { -> false; }
+        _pi <- _pi + 1;
+    }
+    -> true;
+};
+
+// find(pattern, root := ".") -> sorted matching file paths under root.
+// The pattern is matched against paths relative to root.
+find(pattern, root := ".") ==> {
+    when type(pattern) != "str" or pattern == "" {
+        throw "glob.find: pattern must be text like \"src/**/*.vel\"";
+    }
+    when not _Fs.is_dir(root) {
+        throw "glob.find: '" + str(root) + "' is not a directory";
+    }
+    // Start walking at the pattern's fixed folder prefix, so
+    // find("std/*.vel") never scans the whole tree.
+    _walk_root <- root;
+    repeat _seg in split(pattern, "/") {
+        when contains(_seg, "*") or contains(_seg, "?") { bail; }
+        _candidate := _walk_root + "/" + _seg;
+        when _Fs.is_dir(_candidate) { _walk_root <- _candidate; }
+        else { bail; }
+    }
+    _out <- [];
+    repeat _path in _Fs.walk(_walk_root) {
+        _rel <- _path;
+        _prefix := root + "/";
+        when starts_with(_rel, _prefix) {
+            _rel <- substr(_rel, len(_prefix), len(_rel) - len(_prefix));
+        }
+        when matches(pattern, _rel) { push(_out, _path); }
+    }
+    -> sorted(_out);
+};

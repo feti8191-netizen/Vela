@@ -1,0 +1,90 @@
+// std/template — fill {{name}} holes in text.
+//     import "std/template.vel" as T;
+//     T.render("Hi {{name}}, you have {{count}} sails", %{name: "Ada", count: 3})
+//     T.render("{{html}}", %{html: "<b>x</b>"}, true)   // escape HTML
+// {{{name}}} inserts raw even when escaping is on.
+// A missing name throws — silent blanks hide bugs.
+
+_escape(s) ==> {
+    _out <- "";
+    repeat _ch in s {
+        _out <- _out + match _ch {
+            "&" => "&amp;", "<" => "&lt;", ">" => "&gt;",
+            "\"" => "&quot;", "'" => "&#39;", _ => _ch
+        };
+    }
+    -> _out;
+};
+
+// render(text, values, escape_html := false)
+render(text, values, escape_html := false) ==> {
+    when type(text) != "str" { throw "template.render: text must be a string"; }
+    when type(values) != "map" { throw "template.render: values must be a map"; }
+    _out <- "";
+    _i <- 0;
+    until _i >= len(text) {
+        when substr(text, _i, 3) == "{{{" {
+            _end <- -1;
+            _j <- _i + 3;
+            until _j + 2 >= len(text) {
+                when substr(text, _j, 3) == "}}}" { _end <- _j; bail; }
+                _j <- _j + 1;
+            }
+            when _end < 0 { throw "template.render: unclosed {{{ in template"; }
+            _name := trim(substr(text, _i + 3, _end - _i - 3));
+            when not has(values, _name) {
+                throw "template.render: no value named \"" + _name + "\"";
+            }
+            _out <- _out + str(values[_name]);
+            _i <- _end + 3;
+        } else when substr(text, _i, 2) == "{{" {
+            _end <- -1;
+            _j <- _i + 2;
+            until _j + 1 >= len(text) {
+                when substr(text, _j, 2) == "}}" { _end <- _j; bail; }
+                _j <- _j + 1;
+            }
+            when _end < 0 { throw "template.render: unclosed {{ in template"; }
+            _name := trim(substr(text, _i + 2, _end - _i - 2));
+            when _name == "" { throw "template.render: empty {{}} in template"; }
+            when not has(values, _name) {
+                throw "template.render: no value named \"" + _name + "\"";
+            }
+            _value <- str(values[_name]);
+            when escape_html { _value <- _escape(_value); }
+            _out <- _out + _value;
+            _i <- _end + 2;
+        } else {
+            _out <- _out + text[_i];
+            _i <- _i + 1;
+        }
+    }
+    -> _out;
+};
+
+// names(text) -> sorted list of placeholder names the template needs.
+names(text) ==> {
+    _found <- #{};
+    _i <- 0;
+    until _i >= len(text) {
+        when substr(text, _i, 2) == "{{" {
+            _raw := substr(text, _i, 3) == "{{{";
+            _open := match { _raw => 3, _ => 2 };
+            _close := match { _raw => "}}}", _ => "}}" };
+            _end <- -1;
+            _j <- _i + _open;
+            until _j + len(_close) > len(text) {
+                when substr(text, _j, len(_close)) == _close { _end <- _j; bail; }
+                _j <- _j + 1;
+            }
+            when _end < 0 { throw "template.names: unclosed {{ in template"; }
+            _found <- set_add(_found, trim(substr(text, _i + _open, _end - _i - _open)));
+            _i <- _end + len(_close);
+        } else {
+            _i <- _i + 1;
+        }
+    }
+    _out <- [];
+    repeat _n in _found { push(_out, _n); }
+    -> sorted(_out);
+};

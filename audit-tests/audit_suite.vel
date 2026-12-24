@@ -912,4 +912,175 @@ check("decl: duplicate members in one declaration throw",
       throws(() ==> { enum AuditDupE { A, A } }) and
       throws(() ==> { enum AuditDupF { A(x, x) } }));
 
+
+// =====================================================================
+// 34. Bug-swarm round 2026-12-24: no silent wrong answers
+// Nested tensor writes, Unicode regex, empty reductions, scoped
+// record/trait declarations, impl clashes, annotations agreeing
+// with `is`, enum key hiding, comment braces in interpolation.
+// =====================================================================
+a34_t := tensor([[1, 2], [3, 4]]);
+a34_t[0][1] <- 99;
+a34_t[1][0] += 10;
+check("tensor: nested assignment writes back like lists",
+      a34_t == tensor([[1, 99], [13, 4]]));
+import "../std/regex.vel" as A34Re;
+check("regex: Unicode text matches by character, positions in characters",
+      A34Re.find_all(".", "héllo") == ["h", "é", "l", "l", "o"] and
+      re_match("^.$", "é") and re_match("^[é]$", "é") and
+      A34Re.find("l+", "héllo")["start"] == 2 and
+      A34Re.replace("é", "héllo", "E") == "hEllo");
+check("tensor: empty mean/softmax throw naming the operation",
+      throws(() ==> mean(tensor([]))) and
+      throws(() ==> softmax(tensor([]))) and sum(tensor([])) == 0);
+import "../std/url.vel" as A34Url;
+check("url: non-ASCII encodes one % per byte and round-trips",
+      A34Url.encode_component("é") == "%C3%A9" and
+      A34Url.decode_component(A34Url.encode_component("é😀 a&b")) == "é😀 a&b");
+a34_u := A34Url.parse("https://user:pass@host.com:8080/x?y=1#t");
+a34_v6 := A34Url.parse("https://[::1]:8080/x");
+check("url: userinfo and bracketed IPv6 parse and rebuild",
+      a34_u["userinfo"] == "user:pass" and a34_u["host"] == "host.com" and
+      A34Url.build(a34_u) == "https://user:pass@host.com:8080/x?y=1#t" and
+      a34_v6["host"] == "::1" and a34_v6["port"] == 8080 and
+      A34Url.build(a34_v6) == "https://[::1]:8080/x");
+record A34Scoped { x: num }
+a34_outer := new A34Scoped{x: 1};
+a34_scope_probe() ==> {
+    record A34Scoped { x: num, y: num }
+    a34_inner := new A34Scoped{x: 1, y: 2};
+    -> [a34_inner is A34Scoped, a34_outer is A34Scoped];
+};
+a34_scope_result := a34_scope_probe();
+check("record: inner declaration shadows, never leaks or clobbers",
+      a34_scope_result[0] and not a34_scope_result[1] and
+      a34_outer is A34Scoped and new A34Scoped{x: 2}.x == 2);
+check("impl: field clash, duplicates, and silent override all throw",
+      throws(() ==> { impl A34Scoped { x() ==> 1 } }) and
+      throws(() ==> { impl A34Scoped { a() ==> 1, a() ==> 2 } }));
+impl A34Scoped { get_x() ==> self.x }
+check("impl: overriding an existing method throws",
+      throws(() ==> { impl A34Scoped { get_x() ==> 0 } }) and
+      new A34Scoped{x: 4}.get_x() == 4);
+enum A34Shape { Dot, Ball(r) }
+check("enum: unit variant is itself, qualified and bare",
+      A34Shape.Dot is A34Shape.Dot and A34Shape.Dot is A34Shape and
+      A34Shape.Ball(1) is A34Shape.Ball);
+a34_ball:A34Shape := A34Shape.Ball(1);
+a34_dot:A34Shape := A34Shape.Dot;
+check("annotation: enum payload and unit values accepted like is",
+      a34_ball.r == 1 and a34_dot == "A34Shape.Dot");
+trait A34Show { show() }
+record A34Card { v: num, show() ==> self.v }
+impl A34Show for A34Card {}
+a34_card := new A34Card{v: 7};
+a34_show_it(v:A34Show) ==> v.show();
+check("annotation: trait impl accepted, existing method satisfies impl",
+      a34_card is A34Show and a34_show_it(a34_card) == 7);
+record A34Twin { x: num, show() ==> self.x }
+check("record: twins with methods are == and dedupe in sets",
+      new A34Twin{x: 1} == new A34Twin{x: 1} and
+      len(#{new A34Twin{x: 1}, new A34Twin{x: 1}}) == 1);
+a34_keys := [];
+repeat k in A34Shape.Ball(5) { push(a34_keys, k[0]); }
+check("enum: iteration and keys hide the positional key",
+      a34_keys == ["r"] and keys(A34Shape.Ball(5)) == ["r"] and
+      len(A34Shape.Ball(5)) == 1);
+check("interp: braces inside comments do not end the interpolation",
+      "${1 /* } */ + 2}" == "3");
+import "../std/ai.vel" as A34AI;
+a34_csv := A34AI.parse_csv("a,b\nNaN,1\n2,2\ninf,1");
+check("ai: NaN/inf CSV cells are missing values, imputed not crashing",
+      a34_csv["missing_values"] == 2);
+import "../std/counter.vel" as A34Counter;
+import "../std/memo.vel" as A34Memo;
+check("std: counter/memo bad keys name the function",
+      throws(() ==> A34Counter.inc(A34Counter.empty(), 1)) and
+      throws(() ==> A34Memo.set(A34Memo.empty(), 1, 2)));
+
+
+// Section 35: expansion wave 1 — comprehensions, record defaults and
+// spread, raw/hex/binary/underscore literals, shorthand, short std
+// imports, and the everyday std modules.
+check("comp: list with guard", [x * x repeat x in 1 through 5 when x % 2 == 1] == [1, 9, 25]);
+a35_users := [%{id: "a", tags: ["x", "y"]}, %{id: "b", tags: ["y"]}];
+check("comp: map and set, nested clauses",
+      keys(%{u.id: u repeat u in a35_users}) == ["a", "b"] and
+      len(#{t repeat u in a35_users repeat t in u.tags}) == 2);
+check("comp: clause order and guard scope",
+      [a * 10 + b repeat a in 1 through 3 repeat b in 1 through 2 when b < a] == [21, 31, 32]);
+check("comp: string and map sources",
+      [upper(c) repeat c in "ab"] == ["A", "B"] and
+      [e[0] repeat e in %{k: 1}] == ["k"]);
+check("comp: bad source and bad map key throw",
+      throws(() ==> [x repeat x in 5]) and
+      throws(() ==> %{x + 1: x repeat x in [1]}));
+record A35User { name: str, role: str := "member", tags: arr := [] }
+a35_ada := new A35User{name: "Ada"};
+a35_boss := new A35User{...a35_ada, role: "admin"};
+push(a35_ada.tags, "sail");
+check("record: defaults, spread override, original untouched",
+      a35_ada.role == "member" and a35_boss.role == "admin" and
+      a35_boss.name == "Ada" and len(new A35User{name: "Bo"}.tags) == 0);
+check("record: spread of other record and unknown map field throw",
+      throws(() ==> { record A35Other { name: str } -> new A35User{...new A35Other{name: "x"}}; }) and
+      throws(() ==> new A35User{...%{name: "x", nope: 1}}));
+check("record: default is type-checked",
+      throws(() ==> { record A35Bad { n: num := "x" } -> new A35Bad{}; }));
+check("literals: raw, hex, binary, underscores, hex bigint",
+      raw"C:\path" == "C:\\path" and 0xFF == 255 and 0b1010 == 10 and
+      1_000_000 == 1000000 and 0xFF_FF == 65535 and 0x10n + 1n == 17n and
+      1_000.5 == 1000.5);
+a35_x := 3; a35_y := 4;
+record A35Point { a35_x: num, a35_y: num }
+check("shorthand: record and map take names from scope",
+      new A35Point{a35_x, a35_y}.a35_x == 3 and %{a35_x, a35_y}.a35_y == 4);
+import "money" as A35Money;
+check("money: exact add, currency mismatch throws, float amount refused",
+      A35Money.format(A35Money.add(A35Money.of("0.10", "AED"),
+                                   A35Money.of("0.20", "AED"))) == "0.30 AED" and
+      throws(() ==> A35Money.add(A35Money.of("1", "AED"), A35Money.of("1", "USD"))) and
+      throws(() ==> A35Money.of(1.5, "AED")));
+import "duration" as A35Dur;
+check("duration: parse, format, bad unit throws",
+      A35Dur.total_seconds(A35Dur.parse("1h30m")) == 5400 and
+      A35Dur.format(A35Dur.parse("2d 4h")) == "2d 4h" and
+      throws(() ==> A35Dur.parse("3x")));
+import "validate" as A35V;
+check("validate: reasons, luhn, phone, url",
+      A35V.email("ada@example.com").ok and not A35V.email("a@b").ok and
+      A35V.card("4242 4242 4242 4242").ok and not A35V.card("4242 4242 4242 4241").ok and
+      A35V.phone("+971 50 123 4567").ok and A35V.url("https://example.com").ok and
+      not A35V.url("example.com").ok);
+import "geo" as A35Geo;
+a35_hash := A35Geo.geohash(25.2048, 55.2708, 6);
+a35_back := A35Geo.ungeohash(a35_hash);
+check("geo: distance, geohash round-trip, bad latitude throws",
+      floor(A35Geo.distance_km(25.2048, 55.2708, 24.7136, 46.6753)) == 868 and
+      abs(a35_back.lat - 25.2048) < 0.01 and abs(a35_back.lon - 55.2708) < 0.01 and
+      throws(() ==> A35Geo.distance_km(91, 0, 0, 0)));
+import "template" as A35T;
+check("template: render, escape, raw, missing throws, names",
+      A35T.render("Hi {{n}}", %{n: "Ada"}) == "Hi Ada" and
+      A35T.render("{{h}} {{{h}}}", %{h: "<b>"}, true) == "&lt;b&gt; <b>" and
+      throws(() ==> A35T.render("{{nope}}", %{})) and
+      A35T.names("{{b}} {{a}}") == ["a", "b"]);
+import "diff" as A35Diff;
+a35_d := A35Diff.lines("a\nb\nc", "a\nx\nc\nd");
+check("diff: show order, apply round-trip, mismatch throws",
+      A35Diff.show(a35_d) == " a\n-b\n+x\n c\n+d" and
+      A35Diff.apply("a\nb\nc", a35_d) == "a\nx\nc\nd" and
+      throws(() ==> A35Diff.apply("zzz", a35_d)));
+import "glob" as A35Glob;
+check("glob: ** crosses folders, * does not, ? one char, find works",
+      A35Glob.matches("src/**/*.vel", "src/a/b.vel") and
+      not A35Glob.matches("src/*.vel", "src/a/b.vel") and
+      A35Glob.matches("?.vel", "a.vel") and
+      len(A35Glob.find("std/money.vel")) == 1);
+import "unicode" as A35U;
+check("unicode: graphemes keep flag, width, normalize composes",
+      A35U.graphemes("a🇦🇪b") == ["a", "🇦🇪", "b"] and
+      A35U.width("你好") == 4 and A35U.normalize("é") == "é" and
+      A35U.reverse("a🇦🇪b") == "b🇦🇪a");
+
 print("audit suite:", passed, "checks passed");

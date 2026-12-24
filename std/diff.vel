@@ -1,0 +1,101 @@
+// std/diff — line-by-line difference between two texts.
+//     import "std/diff.vel" as Diff;
+//     d := Diff.lines("a\nb\nc", "a\nx\nc");
+//     print(Diff.show(d));          //  a / -b / +x /  c
+//     Diff.apply("a\nb\nc", d)      // "a\nx\nc"
+// Each entry is %{kind: "same"|"add"|"remove", text: line}.
+
+_lines_of(text) ==> {
+    when text == "" { -> []; }
+    _lines := split(text, "\n");
+    when _lines[len(_lines) - 1] == "" {
+        _out <- [];
+        _i <- 0;
+        until _i >= len(_lines) - 1 { push(_out, _lines[_i]); _i <- _i + 1; }
+        -> _out;
+    }
+    -> _lines;
+};
+
+// lines(old_text, new_text) — longest-common-subsequence diff.
+lines(old_text, new_text) ==> {
+    when type(old_text) != "str" or type(new_text) != "str" {
+        throw "diff.lines: expected two texts";
+    }
+    _a := _lines_of(old_text);
+    _b := _lines_of(new_text);
+    _n := len(_a); _m := len(_b);
+    when _n * _m > 4000000 {
+        throw "diff.lines: texts are too large to diff line by line";
+    }
+    // _dp[i][j] = LCS length of _a[i..] and _b[j..]
+    _dp <- [];
+    _i <- 0;
+    until _i > _n {
+        _row <- [];
+        _j <- 0;
+        until _j > _m { push(_row, 0); _j <- _j + 1; }
+        push(_dp, _row);
+        _i <- _i + 1;
+    }
+    _i <- _n - 1;
+    until _i < 0 {
+        _j <- _m - 1;
+        until _j < 0 {
+            when _a[_i] == _b[_j] { _dp[_i][_j] <- _dp[_i + 1][_j + 1] + 1; }
+            else { _dp[_i][_j] <- max(_dp[_i + 1][_j], _dp[_i][_j + 1]); }
+            _j <- _j - 1;
+        }
+        _i <- _i - 1;
+    }
+    _out <- [];
+    _i <- 0; _j <- 0;
+    until _i >= _n and _j >= _m {
+        when _i < _n and _j < _m and _a[_i] == _b[_j] {
+            push(_out, %{kind: "same", text: _a[_i]});
+            _i <- _i + 1; _j <- _j + 1;
+        } else when _j < _m and (_i >= _n or _dp[_i][_j + 1] > _dp[_i + 1][_j]) {
+            push(_out, %{kind: "add", text: _b[_j]});
+            _j <- _j + 1;
+        } else {
+            push(_out, %{kind: "remove", text: _a[_i]});
+            _i <- _i + 1;
+        }
+    }
+    -> _out;
+};
+
+// show(diff) -> human text with -, + and space prefixes.
+show(d) ==> {
+    _parts <- [];
+    repeat _e in d {
+        _prefix := match _e.kind { "add" => "+", "remove" => "-", _ => " " };
+        push(_parts, _prefix + _e.text);
+    }
+    -> join(_parts, "\n");
+};
+
+// apply(old_text, diff) -> the new text. Throws if the diff does not
+// match old, instead of silently producing garbage.
+apply(old_text, d) ==> {
+    _a := _lines_of(old_text);
+    _out <- [];
+    _i <- 0;
+    repeat _e in d {
+        when _e.kind == "same" or _e.kind == "remove" {
+            when _i >= len(_a) or _a[_i] != _e.text {
+                throw "diff.apply: diff does not match the old text at line " + str(_i + 1);
+            }
+            when _e.kind == "same" { push(_out, _e.text); }
+            _i <- _i + 1;
+        } else when _e.kind == "add" {
+            push(_out, _e.text);
+        } else {
+            throw "diff.apply: unknown diff kind \"" + str(_e.kind) + "\"";
+        }
+    }
+    when _i < len(_a) {
+        throw "diff.apply: diff ends before the old text does";
+    }
+    -> join(_out, "\n");
+};

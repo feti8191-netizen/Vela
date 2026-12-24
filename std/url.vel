@@ -18,8 +18,12 @@ encode_component(text) ==> {
         when contains(_safe, _c) {
             _out <- _out + _c;
         } else {
-            _hex := hex_encode(_c);
-            _out <- _out + "%" + upper(_hex);
+            _hex := upper(hex_encode(_c));
+            _j <- 0;
+            until _j >= len(_hex) {
+                _out <- _out + "%" + substr(_hex, _j, 2);
+                _j <- _j + 2;
+            }
         }
         _i <- _i + 1;
     }
@@ -31,12 +35,12 @@ decode_component(text) ==> {
     when type(text) != "str" {
         throw "url.decode_component: text must be a string, got " + type(text);
     }
-    _out <- "";
+    _bytes <- [];
     _i <- 0;
     until _i >= len(text) {
         _c := substr(text, _i, 1);
         when _c == "+" {
-            _out <- _out + " ";
+            push(_bytes, 32);
             _i <- _i + 1;
         } else when _c == "%" {
             when _i + 2 >= len(text) {
@@ -49,17 +53,43 @@ decode_component(text) ==> {
                 throw "url.decode_component: bad % escape '%" + _hex +
                       "' at position " + str(_i);
             }
-            _out <- _out + chr(_hi * 16 + _lo);
+            push(_bytes, _hi * 16 + _lo);
             _i <- _i + 3;
         } else {
-            _out <- _out + _c;
+            _hex := hex_encode(_c);
+            _j <- 0;
+            until _j >= len(_hex) {
+                push(_bytes, try_num("0x" + substr(_hex, _j, 2)));
+                _j <- _j + 2;
+            }
             _i <- _i + 1;
+        }
+    }
+    // decode the collected UTF-8 bytes back into characters
+    _out <- "";
+    _k <- 0;
+    until _k >= len(_bytes) {
+        _b := _bytes[_k];
+        when _b < 128 {
+            _out <- _out + chr(_b);
+            _k <- _k + 1;
+        } else when _b < 224 and _k + 1 < len(_bytes) {
+            _out <- _out + chr((_b - 192) * 64 + (_bytes[_k + 1] - 128));
+            _k <- _k + 2;
+        } else when _b < 240 and _k + 2 < len(_bytes) {
+            _out <- _out + chr((_b - 224) * 4096 + (_bytes[_k + 1] - 128) * 64 + (_bytes[_k + 2] - 128));
+            _k <- _k + 3;
+        } else when _k + 3 < len(_bytes) {
+            _out <- _out + chr((_b - 240) * 262144 + (_bytes[_k + 1] - 128) * 4096 + (_bytes[_k + 2] - 128) * 64 + (_bytes[_k + 3] - 128));
+            _k <- _k + 4;
+        } else {
+            throw "url.decode_component: incomplete UTF-8 in '" + text + "'";
         }
     }
     -> _out;
 };
 
-// parse(url) -> %{scheme, host, port, path, query, fragment}
+// parse(url) -> %{scheme, userinfo, host, port, path, query, fragment}
 // port is nil when absent; path defaults to "/".
 parse(url) ==> {
     when type(url) != "str" {
@@ -69,22 +99,52 @@ parse(url) ==> {
     when _g == nil {
         throw "url.parse: '" + url + "' is not a URL — expected scheme://host/path";
     }
-    _hostport := _g[2];
-    _host <- _hostport;
+    _authority <- _g[2];
+    _userinfo <- nil;
+    _at <- -1;
+    _ai <- 0;
+    until _ai >= len(_authority) {
+        when substr(_authority, _ai, 1) == "@" { _at <- _ai; }
+        _ai <- _ai + 1;
+    }
+    when _at >= 0 {
+        _userinfo <- substr(_authority, 0, _at);
+        _authority <- substr(_authority, _at + 1, len(_authority) - _at - 1);
+    }
+    _host <- _authority;
     _port <- nil;
-    _colon := index_of(_hostport, ":");
-    when _colon >= 0 {
-        _host <- substr(_hostport, 0, _colon);
-        _portText := substr(_hostport, _colon + 1, len(_hostport) - _colon - 1);
-        _port <- try_num(_portText);
-        when _port == nil {
-            throw "url.parse: bad port '" + _portText + "' in '" + url + "'";
+    when substr(_authority, 0, 1) == "[" {
+        _close := index_of(_authority, "]");
+        when _close < 0 {
+            throw "url.parse: missing ']' for IPv6 host in '" + url + "'";
+        }
+        _host <- substr(_authority, 1, _close - 1);
+        _rest := substr(_authority, _close + 1, len(_authority) - _close - 1);
+        when _rest != "" {
+            when substr(_rest, 0, 1) != ":" {
+                throw "url.parse: unexpected '" + _rest + "' after IPv6 host in '" + url + "'";
+            }
+            _portText := substr(_rest, 1, len(_rest) - 1);
+            _port <- try_num(_portText);
+            when _port == nil {
+                throw "url.parse: bad port '" + _portText + "' in '" + url + "'";
+            }
+        }
+    } else {
+        _colon := index_of(_authority, ":");
+        when _colon >= 0 {
+            _host <- substr(_authority, 0, _colon);
+            _portText := substr(_authority, _colon + 1, len(_authority) - _colon - 1);
+            _port <- try_num(_portText);
+            when _port == nil {
+                throw "url.parse: bad port '" + _portText + "' in '" + url + "'";
+            }
         }
     }
     _path <- _g[3];
     when _path == "" { _path <- "/"; }
     -> %{
-        scheme: lower(_g[1]), host: _host, port: _port, path: _path,
+        scheme: lower(_g[1]), userinfo: _userinfo, host: _host, port: _port, path: _path,
         query: _g[4], fragment: _g[5]
     };
 };
@@ -122,7 +182,15 @@ build(parts) ==> {
     when not (parts is map) or not has(parts, "scheme") or not has(parts, "host") {
         throw "url.build: expected parts from url.parse";
     }
-    _out <- parts.scheme + "://" + parts.host;
+    _out <- parts.scheme + "://";
+    when has(parts, "userinfo") and parts.userinfo != nil and parts.userinfo != "" {
+        _out <- _out + parts.userinfo + "@";
+    }
+    when contains(parts.host, ":") {
+        _out <- _out + "[" + parts.host + "]";
+    } else {
+        _out <- _out + parts.host;
+    }
     when has(parts, "port") and parts.port != nil {
         _out <- _out + ":" + str(parts.port);
     }

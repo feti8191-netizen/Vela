@@ -2,7 +2,7 @@
 
 Vela is an **interpreted**, dynamically typed language with its own syntax.
 This document is the topical reference for the language as implemented by
-`vela.cpp` (version `Vela 1.2.0`): lexical structure, values, bindings,
+`vela.cpp` (version `Vela 1.3.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
 the 192 built-in functions, the 58-module standard library, and known
@@ -585,13 +585,18 @@ p.x <- 10;              // typed field assignment
 - Records have a fixed shape and dot-access only: reading or writing an
   undeclared field throws and lists the real fields; `p["x"]` throws;
   `p?.nope` still gives `nil`. Assigning a declared field checks its type.
-- Methods get implicit `self`. A field/method name clash silently keeps
-  the method and loses the field value. Duplicate fields/methods are not
-  rejected at declaration (a duplicate field constructs, then fails the
-  first type check). An empty record declaration is legal.
-- Redeclaring a record replaces the type; old instances then fail field
-  checks against the new shape. `impl Point { ... }` (§8.4) adds methods
-  only to instances constructed **after** the impl.
+- Methods get implicit `self`. A field/method name clash, duplicate
+  fields, and duplicate methods throw at declaration. An empty record
+  declaration is legal.
+- Record and trait declarations are scoped like other names: a
+  declaration inside a block or function shadows an outer one there and
+  never leaks out or clobbers it. Redeclaring in the same scope replaces
+  the type (keeping earlier impl methods and trait impls); old instances
+  are then not `is` the new type. `impl Point { ... }` (§8.4) adds
+  methods only to instances constructed **after** the impl.
+- Type annotations accept exactly what `is` accepts: record, trait, and
+  enum (payload and unit variant) types work in bindings, parameters,
+  return types, and record fields.
 
 ### 8.2 Forged shapes (known limit)
 
@@ -615,9 +620,11 @@ print(c, c.r);               // Shape.Circle(2)  2
 - Unit variants are plain strings (`"Color.Red"`). Payload variants are
   constructors returning values with named and positional fields.
 - Accessing an undeclared variant is an error. Enum values have a fixed
-  shape and cannot gain fields. Duplicate variants are not rejected; an
+  shape and cannot gain fields. Duplicate variants/fields throw; an
   empty enum is legal. `type(Shape.Circle(2))` is `"Shape.Circle"`;
-  `len`/`keys` on enum values leak internal entries (§15).
+  iteration, `len`, and `keys` show only the named payload fields.
+  `Shape.Circle(2) is Shape.Circle` and `Color.Red is Color.Red` are
+  both `true`.
 
 ### 8.4 Traits and impl
 
@@ -635,10 +642,12 @@ impl Point {
 ```
 
 `impl T for P { ... }` checks only that the trait's method **names** exist
-on `P`; arity, parameter types, and return type in the trait signature are
-ignored. `impl P { ... }` adds methods to a record directly. **Known
-limit:** `x is T` is always `false`, so traits cannot be tested with `is`
-(§2.7, §15).
+on `P` — defined in the impl, or already on the record (then the impl may
+omit them); arity, parameter types, and return type in the trait signature
+are ignored. `impl P { ... }` adds methods to a record directly. An impl
+method that clashes with a field, duplicates another method in the same
+impl, or would replace an existing record method throws — nothing is
+silently overwritten. `x is T` tests trait membership (§2.7).
 
 ### 8.5 Match
 
@@ -828,7 +837,7 @@ Full signatures are in §13.9.
 ./vela file.vel [args...]   run a program; args() returns the args
 ./vela file.vel -- args     args after -- may start with '-'
 ./vela --tokens file.vel    dump line + lexeme per token
-./vela --version            (also -V) prints "Vela 1.2.0"
+./vela --version            (also -V) prints "Vela 1.3.0"
 ./vela --help               (also -h)
 ```
 
@@ -943,11 +952,11 @@ All indexes/lengths are in characters (§2.3).
 | `sha256(s)` / `hmac_sha256(key, msg)` / `pbkdf2_sha256(pw, salt, rounds)` | Hex digests; PBKDF2 for password storage |
 | `random_bytes(n)` / `uuid()` | OS-random hex / version-4 UUID |
 | `run_argv(argv[, input[, timeout_ms]])` | Subprocess without a shell: `%{status, stdout, stderr, timed_out}` |
-| `http_request(method, url[, body[, headers[, timeout_ms]]])` | Plain-HTTP client: `%{status, headers, body}`; `https://` throws (no bundled TLS) |
+| `http_request(method, url[, body[, headers[, timeout_ms]]])` | HTTP/HTTPS client (certificates verified via system OpenSSL): `%{status, headers, body}` |
 | `fs_stat(path)` / `make_dir(path[, parents])` / `rename_file(a, b)` / `copy_file(a, b)` | Filesystem depth; `fs_stat` is `nil` when missing |
 | `utc_offset_min()` / `is_terminal()` | Local UTC offset minutes; stdout is a terminal |
 
-Regex is byte-based, not Unicode-aware (§15). Supported: literals,
+Regex matches by Unicode code point; positions are character positions. Supported: literals,
 `.`, `^`, `$`, classes, `\d\w\s` (and negations), groups `(...)`,
 `(?:...)`, alternation, `* + ? {m,n}` with lazy forms. Backreferences
 and lookaround are rejected with a clear error — they are what makes
@@ -1102,7 +1111,7 @@ implemented; conv stride/padding/dilation, LSTM, and int8 quantized
 export (`export_quantized`/`load_quantized`) are implemented; GPU
 unverified (above).
 
-## 14. Standard library (61 modules, 639 public functions)
+## 14. Standard library (69 modules, 685 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`. Import
@@ -1141,7 +1150,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 639 exported names are exactly the public functions.
+leaked). The 685 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
@@ -1237,6 +1246,56 @@ character and truncate fractional widths, §13.4.)
   `>=`/`<=`/`>`/`<`/exact constraints over the dependency closure,
   highest satisfying version wins, conflicts are errors.
 
+
+## 14A. Expansion wave 1 (comprehensions, defaults, literals, everyday std)
+
+**Comprehensions** use Vela's own words — value first, then clauses:
+
+```vela
+squares := [x * x repeat x in 1 through 10 when x % 2 == 0];
+by_id   := %{u.id: u repeat u in users};
+tags    := #{t repeat u in users repeat t in u.tags};
+```
+
+Clauses nest left to right; each `repeat name in source` may carry a
+`when guard`. Sources iterate exactly like `repeat` (list, range,
+string characters, set members, map `[key, value]` pairs, tensor
+rows); anything else throws. Map keys must be strings; duplicate
+keys are last-wins, like a map literal. A range source over ten
+million values throws instead of exhausting memory.
+
+**Record defaults and spread.** `record User { name: str, role: str := "member" }`
+fills omitted fields from the default, evaluated fresh at each
+construction in the declaring scope and type-checked like a given
+field. `new User{...ada, role: "admin"}` copies ada's fields, then
+explicit fields override; ada is unchanged (the copy is shallow).
+Spreading a different record type, or a map with undeclared fields,
+throws. Shorthand `new Point{x, y}` and `%{x, y}` take values from
+scope names of the same name.
+
+**Literals.** `raw"C:\path"` is a string with literal backslashes —
+no escapes, no interpolation. `0xFF` and `0b1010` are hex and
+binary numbers (underscores may separate digits: `0xFF_FF`,
+`1_000_000`, `1_000.5`); a trailing `n` makes them exact bigints
+(`0x10n`). A bad digit in a hex/binary literal is a parse error.
+
+**Short std imports.** `import "money" as Money;` finds
+`std/money.vel` beside the program, in the working directory, or
+beside the executable. Path imports keep working unchanged.
+
+**Everyday std modules** (69 modules, 685 public functions):
+`money` (exact decimal amount + currency; mixing currencies
+throws, plain fractional amounts are refused), `duration`
+(`parse("1h30m")`, arithmetic, `format`), `validate`
+(email/phone/url/card returning `%{ok, reason}`), `geo`
+(haversine distance, bearing, geohash), `template`
+(`{{name}}` render with optional HTML escaping, `{{{name}}}` raw,
+missing names throw), `diff` (line diff, `show`, checked `apply`),
+`glob` (`*`, `?`, `**` matching and `find`), and `unicode`
+(grapheme clusters for combining marks, variation selectors, skin
+tones, ZWJ sequences and flag pairs; terminal `width`; Latin
+accent `normalize` — honestly not full Unicode segmentation/NFC).
+
 ## 15. Limits and known defects
 
 Normative limits first, then current defects. A defect listed here is a
@@ -1254,7 +1313,7 @@ the broken behaviour.
 | Bitwise | Whole numbers in signed 64-bit range; shifts 0..62; `<<` rejects negative base and overflow; `>>` arithmetic (§4.2) |
 | Strings | UTF-8 by code point for `len`/index/slice/`chars`/`substr`/`reverse`/iteration; invalid bytes are single characters; identifiers ASCII only; case mapping limited to ASCII/Latin-1/Greek/Cyrillic (§7.3) |
 | Canvas | 1..8192 per side, one global canvas, BMP/PPM export (§11) |
-| Regex | Linear-time Thompson NFA (no backtracking hang), byte-based, not Unicode-aware; no backreferences/lookaround |
+| Regex | Linear-time Thompson NFA (no backtracking hang), Unicode code points, character positions; no backreferences/lookaround |
 | Random | `random()` in [0, 1), seeded from OS entropy, no seed API |
 | Time | Built-in `now()` is milliseconds since the epoch; std/time `now_sec()` is true seconds; `cpu_time()` is process seconds |
 | Memory | No language-level limit; `mem_usage()` reports RSS |

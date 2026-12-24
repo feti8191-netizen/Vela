@@ -4,7 +4,37 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
-## Unreleased
+## v1.3.0 — 2026-12-24
+
+The challenge release: a bug swarm hunted every corner, 19 real bugs
+fixed at root cause (nested tensor assignment, regex Unicode,
+deadlocked-task hang, URL encode/parse, record/trait scope leaks,
+impl field clash, enum/trait annotations, qualified `is`, record
+equality, duplicate impl methods, enum payload key leak, internal
+token leaks, interpolation comments, empty-tensor reductions, CSV
+NaN, stack traces, and more), performance work (fib(25) ~22x faster
+measured; bytecode VM is the next milestone toward 100x), and
+expansion wave 1 below.
+
+Expansion wave 1 (2026-12-24 night): a lot of new things, in Vela's
+own words. Gate numbers in the release report.
+
+### Added
+
+- **Comprehensions**: `[x * x repeat x in 1 through 10 when x % 2 == 0]`,
+  map `%{u.id: u repeat u in users}`, set `#{t repeat u in users repeat t in u.tags}`.
+  Multiple clauses, per-clause guards, repeat-identical sources.
+- **Record defaults + spread**: `record User { name: str, role: str := "member" }`,
+  `new User{...ada, role: "admin"}` copy-with-changes (shallow,
+  original untouched, wrong-record spread throws).
+- **Literals**: `raw"C:\path"`, `0xFF`, `0b1010`, `1_000_000`,
+  `0x10n` exact hex bigint.
+- **Shorthand + short imports**: `new Point{x, y}`, `%{x, y}`,
+  `import "money" as Money;`.
+- **Eight std modules** (69 total, 685 public functions): `money`,
+  `duration`, `validate`, `geo`, `template`, `diff`, `glob`,
+  `unicode`. Examples 103–106, audit section 35.
+
 
 Deep session (2026-12-24 evening): no silent wrong answers, round two.
 Probing found real holes the SPEC's own defect list still named, plus

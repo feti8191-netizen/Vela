@@ -1,0 +1,102 @@
+// std/unicode — text as people see it, beyond code points.
+//     import "std/unicode.vel" as U;
+//     U.graphemes("a🇦🇪b")   // ["a", "🇦🇪", "b"] — flag stays together
+//     U.width("你好")         // 4 — wide characters take two cells
+// Honest scope: grapheme joining covers combining marks, variation
+// selectors, skin tones, ZWJ sequences and flag pairs (the common
+// cases), not the full Unicode segmentation tables. normalize()
+// composes common Latin accents (e + combining acute -> é); it is
+// not full NFC for every script.
+
+_cp(ch) ==> ord(ch);
+_is_combining(cp) ==> (cp >= 0x300 and cp <= 0x36F) or
+    (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF) or
+    (cp >= 0x20D0 and cp <= 0x20FF) or (cp >= 0xFE20 and cp <= 0xFE2F);
+_is_variation(cp) ==> (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xE0100 and cp <= 0xE01EF);
+_is_skin_tone(cp) ==> cp >= 0x1F3FB and cp <= 0x1F3FF;
+_is_regional(cp) ==> cp >= 0x1F1E6 and cp <= 0x1F1FF;
+
+// graphemes(s) -> list of user-perceived characters.
+graphemes(s) ==> {
+    when type(s) != "str" { throw "unicode.graphemes: expected text"; }
+    _out <- [];
+    _cur <- "";
+    _regional_open <- false;
+    _join_next <- false;
+    repeat _ch in s {
+        _cpv := _cp(_ch);
+        _attach := _cur != "" and (_join_next or _is_combining(_cpv) or
+            _is_variation(_cpv) or _is_skin_tone(_cpv) or _cpv == 0x200D or
+            (_is_regional(_cpv) and _regional_open));
+        when _attach {
+            _cur <- _cur + _ch;
+        } else {
+            when _cur != "" { push(_out, _cur); }
+            _cur <- _ch;
+            _regional_open <- false;
+        }
+        when _is_regional(_cpv) { _regional_open <- not _regional_open; }
+        _join_next <- _cpv == 0x200D;
+    }
+    when _cur != "" { push(_out, _cur); }
+    -> _out;
+};
+count(s) ==> len(graphemes(s));
+reverse(s) ==> {
+    _parts := graphemes(s);
+    _out <- "";
+    _i <- len(_parts) - 1;
+    until _i < 0 { _out <- _out + _parts[_i]; _i <- _i - 1; }
+    -> _out;
+};
+
+// width(s) -> terminal cells: wide/fullwidth = 2, combining = 0.
+width(s) ==> {
+    when type(s) != "str" { throw "unicode.width: expected text"; }
+    _total <- 0;
+    repeat _ch in s {
+        _cpv := _cp(_ch);
+        when _is_combining(_cpv) or _is_variation(_cpv) or _cpv == 0x200D {
+            // zero width
+        } else when (_cpv >= 0x1100 and _cpv <= 0x115F) or
+                    (_cpv >= 0x2E80 and _cpv <= 0x9FFF) or
+                    (_cpv >= 0xA000 and _cpv <= 0xA4CF) or
+                    (_cpv >= 0xAC00 and _cpv <= 0xD7A3) or
+                    (_cpv >= 0xF900 and _cpv <= 0xFAFF) or
+                    (_cpv >= 0xFE30 and _cpv <= 0xFE6F) or
+                    (_cpv >= 0xFF00 and _cpv <= 0xFF60) or
+                    (_cpv >= 0x1F300 and _cpv <= 0x1FAFF) or
+                    (_cpv >= 0x20000 and _cpv <= 0x3FFFD) {
+            _total <- _total + 2;
+        } else {
+            _total <- _total + 1;
+        }
+    }
+    -> _total;
+};
+
+// normalize(s) — compose base + combining mark for common Latin
+// letters, so "e" + U+0301 and "é" compare equal afterwards.
+normalize(s) ==> {
+    when type(s) != "str" { throw "unicode.normalize: expected text"; }
+    _compose := %{
+        "à": "à", "á": "á", "â": "â", "ã": "ã", "ä": "ä", "å": "å",
+        "è": "è", "é": "é", "ê": "ê", "ë": "ë",
+        "ì": "ì", "í": "í", "î": "î", "ï": "ï",
+        "ò": "ò", "ó": "ó", "ô": "ô", "õ": "õ", "ö": "ö",
+        "ù": "ù", "ú": "ú", "û": "û", "ü": "ü",
+        "ñ": "ñ", "ç": "ç", "ý": "ý", "ÿ": "ÿ",
+        "À": "À", "Á": "Á", "Â": "Â", "Ã": "Ã", "Ä": "Ä", "Å": "Å",
+        "È": "È", "É": "É", "Ê": "Ê", "Ë": "Ë",
+        "Ì": "Ì", "Í": "Í", "Î": "Î", "Ï": "Ï",
+        "Ò": "Ò", "Ó": "Ó", "Ô": "Ô", "Õ": "Õ", "Ö": "Ö",
+        "Ù": "Ù", "Ú": "Ú", "Û": "Û", "Ü": "Ü",
+        "Ñ": "Ñ", "Ç": "Ç"
+    };
+    _out <- "";
+    repeat _g in graphemes(s) {
+        when has(_compose, _g) { _out <- _out + _compose[_g]; }
+        else { _out <- _out + _g; }
+    }
+    -> _out;
+};

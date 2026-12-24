@@ -1,5 +1,5 @@
 // =====================================================================
-// Vela std smoke + behaviour suite — all 61 std modules, exercised.
+// Vela std smoke + behaviour suite — all 69 std modules, exercised.
 //
 // WHY THIS FILE EXISTS
 // This file used to only IMPORT each module and print how many names
@@ -662,6 +662,36 @@ import "std/gui.vel" as GuiModule;
 check("gui: window is a function", type(GuiModule.window) == "fn");
 done("gui", GuiModule);
 
-// Every one of the 61 modules must have been exercised above.
-check("std_all: all 61 modules exercised", modules_done == 61);
+
+import "std/money.vel" as MoneyModule;
+check("money: exact", MoneyModule.format(MoneyModule.add(
+    MoneyModule.of("12.30", "AED"), MoneyModule.of("0.70", "AED"))) == "13.00 AED");
+done("money", MoneyModule);
+import "std/duration.vel" as DurationModule;
+check("duration: parse/format", DurationModule.format(DurationModule.parse("1h30m")) == "1h 30m");
+done("duration", DurationModule);
+import "std/validate.vel" as ValidateModule;
+check("validate: email/card", ValidateModule.email("a@b.co").ok and
+      ValidateModule.card("4242424242424242").ok);
+done("validate", ValidateModule);
+import "std/geo.vel" as GeoModule;
+check("geo: geohash", len(GeoModule.geohash(25.2, 55.27, 6)) == 6);
+done("geo", GeoModule);
+import "std/template.vel" as TemplateModule;
+check("template: render", TemplateModule.render("Hi {{n}}", %{n: "Ada"}) == "Hi Ada");
+done("template", TemplateModule);
+import "std/diff.vel" as DiffModule;
+check("diff: apply", DiffModule.apply("a\nb", DiffModule.lines("a\nb", "a\nc")) == "a\nc");
+done("diff", DiffModule);
+import "std/glob.vel" as GlobModule;
+check("glob: matches/find", GlobModule.matches("**/*.vel", "a/b.vel") and
+      len(GlobModule.find("std/glob.vel")) == 1);
+done("glob", GlobModule);
+import "std/unicode.vel" as UnicodeModule;
+check("unicode: graphemes/width", UnicodeModule.count("a🇦🇪b") == 3 and
+      UnicodeModule.width("你好") == 4);
+done("unicode", UnicodeModule);
+
+// Every one of the 69 modules must have been exercised above.
+check("std_all: all 69 modules exercised", modules_done == 69);
 print("std_all:", passed, "checks passed across", modules_done, "modules");

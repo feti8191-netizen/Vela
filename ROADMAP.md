@@ -7,14 +7,14 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 
 ## Status snapshot (2026-12-23)
 
-- Version **1.2.0** (`./vela --version`). "1.x" means the language in the
+- Version **1.3.0** (`./vela --version`). "1.x" means the language in the
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
 - **98/98 numbered examples pass** (01–65 language/std, 70–80 art,
   81–93 tensors/AI, 94–102 tools/apps/exact numbers, plus a helper module), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **61 standard-library modules** in `std/` — 639 public functions,
+- **69 standard-library modules** in `std/` — 685 public functions,
   each module header documenting its contract (bad input throws a
   named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.
@@ -73,10 +73,10 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   executable (so `std/` works from any project folder).
 - **Builtins** — collections, strings (UTF-8 aware), math, JSON, regex,
   hex/base64, files, environment, and process execution (`run(...)`).
-- **Standard library** — 61 modules in `std/`, including web, gui,
+- **Standard library** — 69 modules in `std/`, including web, gui,
   term, csv, date,
-  hash, url, log, cli, test, stream, fs, regex, and http (plain
-  HTTP; https needs TLS and errors honestly).
+  hash, url, log, cli, test, stream, fs, regex, and http
+  (cert-verified HTTPS and downloads shipped 2026-12-23).
 - **Visual art** — `draw W by H { … }` / `canvas`, shapes, gradients,
   deterministic `noise`, `save_art` → BMP/PPM.
 
@@ -125,10 +125,10 @@ checkable, and the examples staying green is a condition of every item.
    bad escapes, wrong arities) exit 1 with a readable error — never a
    segfault, hang, or silent wrong answer.
 4. **Clean up stale in-repo pointers.**
-   Acceptance: examples 38–41 no longer advertise the removed
-   `vela build` command in their headers/names, and docs, examples, and
-   SPEC tell the same story. (Headers fixed 2026-12-21; the historical
-   `codegen` filenames remain — renaming them is the open part.)
+   Acceptance: docs, examples, and SPEC tell the same story about
+   `vela build` (standalone app packaging shipped 2026-12-23).
+   (Headers fixed 2026-12-21; the historical `codegen` filenames
+   remain — renaming them is the open part.)
 5. **SPEC accuracy vs implementation.**
    Acceptance: SPEC covers everything the interpreter does (match,
    records, enums, traits, destructuring, interpolation, modules, std
@@ -142,7 +142,7 @@ checkable, and the examples staying green is a condition of every item.
    listed in the README/TUTORIAL; no undocumented module surface.
    (Largely met by the 2026-12-21 std lock-in: scenario suites cover
    every public function in real programs, and README/TUTORIAL/SPEC
-   list all 639. The standing part is keeping new functions to the
+   list all 685. The standing part is keeping new functions to the
    same bar.)
 7. **Import ergonomics.** Done 2026-12-22: resolution is importing
    file's folder → working directory → `VELA_PATH` → beside the `vela`
@@ -162,8 +162,10 @@ checkable, and the examples staying green is a condition of every item.
    VM is the milestone that lifts it. Acceptance: same language, same
    examples green, measured speedup on the committed benchmarks. This is
    still interpretation — it does not reopen native compilation.
-10. **Tooling.** Formatter and `vela check` shipped; editor/LSP support remains. Acceptance: each tool runs on the
-    full examples tree and reports cleanly.
+10. **Tooling depth.** Formatter, `vela check`, LSP, debugger, and
+    profiler shipped 2026-12-23; deepen them (LSP completion/rename,
+    module-aware debugging, AST-level formatting). Acceptance: each
+    tool runs on the full examples tree and reports cleanly.
 11. **Windows-native build.** Remove or shim the POSIX-only APIs.
     Acceptance: builds and passes the examples on native Windows, not
     only WSL.
@@ -175,7 +177,7 @@ checkable, and the examples staying green is a condition of every item.
 
 | Item | Decision |
 |------|----------|
-| `vela build` / native compile step | **Removed** — Vela is interpreted by design. `./vela build …` is an error, not a hidden feature. |
+| Native compile step | Not planned — Vela is interpreted by design. `vela build` packages a standalone app (interpreter + program, shipped 2026-12-23); it is not native compilation. |
 | GPU programming | Deferred by the user (2026-12-23); an OpenCL backend exists behind `tensor(..., "gpu")` but GPU execution is **unverified on GPU hardware** — never claim it works until it runs there |
 
 ## Not yet (undecided — trigger in parentheses)
@@ -191,8 +193,9 @@ checkable, and the examples staying green is a condition of every item.
 
 ## Honest limits (today)
 
-- Interpreted tree-walking: no compile-to-binary step, and performance is
-  bounded accordingly until the bytecode VM lands.
+- Interpreted tree-walking: `vela build` packages a standalone app but
+  does not compile to native code; performance is bounded accordingly
+  until the bytecode VM lands.
 - Cooperative tasks + timer event loop only; no preemptive parallel threads.
 - No hosted registry or FFI yet. Formatter, profiler, LSP, debugger,
   local packages with registry solving, and HTTPS shipped 2026-12-23.

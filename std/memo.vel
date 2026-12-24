@@ -19,12 +19,20 @@ empty() ==> %{};
 
 // has_key(m, k) — true when k has been stored, even if the
 //   stored value is nil.
-has_key(m, k) ==> has(m, k);
+has_key(m, k) ==> {
+    when not (k is str) {
+        throw "memo.has_key: key must be text, got " + type(k);
+    }
+    -> has(m, k);
+};
 
 // get(m, k, fallback) — the stored value, or fallback (default
 //   nil) when k was never stored. Note get alone cannot tell
 //   "stored nil" from "missing"; has_key can.
 get(m, k, fallback := nil) ==> {
+    when not (k is str) {
+        throw "memo.get: key must be text, got " + type(k);
+    }
     when has(m, k) { -> m[k]; }
     else { -> fallback; }
 };
@@ -32,6 +40,9 @@ get(m, k, fallback := nil) ==> {
 // set(m, k, v) — store v under k, replacing any old value.
 //   Mutates and returns m, for chaining.
 set(m, k, v) ==> {
+    when not (k is str) {
+        throw "memo.set: key must be text, got " + type(k);
+    }
     m[k] <- v;
     -> m;
 };
@@ -42,6 +53,9 @@ set(m, k, v) ==> {
 //   stored, so a later call retries instead of caching a failure.
 //   Throws when f is not a function.
 get_or(m, k, f) ==> {
+    when not (k is str) {
+        throw "memo.get_or: key must be text, got " + type(k);
+    }
     when not (f is function) {
         throw "get_or expects a function to compute the value, got " +
               str(f);

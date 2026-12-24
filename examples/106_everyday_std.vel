@@ -1,0 +1,33 @@
+// The everyday std wave: money, duration, validate, geo, template,
+// diff, glob, unicode — small modules for real programs.
+
+import "money" as Money;
+import "duration" as Dur;
+import "validate" as V;
+import "geo" as Geo;
+import "template" as T;
+import "diff" as Diff;
+import "glob" as Glob;
+import "unicode" as U;
+
+price := Money.of("12.30", "AED");
+print(Money.format(Money.add(price, Money.of("0.70", "AED"))));  // 13.00 AED
+
+trip := Dur.parse("1h30m");
+print(Dur.format(Dur.add(trip, Dur.minutes(15))));                // 1h 45m
+
+print(V.email("ada@example.com").ok);                             // true
+print(V.email("nope").reason);                                    // email needs exactly one @
+print(V.card("4242 4242 4242 4242").ok);                          // true
+
+print(floor(Geo.distance_km(25.2048, 55.2708, 24.7136, 46.6753)));  // Dubai -> Riyadh km
+print(Geo.geohash(25.2048, 55.2708, 6));
+
+print(T.render("Hi {{name}}", %{name: "Ada"}));
+d := Diff.lines("a\nb\nc", "a\nx\nc");
+print(Diff.show(d));
+print(Diff.apply("a\nb\nc", d) == "a\nx\nc");
+
+print(Glob.matches("src/**/*.vel", "src/deep/main.vel"));         // true
+print(U.graphemes("a🇦🇪b"));                                      // flag stays one
+print(U.width("你好"));                                            // 4

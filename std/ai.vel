@@ -1762,9 +1762,12 @@ load_optimizer(optimizer, path) ==> {
 
 _ai_missing(v) ==> {
     when v == nil { -> true; }
+    when v is num { -> not _ai_finite(v); }
     when v is str {
         _ai_s := lower(trim(v));
-        -> contains(["", "na", "n/a", "null", "none", "?", "-"], _ai_s);
+        -> contains(["", "na", "n/a", "null", "none", "?", "-",
+                     "nan", "inf", "+inf", "-inf", "infinity",
+                     "+infinity", "-infinity"], _ai_s);
     }
     -> false;
 };
@@ -1772,7 +1775,11 @@ _ai_missing(v) ==> {
 _ai_number_or_nil(v) ==> {
     when v is num { when _ai_finite(v) { -> v; } -> nil; }
     when v is bool { when v { -> 1; } -> 0; }
-    when v is str { -> try_num(trim(v)); }
+    when v is str {
+        _ai_parsed := try_num(trim(v));
+        when _ai_parsed == nil or not _ai_finite(_ai_parsed) { -> nil; }
+        -> _ai_parsed;
+    }
     -> nil;
 };
 

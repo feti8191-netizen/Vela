@@ -1,0 +1,94 @@
+// std/validate — check user input, with reasons, not just true/false.
+//     import "std/validate.vel" as V;
+//     r := V.email("ada@example.com");
+//     when not r.ok { print(r.reason); }
+// Every check returns %{ok: bool, reason: str} (reason "" when ok).
+// These are shape checks for forms, not proof an address exists.
+
+_ok() ==> %{ok: true, reason: ""};
+_bad(why) ==> %{ok: false, reason: why};
+
+email(s) ==> {
+    when type(s) != "str" { -> _bad("email must be text"); }
+    _s := trim(s);
+    _parts := split(_s, "@");
+    when len(_parts) != 2 { -> _bad("email needs exactly one @"); }
+    when _parts[0] == "" { -> _bad("email is missing the part before @"); }
+    when contains(_s, " ") { -> _bad("email cannot contain spaces"); }
+    _domain := _parts[1];
+    when not contains(_domain, ".") { -> _bad("email domain needs a dot, like example.com"); }
+    when starts_with(_domain, ".") or ends_with(_domain, ".") {
+        -> _bad("email domain cannot start or end with a dot");
+    }
+    _labels := split(_domain, ".");
+    repeat _label in _labels {
+        when _label == "" { -> _bad("email domain has an empty part between dots"); }
+    }
+    when len(_labels[len(_labels) - 1]) < 2 { -> _bad("email ending is too short"); }
+    -> _ok();
+};
+
+// phone(s) — digits, spaces, +, -, ( ) allowed; 7..15 digits (E.164 max).
+phone(s) ==> {
+    when type(s) != "str" { -> _bad("phone must be text"); }
+    _digits <- 0;
+    _i <- 0;
+    repeat _ch in trim(s) {
+        when _ch >= "0" and _ch <= "9" { _digits <- _digits + 1; }
+        else when _ch == "+" and _i == 0 { }
+        else when _ch == " " or _ch == "-" or _ch == "(" or _ch == ")" { }
+        else { -> _bad("phone contains unexpected character \"" + _ch + "\""); }
+        _i <- _i + 1;
+    }
+    when _digits < 7 { -> _bad("phone needs at least 7 digits"); }
+    when _digits > 15 { -> _bad("phone has more than 15 digits"); }
+    -> _ok();
+};
+
+url(s) ==> {
+    when type(s) != "str" { -> _bad("url must be text"); }
+    _s := trim(s);
+    _rest := match {
+        starts_with(_s, "https://") => substr(_s, 8, len(_s) - 8),
+        starts_with(_s, "http://") => substr(_s, 7, len(_s) - 7),
+        _ => ""
+    };
+    when _rest == "" { -> _bad("url must start with http:// or https://"); }
+    when contains(_s, " ") { -> _bad("url cannot contain spaces"); }
+    _host := split(split(_rest, "/")[0], ":")[0];
+    when _host == "" { -> _bad("url is missing a host"); }
+    when _host != "localhost" and not contains(_host, ".") {
+        -> _bad("url host needs a dot, like example.com");
+    }
+    -> _ok();
+};
+
+// card(s) — 13..19 digits passing the Luhn checksum. Shape only:
+// a passing number is not proof the card exists or has funds.
+card(s) ==> {
+    when type(s) != "str" { -> _bad("card must be text"); }
+    _digits <- "";
+    repeat _ch in s {
+        when _ch >= "0" and _ch <= "9" { _digits <- _digits + _ch; }
+        else when _ch == " " or _ch == "-" { }
+        else { -> _bad("card contains unexpected character \"" + _ch + "\""); }
+    }
+    when len(_digits) < 13 or len(_digits) > 19 {
+        -> _bad("card needs 13 to 19 digits, got " + str(len(_digits)));
+    }
+    _sum <- 0;
+    _double <- false;
+    _i <- len(_digits) - 1;
+    until _i < 0 {
+        _d <- num(_digits[_i]);
+        when _double {
+            _d <- _d * 2;
+            when _d > 9 { _d <- _d - 9; }
+        }
+        _sum <- _sum + _d;
+        _double <- not _double;
+        _i <- _i - 1;
+    }
+    when _sum % 10 != 0 { -> _bad("card number fails the checksum — check for a typo"); }
+    -> _ok();
+};

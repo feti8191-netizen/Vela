@@ -1,0 +1,18 @@
+// Raw strings, hex/binary/underscore literals, shorthand, short imports.
+
+path := raw"C:\Users\feti\Vela";
+pattern := raw"\d+\.\d+";
+print(path);
+print(pattern);
+
+print(0xFF);                          // 255
+print(0b1010);                        // 10
+print(1_000_000);                     // 1000000
+print(0xFF_FF);                       // 65535
+print(0x10n + 1n);                    // 17, exact bigint
+
+x := 7; y := 8;
+print(%{x, y});                       // shorthand map
+
+import "money" as Money;              // short std import
+print(Money.format(Money.of("12.30", "AED")));

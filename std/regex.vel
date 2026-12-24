@@ -8,7 +8,8 @@
 // The engine is a linear-time NFA: no pattern, however evil, can
 // backtrack and hang your program. Backreferences and lookaround
 // are rejected with a clear error for exactly that reason.
-// Matching is byte-based. Pattern always comes first.
+// Matching is by Unicode character; positions are character positions.
+// Pattern always comes first.
 
 _re_match := re_match;
 _re_find := re_find;

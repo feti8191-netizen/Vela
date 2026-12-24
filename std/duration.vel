@@ -1,0 +1,95 @@
+// std/duration — lengths of time without date confusion.
+//     import "std/duration.vel" as Dur;
+//     d := Dur.parse("1h30m");        // 5400 seconds
+//     print(Dur.format(d));           // "1h 30m"
+//     print(Dur.add(d, Dur.minutes(15)).seconds);
+// A duration is a map %{seconds: n}; seconds may be fractional.
+
+_dur_check(d) ==> {
+    when type(d) != "map" or not has(d, "__duration") {
+        throw "duration: expected a duration from Dur.parse or Dur.minutes(...)";
+    }
+    -> d;
+};
+_of_seconds(n) ==> %{__duration: true, seconds: n};
+
+seconds(n) ==> { when type(n) != "num" { throw "duration.seconds: expected a number"; } -> _of_seconds(n); };
+minutes(n) ==> seconds(n * 60);
+hours(n) ==> seconds(n * 3600);
+days(n) ==> seconds(n * 86400);
+weeks(n) ==> seconds(n * 604800);
+
+// parse("1h30m"), parse("2d 4h"), parse("90s"), parse("1.5h").
+// Units: w d h m s. Anything else throws naming the bad part.
+parse(text) ==> {
+    when type(text) != "str" or trim(text) == "" {
+        throw "duration.parse: expected text like \"1h30m\"";
+    }
+    _s := trim(text);
+    _total <- 0;
+    _i <- 0;
+    _seen <- false;
+    until _i >= len(_s) {
+        until _i >= len(_s) or _s[_i] != " " { _i <- _i + 1; }
+        when _i >= len(_s) { bail; }
+        _start := _i;
+        until _i >= len(_s) or not ((_s[_i] >= "0" and _s[_i] <= "9") or _s[_i] == ".") {
+            _i <- _i + 1;
+        }
+        when _start == _i {
+            throw "duration.parse: expected a number at \"" + substr(_s, _i, len(_s) - _i) +
+                  "\" in \"" + text + "\"";
+        }
+        _num := num(substr(_s, _start, _i - _start));
+        when _i >= len(_s) {
+            throw "duration.parse: missing unit after " + str(_num) + " in \"" + text +
+                  "\" — use w, d, h, m or s";
+        }
+        _unit := _s[_i];
+        _i <- _i + 1;
+        _mult := match _unit {
+            "w" => 604800, "d" => 86400, "h" => 3600, "m" => 60, "s" => 1,
+            _ => -1
+        };
+        when _mult < 0 {
+            throw "duration.parse: unknown unit \"" + _unit + "\" in \"" + text +
+                  "\" — use w, d, h, m or s";
+        }
+        _total <- _total + _num * _mult;
+        _seen <- true;
+    }
+    when not _seen { throw "duration.parse: expected text like \"1h30m\""; }
+    -> _of_seconds(_total);
+};
+
+total_seconds(d) ==> _dur_check(d).seconds;
+total_minutes(d) ==> _dur_check(d).seconds / 60;
+total_hours(d) ==> _dur_check(d).seconds / 3600;
+add(a, b) ==> _of_seconds(_dur_check(a).seconds + _dur_check(b).seconds);
+sub(a, b) ==> _of_seconds(_dur_check(a).seconds - _dur_check(b).seconds);
+times(d, k) ==> {
+    when type(k) != "num" { throw "duration.times: multiplier must be a number"; }
+    -> _of_seconds(_dur_check(d).seconds * k);
+};
+compare(a, b) ==> {
+    _x := _dur_check(a).seconds; _y := _dur_check(b).seconds;
+    -> match { _x < _y => -1, _x > _y => 1, _ => 0 };
+};
+// format(d) -> "1h 30m", "2d 4h", "45s", "0s". Largest two units.
+format(d) ==> {
+    _sec <- _dur_check(d).seconds;
+    _sign <- "";
+    when _sec < 0 { _sign := "-"; _sec <- -_sec; }
+    when _sec == 0 { -> "0s"; }
+    _units := [["w", 604800], ["d", 86400], ["h", 3600], ["m", 60], ["s", 1]];
+    _parts <- [];
+    repeat _u in _units {
+        when _sec >= _u[1] and len(_parts) < 2 {
+            _n := floor(_sec / _u[1]);
+            push(_parts, str(_n) + _u[0]);
+            _sec <- _sec - _n * _u[1];
+        }
+    }
+    when len(_parts) == 0 { push(_parts, str(_sec) + "s"); }
+    -> _sign + join(_parts, " ");
+};

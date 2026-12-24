@@ -1,0 +1,77 @@
+// std/money — exact money: decimal amount + currency code.
+//     import "std/money.vel" as Money;
+//     price := Money.of("12.30", "AED");
+//     total := Money.add(price, Money.of("0.70", "AED"));  // 13.00 AED
+// Adding different currencies throws — convert explicitly first.
+// Amounts are exact decimals, never floats, so 0.1 + 0.2 is 0.3.
+
+_money_check(m) ==> {
+    when type(m) != "map" or not has(m, "__money") {
+        throw "money: expected a money value from Money.of(amount, currency)";
+    }
+    -> m;
+};
+_money_currency(c) ==> {
+    when type(c) != "str" or len(trim(c)) != 3 {
+        throw "money.of: currency must be a 3-letter code like \"AED\", got " + str(c);
+    }
+    _up := upper(trim(c));
+    repeat _ch in _up {
+        when _ch < "A" or _ch > "Z" {
+            throw "money.of: currency must be letters only, got " + str(c);
+        }
+    }
+    -> _up;
+};
+
+// of(amount, currency) — amount is text ("12.30"), a decimal, or a
+// whole number. Plain fractional numbers are refused: they may
+// already carry float error, so write the amount as text.
+of(amount, currency) ==> {
+    _cur := _money_currency(currency);
+    _amt <- nil;
+    when type(amount) == "str" { _amt <- decimal(amount); }
+    else when type(amount) == "decimal" { _amt <- amount; }
+    else when type(amount) == "num" and amount == floor(amount) {
+        _amt <- decimal(str(amount));
+    } else {
+        throw "money.of: amount must be text like \"12.30\" or a decimal, got " + type(amount);
+    }
+    -> %{__money: true, amount: _amt, currency: _cur};
+};
+zero(currency) ==> of("0.00", currency);
+is_money(m) ==> type(m) == "map" and has(m, "__money");
+amount(m) ==> _money_check(m).amount;
+currency(m) ==> _money_check(m).currency;
+
+_money_pair(a, b) ==> {
+    _money_check(a); _money_check(b);
+    when a.currency != b.currency {
+        throw "money: cannot combine " + a.currency + " with " + b.currency +
+              " — convert one of them first";
+    }
+    -> true;
+};
+add(a, b) ==> { _money_pair(a, b); -> of(a.amount + b.amount, a.currency); };
+sub(a, b) ==> { _money_pair(a, b); -> of(a.amount - b.amount, a.currency); };
+// times(m, k) — scale by a whole number or decimal (tax, quantity).
+times(m, k) ==> {
+    _money_check(m);
+    when type(k) != "num" and type(k) != "decimal" {
+        throw "money.times: multiplier must be a number, got " + type(k);
+    }
+    -> of(m.amount * k, m.currency);
+};
+// compare(a, b) -> -1, 0 or 1. Same currency only.
+compare(a, b) ==> {
+    _money_pair(a, b);
+    -> match { a.amount < b.amount => -1, a.amount > b.amount => 1, _ => 0 };
+};
+is_zero(m) ==> _money_check(m).amount == 0d;
+// round(m, places := 2) — half-even, like decimal_round.
+round(m, places := 2) ==> {
+    _money_check(m);
+    -> of(decimal_round(m.amount, places), m.currency);
+};
+// format(m) -> "12.30 AED"
+format(m) ==> { _money_check(m); -> str(m.amount) + " " + m.currency; };

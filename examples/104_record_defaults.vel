@@ -1,0 +1,23 @@
+// Record defaults and copy-with-changes spread.
+// A field with := gets its default when construction omits it.
+// new User{...ada, role: "admin"} copies ada and overrides role;
+// ada itself never changes.
+
+record User {
+    name: str,
+    role: str := "member",
+    active: bool := true,
+    greet() ==> "Hi " + self.name + " (" + self.role + ")"
+}
+
+ada := new User{name: "Ada"};
+print(ada.greet());                   // Hi Ada (member)
+
+boss := new User{...ada, role: "admin"};
+print(boss.greet(), ada.role);        // Hi Ada (admin) member
+
+record Point { x: num := 0, y: num := 0 }
+origin := new Point{};
+x := 3; y := 4;
+p := new Point{x, y};                 // shorthand: fields from scope
+print(origin, p);
