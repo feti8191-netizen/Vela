@@ -2,7 +2,7 @@
 
 Vela is an **interpreted**, dynamically typed language with its own syntax.
 This document is the topical reference for the language as implemented by
-`vela.cpp` (version `Vela 1.3.0`): lexical structure, values, bindings,
+`vela.cpp` (version `Vela 1.3.1`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
 the 192 built-in functions, the 58-module standard library, and known
@@ -580,8 +580,9 @@ p.x <- 10;              // typed field assignment
 ```
 
 - Construction `new Point{...}` requires exactly the declared fields: a
-  missing, unknown, duplicate, or wrongly-typed field is a runtime error.
-  There are no field defaults.
+  missing (without a default, §14A), unknown, duplicate, or
+  wrongly-typed field is a runtime error. Fields may declare defaults
+  (`role: str := "member"`, §14A).
 - Records have a fixed shape and dot-access only: reading or writing an
   undeclared field throws and lists the real fields; `p["x"]` throws;
   `p?.nope` still gives `nil`. Assigning a declared field checks its type.
@@ -601,11 +602,12 @@ p.x <- 10;              // typed field assignment
 ### 8.2 Forged shapes (known limit)
 
 Sets, records, and enum payloads are represented internally as maps with
-marker keys (`__set`, `__record`, `__tag`/`__enum`), and those keys are not
-reserved. A hand-written map such as `%{__set: true, "num\u001f1": 1}` is
-indistinguishable from a real set, and a user map that happens to contain
-a `__set` key silently becomes a set (losing data in printing, `len`, and
-iteration). Do not use `__`-prefixed keys in your own maps (§15).
+marker keys (`__set`, `__record`, `__tag`/`__enum`) carrying unforgeable
+tokens. A hand-written map such as `%{__set: true, "a": 1}` — including
+one parsed from JSON — stays a plain map: it prints as a map, `len`
+counts both keys, and it is not a set. Marker keys are hidden from
+printing, `keys`, and iteration on real sets/records/enums. Still avoid
+`__`-prefixed keys in your own maps; they are reserved for the runtime.
 
 ### 8.3 Enums
 
@@ -728,7 +730,8 @@ import { head, tail } from "std/list.vel"; // selective; missing export throws
   names.
 - A module's scope is a child of the globals: built-ins are visible, the
   importer's locals are not. There is no export keyword; every top-level
-  name except `__`-prefixed ones is exported.
+  name except `_`-prefixed ones is exported (`_`-names are private to
+  their module in namespace, selective, and bare imports alike).
 - Plain `import "path";` injects exports into the current scope as
   immutable names, silently overwriting existing names (importing std/list
   overwrites a user's `head`). `import "path" as Name;` binds a plain
@@ -837,7 +840,7 @@ Full signatures are in §13.9.
 ./vela file.vel [args...]   run a program; args() returns the args
 ./vela file.vel -- args     args after -- may start with '-'
 ./vela --tokens file.vel    dump line + lexeme per token
-./vela --version            (also -V) prints "Vela 1.3.0"
+./vela --version            (also -V) prints "Vela 1.3.1"
 ./vela --help               (also -h)
 ```
 
@@ -888,6 +891,7 @@ expectation.
 | `getenv(name)` | Environment variable, or `nil` if unset |
 | `setenv(name, value)` | Set an environment variable |
 | `cwd()` | Current working directory |
+| `script_dir()` | Folder holding the main program (built app: folder holding the executable) — for assets beside the program |
 | `chdir(path)` | Change working directory |
 | `run(cmd)` | Run via shell; returns `%{status, stdout}` with stderr merged into stdout |
 
@@ -934,14 +938,14 @@ All indexes/lengths are in characters (§2.3).
 | `substr(s, start, len)` | Character-based, clamps; negative start counts from the end; fractional length truncates |
 | `find(s, sub)` | Character index of first match, or -1 |
 | `index_of(s, sub)` / `index_of(xs, v)` | Character index, or array index by deep equality; -1 if absent |
-| `contains(x, v)` | Array membership, substring, map key, or set membership; **not** ranges |
+| `contains(x, v)` | Array membership, substring, map key, set membership, range membership, or tensor element — agrees with `in` |
 | `starts_with(s, prefix)` / `ends_with(s, suffix)` | Bool |
 | `replace(s, from, to)` | Empty `from` is a no-op |
 | `trim(s)` | Strip surrounding whitespace |
 | `chars(s)` | Array of one-character strings |
 | `pad_left(s, width[, fill])` / `pad_right(s, width[, fill])` | Character width (fraction truncates); multi-char fill is truncated |
 | `re_match(pattern, text)` | Linear-time regex **search** (not full match); bool. No pattern can hang: the engine is a Thompson NFA, not backtracking |
-| `re_find(pattern, text)` | `%{text, start, end, groups}` or `nil` (byte offsets) |
+| `re_find(pattern, text)` | `%{text, start, end, groups}` or `nil` (character positions) |
 | `re_groups(pattern, text)` | `[whole, g1, ...]` or `nil`; unmatched groups are `nil` |
 | `re_find_all(pattern, text)` | All match strings |
 | `re_split(pattern, text)` | Pieces split on matches |
@@ -968,7 +972,7 @@ backtracking engines hang.
 |-----------|-----------|
 | `push(xs, v)` | Mutates `xs`; returns `nil` |
 | `pop(xs)` | Removes/returns last element; throws on empty |
-| `keys(m)` / `values(m)` / `has(m, k)` | Map only; leak marker keys on sets/records/enums (§15) |
+| `keys(m)` / `values(m)` / `has(m, k)` | Map only; internal marker keys on sets/records/enums are hidden |
 | `sum(xs)` | Sum of numbers |
 | `map(xs, f)` / `filter(xs, f)` | New array; callback gets one argument |
 | `reduce(xs, f, init)` | Callback gets accumulator and item |
@@ -1070,14 +1074,14 @@ development machine has no GPU; with no OpenCL driver, requesting
 `"gpu"` throws What happened / How to fix guidance and never
 silently computes on CPU. Mixing devices in one operation throws.
 
-**AI (`std/ai.vel`, 166 functions).** Reverse-mode autograd over
+**AI (`std/ai.vel`, 169 functions).** Reverse-mode autograd over
 variables (`AI.variable` owns a copy of its numbers; `AI.constant`
 never requires grad; `AI.backward(loss, keep_graph)` on a scalar
 loss — a second backward on a consumed graph throws instead of
 corrupting gradients; `AI.detach`/`AI.without_grad`/`AI.freeze`
 stop gradients). Layers: linear/sequential/mlp (activation + init
 choices), dropout, batch_norm (running stats checkpointed),
-layer_norm, embedding, conv2d (stride 1, no padding, im2col),
+layer_norm, embedding, conv2d (stride/padding/dilation, im2col),
 max_pool2d, flatten, multi-head attention, transformer_block,
 tiny_gpt, rnn/gru, custom `AI.layer(params, forward)`;
 train/eval mode with `AI.predict_model` (eval + no-grad + restore).
@@ -1111,13 +1115,30 @@ implemented; conv stride/padding/dilation, LSTM, and int8 quantized
 export (`export_quantized`/`load_quantized`) are implemented; GPU
 unverified (above).
 
+### 13.11 Low-level natives behind std wrappers (internal)
+
+These registered natives exist so std modules can be written in Vela.
+They are **not** the stable public API — use the std wrapper named
+beside each group; signatures may change with the wrapper.
+
+| Natives | Public wrapper |
+|---------|----------------|
+| `gui_open gui_close gui_exists gui_widget gui_pack gui_click gui_get_text gui_set_text gui_get_value gui_set_value gui_canvas_clear gui_canvas_draw gui_canvas_text gui_after gui_mainloop gui_update gui_style` | `std/gui.vel` `window` |
+| `sqlite_open sqlite_exec sqlite_close` | `std/sqlite.vel` `open`/`exec`/`query`/`close` |
+| `spawn_task run_tasks task_done task_result yield_task chan_send chan_recv chan_len` | `std/task.vel` |
+| `http_serve` | `std/web.vel` `site.serve` |
+| `profile_start profile_stop` | `--profile` flag |
+| `read_key term_size write_out` | `std/term.vel` |
+| `byte_len canonical_path fs_is_link fs_remove_tree` | `std/fs.vel` / `std/path.vel` helpers |
+
 ## 14. Standard library (69 modules, 685 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
-path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`. Import
-resolution depends on the importing file's directory and the working
-directory, so std is reachable only when `std/` sits next to your program
-or you run from the repo root. Each module file opens with a header that
+path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`, or by
+short name, `import "list" as L;`. Resolution (§9): beside the importing
+file, then the working directory, then each `VELA_PATH` folder, then
+beside the `vela` executable — so `std/` is found from any folder while
+it sits next to the binary; no copying and no repo-root requirement. Each module file opens with a header that
 is the detailed contract for its functions (arguments, returns, what
 throws, what mutates); this section is the map, the headers are the
 territory.
@@ -1155,7 +1176,7 @@ leaked). The 685 exported names are exactly the public functions.
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
 | `std/ai.vel` | abs_act accuracy adam add add_noise apply_minmax apply_recipe apply_standardizer attention_layer backward bag_of_words batch_norm batches best_threshold binary_cross_entropy blobs build_vocab check_finite checkpoint_info circles class_weights classification_metrics clip_act clip_grad_norm clip_grads clone concat_vars confusion constant conv2d cosine_schedule count_params cross_entropy cross_validate data_loader dataset_from_function dataset_from_lists dataset_from_records decode_ids describe_data detach div dropout early_stopper embedding embedding_lookup export_quantized encode_tokens eval_mode exp_act find_lr fit_minmax fit_recipe fit_standardizer flatten_layer flip_images folds forward_no_grad freeze gather_rows gelu gelu_layer generate_gpt generate_text grad gradcheck gru_layer he huber is_variable knn_predict l2_penalty layer layer_norm leaky_relu linear load load_csv load_json load_jsonl load_optimizer load_pgm load_ppm load_state load_text load_weights load_quantized log_act log_loss log_softmax lr_scheduler lstm_layer mae matmul max_pool2d mean_all mean_axis mlp moons mse mul neg oversample pad_sequences params_of parse_csv parse_csv_records permute power predict predict_model probabilities read_table regression_metrics relu relu_layer report reshape resume rnn_layer roc_auc sample save save_weights scaled_dot_product_attention sequential sgd sigmoid sigmoid_layer silu slice_axis slice_rows softmax split_by_group split_by_time split_data split_rows sqrt_act state_of std_axis stratified_split sub sum_all sum_axis summary tanh_act tanh_layer text_dataset tfidf tiny_gpt tokenize_words train train_batches train_mode train_model trainable_params transform_csv transform_records transformer_block transpose unfreeze value var_axis variable warmup_schedule where_var without_grad xavier zero_grad | Autograd + neural nets (§13.10). Variables are maps with `value`/`grad`; bad shapes/labels/loss inputs throw named errors |
-| `std/tensor.vel` | `shape_text describe is_square diag trace normalize normalize_rows standardize cosine distance column one_hot all_close` | Friendly tensor helpers; inputs never changed |
+| `std/tensor.vel` | `shape_text describe is_square diag trace normalize normalize_rows standardize cosine distance column one_hot all_close l2_norm` | Friendly tensor helpers; inputs never changed |
 | `std/csv.vel` | `parse parse_rows stringify stringify_rows read read_rows write write_rows` | Quoted fields, CRLF, BOM; ragged rows throw naming the line |
 | `std/date.vel` | `is_leap days_in_month from_epoch to_epoch now_parts today iso parse_iso format add_days add_months diff_days weekday day_of_year` | Civil-date math, UTC + explicit offset; invalid dates throw |
 | `std/hash.vel` | `sha256 sha256_file hmac_sha256 pbkdf2_sha256 matches random_bytes token uuid` | Digests, constant-time compare, secure tokens |
@@ -1204,6 +1225,27 @@ leaked). The 685 exported names are exactly the public functions.
 | `std/time.vel` | `now_sec sleep_ms sleep_sec` | `now_sec()` returns **true seconds** since the epoch as a fractional number. (It used to return milliseconds by passing `now()` through; the built-in `now()` is still milliseconds — §13.1. Code that treated `now_sec()` as ms must switch to `now()`.) Negative sleeps are no-ops; non-numbers throw |
 | `std/util.vel` | `identity default coalesce repeat_val` | Only `nil` counts as missing — `0`, `""`, and `false` are real values. `repeat_val` throws on negative/fractional counts; repeated maps/arrays are shared, not copied |
 
+| `std/complex.vel` | `make re im add sub mul div neg conj abs_c magnitude arg from_polar exp_c log_c sqrt_c pow_c equals is_real is_imaginary parse to_string` | Complex numbers as `%{re, im}` maps; plain numbers accepted as real; division/log/arg of zero throw |
+| `std/compress.vel` | `compress decompress is_compressed` | Pure-Vela LZ77+Huffman lossless text compression with checksum |
+| `std/deque.vel` | `empty from_list push_front push_back pop_front pop_back peek_front peek_back get set size is_empty clear rotate to_list` | Double-ended queue |
+| `std/fraction.vel` | `make numerator denominator add sub mul div neg reciprocal abs_f pow_f compare equals is_zero is_integer to_float to_num parse to_string` | Exact rational arithmetic, always normalized |
+| `std/graph.vel` | `empty add_node add_edge add_undirected has_node nodes neighbors neighbours node_count edge_count weight bfs dfs reachable components has_cycle toposort dijkstra distances shortest_path` | Weighted graphs; negative Dijkstra edges throw |
+| `std/heap.vel` | `make_heap make_min make_max from_list push_h pop_h peek_h peek_priority size is_empty clear drain to_list` | Binary-heap priority queue, stable ties |
+| `std/ini.vel` | `parse stringify get get_num get_bool has_section has_key sections` | INI config with typed getters |
+| `std/rng.vel` | `make_rng from_state` | Seeded reproducible RNG objects with state save/restore |
+| `std/semver.vel` | `parse to_string is_valid compare equals satisfies bump max_version min_version sort_versions` | Semantic versions and `^`/`~`/`>=` constraints |
+| `std/sqlite.vel` | `open exec query close` | Real SQLite via system libsqlite3; `?` parameters bind from an array |
+| `std/store.vel` | `open get put has delete keys all size flush close clear path` | Embedded key/value document store in one JSON file |
+| `std/task.vel` | `spawn run done result yield channel send recv pending` | Cooperative tasks + bounded channels; one task runs at a time |
+| `std/money.vel` | `of zero amount currency add sub times compare is_money is_zero round format` | Exact decimal money; mixing currencies throws |
+| `std/duration.vel` | `parse format add sub times compare seconds minutes hours days weeks total_seconds total_minutes total_hours` | Durations like `1h30m` |
+| `std/validate.vel` | `email phone url card` | Shape checks returning `%{ok, reason}` (not proof of existence) |
+| `std/geo.vel` | `distance_km bearing geohash ungeohash` | Haversine distance, bearing, geohash |
+| `std/template.vel` | `render names` | `{{name}}` templates, optional HTML escape, `{{{name}}}` raw |
+| `std/diff.vel` | `lines show apply` | Line diff with checked apply |
+| `std/glob.vel` | `matches find` | `*`/`?`/`**` pattern matching and file search |
+| `std/unicode.vel` | `graphemes count width normalize reverse` | Grapheme clusters (common cases), terminal width, Latin normalize |
+
 **The exact-width padding rule** (shared by `text.pad_left`/
 `text.pad_right`, `str.pad`/`str.pad_end`, and `fmt.num_pad`): a fill
 longer than one character repeats as a pattern and is cut to exactly
@@ -1244,7 +1286,12 @@ character and truncate fractional widths, §13.4.)
   (`name version source [dep@constraint,...]`);
   `vela pkg search`, `vela pkg add name@^1.0.0` solves `^`/`~`/
   `>=`/`<=`/`>`/`<`/exact constraints over the dependency closure,
-  highest satisfying version wins, conflicts are errors.
+  highest satisfying version wins, conflicts are errors. Package
+  names are validated as single path components everywhere (typed,
+  registry index, dependencies, `vela.lock`); plain `http://`
+  sources are refused, archive downloads are https-only and their
+  SHA-256 is recorded in `vela.lock`, and a `./registry` folder in
+  the project is never picked up automatically.
 
 
 ## 14A. Expansion wave 1 (comprehensions, defaults, literals, everyday std)
@@ -1324,7 +1371,7 @@ Known defects in the current implementation:
 
 | Defect | Current behaviour |
 |--------|-------------------|
-| Forged marker shapes | Sets/records/enums are maps with `__set`/`__record`/`__tag` marker keys; a hand-written map with those keys is indistinguishable from the real thing, and any user map containing `__set` silently becomes a set. Avoid `__`-prefixed keys (§8.2) |
+| Forged marker shapes | Not forgeable: markers carry unforgeable tokens, so a hand-written or JSON-parsed `%{__set: true}` stays a plain map (§8.2). Avoid `__`-prefixed keys anyway — they are reserved |
 | Error caret | Always at the first non-whitespace character of the line, not the error column (§10.2) |
 | Module error lines | Module load errors name the module and line; module-function errors show the call-site line plus the module file/line in the message, but the source snippet shown is still the main file's (§9, §10.2) |
 | Duplicate declarations | Redeclaring a function/record/enum/trait in the same scope replaces it (the REPL relies on this); duplicate fields/variants/methods inside one declaration throw. A declaration cannot overwrite a `:=`/`<-` variable in the same scope — that errors. After a record is redeclared, old instances fail `is` against the new shape (§8.1) |

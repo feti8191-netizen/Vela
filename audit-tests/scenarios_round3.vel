@@ -88,11 +88,15 @@ check("record redeclare type", type(old_point) == "Point");
 check("record redeclare is", (old_point is Point) == false
     and (new_point is Point) == true);
 
-// --- sqlite: parameters across statements, bigint round trip ---
+// --- sqlite: parameters, bigint round trip ---
+// With ? parameters exactly one statement runs per call (SEC-13:
+// a second statement after ';' is refused before anything runs).
 db := Db.open(":memory:");
 Db.exec(db, "create table t (a integer, b text)");
-Db.exec(db, "insert into t values (?, ?); insert into t values (?, ?)",
-        [1, "one", 2, "two"]);
+Db.exec(db, "insert into t values (?, ?)", [1, "one"]);
+Db.exec(db, "insert into t values (?, ?)", [2, "two"]);
+check("sqlite params refuse smuggled statement", throws(() ==>
+    Db.exec(db, "insert into t values (?, ?); drop table t", [3, "x"])));
 rows := Db.query(db, "select a, b from t order by a");
 check("sqlite multi params", len(rows) == 2 and rows[1].b == "two");
 Db.exec(db, "insert into t values (?, ?)", [9007199254740993n, "big"]);

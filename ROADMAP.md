@@ -5,14 +5,14 @@ interpreter with a REPL, examples, and a standard library written in Vela
 itself. The goal is a serious, powerful language — not a toy. This file is
 the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 
-## Status snapshot (2026-12-23)
+## Status snapshot (2026-12-25)
 
-- Version **1.3.0** (`./vela --version`). "1.x" means the language in the
+- Version **1.3.1** (`./vela --version`). "1.x" means the language in the
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **98/98 numbered examples pass** (01–65 language/std, 70–80 art,
-  81–93 tensors/AI, 94–102 tools/apps/exact numbers, plus a helper module), including
+- **102/102 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–93 tensors/AI, 94–106 tools/apps/exact numbers/everyday std, plus a helper module), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
 - **69 standard-library modules** in `std/` — 685 public functions,
   each module header documenting its contract (bad input throws a
@@ -22,16 +22,19 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   (WSL is the Windows path).
 - Tests today: the examples act as smoke tests, and the real
   regression gate is committed in `audit-tests/` with documented run
-  commands (README Tests section): `audit_suite.vel` (226 checks in
-  33 sections), `std_all.vel` (116 behaviour checks over all 61 std
-  modules), and ten `scenarios_*.vel` suites of whole small programs
-  with exact expected outputs (895 checks total).
+  commands (README Tests section), or simply `make test`:
+  `audit_suite.vel` (regression checks in numbered sections),
+  `std_all.vel` (behaviour checks over all 69 std modules), ten
+  `scenarios_*.vel` suites of whole small programs with exact
+  expected outputs, `tools_test.sh` (formatter/build/package CLI
+  behaviour in temp folders), and `vela fmt --check` over the
+  project's own sources.
 
 ## Working today
 
 - **AI stack (2026-12-23, rounds 1–2)** — native tensor type
   (broadcasting, `@` matmul incl. batched, reductions, devices),
-  `std/tensor.vel` helpers, and `std/ai.vel` (166 functions):
+  `std/tensor.vel` helpers, and `std/ai.vel` (169 functions):
   autograd with detach/no-grad/freeze and consumed-graph guards,
   MLP/CNN/embedding/attention/transformer/tiny-GPT/RNN/GRU layers
   with train/eval mode, own-data loaders (CSV/JSON/JSONL/TXT/
@@ -190,6 +193,22 @@ checkable, and the examples staying green is a condition of every item.
 | HTTPS / TLS | Shipped 2026-12-23 (cert-verified HTTPS + downloads with progress/resume/sha256) |
 | FFI to native libraries | Not yet |
 | Full formal SPEC for every edge | In progress as a draft (`SPEC.md`); see Near item 5 |
+
+## Source layout — the one-file plan (QA-03, external audit 2026-12-25)
+
+`vela.cpp` is one large translation unit (~16k lines): lexer, parser,
+interpreter, builtins, tensors/AI natives, HTTP, GUI, package manager,
+formatter, bundler, and language server. That is deliberate for now —
+one `g++` command builds Vela anywhere, and `vela build` copies the
+single executable — but it slows builds and makes review harder.
+**Not split yet.** The planned split, when build time or review pain
+justifies it, is along the existing section banners, in this order,
+each step keeping `make test` green and the single-command build
+working via the Makefile: (1) `lexer`/`parser` + AST headers,
+(2) `interp` + values/env, (3) `builtins/` (core, io/os, http,
+tensor), (4) `tools/` (fmt, build, pkg, lsp, debug). No behaviour
+change is allowed in a split commit; it is a move-only refactor
+verified by the full gate before and after.
 
 ## Honest limits (today)
 

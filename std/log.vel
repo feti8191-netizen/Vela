@@ -14,7 +14,7 @@ import "date.vel" as _Date;
 
 _log_levels := %{"debug": 0, "info": 1, "warn": 2, "error": 3};
 _log_level <- "info";
-_log_sink <- nil; // nil = stderr
+_log_sink <- nil;  // nil = stderr
 
 _log_check_level(name, level) ==> {
     when not has(_log_levels, level) {

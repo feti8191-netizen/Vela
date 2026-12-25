@@ -26,6 +26,7 @@
 // Handler errors answer 500 and the site keeps serving.
 
 _http_serve := http_serve;
+import "url.vel" as _Url;
 
 // escape(text) — make text safe to put inside HTML.
 escape(text) ==> {
@@ -45,8 +46,9 @@ fill(template, values) ==> {
     loop {
         _open := index_of(_rest, "{{");
         when _open < 0 { _out <- _out + _rest; bail; }
-        _close := index_of(_rest, "}}");
-        when _close < _open { throw "web.fill: '{{' without a closing '}}'"; }
+        _close_at := index_of(_rest[_open + 2:], "}}");
+        when _close_at < 0 { throw "web.fill: '{{' without a closing '}}'"; }
+        _close := _open + 2 + _close_at;
         _out <- _out + _rest[0:_open];
         _name <- trim(_rest[_open + 2:_close]);
         _raw <- starts_with(_name, "!");
@@ -102,31 +104,11 @@ _pairs(text) ==> {
 };
 
 _decode(text) ==> {
-    _out <- "";
-    _i <- 0;
-    until _i >= len(text) {
-        _c := text[_i];
-        when _c == "+" {
-            _out <- _out + " ";
-            _i <- _i + 1;
-        } else when _c == "%" and _i + 2 < len(text) {
-            _hex := lower(text[_i + 1:_i + 3]);
-            _digits := "0123456789abcdef";
-            _hi := index_of(_digits, _hex[0]);
-            _lo := index_of(_digits, _hex[1]);
-            when _hi >= 0 and _lo >= 0 {
-                _out <- _out + chr(_hi * 16 + _lo);
-                _i <- _i + 3;
-            } else {
-                _out <- _out + _c;
-                _i <- _i + 1;
-            }
-        } else {
-            _out <- _out + _c;
-            _i <- _i + 1;
-        }
-    }
-    -> _out;
+    // One shared decoder (std/url.vel): %XX bytes are UTF-8, so
+    // Jos%C3%A9 becomes José, never mojibake. Bad escapes stay
+    // literal here — form data from browsers should not 500.
+    try { -> _Url.decode_component(text); }
+    catch _e { -> replace(text, "+", " "); }
 };
 
 // --- reading pages other people wrote -------------------------------
@@ -181,7 +163,6 @@ text_of(html) ==> {
     -> join(_words, " ");
 };
 
-
 // --- the site itself ------------------------------------------------
 
 _content_types := %{
@@ -230,7 +211,11 @@ site() ==> {
     _serve_file := (folder, rest) ==> {
         // Never let an address climb out of the served folder.
         repeat piece in split(rest, "/") {
-            when piece == ".." or contains(piece, "\\") {
+            // No climbing out, and no dotfiles: .env, .git/config and
+            // friends are never served, however they are spelled.
+            when piece == ".." or contains(piece, "\\") or
+                 starts_with(piece, ".") or
+                 starts_with(lower(piece), "%2e") {
                 -> not_found("not found");
             }
         }
@@ -257,7 +242,9 @@ site() ==> {
 
     _handle := (req) ==> {
         repeat route in _routes {
-            when route.method == req.method {
+            // HEAD is GET without a body; the server strips it.
+            when route.method == req.method or
+                 (req.method == "HEAD" and route.method == "GET") {
                 _params := _match(route.path, req.path);
                 when _params != nil {
                     req["params"] <- _params;

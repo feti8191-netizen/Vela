@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <csignal>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -36,6 +37,7 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -91,6 +93,15 @@ struct RuntimeError : std::runtime_error {
     int line;
     RuntimeError(int line, const std::string& msg) : std::runtime_error(msg), line(line) {}
 };
+// >0 while evaluating a match guard directly (reset inside user
+// function bodies): only a type mismatch raised by the guard's own
+// expression means "arm does not match" (LANG-02).
+inline thread_local int g_guardDirect = 0;
+struct TypeMismatchError : RuntimeError {
+    bool direct;
+    TypeMismatchError(int line, const std::string& msg)
+        : RuntimeError(line, msg), direct(g_guardDirect > 0) {}
+};
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -137,6 +148,8 @@ public:
     explicit Lexer(std::string src) : src(std::move(src)) {}
 
     std::vector<Token> scan() {
+        // UTF-8 BOM (some Windows editors): not code, skip it (LANG-05).
+        if (src.compare(0, 3, "\xEF\xBB\xBF") == 0) pos = 3;
         std::vector<Token> out;
         while (true) {
             skipWhitespaceAndComments();
@@ -1249,6 +1262,11 @@ struct TraitDecl {
     std::vector<TraitMethodSig> methods;
 };
 
+struct EnumDeclInfo {
+    std::unordered_map<std::string, std::vector<std::string>> variants;
+    std::string token;
+};
+
 struct Env {
     EnvPtr parent;
     Vars vars;
@@ -1300,6 +1318,7 @@ struct Env {
     // block or function never leaks out or clobbers an outer type.
     std::vector<std::pair<std::string, std::shared_ptr<RecordType>>> recordDecls;
     std::vector<std::pair<std::string, std::shared_ptr<TraitDecl>>> traitDecls;
+    std::vector<std::pair<std::string, std::shared_ptr<EnumDeclInfo>>> enumDecls;
     std::shared_ptr<RecordType> findRecord(const std::string& name) {
         Env* e = this;
         while (e) {
@@ -1316,6 +1335,17 @@ struct Env {
             for (auto& d : e->traitDecls) if (d.first == name) return d.second;
             for (auto& al : e->aliases)
                 if (al.first == name) return al.second.first->findTrait(al.second.second);
+            e = e->parent.get();
+        }
+        return nullptr;
+    }
+
+    std::shared_ptr<EnumDeclInfo> findEnum(const std::string& name) {
+        Env* e = this;
+        while (e) {
+            for (auto& d : e->enumDecls) if (d.first == name) return d.second;
+            for (auto& al : e->aliases)
+                if (al.first == name) return al.second.first->findEnum(al.second.second);
             e = e->parent.get();
         }
         return nullptr;
@@ -1417,6 +1447,9 @@ struct CachedEnv {
         local->consts.names.clear();
         local->aliases.clear();
         local->declKinds.entries.clear();
+        local->recordDecls.clear();
+        local->traitDecls.clear();
+        local->enumDecls.clear();
         local->parent.reset();
         freeEnvs.push_back(local);
     }
@@ -1648,6 +1681,14 @@ struct ArrayExpr : Expr {
 struct MapExpr : Expr {
     std::vector<std::pair<ExprPtr, ExprPtr>> pairs;
     MapExpr(std::vector<std::pair<ExprPtr, ExprPtr>> p, int l) : pairs(std::move(p)) { line = l; }
+    Value eval(const EnvPtr& env, Interpreter& I) override;
+};
+
+// #{1, 2} is its own node, not a call to the name `set` — a user
+// variable named set must not break set literals (LANG-04).
+struct SetLiteralExpr : Expr {
+    std::vector<ExprPtr> elems;
+    SetLiteralExpr(std::vector<ExprPtr> e, int l) : elems(std::move(e)) { line = l; }
     Value eval(const EnvPtr& env, Interpreter& I) override;
 };
 
@@ -2104,6 +2145,7 @@ static long long gcCollect() {
                 env->aliases.clear();
                 env->recordDecls.clear();
                 env->traitDecls.clear();
+                env->enumDecls.clear();
                 env->parent.reset();
                 break;
             }
@@ -2146,11 +2188,11 @@ struct Interpreter {
     std::unordered_map<std::string, std::shared_ptr<RecordType>> recordByToken;
     long long nextRecordId = 1;
     long long nextTraitId = 1;
-    // enum name -> variant name -> payload field names, for match-pattern
-    // validation (a typo'd variant must error, not silently never match)
-    std::unordered_map<std::string,
-        std::unordered_map<std::string, std::vector<std::string>>> enumTypes;
-    std::unordered_map<std::string, std::string> enumTokens;
+    // Tokens of every enum declaration ever made, so type()/`is` can
+    // tell a real enum payload from a forged %{__tag: ...} map. Name
+    // resolution itself is scoped per-Env (EnumDeclInfo), never global:
+    // an inner/module enum must not clobber an outer one (LANG-03).
+    std::unordered_set<std::string> enumTokenSet;
     // trait declaration id -> record tokens with a checked `impl`
     std::unordered_map<long long, std::unordered_set<std::string>> traitImpls;
     std::unordered_map<std::string, EnvPtr> moduleCache;
@@ -2253,6 +2295,7 @@ struct Interpreter {
 
 static thread_local Interpreter* g_activeInterp = nullptr;
 static std::vector<std::string> g_programArgs;
+static std::string g_scriptDir = ".";  // folder of the main program
 static bool g_profile = false;
 static bool g_debug = false;
 static std::unordered_set<int> g_debugBreaks;
@@ -2270,8 +2313,15 @@ static std::string numToString(double v) {
         oss << static_cast<long long>(v);
         return oss.str();
     }
+    // Shortest of 15/16/17 significant digits that parses back to the
+    // exact same double, so printed numbers round-trip (LANG-06).
+    for (int prec : {15, 16, 17}) {
+        std::ostringstream oss;
+        oss << std::setprecision(prec) << v;
+        if (std::strtod(oss.str().c_str(), nullptr) == v) return oss.str();
+    }
     std::ostringstream oss;
-    oss << std::setprecision(15) << v;
+    oss << std::setprecision(17) << v;
     return oss.str();
 }
 
@@ -2976,11 +3026,11 @@ static void checkType(const Value& v, const std::string& type, int line,
                         ok = tag == type ||
                              (tag.size() > type.size() && tag.compare(0, type.size(), type) == 0 &&
                               tag[type.size()] == '.');
-                        auto et = I.enumTokens.find(base);
-                        if (ok && et != I.enumTokens.end()) {
+                        auto ed = env->findEnum(base);
+                        if (ok && ed) {
                             auto tok = v.map->find("__enum_token");
                             ok = tok != v.map->end() && tok->second.kind == Value::Kind::Str &&
-                                 tok->second.s == et->second;
+                                 tok->second.s == ed->token;
                         }
                     }
                 } else if (v.kind == Value::Kind::Str) {
@@ -3046,10 +3096,10 @@ static long long indexValue(const Value& idx, int line, const std::string& what)
 // silently truncated or was undefined behaviour.
 static long long toBitwiseInt(double d, int line, const std::string& op) {
     if (!std::isfinite(d) || d != std::floor(d))
-        throw RuntimeError(line, "operator '" + op + "' needs whole numbers (got " +
+        throw TypeMismatchError(line, "operator '" + op + "' needs whole numbers (got " +
                                      numToString(d) + ") — round it first with floor(...), ceil(...) or round(...)");
     if (d < -9223372036854775808.0 || d >= 9223372036854775808.0)
-        throw RuntimeError(line, "operator '" + op + "' operand is too large for 64-bit bitwise math");
+        throw TypeMismatchError(line, "operator '" + op + "' operand is too large for 64-bit bitwise math");
     return static_cast<long long>(d);
 }
 
@@ -3618,7 +3668,7 @@ static Value tensorBinary(const std::string& op, const Value& a, const Value& b,
     if (b.kind == Value::Kind::Tensor) tb = b.tensor.get();
     else if (b.kind == Value::Kind::Num) { scalarB.data = {b.n}; tb = &scalarB; }
     if (!ta || !tb)
-        throw RuntimeError(line, "operator '" + op + "' with a tensor expects a tensor "
+        throw TypeMismatchError(line, "operator '" + op + "' with a tensor expects a tensor "
                                      "or a number on the other side (got " +
                                      typeName(a) + " and " + typeName(b) + ")");
     std::string device = "cpu";
@@ -3981,7 +4031,7 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         a.kind != Value::Kind::Str && b.kind != Value::Kind::Str) {
         DecVal x, y;
         if (!toDecimal(a, x) || !toDecimal(b, y))
-            throw RuntimeError(line, "operator '" + op + "' expects numbers (got " +
+            throw TypeMismatchError(line, "operator '" + op + "' expects numbers (got " +
                                          typeName(a) + " and " + typeName(b) + ")");
         int sc = std::max(x.scale, y.scale);
         if (op == "+") return Value::Dec(DecVal{bigAdd(decAlign(x, sc).coeff, decAlign(y, sc).coeff), sc});
@@ -4026,7 +4076,7 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         if (op == "<=") return Value::Bool(decCmp(x, y) <= 0);
         if (op == ">")  return Value::Bool(decCmp(x, y) > 0);
         if (op == ">=") return Value::Bool(decCmp(x, y) >= 0);
-        throw RuntimeError(line, "operator '" + op + "' does not work on decimals — convert with num(...) or bigint(...) first");
+        throw TypeMismatchError(line, "operator '" + op + "' does not work on decimals — convert with num(...) or bigint(...) first");
     }
     if ((a.kind == Value::Kind::Big || b.kind == Value::Kind::Big) &&
         op != "in" && op != "==" && op != "!=" &&
@@ -4047,7 +4097,7 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         if (!xBig || !yBig) {
             if ((a.kind != Value::Kind::Big && a.kind != Value::Kind::Num) ||
                 (b.kind != Value::Kind::Big && b.kind != Value::Kind::Num))
-                throw RuntimeError(line, "operator '" + op + "' expects numbers (got " +
+                throw TypeMismatchError(line, "operator '" + op + "' expects numbers (got " +
                                              typeName(a) + " and " + typeName(b) + ")");
             double dx = a.kind == Value::Kind::Big ? bigToDouble(*a.big) : a.n;
             double dy = b.kind == Value::Kind::Big ? bigToDouble(*b.big) : b.n;
@@ -4067,7 +4117,7 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
             if (op == "<=") return Value::Bool(dx <= dy);
             if (op == ">")  return Value::Bool(dx > dy);
             if (op == ">=") return Value::Bool(dx >= dy);
-            throw RuntimeError(line, "operator '" + op + "' needs whole numbers — "
+            throw TypeMismatchError(line, "operator '" + op + "' needs whole numbers — "
                                      "convert with bigint(...) or round(...) first");
         }
         if (op == "+") return Value::Big(bigAdd(x, y));
@@ -4113,7 +4163,7 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
     if (op == "in") {
         if (b.kind == Value::Kind::Tensor) {
             if (!isNumeric(a))
-                throw RuntimeError(line, "'in' on a tensor expects a number on the left — example: 3 in tensor([1, 3])");
+                throw TypeMismatchError(line, "'in' on a tensor expects a number on the left — example: 3 in tensor([1, 3])");
             double want = numericToDouble(a);
             for (double d : b.tensor->data)
                 if (d == want) return Value::Bool(true);
@@ -4146,11 +4196,11 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
             double k = (av - b.rangeStart) / step;
             return Value::Bool(std::abs(k - std::round(k)) < 1e-9);
         }
-        throw RuntimeError(line, "'in' expects a list, string, map, set, or range on the right — example: 3 in nums");
+        throw TypeMismatchError(line, "'in' expects a list, string, map, set, or range on the right — example: 3 in nums");
     }
     if (op == "+") {
         if (a.kind == Value::Kind::Nil || b.kind == Value::Kind::Nil)
-            throw RuntimeError(line, "cannot use '+' with nil — check try_num(...) or make sure both sides have values");
+            throw TypeMismatchError(line, "cannot use '+' with nil — check try_num(...) or make sure both sides have values");
         if (a.kind == Value::Kind::Str && b.kind == Value::Kind::Str) {
             std::string r;
             r.reserve(a.s.size() + b.s.size());
@@ -4164,7 +4214,7 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         if (a.kind == Value::Kind::Num && b.kind == Value::Kind::Num) {
             return Value::Num(a.n + b.n);
         }
-        throw RuntimeError(line, "operator '+' expects numbers or strings (got " + typeName(a) + " and " + typeName(b) + ")");
+        throw TypeMismatchError(line, "operator '+' expects numbers or strings (got " + typeName(a) + " and " + typeName(b) + ")");
     }
     if (op == "==") return Value::Bool(valuesEqual(a, b));
     if (op == "!=") return Value::Bool(!valuesEqual(a, b));
@@ -4182,14 +4232,14 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
             if (op == ">")  return Value::Bool(a.s >  b.s);
             return Value::Bool(a.s >= b.s);
         }
-        throw RuntimeError(line, "operator '" + op + "' expects two numbers or two strings (got " +
+        throw TypeMismatchError(line, "operator '" + op + "' expects two numbers or two strings (got " +
                                      typeName(a) + " and " + typeName(b) + ")");
     }
 
     if (a.kind == Value::Kind::Nil || b.kind == Value::Kind::Nil)
-        throw RuntimeError(line, "cannot use '" + op + "' with nil — use try_num(...) and check for nil before math");
+        throw TypeMismatchError(line, "cannot use '" + op + "' with nil — use try_num(...) and check for nil before math");
     if (a.kind != Value::Kind::Num || b.kind != Value::Kind::Num) {
-        throw RuntimeError(line, "operator '" + op + "' expects numbers (got " + typeName(a) + " and " + typeName(b) + ")");
+        throw TypeMismatchError(line, "operator '" + op + "' expects numbers (got " + typeName(a) + " and " + typeName(b) + ")");
     }
     double x = a.n, y = b.n;
     if (op == "-")  return Value::Num(x - y);
@@ -4281,7 +4331,7 @@ static Value indexGet(const Value& obj, const Value& idx, int line) {
         if (it == obj.map->end()) return Value::Nil();
         return it->second;
     }
-    throw RuntimeError(line, "cannot index value of type " + typeName(obj));
+    throw TypeMismatchError(line, "cannot index value of type " + typeName(obj));
 }
 
 static void indexSet(Value& obj, const Value& idx, const Value& val, int line) {
@@ -4480,7 +4530,7 @@ Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
         if (v.kind == Value::Kind::Dec) return Value::Dec(DecVal{bigNeg(*v.big), v.decScale});
         if (v.kind == Value::Kind::Tensor)
             return tensorUnary(*v.tensor, 0, [](double x) { return -x; });
-        if (v.kind != Value::Kind::Num) throw RuntimeError(line, "unary '-' expects a number or a tensor");
+        if (v.kind != Value::Kind::Num) throw TypeMismatchError(line, "unary '-' expects a number or a tensor");
         return Value::Num(-v.n);
     }
     if (op == "!") return Value::Bool(!truthy(v));
@@ -4489,7 +4539,7 @@ Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
             BigInt one; one.sign = 1; one.mag = {1};
             return Value::Big(bigNeg(bigAdd(*v.big, one))); // ~x == -x-1
         }
-        if (v.kind != Value::Kind::Num) throw RuntimeError(line, "unary '~' expects a number");
+        if (v.kind != Value::Kind::Num) throw TypeMismatchError(line, "unary '~' expects a number");
         return Value::Num(static_cast<double>(~toBitwiseInt(v.n, line, "~")));
     }
     throw RuntimeError(line, "unknown unary operator '" + op + "'");
@@ -4680,41 +4730,19 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
                 }
             }
         }
-        // Build compact args vector matching param order for filled+defaults
+        // Evaluate defaults here for missing arguments.
         std::vector<Value> ordered;
-        for (size_t i = 0; i < fixedCount; i++) {
-            if (filled[i]) ordered.push_back(vals[i]);
-            else break; // rest must be defaults trailing
-        }
-        // If holes exist before trailing defaults, error
-        for (size_t i = 0; i < fixedCount; i++) {
-            if (!filled[i] && !fn->params[i].defaultValue)
-                throw RuntimeError(line, "missing argument '" + fn->params[i].name + "'");
-            if (!filled[i] && fn->params[i].defaultValue) {
-                // stop ordered at first default hole — call() fills defaults
-                break;
-            }
-        }
-        // Rebuild properly: pass all filled in order, call fills trailing defaults
-        ordered.clear();
-        for (size_t i = 0; i < fn->params.size(); i++) {
-            if (filled[i]) ordered.push_back(vals[i]);
-            else if (fn->params[i].defaultValue) {
-                // don't push — call will eval default
-                // but call expects leading required then trailing defaults by count
-                // So we need to pass values for all leading params
-                break;
-            }
-        }
-        // Final approach: evaluate defaults here for missing
-        ordered.clear();
         EnvPtr tmp = makeEnv(fn->closure);
         for (size_t i = 0; i < fixedCount; i++) {
             if (filled[i]) {
                 ordered.push_back(vals[i]);
                 tmp->define(fn->params[i].name, vals[i], false);
             } else if (fn->params[i].defaultValue) {
-                Value d = fn->params[i].defaultValue->eval(tmp, I);
+                if (++I.depth > I.maxDepth) { I.depth--; throw RuntimeError(line, "maximum call depth exceeded (limit " + std::to_string(I.maxDepth) + ")"); }
+                Value d;
+                try { d = fn->params[i].defaultValue->eval(tmp, I); }
+                catch (...) { I.depth--; throw; }
+                I.depth--;
                 ordered.push_back(d);
                 tmp->define(fn->params[i].name, d, false);
             } else {
@@ -4773,19 +4801,43 @@ static bool isShapedMap(const Value& v) {
     return false;
 }
 
+// Module member read without rebuilding the whole namespace map:
+// look the name up in the module env directly (LANG-09). Returns
+// false when obj is not a module namespace.
+static bool moduleMember(const Value& obj, const std::string& name,
+                         Interpreter& I, Value& out) {
+    if (obj.kind != Value::Kind::Map) return false;
+    auto mit = obj.map->find("__module");
+    if (mit == obj.map->end() || mit->second.kind != Value::Kind::Str) return false;
+    auto cit = I.moduleCache.find(mit->second.s);
+    if (cit == I.moduleCache.end()) return false;
+    if (!name.empty() && name[0] == '_') { out = Value::Nil(); return true; }
+    auto vit = cit->second->vars.find(name);
+    out = vit == cit->second->vars.end() ? Value::Nil() : vit->second;
+    return true;
+}
+
 Value IndexExpr::eval(const EnvPtr& env, Interpreter& I) {
     Value obj = object->eval(env, I);
-    syncModuleMap(obj, I);
     Value idx = index->eval(env, I);
+    if (idx.kind == Value::Kind::Str) {
+        Value member;
+        if (moduleMember(obj, idx.s, I, member)) return member;
+    }
+    syncModuleMap(obj, I);
     return indexGet(obj, idx, line);
 }
 
 Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
     Value obj = object->eval(env, I);
+    {
+        Value member;
+        if (moduleMember(obj, field, I, member)) return member;
+    }
     syncModuleMap(obj, I);
     if (obj.isNil()) {
         if (optional) return Value::Nil();
-        throw RuntimeError(line, "cannot access field on nil");
+        throw TypeMismatchError(line, "cannot access field on nil");
     }
     if (obj.kind == Value::Kind::Map) {
         // Records, enum payloads and sets have a fixed shape: reading a
@@ -4856,7 +4908,7 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
                                      "' (fields: shape, ndim, size, device)");
     }
     if (optional) return Value::Nil();
-    throw RuntimeError(line, "cannot access field on type " + typeName(obj));
+    throw TypeMismatchError(line, "cannot access field on type " + typeName(obj));
 }
 
 Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
@@ -5092,13 +5144,13 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
         // Forged enum payload %{"__tag": "Shape.Circle", ...} is a map,
         // not a Shape, unless it carries the declaration's token.
         std::string base = this->typeName.substr(0, this->typeName.find('.'));
-        auto et = I.enumTokens.find(base);
-        if (et != I.enumTokens.end() && v.kind == Value::Kind::Map &&
-            v.map->count("__tag")) {
+        auto ed = env->findEnum(base);
+        if (v.kind == Value::Kind::Map && v.map->count("__tag")) {
             auto tok = v.map->find("__enum_token");
-            if (tok == v.map->end() || tok->second.kind != Value::Kind::Str ||
-                tok->second.s != et->second)
-                return Value::Bool(false);
+            bool real = tok != v.map->end() && tok->second.kind == Value::Kind::Str &&
+                        I.enumTokenSet.count(tok->second.s);
+            if (!real) return Value::Bool(false);
+            if (ed && tok->second.s != ed->token) return Value::Bool(false);
         }
     }
     std::string actual = ::typeName(v);
@@ -5296,20 +5348,20 @@ bool Pattern::match(const Value& v, const EnvPtr& binds) const {
 // payload count used to silently never match, so a typo quietly routed
 // to the catch-all arm. Construction already errors on these; patterns
 // now do too.
-static void validatePattern(const Pattern& p, Interpreter& I) {
+static void validatePattern(const Pattern& p, Interpreter& I, const EnvPtr& env) {
     if (p.kind == Pattern::PKind::EnumData) {
         size_t dot = p.enumTag.find('.');
         std::string enumName = p.enumTag.substr(0, dot);
         std::string variant = dot == std::string::npos ? "" : p.enumTag.substr(dot + 1);
-        auto eit = I.enumTypes.find(enumName);
-        if (eit == I.enumTypes.end())
+        auto ed = env->findEnum(enumName);
+        if (!ed)
             throw RuntimeError(p.line, "unknown enum '" + enumName +
                                "' in match pattern '" + p.enumTag +
                                "' — declare the enum first and check the spelling");
-        auto vit = eit->second.find(variant);
-        if (vit == eit->second.end()) {
+        auto vit = ed->variants.find(variant);
+        if (vit == ed->variants.end()) {
             std::string known;
-            for (const auto& kv : eit->second) {
+            for (const auto& kv : ed->variants) {
                 if (!known.empty()) known += ", ";
                 known += kv.first;
             }
@@ -5321,44 +5373,40 @@ static void validatePattern(const Pattern& p, Interpreter& I) {
         // count can still win). Only unknown enum/variant names error,
         // because those are always typos.
     }
-    for (const auto& e : p.elems) validatePattern(e, I);
-    for (const auto& e : p.mapEntries) validatePattern(e.second, I);
+    for (const auto& e : p.elems) validatePattern(e, I, env);
+    for (const auto& e : p.mapEntries) validatePattern(e.second, I, env);
 }
 
 Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
     bool tail = I.tailArmed; I.tailArmed = false;
-    for (const auto& arm : arms) validatePattern(arm.pat, I);
+    for (const auto& arm : arms) validatePattern(arm.pat, I, env);
     Value subj = subject->eval(env, I);
     for (const auto& arm : arms) {
         if (arm.pat.kind == Pattern::PKind::EnumData && subj.kind == Value::Kind::Map) {
             std::string base = arm.pat.enumTag.substr(0, arm.pat.enumTag.find('.'));
-            auto et = I.enumTokens.find(base);
-            if (et != I.enumTokens.end()) {
+            auto ed = env->findEnum(base);
+            if (ed) {
                 auto tok = subj.map->find("__enum_token");
                 if (tok == subj.map->end() || tok->second.kind != Value::Kind::Str ||
-                    tok->second.s != et->second) continue; // forged enum payload
+                    tok->second.s != ed->token) continue; // forged/other enum payload
             }
         }
         EnvPtr binds = makeEnv(env);
         if (!arm.pat.match(subj, binds)) continue;
         if (arm.guard) {
             try {
-                if (!truthy(arm.guard->eval(binds, I))) continue;
-            } catch (const RuntimeError& e) {
-                // A guard that cannot compare its value (n < 0 when n is
-                // a list, examples/12) means "this arm does not match".
-                // Real mistakes — an undefined name, a failed call —
-                // must surface, not silently skip to the next arm.
-                std::string msg = e.what();
-                bool typeMismatch =
-                    msg.rfind("operator ", 0) == 0 ||
-                    msg.find("expects") != std::string::npos ||
-                    msg.find("cannot index") != std::string::npos ||
-                    msg.find("cannot access field") != std::string::npos ||
-                    msg.find("cannot call") != std::string::npos ||
-                    msg.find("cannot iterate") != std::string::npos ||
-                    msg.find("with nil") != std::string::npos;
-                if (!typeMismatch) throw;
+                g_guardDirect++;
+                bool ok;
+                try { ok = truthy(arm.guard->eval(binds, I)); }
+                catch (...) { g_guardDirect--; throw; }
+                g_guardDirect--;
+                if (!ok) continue;
+            } catch (const TypeMismatchError& e) {
+                // A guard whose own expression cannot compare its value
+                // (n < 0 when n is a list) means "arm does not match".
+                // A mismatch raised inside a function the guard calls,
+                // and every other error, surfaces (LANG-02).
+                if (!e.direct) throw;
                 continue;
             }
         }
@@ -5429,7 +5477,20 @@ Value MapExpr::eval(const EnvPtr& env, Interpreter& I) {
     for (const auto& p : pairs) {
         Value k = p.first->eval(env, I);
         if (k.kind != Value::Kind::Str) throw RuntimeError(line, "map keys must be strings");
+        if (m->count(k.s))
+            throw RuntimeError(line, "duplicate key '" + k.s + "' in map literal — keep one of them");
         (*m)[k.s] = p.second->eval(env, I);
+    }
+    return Value::Map(m);
+}
+
+Value SetLiteralExpr::eval(const EnvPtr& env, Interpreter& I) {
+    I.tailArmed = false;
+    auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+    (*m)["__set"] = Value::Str(setToken());
+    for (const auto& e : elems) {
+        Value v = e->eval(env, I);
+        (*m)[setKey(v)] = v;
     }
     return Value::Map(m);
 }
@@ -6061,7 +6122,7 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
     if (it.kind == Value::Kind::Tensor) {
         const TensorData& t = *it.tensor;
         if (t.shape.empty())
-            throw RuntimeError(line, "cannot iterate over a scalar tensor");
+            throw TypeMismatchError(line, "cannot iterate over a scalar tensor");
         long long n = t.shape[0];
         long long block = tensorNumel(t.shape) / (n == 0 ? 1 : n);
         for (long long i = 0; i < n; i++) {
@@ -6093,7 +6154,7 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
         return Value::Nil();
     }
 
-    throw RuntimeError(line, "cannot iterate over value of type " + typeName(it));
+    throw TypeMismatchError(line, "cannot iterate over value of type " + typeName(it));
 }
 
 // A declaration may replace an earlier declaration of the same kind
@@ -6275,9 +6336,8 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
                 throw RuntimeError(line, "enum '" + name + "' declares variant '" +
                     variants[i].name + "' twice — keep one of them");
     }
-    auto& registry = I.enumTypes[name];
-    registry.clear();
-    for (const auto& vd : variants) registry[vd.name] = vd.fields;
+    auto info = std::make_shared<EnumDeclInfo>();
+    for (const auto& vd : variants) info->variants[vd.name] = vd.fields;
     std::string enumToken;
     {
         std::random_device rd;
@@ -6286,7 +6346,12 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
         char buf[32]; std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
         enumToken = buf;
     }
-    I.enumTokens[name] = enumToken;
+    info->token = enumToken;
+    I.enumTokenSet.insert(enumToken);
+    bool replacedEnum = false;
+    for (auto& d : env->enumDecls)
+        if (d.first == name) { d.second = info; replacedEnum = true; }
+    if (!replacedEnum) env->enumDecls.push_back({name, info});
     auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
     (*m)["__enum"] = Value::Str(name);
     (*m)["__enum_token"] = Value::Str(enumToken);
@@ -6561,7 +6626,7 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
         }
     }
     if (callee.kind != Value::Kind::Func) {
-        throw RuntimeError(line, "cannot call a value of type " + typeName(callee) + " (need a function)");
+        throw TypeMismatchError(line, "cannot call a value of type " + typeName(callee) + " (need a function)");
     }
 
     auto fn = callee.func;
@@ -6615,6 +6680,15 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
                                     " arguments, got " + std::to_string(args.size()));
     }
 
+    // Depth guard BEFORE default evaluation: f(x := f()) recursed
+    // through defaults without ever counting depth and segfaulted.
+    DepthGuard guard(depth);
+    if (depth > maxDepth) throw RuntimeError(line, "maximum call depth exceeded (limit " + std::to_string(maxDepth) + ")");
+    struct GuardDirectReset {
+        int saved;
+        GuardDirectReset() : saved(g_guardDirect) { g_guardDirect = 0; }
+        ~GuardDirectReset() { g_guardDirect = saved; }
+    } guardReset;
     CachedEnv::Guard frameGuard(fn->frameCache, fn->closure);
     const EnvPtr& callEnv = frameGuard.local;
     for (size_t i = 0; i < fn->params.size(); i++) {
@@ -6634,8 +6708,6 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
         callEnv->defineFast(fn->params[i].name, argVal);
     }
 
-    DepthGuard guard(depth);
-    if (depth > maxDepth) throw RuntimeError(line, "maximum call depth exceeded (limit " + std::to_string(maxDepth) + ")");
     {
         static const std::string lambdaName = "<lambda>";
         FrameInfo fi;
@@ -7155,7 +7227,7 @@ static CharSet classFor(int c) {
     return b;
 }
 struct Parser {
-    std::vector<int> p; size_t i = 0; int groups = 0;
+    std::vector<int> p; size_t i = 0; int groups = 0; int depth = 0;
     explicit Parser(const std::string& pat) : p(decodeUtf8(pat)) {}
     [[noreturn]] void fail(const std::string& m) { throw ReError{m}; }
     int peek() { return i < p.size() ? p[i] : 0; }
@@ -7177,7 +7249,9 @@ struct Parser {
     }
     NodePtr parseRepeat() {
         auto atom = parseAtom();
+        int wraps = 0;
         while (true) {
+            if (++wraps > 500) fail("regex is nested too deeply (over 500 quantifiers) — simplify the pattern");
             int c = peek();
             int mn, mx;
             if (c == '*') { i++; mn = 0; mx = -1; }
@@ -7215,7 +7289,9 @@ struct Parser {
                 else fail("regex lookaround / (?...) constructs are not supported — Vela regex is linear-time and has no backtracking; rewrite without lookahead");
             }
             int g = capturing ? ++groups : 0;
+            if (++depth > 500) fail("regex is nested too deeply (over 500 groups) — simplify the pattern");
             auto inner = parseAlt();
+            depth--;
             if (get() != ')') fail("regex is missing a closing )");
             if (!capturing) return inner;
             auto n = mk(Node::Group); n->group = g; n->child = inner; return n;
@@ -7596,14 +7672,10 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             auto it = v.map->find("__tag");
             if (it != v.map->end() && it->second.kind == Value::Kind::Str) {
                 if (g_activeInterp) {
-                    std::string base = it->second.s.substr(0, it->second.s.find('.'));
-                    auto et = g_activeInterp->enumTokens.find(base);
-                    if (et != g_activeInterp->enumTokens.end()) {
-                        auto tok = v.map->find("__enum_token");
-                        if (tok == v.map->end() || tok->second.kind != Value::Kind::Str ||
-                            tok->second.s != et->second)
-                            return Value::Str("map");
-                    }
+                    auto tok = v.map->find("__enum_token");
+                    if (tok == v.map->end() || tok->second.kind != Value::Kind::Str ||
+                        !g_activeInterp->enumTokenSet.count(tok->second.s))
+                        return Value::Str("map");
                 }
                 return Value::Str(it->second.s);
             }
@@ -8472,6 +8544,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("read_file", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "read_file expects a path string");
+        struct stat st {};
+        if (::stat(args[0].s.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+            throw RuntimeError(0, "read_file: '" + args[0].s +
+                                  "' is a folder, not a file — use list_dir to see inside it");
         std::ifstream in(args[0].s, std::ios::binary);
         if (!in) throw RuntimeError(0, "cannot open file '" + args[0].s + "'");
         std::stringstream ss; ss << in.rdbuf();
@@ -8517,7 +8593,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         const std::string& in = args[0].s;
         std::string out;
-        int val = 0, valb = -6;
+        unsigned val = 0; int valb = -6;
         for (unsigned char c : in) {
             val = (val << 8) + c;
             valb += 8;
@@ -9470,6 +9546,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (!getcwd(buf, sizeof(buf))) throw RuntimeError(0, "cwd failed");
         return Value::Str(buf);
     });
+    def("script_dir", [](std::vector<Value>&) -> Value {
+        // Folder holding the main program (for a built app, the
+        // folder holding the executable) — assets live beside the
+        // program, not beside wherever the user happened to cd.
+        return Value::Str(g_scriptDir);
+    });
     def("chdir", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "chdir expects a path string");
@@ -9486,7 +9568,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (sec < 0)
             throw RuntimeError(0, "sleep seconds cannot be negative, got " +
                                       numToString(sec));
-        usleep(static_cast<useconds_t>(sec * 1e6));
+        std::this_thread::sleep_for(std::chrono::duration<double>(sec));
         return Value::Nil();
     });
     def("platform", [](std::vector<Value>&) -> Value {
@@ -9518,7 +9600,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (!pipe) throw RuntimeError(0, "run failed to start process");
         std::string out;
         char buf[4096];
-        while (fgets(buf, sizeof(buf), pipe)) out += buf;
+        size_t nread;
+        while ((nread = fread(buf, 1, sizeof(buf), pipe)) > 0)
+            out.append(buf, nread);  // keep NUL bytes and what follows
         int st = pclose(pipe);
         int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
         auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
@@ -9662,9 +9746,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (clean.size() % 4 == 1)
             throw RuntimeError(0, "base64_decode: length cannot be 1 mod 4 — the text is truncated");
         std::string out;
-        int acc = 0, accBits = 0;
+        unsigned acc = 0; int accBits = 0;
         for (char c : clean) {
-            acc = (acc << 6) | val(c); accBits += 6;
+            acc = ((acc << 6) | (unsigned)val(c)) & 0xFFFFFFu; accBits += 6;
             if (accBits >= 8) { accBits -= 8; out += (char)((acc >> accBits) & 0xFF); }
         }
         return Value::Str(out);
@@ -9804,6 +9888,62 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         (*m)["modified_sec"] = Value::Num((double)st.st_mtime);
         return Value::Map(m);
     });
+    def("fs_is_link", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "fs_is_link expects a path string");
+        std::error_code ec;
+        auto st = std::filesystem::symlink_status(args[0].s, ec);
+        return Value::Bool(!ec && std::filesystem::is_symlink(st));
+    });
+    // Native remove_tree: never follows a symlink out of the tree, and
+    // refuses the filesystem root, the current folder, any folder that
+    // contains the current folder, and the home folder itself — however
+    // the path is spelled ("./", "../", "x/..", "//" all resolve first).
+    def("fs_remove_tree", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str || args[0].s.empty())
+            throw RuntimeError(0, "fs.remove_tree: refusing to delete '" +
+                (args.size() == 1 ? args[0].toString(false) : std::string()) +
+                "' — pass a real file or folder path");
+        namespace fs = std::filesystem;
+        fs::path path(args[0].s);
+        std::error_code ec;
+        auto lst = fs::symlink_status(path, ec);
+        if (ec || !fs::exists(lst))
+            throw RuntimeError(0, "fs.remove_tree: '" + args[0].s + "' does not exist");
+        if (fs::is_symlink(lst)) {
+            // Removing a link removes the link, never its target.
+            if (!fs::remove(path, ec) || ec)
+                throw RuntimeError(0, "fs.remove_tree: could not remove link '" +
+                                          args[0].s + "'");
+            return Value::Bool(true);
+        }
+        fs::path real = fs::canonical(path, ec);
+        if (ec) throw RuntimeError(0, "fs.remove_tree: cannot resolve '" + args[0].s + "'");
+        fs::path cwd = fs::canonical(fs::current_path(), ec);
+        auto contains = [](const fs::path& outer, const fs::path& inner) {
+            auto oi = outer.begin(), ii = inner.begin();
+            for (; oi != outer.end(); ++oi, ++ii)
+                if (ii == inner.end() || *oi != *ii) return false;
+            return true;
+        };
+        bool refuse = real == real.root_path() || contains(real, cwd);
+        if (const char* home = std::getenv("HOME")) {
+            std::error_code hec;
+            fs::path homeReal = fs::canonical(home, hec);
+            if (!hec && real == homeReal) refuse = true;
+        }
+        if (refuse)
+            throw RuntimeError(0, "fs.remove_tree: refusing to delete '" + args[0].s +
+                "' — it is (or contains) the current folder or a root; "
+                "pass a specific file or folder inside your project");
+        // remove_all removes symlinks inside the tree as links; it does
+        // not follow them into the folders they point at.
+        fs::remove_all(real, ec);
+        if (ec || fs::exists(fs::symlink_status(real, ec)))
+            throw RuntimeError(0, "fs.remove_tree: could not fully delete '" +
+                                      args[0].s + "'");
+        return Value::Bool(true);
+    });
     def("make_dir", [](std::vector<Value>& args) -> Value {
         if (args.empty() || args.size() > 2 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "make_dir expects (path) or (path, parents_bool)");
@@ -9881,6 +10021,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         pid_t pid = fork();
         if (pid < 0) throw RuntimeError(0, "run_argv could not start the process");
         if (pid == 0) {
+            ::signal(SIGPIPE, SIG_DFL);
             dup2(inPipe[0], 0); dup2(outPipe[1], 1); dup2(errPipe[1], 2);
             close(inPipe[0]); close(inPipe[1]);
             close(outPipe[0]); close(outPipe[1]);
@@ -9892,6 +10033,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             _exit(127);
         }
         close(inPipe[0]); close(outPipe[1]); close(errPipe[1]);
+        // Writing input to a child that already exited must return
+        // EPIPE, not kill the interpreter with SIGPIPE (CR-03).
+        auto oldPipe = ::signal(SIGPIPE, SIG_IGN);
         // Feed stdin, drain stdout+stderr with poll so neither pipe blocks.
         int flags = fcntl(inPipe[1], F_GETFL, 0);
         fcntl(inPipe[1], F_SETFL, flags | O_NONBLOCK);
@@ -9900,9 +10044,17 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         std::string out, err;
         size_t written = 0;
         bool inOpen = true, outOpen = true, errOpen = true, timedOut = false;
+        bool childDone = false;
+        int status = 0;
         auto start = std::chrono::steady_clock::now();
         char buf[8192];
-        while (outOpen || errOpen) {
+        // Keep looping while the child runs even if it closed both
+        // output pipes: the timeout must still fire (CR-05).
+        while (outOpen || errOpen || !childDone) {
+            if (!childDone) {
+                pid_t w = waitpid(pid, &status, WNOHANG);
+                if (w == pid) childDone = true;
+            }
             if (timeoutMs > 0 && std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start).count() > timeoutMs) {
                 kill(pid, SIGKILL); timedOut = true; break;
@@ -9913,8 +10065,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             int outIdx = -1, errIdx = -1;
             if (outOpen) { outIdx = nfds; pfds[nfds] = {outPipe[0], POLLIN, 0}; nfds++; }
             if (errOpen) { errIdx = nfds; pfds[nfds] = {errPipe[0], POLLIN, 0}; nfds++; }
-            int ready = poll(pfds, nfds, 50);
-            if (ready < 0) break;
+            int ready = nfds > 0 ? poll(pfds, nfds, 50)
+                                  : (usleep(50000), 0);
+            if (ready < 0 && errno != EINTR) break;
             if (inOpen) {
                 if (written < input.size()) {
                     ssize_t w = write(inPipe[1], input.data() + written, input.size() - written);
@@ -9934,8 +10087,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (inOpen) close(inPipe[1]);
         if (outOpen) close(outPipe[0]);
         if (errOpen) close(errPipe[0]);
-        int status = 0;
-        waitpid(pid, &status, 0);
+        if (!childDone) waitpid(pid, &status, 0);
+        ::signal(SIGPIPE, oldPipe);
         auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["status"] = timedOut ? Value::Nil()
                                   : Value::Num(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
@@ -10221,21 +10374,30 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             sent += (size_t)w;
         }
         std::string raw; char buf[8192]; ssize_t r;
+        bool readFailed = false;
         while ((r = ssl ? tlsApi.sslRead(ssl, buf, sizeof(buf))
                         : recv(sock, buf, sizeof(buf), 0)) > 0) raw.append(buf, (size_t)r);
+        if (!ssl && r < 0) readFailed = true;  // timeout/reset, not a clean end
         closeAll();
+        if (readFailed)
+            throw RuntimeError(0, "http_request: connection to " + host +
+                                  " broke before the full response arrived");
         if (raw.empty())
             throw RuntimeError(0, "http_request: empty response from " + host +
                                   " (timed out after " + std::to_string(timeoutMs) + " ms?)");
         size_t headEnd = raw.find("\r\n\r\n");
-        std::string head = headEnd == std::string::npos ? raw : raw.substr(0, headEnd);
-        std::string respBody = headEnd == std::string::npos ? "" : raw.substr(headEnd + 4);
+        if (headEnd == std::string::npos)
+            throw RuntimeError(0, "http_request: " + host +
+                                  " closed before finishing the response headers");
+        std::string head = raw.substr(0, headEnd);
+        std::string respBody = raw.substr(headEnd + 4);
         int status = 0;
         {
             std::istringstream hs(head); std::string ver; hs >> ver >> status;
         }
         auto headers = gcMake<std::map<std::string, Value>>(GcKind::Map);
         bool chunked = false;
+        long long contentLength = -1;
         {
             std::istringstream hs(head); std::string line; std::getline(hs, line);
             while (std::getline(hs, line)) {
@@ -10249,19 +10411,57 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 (*headers)[name] = Value::Str(value);
                 if (name == "transfer-encoding" && value.find("chunked") != std::string::npos)
                     chunked = true;
+                if (name == "content-length") {
+                    char* endp = nullptr;
+                    long long v = std::strtoll(value.c_str(), &endp, 10);
+                    if (endp == value.c_str() || *endp != '\0' || v < 0)
+                        throw RuntimeError(0, "http_request: " + host +
+                                              " sent a bad Content-Length '" + value + "'");
+                    if (contentLength >= 0 && contentLength != v)
+                        throw RuntimeError(0, "http_request: " + host +
+                                              " sent conflicting Content-Length headers");
+                    contentLength = v;
+                }
             }
         }
-        if (chunked) {
-            std::string decoded; size_t p = 0;
+        // A short body is a failed download, never a success.
+        // HEAD, 204 and 304 carry no body by definition.
+        bool noBody = method == "HEAD" || status == 204 || status == 304 ||
+                      (status >= 100 && status < 200);
+        if (noBody) {
+            respBody.clear();
+        } else if (chunked) {
+            std::string decoded; size_t p = 0; bool terminated = false;
             while (p < respBody.size()) {
                 size_t eol = respBody.find("\r\n", p);
                 if (eol == std::string::npos) break;
-                long sz = std::strtol(respBody.substr(p, eol - p).c_str(), nullptr, 16);
-                if (sz <= 0) break;
+                std::string sizeText = respBody.substr(p, eol - p);
+                size_t semi = sizeText.find(';');  // chunk extensions
+                if (semi != std::string::npos) sizeText = sizeText.substr(0, semi);
+                char* endp = nullptr;
+                long long sz = std::strtoll(sizeText.c_str(), &endp, 16);
+                if (endp == sizeText.c_str() || *endp != '\0' || sz < 0)
+                    throw RuntimeError(0, "http_request: " + host +
+                                          " sent a bad chunk size '" + sizeText + "'");
+                if (sz == 0) { terminated = true; break; }
+                if (eol + 2 + (size_t)sz + 2 > respBody.size() ||
+                    respBody.compare(eol + 2 + (size_t)sz, 2, "\r\n") != 0)
+                    break;  // cut off mid-chunk: handled below
                 decoded += respBody.substr(eol + 2, (size_t)sz);
                 p = eol + 2 + (size_t)sz + 2;
             }
+            if (!terminated)
+                throw RuntimeError(0, "http_request: connection closed before " +
+                                      host + " finished sending the body " +
+                                      "(chunked response never terminated)");
             respBody = decoded;
+        } else if (contentLength >= 0) {
+            if ((long long)respBody.size() < contentLength)
+                throw RuntimeError(0, "http_request: connection closed before " +
+                                      host + " finished sending the body (" +
+                                      std::to_string(respBody.size()) + " of " +
+                                      std::to_string(contentLength) + " bytes)");
+            respBody = respBody.substr(0, (size_t)contentLength);
         }
         auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["status"] = Value::Num(status);
@@ -10298,6 +10498,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     // handler(request_map) -> response_map %{status, headers, body},
     // a string (200 text/html), or nil (404). Blocking; max_requests 0
     // serves forever. std/web.vel builds routes/static/templates on top.
+    // Connections are polled and buffered concurrently, so one idle or
+    // slow-drip client cannot block the others (SEC-07); the handler
+    // itself still runs one request at a time on this thread. Each
+    // connection has one overall 10s deadline to deliver its request,
+    // and sends carry a timeout too. A reset connection fails with
+    // EPIPE, never SIGPIPE (ignored in main; MSG_NOSIGNAL where present).
     def("http_serve", [this](std::vector<Value>& args) -> Value {
         if (args.size() < 2 || args.size() > 4 ||
             args[0].kind != Value::Kind::Num ||
@@ -10344,92 +10550,113 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             }
             std::cerr << "http_serve: listening on http://" << host << ":" << port << "/\n";
         }
-        long long served = 0;
-        while (maxRequests == 0 || served < maxRequests) {
-            int client = accept(listener, nullptr, nullptr);
-            if (client < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            struct timeval tv{10, 0};
-            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            std::string raw; char buf[8192];
-            size_t headEnd = std::string::npos;
-            long long contentLength = 0;
-            while (true) {
-                ssize_t r = recv(client, buf, sizeof(buf), 0);
-                if (r <= 0) break;
-                raw.append(buf, (size_t)r);
-                if (headEnd == std::string::npos) {
-                    headEnd = raw.find("\r\n\r\n");
-                    if (headEnd != std::string::npos) {
-                        std::string head = raw.substr(0, headEnd);
-                        std::string lower = head;
-                        for (auto& c : lower) c = std::tolower((unsigned char)c);
-                        size_t cl = lower.find("content-length:");
-                        if (cl != std::string::npos)
-                            contentLength = std::atoll(head.c_str() + cl + 15);
-                    }
-                }
-                if (headEnd != std::string::npos &&
-                    (long long)(raw.size() - headEnd - 4) >= contentLength) break;
-                if (raw.size() > 16 * 1024 * 1024) break;
-            }
-            auto respond = [&](int status, const std::string& ctype,
-                               const std::string& respBody,
-                               const std::map<std::string, Value>* extra) {
-                static const std::map<int, const char*> reasons = {
-                    {200, "OK"}, {201, "Created"}, {204, "No Content"},
-                    {301, "Moved Permanently"}, {302, "Found"},
-                    {400, "Bad Request"}, {401, "Unauthorized"},
-                    {403, "Forbidden"}, {404, "Not Found"},
-                    {405, "Method Not Allowed"}, {500, "Internal Server Error"}};
-                auto rit = reasons.find(status);
-                std::string resp = "HTTP/1.1 " + std::to_string(status) + " " +
-                    (rit == reasons.end() ? "Status" : rit->second) + "\r\n";
-                auto clean = [](std::string x) {
-                    std::string y;
-                    for (char ch : x) if (ch != '\r' && ch != '\n') y += ch;
-                    return y;
-                };
-                resp += "Content-Type: " + clean(ctype) + "\r\n";
-                resp += "Content-Length: " + std::to_string(respBody.size()) + "\r\n";
-                resp += "Connection: close\r\n";
-                if (extra) for (auto& kv : *extra)
-                    if (kv.second.kind == Value::Kind::Str &&
-                        kv.first != "content-type" && kv.first != "content-length")
-                        resp += clean(kv.first) + ": " + clean(kv.second.s) + "\r\n";
-                resp += "\r\n" + respBody;
-                size_t sent = 0;
-                while (sent < resp.size()) {
-                    ssize_t w = send(client, resp.data() + sent, resp.size() - sent, 0);
-                    if (w <= 0) break;
-                    sent += (size_t)w;
-                }
+        auto respond = [](int client, int status, const std::string& ctype,
+                          const std::string& respBody,
+                          const std::map<std::string, Value>* extra,
+                          bool headOnly) {
+            static const std::map<int, const char*> reasons = {
+                {200, "OK"}, {201, "Created"}, {204, "No Content"},
+                {301, "Moved Permanently"}, {302, "Found"},
+                {400, "Bad Request"}, {401, "Unauthorized"},
+                {403, "Forbidden"}, {404, "Not Found"},
+                {405, "Method Not Allowed"}, {408, "Request Timeout"},
+                {413, "Payload Too Large"}, {500, "Internal Server Error"}};
+            auto rit = reasons.find(status);
+            std::string resp = "HTTP/1.1 " + std::to_string(status) + " " +
+                (rit == reasons.end() ? "Status" : rit->second) + "\r\n";
+            auto clean = [](std::string x) {
+                std::string y;
+                for (char ch : x) if (ch != '\r' && ch != '\n') y += ch;
+                return y;
             };
-            if (headEnd == std::string::npos) {
-                respond(400, "text/plain; charset=utf-8", "bad request", nullptr);
-                close(client);
-                served++;
-                continue;
+            resp += "Content-Type: " + clean(ctype) + "\r\n";
+            resp += "Content-Length: " + std::to_string(respBody.size()) + "\r\n";
+            resp += "Connection: close\r\n";
+            if (extra) for (auto& kv : *extra)
+                if (kv.second.kind == Value::Kind::Str &&
+                    kv.first != "content-type" && kv.first != "content-length")
+                    resp += clean(kv.first) + ": " + clean(kv.second.s) + "\r\n";
+            resp += "\r\n";
+            if (!headOnly) resp += respBody;
+            size_t sent = 0;
+            while (sent < resp.size()) {
+#ifdef MSG_NOSIGNAL
+                ssize_t w = send(client, resp.data() + sent, resp.size() - sent,
+                                 MSG_NOSIGNAL);
+#else
+                ssize_t w = send(client, resp.data() + sent, resp.size() - sent, 0);
+#endif
+                if (w <= 0) break; // dead client: EPIPE, not a crash
+                sent += (size_t)w;
             }
-            std::string head = raw.substr(0, headEnd);
-            std::string reqBody = raw.substr(headEnd + 4, (size_t)contentLength);
+        };
+        struct Client {
+            int fd;
+            std::string raw;
+            size_t headEnd = std::string::npos;
+            long long contentLength = -1; // -1: header not parsed yet
+            bool badLength = false;
+            std::chrono::steady_clock::time_point deadline;
+        };
+        std::vector<Client> clients;
+        long long served = 0;
+        auto finishClient = [&](size_t i) {
+            close(clients[i].fd);
+            clients.erase(clients.begin() + (long)i);
+            served++;
+        };
+        // Dispatch one complete (or definitively broken) request.
+        std::function<void(size_t)> dispatch = [&](size_t i) {
+            Client& c = clients[i];
+            int client = c.fd;
+            if (c.headEnd == std::string::npos) {
+                respond(client, 400, "text/plain; charset=utf-8",
+                        "bad request", nullptr, false);
+                finishClient(i);
+                return;
+            }
+            if (c.badLength || c.contentLength < 0) {
+                respond(client, 400, "text/plain; charset=utf-8",
+                        "bad request", nullptr, false);
+                finishClient(i);
+                return;
+            }
+            if (c.contentLength > 16 * 1024 * 1024) {
+                respond(client, 413, "text/plain; charset=utf-8",
+                        "request body too large", nullptr, false);
+                finishClient(i);
+                return;
+            }
+            if ((long long)(c.raw.size() - c.headEnd - 4) < c.contentLength) {
+                // Client closed (or timed out) mid-body: never hand the
+                // handler a truncated request as if it were whole.
+                respond(client, 400, "text/plain; charset=utf-8",
+                        "incomplete request body", nullptr, false);
+                finishClient(i);
+                return;
+            }
+            std::string head = c.raw.substr(0, c.headEnd);
+            std::string reqBody = c.raw.substr(c.headEnd + 4,
+                                               (size_t)c.contentLength);
             std::string method, target, version;
             {
                 std::istringstream hs(head);
                 hs >> method >> target >> version;
             }
+            bool headOnly = method == "HEAD";
             auto reqHeaders = gcMake<std::map<std::string, Value>>(GcKind::Map);
             {
                 std::istringstream hs(head); std::string line; std::getline(hs, line);
                 while (std::getline(hs, line)) {
                     if (!line.empty() && line.back() == '\r') line.pop_back();
-                    size_t c = line.find(':');
-                    if (c == std::string::npos) continue;
-                    std::string name = line.substr(0, c), value = line.substr(c + 1);
+                    size_t colon = line.find(':');
+                    if (colon == std::string::npos) continue;
+                    std::string name = line.substr(0, colon),
+                                value = line.substr(colon + 1);
                     size_t b = value.find_first_not_of(" \t");
-                    if (b != std::string::npos) value = value.substr(b);
+                    value = b == std::string::npos ? "" : value.substr(b);
+                    size_t e = value.find_last_not_of(" \t\r");
+                    value = e == std::string::npos ? "" : value.substr(0, e + 1);
                     for (auto& ch : name) ch = std::tolower((unsigned char)ch);
                     (*reqHeaders)[name] = Value::Str(value);
                 }
@@ -10451,9 +10678,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 std::vector<Value> hargs = {Value::Map(req)};
                 Value out = call(handler, hargs, 0);
                 if (out.isNil()) {
-                    respond(404, "text/plain; charset=utf-8", "not found: " + path, nullptr);
+                    respond(client, 404, "text/plain; charset=utf-8",
+                            "not found: " + path, nullptr, headOnly);
                 } else if (out.kind == Value::Kind::Str) {
-                    respond(200, "text/html; charset=utf-8", out.s, nullptr);
+                    respond(client, 200, "text/html; charset=utf-8",
+                            out.s, nullptr, headOnly);
                 } else if (out.kind == Value::Kind::Map) {
                     int status = 200;
                     std::string ctype = "text/html; charset=utf-8";
@@ -10472,23 +10701,109 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                         if (cit != extra->end() && cit->second.kind == Value::Kind::Str)
                             ctype = cit->second.s;
                     }
-                    respond(status, ctype, respBody, extra);
+                    respond(client, status, ctype, respBody, extra, headOnly);
                 } else {
-                    respond(500, "text/plain; charset=utf-8",
-                            "handler must return a string, a response map, or nil", nullptr);
+                    std::cerr << "http_serve handler error: handler must return "
+                                 "a string, a response map, or nil\n";
+                    respond(client, 500, "text/plain; charset=utf-8",
+                            "internal error", nullptr, headOnly);
                 }
             } catch (const RuntimeError& e) {
+                // Detail goes to the server log only; the client gets a
+                // plain 500 with no paths or internals (SEC-09).
                 std::cerr << "http_serve handler error: " << e.what() << "\n";
-                respond(500, "text/plain; charset=utf-8",
-                        std::string("internal error: ") + e.what(), nullptr);
+                respond(client, 500, "text/plain; charset=utf-8",
+                        "internal error", nullptr, headOnly);
             } catch (const ErrorSignal& e) {
-                std::cerr << "http_serve handler error: " << e.value.toString(false) << "\n";
-                respond(500, "text/plain; charset=utf-8",
-                        "internal error: " + e.value.toString(false), nullptr);
+                std::cerr << "http_serve handler error: "
+                          << e.value.toString(false) << "\n";
+                respond(client, 500, "text/plain; charset=utf-8",
+                        "internal error", nullptr, headOnly);
             }
-            close(client);
-            served++;
+            finishClient(i);
+        };
+        while (maxRequests == 0 || served < maxRequests) {
+            std::vector<struct pollfd> pfds;
+            pfds.push_back({listener, POLLIN, 0});
+            for (auto& c : clients) pfds.push_back({c.fd, POLLIN, 0});
+            int ready = poll(pfds.data(), pfds.size(), 250);
+            auto now = std::chrono::steady_clock::now();
+            if (ready > 0 && (pfds[0].revents & POLLIN)) {
+                int client = accept(listener, nullptr, nullptr);
+                if (client >= 0) {
+                    struct timeval tv{10, 0};
+                    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                    if (clients.size() < 128)
+                        clients.push_back(Client{client, "", std::string::npos,
+                            -1, false, now + std::chrono::seconds(10)});
+                    else close(client); // shed load rather than grow forever
+                }
+            }
+            // Walk backwards: dispatch/finish erases from clients.
+            for (long i = (long)clients.size() - 1; i >= 0; i--) {
+                if (maxRequests > 0 && served >= maxRequests) break;
+                Client& c = clients[(size_t)i];
+                short rev = (ready > 0 && (size_t)(i + 1) < pfds.size())
+                                ? pfds[(size_t)i + 1].revents : 0;
+                bool eof = false;
+                if (rev & (POLLIN | POLLHUP | POLLERR)) {
+                    char buf[8192];
+                    ssize_t r = recv(c.fd, buf, sizeof(buf), 0);
+                    if (r > 0) c.raw.append(buf, (size_t)r);
+                    else eof = true;
+                }
+                if (c.headEnd == std::string::npos) {
+                    c.headEnd = c.raw.find("\r\n\r\n");
+                    if (c.headEnd != std::string::npos) {
+                        // Parse headers line by line: only a real
+                        // Content-Length header counts (a substring
+                        // search also matched x-content-length:).
+                        c.contentLength = 0;
+                        std::istringstream hs(c.raw.substr(0, c.headEnd));
+                        std::string line;
+                        std::getline(hs, line);
+                        while (std::getline(hs, line)) {
+                            if (!line.empty() && line.back() == '\r')
+                                line.pop_back();
+                            size_t colon = line.find(':');
+                            if (colon == std::string::npos) continue;
+                            std::string name = line.substr(0, colon);
+                            for (auto& ch : name)
+                                ch = std::tolower((unsigned char)ch);
+                            if (name != "content-length") continue;
+                            std::string value = line.substr(colon + 1);
+                            size_t b = value.find_first_not_of(" \t");
+                            value = b == std::string::npos ? "" : value.substr(b);
+                            char* endp = nullptr;
+                            long long v = std::strtoll(value.c_str(), &endp, 10);
+                            if (endp == value.c_str() || *endp != '\0' || v < 0)
+                                c.badLength = true;
+                            else if (c.contentLength != 0 && c.contentLength != v)
+                                c.badLength = true; // conflicting lengths
+                            else c.contentLength = v;
+                        }
+                    }
+                }
+                bool complete = c.headEnd != std::string::npos &&
+                    (c.badLength || c.contentLength > 16 * 1024 * 1024 ||
+                     (long long)(c.raw.size() - c.headEnd - 4) >= c.contentLength);
+                if (complete || eof) {
+                    dispatch((size_t)i);
+                } else if (now > c.deadline) {
+                    // One overall deadline per request: a slow drip
+                    // cannot hold its slot (or the server) forever.
+                    respond(c.fd, 408, "text/plain; charset=utf-8",
+                            "request timeout", nullptr, false);
+                    finishClient((size_t)i);
+                } else if (c.raw.size() > 16 * 1024 * 1024 + 65536) {
+                    respond(c.fd, 413, "text/plain; charset=utf-8",
+                            "request too large", nullptr, false);
+                    finishClient((size_t)i);
+                }
+            }
         }
+        for (auto& c : clients) close(c.fd);
         close(listener);
         return Value::Num((double)served);
     });
@@ -11896,6 +12211,29 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         auto rows = gcMake<std::vector<Value>>(GcKind::Arr);
         size_t paramOffset = 0;
         const char* tail = args[1].s.c_str();
+        if (!params.empty()) {
+            // With ? parameters, exactly one statement may run: a second
+            // statement smuggled after ';' is how concatenated SQL turns
+            // into "insert ...; drop table ...". Check before executing
+            // anything, so a rejected call has no side effects. Without
+            // parameters, several statements remain allowed (documented
+            // in std/sqlite.vel) for schema setup scripts.
+            void* probe = nullptr;
+            const char* probeTail = nullptr;
+            int prc = prepare(db, tail, -1, &probe, &probeTail);
+            if (prc == 0 && probe) {
+                bool extra = false;
+                for (const char* t = probeTail; t && *t; t++)
+                    if (*t != ' ' && *t != '\t' && *t != '\r' && *t != '\n' &&
+                        *t != ';') { extra = true; break; }
+                finalize(probe);
+                if (extra)
+                    throw RuntimeError(0, "sqlite_exec: with ? parameters only "
+                        "one SQL statement may run — split the statements "
+                        "into separate calls (this stops a smuggled second "
+                        "statement after ';')");
+            } else if (probe) finalize(probe);
+        }
         while (tail && *tail) {
             void* stmt = nullptr;
             const char* next = nullptr;
@@ -12591,6 +12929,7 @@ private:
     }
 
     StmtPtr whenStmt() {
+        DepthGuard guard(stmtDepth, 512, peek().line);
         int l = prevLine();
         if (check(Tok::LBrace))
             throw ParseError(peek().line,
@@ -13107,7 +13446,11 @@ private:
                     try {
                         auto innerToks = innerLex.scan();
                         Parser innerParser(innerToks);
+                        innerParser.exprDepth = exprDepth + 1;
+                        innerParser.stmtDepth = stmtDepth;
                         expr = innerParser.parseExpression();
+                        if (!innerParser.check(Tok::Eof))
+                            throw ParseError(t.line, "unexpected text inside ${...} — one expression only, example: \"hi ${name}\"");
                     } catch (const ParseError& e) {
                         // Inner errors count lines from the interpolation,
                         // not the file: blame the string's own line.
@@ -13215,15 +13558,9 @@ private:
                 elems.push_back({expression(), false});
         }
         expect(Tok::RBrace, "expected '}' to close the block — every { needs a matching }");
-        // Build as: set(...elems) via a synthetic call would need runtime —
-        // instead return an array and convert in a thin wrapper: use MapExpr-like
-        // Construct a map literal with __set at eval time via ArrayExpr + native is heavy.
-        // Simplest: emit a CallExpr to set(...) 
-        auto callee = std::make_shared<VarExpr>("set", l);
         std::vector<ExprPtr> args;
         for (auto& e : elems) args.push_back(e.expr);
-        // CallExpr currently takes vector of ExprPtr - check signature
-        return std::make_shared<CallExpr>(callee, std::move(args), l);
+        return std::make_shared<SetLiteralExpr>(std::move(args), l);
     }
 
     ExprPtr parenOrLambda() {
@@ -13360,6 +13697,17 @@ private:
             pairs.push_back(first);
             while (match(Tok::Comma) && !check(Tok::RBrace))
                 pairs.push_back(parsePair());
+            for (size_t a = 0; a < pairs.size(); a++) {
+                auto ka = dynamic_cast<LiteralExpr*>(pairs[a].first.get());
+                if (!ka || ka->value.kind != Value::Kind::Str) continue;
+                for (size_t b = a + 1; b < pairs.size(); b++) {
+                    auto kb = dynamic_cast<LiteralExpr*>(pairs[b].first.get());
+                    if (kb && kb->value.kind == Value::Kind::Str &&
+                        kb->value.s == ka->value.s)
+                        throw ParseError(l, "duplicate key '" + ka->value.s +
+                            "' in map literal — keep one of them");
+                }
+            }
         }
         expect(Tok::RBrace, "expected '}' to close the block — every { needs a matching }");
         return std::make_shared<MapExpr>(std::move(pairs), l);
@@ -13539,11 +13887,19 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
         if (std::find(candidates.begin(), candidates.end(), c) == candidates.end())
             candidates.push_back(c);
     };
+    bool isStdPath = path.rfind("std/", 0) == 0;
     if (!path.empty() && path[0] == '/') {
         addCandidate(path);
     } else {
         if (!dirStack.empty()) addCandidate(dirStack.back() + "/" + path);
-        addCandidate(path);
+        // A std/ import must never be shadowed by a std/ folder that
+        // merely happens to sit in the current working directory:
+        // running a trusted script inside an untrusted checkout would
+        // otherwise run the checkout's code as the standard library.
+        // So for std/ the cwd is tried LAST, after the importing
+        // file's folder, VELA_PATH and the folder beside the vela
+        // executable (the real std/ wins whenever it exists there).
+        if (!isStdPath) addCandidate(path);
         if (const char* vp = std::getenv("VELA_PATH")) {
             std::string rest = vp;
             while (!rest.empty()) {
@@ -13555,18 +13911,30 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
             }
         }
         if (!g_exeDir.empty()) addCandidate(g_exeDir + "/" + path);
+        if (isStdPath) addCandidate(path); // cwd last for std/ (above)
         // Short std import: import "money" as Money finds std/money.vel
         // beside the program, in the cwd, or beside the executable.
         if (path.find('/') == std::string::npos &&
             path.find('.') == std::string::npos) {
             std::string stdPath = "std/" + path + ".vel";
             if (!dirStack.empty()) addCandidate(dirStack.back() + "/" + stdPath);
-            addCandidate(stdPath);
+            // cwd candidate goes last here too (see isStdPath above).
+            if (const char* vp = std::getenv("VELA_PATH")) {
+                std::string rest = vp;
+                while (!rest.empty()) {
+                    size_t colon = rest.find(':');
+                    std::string dir = rest.substr(0, colon);
+                    if (!dir.empty()) addCandidate(dir + "/" + stdPath);
+                    if (colon == std::string::npos) break;
+                    rest = rest.substr(colon + 1);
+                }
+            }
             if (!g_exeDir.empty()) addCandidate(g_exeDir + "/" + stdPath);
+            addCandidate(stdPath);
         }
         // Local packages: packages/<path>, plus vela.toml dependencies
         // (name = "local/path" under [dependencies]).
-        addCandidate("packages/" + path);
+        if (!isStdPath) addCandidate("packages/" + path);
         {
             std::vector<std::string> manifests = {"vela.toml"};
             if (!dirStack.empty()) manifests.push_back(dirStack.back() + "/vela.toml");
@@ -13908,6 +14276,13 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
         srcClean = "\n" + srcClean.substr(1);
     }
     setSource(srcClean);
+    {
+        char resolved[PATH_MAX];
+        if (!baseDir.empty() && realpath(baseDir.c_str(), resolved))
+            g_scriptDir = resolved;
+        else if (!baseDir.empty())
+            g_scriptDir = baseDir;
+    }
     Interpreter I;
     I.profiling = g_profile;
     if (g_debug) {
@@ -14094,13 +14469,34 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
 static std::string formatLineSpacing(const std::string& t) {
     // Split off a trailing // comment (outside strings).
     std::string code = t, comment;
+    size_t commentGap = 2; // aligned trailing comments keep their gap
     bool inStr = false;
     for (size_t i = 0; i + 1 < t.size(); i++) {
         if (inStr) { if (t[i] == '\\') i++; else if (t[i] == '"') inStr = false; continue; }
         if (t[i] == '"') inStr = true;
-        else if (t[i] == '/' && t[i + 1] == '/') { code = t.substr(0, i); comment = t.substr(i); break; }
+        else if (t[i] == '/' && t[i + 1] == '/') {
+            code = t.substr(0, i); comment = t.substr(i);
+            size_t gap = 0;
+            while (gap < i && (t[i - 1 - gap] == ' ' || t[i - 1 - gap] == '\t')) gap++;
+            if (gap > commentGap) commentGap = gap;
+            break;
+        }
     }
-    while (!code.empty() && (code.back() == ' ' || code.back() == '\t')) code.pop_back();
+    // TOOL-01: trailing space inside an unterminated (multi-line)
+    // string is content — never trim it.
+    bool endsInStr = false, endsInBlock = false;
+    for (size_t i = 0; i < code.size(); i++) {
+        if (endsInBlock) {
+            if (code[i] == '*' && i + 1 < code.size() && code[i + 1] == '/') { endsInBlock = false; i++; }
+        } else if (endsInStr) {
+            if (code[i] == '\\') i++;
+            else if (code[i] == '"') endsInStr = false;
+        } else if (code[i] == '"') endsInStr = true;
+        else if (code[i] == '/' && i + 1 < code.size() && code[i + 1] == '*') { endsInBlock = true; i++; }
+    }
+    endsInStr = endsInStr || endsInBlock;
+    if (!endsInStr)
+        while (!code.empty() && (code.back() == ' ' || code.back() == '\t')) code.pop_back();
     static const char* ops[] = {":=", "<-", "==>", "=>", "->", "==", "!=", "<=", ">=",
                                 "&&", "||", "|>", "+=", "-=", "*=", "/=", "%=",
                                 "??", "**", "<<", ">>", "..=", ".."};
@@ -14110,8 +14506,19 @@ static std::string formatLineSpacing(const std::string& t) {
         return 0;
     };
     auto needSpaceBefore = [&](char prev) {
-        return prev && prev != '(' && prev != '[' && prev != '{' && prev != ' ';
+        // '{' is not excluded: "{ -> x; }" keeps its space (TOOL-06).
+        return prev && prev != '(' && prev != '[' && prev != ' ';
     };
+    auto lastWord = [&]() -> std::string {
+        size_t end = out.size();
+        while (end > 0 && out[end - 1] == ' ') end--;
+        size_t begin = end;
+        while (begin > 0 &&
+               (std::isalnum((unsigned char)out[begin - 1]) || out[begin - 1] == '_'))
+            begin--;
+        return out.substr(begin, end - begin);
+    };
+    std::vector<char> braceKinds; // 'B' block/record/match, 'L' map/set literal
     for (size_t i = 0; i < code.size();) {
         char c = code[i];
         if (c == '/' && i + 1 < code.size() && code[i + 1] == '*') {
@@ -14122,7 +14529,8 @@ static std::string formatLineSpacing(const std::string& t) {
         if ((c == '%' || c == '#') && i + 1 < code.size() && code[i + 1] == '{') {
             { char prev = lastNonSpace();
               while (!out.empty() && out.back() == ' ') out.pop_back();
-              if (needSpaceBefore(prev) && prev != '=') out += ' '; }
+              if (needSpaceBefore(prev)) out += ' '; }
+            braceKinds.push_back('L');
             out += c; out += '{'; i += 2; continue;
         }
         if (std::isdigit((unsigned char)c)) { // number token verbatim
@@ -14168,7 +14576,17 @@ static std::string formatLineSpacing(const std::string& t) {
         if (matched) continue;
         if (c == ',' ) { while (!out.empty() && out.back() == ' ') out.pop_back(); out += ", "; i++; continue; }
         if (c == ';') { out += ';'; i++; continue; }
-        if ((c == '+' || c == '-' || c == '*' || c == '/' || c == '%' ||
+        bool unaryAfterKeyword = (c == '+' || c == '-') &&
+            (lastWord() == "to" || lastWord() == "through" ||
+             lastWord() == "by" || lastWord() == "in" ||
+             lastWord() == "from" || lastWord() == "when" ||
+             lastWord() == "unless" || lastWord() == "until" ||
+             lastWord() == "else" || lastWord() == "repeat" ||
+             lastWord() == "and" || lastWord() == "or" ||
+             lastWord() == "not" || lastWord() == "is" ||
+             lastWord() == "return");
+        if (!unaryAfterKeyword &&
+            (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' ||
              c == '<' || c == '>' || c == '=') &&
             (std::isalnum((unsigned char)lastNonSpace()) || lastNonSpace() == ')' ||
              lastNonSpace() == ']' || lastNonSpace() == '"' || lastNonSpace() == '}')) {
@@ -14180,19 +14598,47 @@ static std::string formatLineSpacing(const std::string& t) {
         if (c == ')' || c == ']' || c == '}') {
             char prev = lastNonSpace();
             while (!out.empty() && out.back() == ' ') out.pop_back();
-            if (c == '}' && prev == ';') out += ' ';
+            char kind = 0;
+            if (c == '}' && !braceKinds.empty()) {
+                kind = braceKinds.back(); braceKinds.pop_back();
+            }
+            // Space before a block/record/match '}' ("{ x: num }"),
+            // never before a map/set literal's (" %{"a": 1}").
+            if (c == '}' &&
+                ((kind == 'B' &&
+                  (prev == ';' || prev == ',' || prev == '{' || prev == '"' ||
+                   prev == '}' || std::isalnum((unsigned char)prev) ||
+                   prev == '_')) ||
+                 (kind == 0 && (prev == ';' || prev == ','))))
+                out += ' ';
             out += c; i++; continue;
+        }
+        if (c == '{') {
+            // "new Point{...}" hugs the name: a construction literal,
+            // formatted like a map literal. "record Point { ... }"
+            // and blocks have a space before the brace.
+            bool hugsName = i > 0 &&
+                (std::isalnum((unsigned char)code[i - 1]) || code[i - 1] == '_');
+            braceKinds.push_back(hugsName ? 'L' : 'B');
         }
         out += c; i++;
     }
-    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (!endsInStr)
+        while (!out.empty() && out.back() == ' ') out.pop_back();
     if (!comment.empty()) {
-        if (!out.empty()) out += "  ";
+        if (!out.empty()) out += std::string(commentGap, ' ');
         out += comment;
     }
     return out;
 }
-static std::string formatSource(const std::string& src) {
+// Replace a #! first line with a blank line (line numbers preserved),
+// so lexer-based tools accept shebang scripts like the runner does.
+static std::string stripShebangLine(const std::string& src) {
+    if (src.rfind("#!", 0) != 0) return src;
+    size_t nl = src.find('\n');
+    return nl == std::string::npos ? std::string() : "\n" + src.substr(nl + 1);
+}
+static std::string formatSourceUnchecked(const std::string& src) {
     std::vector<std::string> lines;
     std::string cur;
     for (char c : src) {
@@ -14204,8 +14650,30 @@ static std::string formatSource(const std::string& src) {
     int brace = 0, paren = 0, bracket = 0;
     bool inString = false, inBlockComment = false;
     int blankRun = 0;
+    bool prevContinues = false; // previous line ended mid-expression
+    bool prevStatementEnd = true;
     for (std::string raw : lines) {
-        while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.pop_back();
+        // TOOL-01: never trim trailing space that is inside a string
+        // or block comment (at line start, or opened on this line and
+        // not closed) — that space is literal content, not layout.
+        bool endInString = inString, endInBlock = inBlockComment;
+        for (size_t i = 0; i < raw.size(); i++) {
+            char c = raw[i];
+            if (endInBlock) {
+                if (c == '*' && i + 1 < raw.size() && raw[i + 1] == '/') { endInBlock = false; i++; }
+                continue;
+            }
+            if (endInString) {
+                if (c == '\\') { i++; continue; }
+                if (c == '"') endInString = false;
+                continue;
+            }
+            if (c == '/' && i + 1 < raw.size() && raw[i + 1] == '/') break;
+            if (c == '/' && i + 1 < raw.size() && raw[i + 1] == '*') { endInBlock = true; i++; continue; }
+            if (c == '"') endInString = true;
+        }
+        if (!inString && !inBlockComment && !endInString && !endInBlock)
+            while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.pop_back();
         size_t a = raw.find_first_not_of(" \t");
         std::string t = a == std::string::npos ? "" : raw.substr(a);
         if (t.empty() && !inString && !inBlockComment) {
@@ -14217,11 +14685,50 @@ static std::string formatSource(const std::string& src) {
             out += t + "\n";
         } else if (inString || inBlockComment) {
             out += raw + "\n"; // inside a literal/comment: untouched
+        } else if (((paren > 0 || bracket > 0 || prevContinues) &&
+                    !t.empty() && t[0] != '}' && t[0] != ')' && t[0] != ']') ||
+                   (!t.empty() && (t[0] == '?' || t[0] == ':' || t[0] == '[') &&
+                    !prevStatementEnd)) {
+            // Continuation line: the author's alignment is kept
+            // (spacing inside the line is still normalized). A
+            // conservative formatter does not fight hand alignment.
+            out += raw.substr(0, a) + formatLineSpacing(t) + "\n";
         } else {
-            int indent = brace + ((paren > 0 || bracket > 0) ? 1 : 0);
-            if (!t.empty() && (t[0] == '}' || t[0] == ')' || t[0] == ']')) indent--;
+            int indent = brace;
+            // '}' closes a block (one level out); ')' / ']' close a
+            // continuation back at the statement's own level.
+            if (!t.empty() && t[0] == '}') indent--;
             if (indent < 0) indent = 0;
             out += std::string((size_t)indent * 4, ' ') + formatLineSpacing(t) + "\n";
+        }
+        {
+            // Does this line end mid-expression (operator/comma)?
+            std::string codeOnly = t;
+            size_t cm = codeOnly.find("//");
+            if (cm != std::string::npos) codeOnly = codeOnly.substr(0, cm);
+            while (!codeOnly.empty() &&
+                   (codeOnly.back() == ' ' || codeOnly.back() == '\t'))
+                codeOnly.pop_back();
+            prevContinues = false;
+            if (!inString && !codeOnly.empty()) {
+                char last = codeOnly.back();
+                prevContinues = last == ',' || last == '+' || last == '-' ||
+                                last == '*' || last == '/' || last == '%' ||
+                                last == '=' || last == '<' || last == '>' ||
+                                last == '|' || last == '&' || last == '?' ||
+                                last == ':' || last == '(' || last == '[';
+                // keyword continuations: "... or" / "... and"
+                auto endsWord = [&](const char* w) {
+                    size_t n = std::strlen(w);
+                    return codeOnly.size() > n &&
+                           codeOnly.compare(codeOnly.size() - n, n, w) == 0 &&
+                           codeOnly[codeOnly.size() - n - 1] == ' ';
+                };
+                if (endsWord("or") || endsWord("and")) prevContinues = true;
+            }
+            prevStatementEnd = !codeOnly.empty() &&
+                (codeOnly.back() == ';' || codeOnly.back() == '{' ||
+                 codeOnly.back() == '}');
         }
         // update depth/state scanning this line
         for (size_t i = 0; i < raw.size(); i++) {
@@ -14254,6 +14761,32 @@ static std::string formatSource(const std::string& src) {
         out.pop_back();
     if (out.empty() || out.back() != '\n') out += "\n";
     return out;
+}
+
+// TOOL-01 safety net: formatting is spacing-only, so the token
+// stream (types, lexemes, string contents, number values) must be
+// identical before and after. If it is not — or either side fails
+// to lex — return the source untouched rather than corrupt it.
+static std::string formatSource(const std::string& src) {
+    std::string formatted = formatSourceUnchecked(src);
+    if (formatted == src) return src;
+    try {
+        Lexer beforeLex(stripShebangLine(src));
+        Lexer afterLex(stripShebangLine(formatted));
+        auto before = beforeLex.scan();
+        auto after = afterLex.scan();
+        if (before.size() != after.size()) return src;
+        for (size_t i = 0; i < before.size(); i++) {
+            const Token& a = before[i];
+            const Token& b = after[i];
+            if (a.type != b.type || a.lexeme != b.lexeme || a.str != b.str ||
+                a.num != b.num || a.big != b.big || a.dec != b.dec)
+                return src;
+        }
+    } catch (const ParseError&) {
+        return src;
+    }
+    return formatted;
 }
 
 // ---------------------------------------------------------------------------
@@ -14311,11 +14844,13 @@ static bool loadEmbeddedApp(const std::string& exePath) {
 static std::vector<std::string> importPathsIn(const std::string& src) {
     std::vector<std::string> out;
     try {
-        Lexer lex(src);
+        Lexer lex(stripShebangLine(src));
         auto toks = lex.scan();
         for (size_t i = 0; i < toks.size(); i++) {
             if (toks[i].type != Tok::Import) continue;
-            for (size_t j = i + 1; j < toks.size() && j < i + 12; j++) {
+            // TOOL-02: scan to the terminating ';' — a selective
+            // import can name any number of members before the path.
+            for (size_t j = i + 1; j < toks.size(); j++) {
                 if (toks[j].type == Tok::String) { out.push_back(toks[j].str); break; }
                 if (toks[j].type == Tok::Semi) break;
             }
@@ -14360,6 +14895,22 @@ static int buildApp(int argc, char** argv) {
         name = base;
     }
     if (outPath.empty()) outPath = name;
+    // Never overwrite the source (or any bundled import, or the vela
+    // executable itself): an extensionless script's default output name
+    // IS the script, and -o can point anywhere. Compare file identity,
+    // not spellings, so links and ./ spellings are caught too.
+    auto sameFile = [](const std::string& a, const std::string& b) {
+        struct stat sa, sb;
+        if (::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0)
+            return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+        return canonicalPath(a) == canonicalPath(b);
+    };
+    if (sameFile(appPath, outPath)) {
+        std::cerr << "error: output '" << outPath
+                  << "' would overwrite the source '" << appPath
+                  << "' — pass -o <other name>\n";
+        return 1;
+    }
 #if defined(_WIN32)
     if (outPath.size() < 4 || outPath.substr(outPath.size() - 4) != ".exe")
         outPath += ".exe";
@@ -14392,7 +14943,9 @@ static int buildApp(int argc, char** argv) {
         }
         // Parse-check every bundled file before shipping it.
         try {
-            Lexer lex(src); Parser parser(lex.scan()); parser.parseProgram();
+            // TOOL-03: shebang scripts build like they run.
+            Lexer lex(stripShebangLine(src));
+            Parser parser(lex.scan()); parser.parseProgram();
         } catch (const ParseError& e) {
             std::cerr << "error: " << file << " line " << e.line << ": "
                       << e.what() << "\n";
@@ -14403,7 +14956,15 @@ static int buildApp(int argc, char** argv) {
             if (!imp.empty() && imp[0] == '/') candidates.push_back(imp);
             else {
                 candidates.push_back(dir + "/" + imp);
-                candidates.push_back(imp);
+                if (imp.rfind("std/", 0) != 0) candidates.push_back(imp);
+                // Short std import: import "money" as Money;
+                if (imp.find('/') == std::string::npos &&
+                    imp.find('.') == std::string::npos) {
+                    candidates.push_back(dir + "/std/" + imp + ".vel");
+                    candidates.push_back("std/" + imp + ".vel");
+                    if (!g_exeDir.empty())
+                        candidates.push_back(g_exeDir + "/std/" + imp + ".vel");
+                }
                 if (const char* vp = std::getenv("VELA_PATH")) {
                     std::string rest = vp;
                     while (!rest.empty()) {
@@ -14415,6 +14976,7 @@ static int buildApp(int argc, char** argv) {
                     }
                 }
                 if (!g_exeDir.empty()) candidates.push_back(g_exeDir + "/" + imp);
+                if (imp.rfind("std/", 0) == 0) candidates.push_back(imp);
                 candidates.push_back("packages/" + imp);
             }
             std::string found;
@@ -14450,6 +15012,20 @@ static int buildApp(int argc, char** argv) {
         bundle[key] = src;
     }
 
+    for (auto& kv : keyForFile)
+        if (sameFile(kv.first, outPath)) {
+            std::cerr << "error: output '" << outPath
+                      << "' would overwrite bundled file '" << kv.first
+                      << "' — pass -o <other name>\n";
+            return 1;
+        }
+    if (!icon.empty() && sameFile(icon, outPath)) {
+        std::cerr << "error: output '" << outPath
+                  << "' would overwrite the icon '" << icon
+                  << "' — pass -o <other name>\n";
+        return 1;
+    }
+
     std::string payload = "VELAAPP1\nmain bundle/main.vel\n";
     for (auto& kv : bundle) {
         payload += "file " + kv.first + " " +
@@ -14480,22 +15056,41 @@ static int buildApp(int argc, char** argv) {
                 selfBytes = selfBytes.substr(0, at - (size_t)len);
         }
     }
+    if (sameFile(selfPath, outPath)) {
+        std::cerr << "error: output '" << outPath
+                  << "' would overwrite the vela executable itself"
+                     " — pass -o <other name>\n";
+        return 1;
+    }
     {
-        std::ofstream out(outPath, std::ios::binary);
-        if (!out) {
-            std::cerr << "error: cannot write " << outPath << "\n";
-            return 1;
+        // Write beside the target, then rename over it: an interrupted
+        // or failed build never leaves a truncated app (or source).
+        std::string tmpPath = outPath + ".vela-build-tmp";
+        {
+            std::ofstream out(tmpPath, std::ios::binary);
+            if (!out) {
+                std::cerr << "error: cannot write " << outPath << "\n";
+                return 1;
+            }
+            out << selfBytes << payload
+                << "\nVELA-APP-END " << payload.size() << "\n";
+            out.flush();
+            if (!out) {
+                std::cerr << "error: writing " << outPath << " failed\n";
+                std::remove(tmpPath.c_str());
+                return 1;
+            }
         }
-        out << selfBytes << payload
-            << "\nVELA-APP-END " << payload.size() << "\n";
-        if (!out) {
-            std::cerr << "error: writing " << outPath << " failed\n";
+#if !defined(_WIN32)
+        ::chmod(tmpPath.c_str(), 0755);
+#endif
+        if (std::rename(tmpPath.c_str(), outPath.c_str()) != 0) {
+            std::cerr << "error: cannot move the built app to " << outPath
+                      << ": " << std::strerror(errno) << "\n";
+            std::remove(tmpPath.c_str());
             return 1;
         }
     }
-#if !defined(_WIN32)
-    ::chmod(outPath.c_str(), 0755);
-#endif
     std::cout << "built " << outPath << " (" << bundle.size()
               << " Vela files inside, runs without a Vela install)\n";
 
@@ -14635,6 +15230,8 @@ static void lspWriteJson(std::string& out, const LspJson& j) {
 struct LspParser {
     const std::string& s;
     size_t pos = 0;
+    int depth = 0;
+    bool error = false;
     explicit LspParser(const std::string& text) : s(text) {}
     void ws() { while (pos < s.size() && std::isspace((unsigned char)s[pos])) pos++; }
     bool eat(char c) {
@@ -14702,18 +15299,22 @@ struct LspParser {
     }
     LspJson parse() {
         ws();
-        if (pos >= s.size()) return LspJson();
+        if (pos >= s.size()) { error = true; return LspJson(); }
+        if (++depth > 200) { error = true; depth--; return LspJson(); }
+        struct DepthDec { int& d; ~DepthDec() { d--; } } dec{depth};
         char c = s[pos];
         if (c == '{') {
             pos++;
             LspJson j = LspJson::object();
             if (eat('}')) return j;
             while (true) {
+                size_t before = pos;
                 std::string key = parseString();
-                eat(':');
+                if (!eat(':')) { error = true; break; }
                 j.set(key, parse());
                 if (eat('}')) break;
-                eat(',');
+                if (!eat(',')) { error = true; break; }
+                if (pos == before) { error = true; break; }
             }
             return j;
         }
@@ -14722,9 +15323,11 @@ struct LspParser {
             LspJson j = LspJson::array();
             if (eat(']')) return j;
             while (true) {
+                size_t before = pos;
                 j.arr.push_back(parse());
                 if (eat(']')) break;
-                eat(',');
+                if (!eat(',')) { error = true; break; }
+                if (pos == before) { error = true; break; }
             }
             return j;
         }
@@ -14735,7 +15338,8 @@ struct LspParser {
         const char* begin = s.c_str() + pos;
         char* end = nullptr;
         double v = std::strtod(begin, &end);
-        if (end) pos += (size_t)(end - begin);
+        if (!end || end == begin) { error = true; return LspJson(); }
+        pos += (size_t)(end - begin);
         return LspJson::num(v);
     }
 };
@@ -14850,11 +15454,24 @@ static int runLsp() {
                 contentLength = std::atoll(headerLine.c_str() + 15);
         }
         if (std::cin.eof() || contentLength < 0) return shutdown ? 0 : 1;
+        if (contentLength > 16 * 1024 * 1024) return 1; // refuse absurd frames
         std::string body((size_t)contentLength, '\0');
         std::cin.read(&body[0], contentLength);
         if (std::cin.gcount() < contentLength) return 1;
         LspParser parser(body);
         LspJson msg = parser.parse();
+        parser.ws();
+        if (parser.error || parser.pos < body.size()) {
+            LspJson r = LspJson::object();
+            r.set("jsonrpc", LspJson::str("2.0"));
+            r.set("id", LspJson());
+            LspJson err = LspJson::object();
+            err.set("code", LspJson::num(-32700));
+            err.set("message", LspJson::str("parse error"));
+            r.set("error", err);
+            lspSend(r);
+            continue;
+        }
         std::string method = msg.getStr("method");
         const LspJson* id = msg.get("id");
         const LspJson* params = msg.get("params");
@@ -14892,7 +15509,7 @@ static int runLsp() {
             caps.set("hoverProvider", LspJson::boolean(true));
             LspJson serverInfo = LspJson::object();
             serverInfo.set("name", LspJson::str("vela lsp"));
-            serverInfo.set("version", LspJson::str("1.3.0"));
+            serverInfo.set("version", LspJson::str("1.3.1"));
             LspJson result = LspJson::object();
             result.set("capabilities", caps);
             result.set("serverInfo", serverInfo);
@@ -15133,6 +15750,12 @@ static int runLsp() {
 }
 
 int main(int argc, char** argv) {
+#if !defined(_WIN32)
+    // A client that resets a connection (or a child that closes its
+    // stdin) must never kill the interpreter with SIGPIPE; writes to
+    // dead sockets/pipes fail with EPIPE and are handled as errors.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     {
         // Folder containing this executable, for the import fallback above.
         std::string exe;
@@ -15161,7 +15784,8 @@ int main(int argc, char** argv) {
 #endif
         if (!selfPath.empty() && loadEmbeddedApp(selfPath)) {
             for (int i = 1; i < argc; i++) g_programArgs.push_back(argv[i]);
-            return runSource(g_embeddedFiles[g_embeddedMain], false, ".",
+            return runSource(g_embeddedFiles[g_embeddedMain], false,
+                             g_exeDir.empty() ? "." : g_exeDir,
                              g_embeddedMain);
         }
     }
@@ -15233,8 +15857,26 @@ int main(int argc, char** argv) {
                     if (formatted != src) { std::cout << "needs formatting: " << f << "\n"; bad++; }
                     else std::cout << "ok " << f << "\n";
                 } else if (formatted != src) {
-                    std::ofstream out(f, std::ios::binary);
-                    out << formatted;
+                    // TOOL-07: write a temp file beside the target,
+                    // check it, then rename over — an interruption
+                    // or full disk never truncates the source.
+                    std::string tmp = f + ".vela-fmt-tmp-" +
+                                      std::to_string((long long)::getpid());
+                    bool wrote = false;
+                    {
+                        std::ofstream out(tmp, std::ios::binary);
+                        out << formatted;
+                        out.flush();
+                        wrote = out.good();
+                    }
+                    struct stat st;
+                    if (wrote && ::stat(f.c_str(), &st) == 0)
+                        ::chmod(tmp.c_str(), st.st_mode & 0777);
+                    if (!wrote || std::rename(tmp.c_str(), f.c_str()) != 0) {
+                        std::remove(tmp.c_str());
+                        std::cerr << "error: could not write " << f << "\n";
+                        bad++; continue;
+                    }
                     std::cout << "formatted " << f << "\n";
                 } else {
                     std::cout << "ok " << f << "\n";
@@ -15259,6 +15901,32 @@ int main(int argc, char** argv) {
             auto runCmd = [&](const std::string& cmd) {
                 return std::system(cmd.c_str());
             };
+            // Package names become paths under packages/, so a name is
+            // one path component and nothing else: no slashes, no "..",
+            // no leading dot or dash (which tools read as options).
+            // Every name is checked — typed, from a registry index,
+            // from a dependency list, and from vela.lock (SEC-05).
+            auto validPkgName = [](const std::string& n) {
+                if (n.empty() || n.size() > 128) return false;
+                if (!std::isalnum((unsigned char)n[0])) return false;
+                if (n.find("..") != std::string::npos) return false;
+                if (n.back() == '.') return false;
+                for (unsigned char c : n)
+                    if (!std::isalnum(c) && c != '_' && c != '-' && c != '.')
+                        return false;
+                return true;
+            };
+            auto badName = [&](const std::string& n) {
+                std::cerr << "error: bad package name '" << n
+                          << "' — names use letters, digits, - _ . and "
+                             "must start with a letter or digit\n";
+                return 1;
+            };
+            // Remote sources must be authenticated transport: https or
+            // ssh-style git@. Plain http:// is refused (SEC-11).
+            auto insecureSource = [](const std::string& src) {
+                return src.rfind("http://", 0) == 0;
+            };
             auto lockAppend = [&](const std::string& name,
                                   const std::string& source,
                                   const std::string& revision) {
@@ -15275,7 +15943,8 @@ int main(int argc, char** argv) {
             };
 
             // Local registry: an index.txt (VELA_REGISTRY dir, else
-            // ./registry, else ~/.vela/registry) with lines:
+            // ~/.vela/registry — never a ./registry in the project,
+            // which a cloned repo could plant) with lines:
             //   name version source [dep@constraint,dep2@constraint]
             // source is a local folder or git/https address. This is
             // the design a hosted registry would serve; no central
@@ -15284,8 +15953,10 @@ int main(int argc, char** argv) {
             auto registryEntries = [&]() {
                 std::vector<RegEntry> out;
                 std::vector<std::string> dirs;
+                // Only a registry the user named: a ./registry folder
+                // inside a cloned repo must not silently become the
+                // package source (SEC-05/11).
                 if (const char* e = std::getenv("VELA_REGISTRY")) dirs.push_back(e);
-                dirs.push_back("registry");
                 if (const char* h = std::getenv("HOME"))
                     dirs.push_back(std::string(h) + "/.vela/registry");
                 for (auto& d : dirs) {
@@ -15366,6 +16037,7 @@ int main(int argc, char** argv) {
             }
             if (sub == "init") {
                 std::string name = argc >= 4 ? argv[3] : "my-vela-project";
+                if (!validPkgName(name)) return badName(name);
                 if (isRegularFile("vela.toml")) { std::cerr << "error: vela.toml already exists\n"; return 1; }
                 std::ofstream out("vela.toml");
                 out << "[package]\nname = \"" << name << "\"\nversion = \"0.1.0\"\n\n[dependencies]\n";
@@ -15402,13 +16074,16 @@ int main(int argc, char** argv) {
                     // highest version satisfying all, repeat until the
                     // dependency closure is stable or conflicts.
                     std::map<std::string, std::vector<std::string>> wants;
+                    std::string badDep;
                     auto addWant = [&](const std::string& spec) {
                         size_t at = spec.rfind('@');
                         std::string n = at == std::string::npos ? spec : spec.substr(0, at);
                         std::string c = at == std::string::npos ? "*" : spec.substr(at + 1);
+                        if (!validPkgName(n)) { badDep = n; return; }
                         wants[n].push_back(c);
                     };
                     addWant(first);
+                    if (!badDep.empty()) return badName(badDep);
                     std::map<std::string, RegEntry> chosen;
                     for (int round = 0; round < 64; round++) {
                         bool changed = false;
@@ -15438,6 +16113,7 @@ int main(int argc, char** argv) {
                                     std::string dep;
                                     while (std::getline(din, dep, ','))
                                         if (!dep.empty()) addWant(dep);
+                                    if (!badDep.empty()) return badName(badDep);
                                 }
                             }
                         }
@@ -15445,6 +16121,13 @@ int main(int argc, char** argv) {
                     }
                     runCmd("mkdir -p packages");
                     for (auto& kv : chosen) {
+                        if (!validPkgName(kv.first)) return badName(kv.first);
+                        if (insecureSource(kv.second.source)) {
+                            std::cerr << "error: registry source for "
+                                      << kv.first << " uses plain http:// — "
+                                         "refusing; use https:// or git@\n";
+                            return 1;
+                        }
                         std::string dest = "packages/" + kv.first;
                         struct stat st2;
                         if (::stat(dest.c_str(), &st2) == 0) {
@@ -15458,7 +16141,7 @@ int main(int argc, char** argv) {
                             src.rfind("https://", 0) == 0 ||
                             src.rfind("git@", 0) == 0 ||
                             (src.size() > 4 && src.substr(src.size() - 4) == ".git"))
-                            rc = runCmd("git clone --depth 1 " + shellQuote(src) +
+                            rc = runCmd("git clone --depth 1 -- " + shellQuote(src) +
                                         " " + shellQuote(dest));
                         else
                             rc = runCmd("cp -r " + shellQuote(src) + " " + shellQuote(dest));
@@ -15479,6 +16162,13 @@ int main(int argc, char** argv) {
                                      "(or give a git/https address)\n";
                         return 1;
                     }
+                    if (!validPkgName(argv[3])) return badName(argv[3]);
+                    if (std::string(argv[4]).find_first_of("\"\n\r") !=
+                            std::string::npos) {
+                        std::cerr << "error: dependency path must not contain "
+                                     "quotes or line breaks\n";
+                        return 1;
+                    }
                     std::string manifest;
                     if (!readFile("vela.toml", manifest)) {
                         std::cerr << "error: no vela.toml here — run: vela pkg init\n";
@@ -15496,6 +16186,16 @@ int main(int argc, char** argv) {
                     std::cout << "added " << argv[3] << " = " << argv[4] << "\n";
                     return 0;
                 }
+                if (insecureSource(first)) {
+                    std::cerr << "error: plain http:// package sources are "
+                                 "refused — use https:// or git@ so the "
+                                 "download cannot be tampered with\n";
+                    return 1;
+                }
+                if (!first.empty() && first[0] == '-') {
+                    std::cerr << "error: package source must not start with '-'\n";
+                    return 1;
+                }
                 std::string name = argc >= 5 ? argv[4] : "";
                 if (name.empty()) {
                     std::string base = first;
@@ -15508,12 +16208,7 @@ int main(int argc, char** argv) {
                             base = base.substr(0, base.size() - std::strlen(suffix));
                     name = base;
                 }
-                for (char c : name)
-                    if (!std::isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') {
-                        std::cerr << "error: package name '" << name
-                                  << "' must use letters, digits, - _ .\n";
-                        return 1;
-                    }
+                if (!validPkgName(name)) return badName(name);
                 std::string dest = "packages/" + name;
                 struct stat st;
                 if (::stat(dest.c_str(), &st) == 0) {
@@ -15523,16 +16218,24 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 runCmd("mkdir -p packages");
-                bool isArchive =
-                    first.size() > 4 &&
-                    (first.substr(first.size() - 4) == ".zip" ||
-                     first.substr(first.size() - 7) == ".tar.gz" ||
-                     first.substr(first.size() - 4) == ".tgz");
+                auto endsWith = [](const std::string& x, const char* suf) {
+                    size_t n = std::strlen(suf);
+                    return x.size() > n && x.compare(x.size() - n, n, suf) == 0;
+                };
+                bool isArchive = endsWith(first, ".zip") ||
+                                 endsWith(first, ".tar.gz") ||
+                                 endsWith(first, ".tgz");
                 std::string revision = "-";
                 if (isArchive) {
                     std::string archive = "packages/" + name + ".download";
-                    std::string fetch = "curl -fL --output " + shellQuote(archive) +
-                                        " " + shellQuote(first);
+                    // https only over the network; an explicit file://
+                    // archive the user named themselves is local already.
+                    std::string fetch = std::string("curl -fL --proto '") +
+                        (first.rfind("file://", 0) == 0 ? "=https,file"
+                                                        : "=https") +
+                        "' --proto-redir '=https' --output " +
+                                        shellQuote(archive) + " " +
+                                        shellQuote(first);
                     if (runCmd(fetch) != 0) {
                         std::cerr << "error: downloading " << first
                                   << " failed (needs curl and network)\n";
@@ -15548,9 +16251,15 @@ int main(int argc, char** argv) {
                                   << " failed (needs unzip/tar)\n";
                         return 1;
                     }
+                    // Record the archive fingerprint in vela.lock so a
+                    // later reinstall can be checked against it.
+                    std::string bytes;
+                    if (readFile(archive, bytes))
+                        revision = "sha256:" +
+                            vela_sha::hex(vela_sha::digest(bytes));
                     std::remove(archive.c_str());
                 } else {
-                    std::string clone = "git clone --depth 1 " +
+                    std::string clone = "git clone --depth 1 -- " +
                                         shellQuote(first) + " " + shellQuote(dest);
                     if (runCmd(clone) != 0) {
                         std::cerr << "error: git clone of " << first
@@ -15577,18 +16286,21 @@ int main(int argc, char** argv) {
             if (sub == "remove") {
                 if (argc < 4) { std::cerr << "error: vela pkg remove <name>\n"; return 1; }
                 std::string name = argv[3];
-                for (char c : name)
-                    if (!std::isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') {
-                        std::cerr << "error: bad package name '" << name << "'\n";
-                        return 1;
-                    }
+                if (!validPkgName(name)) return badName(name);
                 std::string dest = "packages/" + name;
                 struct stat st;
-                if (::stat(dest.c_str(), &st) != 0) {
+                if (::lstat(dest.c_str(), &st) != 0) {
                     std::cerr << "error: no package at " << dest << "\n";
                     return 1;
                 }
-                runCmd("rm -rf " + shellQuote(dest));
+                {
+                    std::error_code ec;
+                    std::filesystem::remove_all(dest, ec);
+                    if (ec || ::lstat(dest.c_str(), &st) == 0) {
+                        std::cerr << "error: could not remove " << dest << "\n";
+                        return 1;
+                    }
+                }
                 std::string lock;
                 if (readFile("vela.lock", lock)) {
                     std::string kept;
@@ -15616,6 +16328,12 @@ int main(int argc, char** argv) {
                     std::istringstream parts(line);
                     std::string name, source, revision;
                     if (!(parts >> name >> source >> revision)) continue;
+                    if (!validPkgName(name)) {
+                        std::cerr << "error: bad package name '" << name
+                                  << "' in vela.lock — refusing\n";
+                        failed++;
+                        continue;
+                    }
                     if (!only.empty() && only != name) continue;
                     std::string dest = "packages/" + name;
                     struct stat st;
@@ -15765,7 +16483,7 @@ int main(int argc, char** argv) {
         } else if (a == "--tokens") {
             dumpTokens = true;
         } else if (a == "--version" || a == "-V") {
-            std::cout << "Vela 1.3.0\n";
+            std::cout << "Vela 1.3.1\n";
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::cout << "Vela — interpreted programming language\n"
@@ -15776,7 +16494,7 @@ int main(int argc, char** argv) {
                       << "  vela -e \"code\"             run code from the command line\n"
                       << "  vela -                     run a program read from stdin\n"
                       << "  vela fmt <file.vel> [--check]  format in place (idempotent)\n"
-                      << "  vela pkg init|add|list     local package manifest (vela.toml)\n"
+                      << "  vela pkg init|add|search|list|update|remove  packages (vela.toml + vela.lock)\n"
                       << "  vela build app.vel --name MyApp [--icon icon.png]  standalone app\n"
                       << "  vela lsp                   language server for editors (stdio)\n"
                       << "  vela debug <file.vel> --break N  debugger (step/next/locals/stack)\n"

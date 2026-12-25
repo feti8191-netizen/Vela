@@ -25,7 +25,7 @@ parse(text, sep := ",") ==> {
         throw "csv.parse: sep must be a single character, got " + str(sep);
     }
     _t <- text;
-    when starts_with(_t, chr(65279)) { _t <- substr(_t, 3, len(_t) - 3); }
+    when starts_with(_t, chr(65279)) { _t <- substr(_t, 1, len(_t) - 1); }
     _rows <- [];
     _row <- [];
     _field <- "";

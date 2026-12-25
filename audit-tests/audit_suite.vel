@@ -1083,4 +1083,129 @@ check("unicode: graphemes keep flag, width, normalize composes",
       A35U.width("你好") == 4 and A35U.normalize("é") == "é" and
       A35U.reverse("a🇦🇪b") == "b🇦🇪a");
 
+
+// =====================================================================
+// Section 36: external audit STD findings — no silent wrong answers
+// in csv/web/http plumbing, process output, sleep, or file reads.
+// =====================================================================
+import "../std/csv.vel" as A36Csv;
+check("csv: BOM removes one character, not three (STD-01)",
+      A36Csv.parse(chr(65279) + "name,age\nAda,36")[0][0] == "name");
+import "../std/web.vel" as A36Web;
+check("web.fill: literal }} before a placeholder is fine (STD-09)",
+      A36Web.fill("a }} b {{x}}", %{x: "ok"}) == "a }} b ok");
+check("web.form: percent bytes decode as UTF-8 (STD-03)",
+      A36Web.form(%{body: "name=Jos%C3%A9"}).name == "José");
+import "../std/http.vel" as A36Http;
+a36_opts := %{headers: %{"X-A": "1"}};
+try { A36Http.post("http://127.0.0.1:9/", "secret", a36_opts); } catch e { }
+try { A36Http.post_json("http://127.0.0.1:9/", %{a: 1}, a36_opts); } catch e { }
+check("http.post/post_json: caller opts and headers untouched (STD-08)",
+      not has(a36_opts, "body") and not has(a36_opts.headers, "Content-Type") and
+      a36_opts.headers["X-A"] == "1");
+a36_run := run("printf 'a\\0bcdef\\nz'");
+check("run: output after a NUL byte survives (STD-05)",
+      byte_len(a36_run.stdout) == 9 and contains(a36_run.stdout, "bcdef"));
+check("read_file: a folder throws instead of reading empty (STD-07)",
+      throws(() ==> read_file("std")));
+a36_t := now();
+sleep(0.05);
+check("sleep: small sleep still waits (STD-06 companion)",
+      now() - a36_t >= 40);
+
+
+// =====================================================================
+// Security round (external audit 2026-12-25, SEC-03/04/06/13):
+// remove_tree must never follow a symlink out of the tree, tokens
+// must carry full entropy in every character, and parameterized
+// sqlite_exec must refuse a smuggled second statement.
+// =====================================================================
+import "../std/fs.vel" as SecFs;
+import "../std/hash.vel" as SecHash;
+import "../std/sqlite.vel" as SecDb;
+sec_base := "/tmp/vela-sec-audit-" + str(floor(now()));
+sec_tree := sec_base + "/tree";
+sec_outside := sec_base + "/outside";
+SecFs.make_dir(sec_tree, true);
+SecFs.make_dir(sec_outside, true);
+write_file(sec_outside + "/keep.txt", "keep");
+write_file(sec_tree + "/own.txt", "own");
+run_argv(["ln", "-s", sec_outside, sec_tree + "/link"]);
+SecFs.remove_tree(sec_tree);
+check("security: remove_tree removes link, never its target",
+      not SecFs.exists(sec_tree) and
+      read_file(sec_outside + "/keep.txt") == "keep");
+check("security: remove_tree refuses root and missing paths",
+      throws(() ==> SecFs.remove_tree("/")) and
+      throws(() ==> SecFs.remove_tree(sec_base + "/nope")) and
+      throws(() ==> SecFs.remove_tree("")));
+SecFs.remove_tree(sec_base);
+sec_first <- %{};
+sec_i <- 0;
+until sec_i >= 200 {
+    sec_t := SecHash.token();
+    sec_first[sec_t[0]] <- (has(sec_first, sec_t[0]) ? sec_first[sec_t[0]] : 0) + 1;
+    sec_i <- sec_i + 1;
+}
+sec_max <- 0;
+repeat sec_v in values(sec_first) { when sec_v > sec_max { sec_max <- sec_v; } }
+check("security: token length, alphabet, no biased first character",
+      len(SecHash.token()) == 32 and len(SecHash.token(8)) == 8 and
+      len(keys(sec_first)) > 20 and sec_max < 60 and
+      throws(() ==> SecHash.token(7)) and
+      throws(() ==> SecHash.token(8.5)));
+sec_db := SecDb.open(":memory:");
+SecDb.exec(sec_db, "create table t (x); insert into t values (1);");
+check("security: sqlite multi-statement without params still works",
+      SecDb.exec(sec_db, "select x from t;")[0].x == 1);
+check("security: sqlite params refuse smuggled second statement",
+      throws(() ==> SecDb.exec(sec_db,
+          "insert into t values (?); drop table t;", [2])) and
+      SecDb.exec(sec_db, "select count(*) as n from t;")[0].n == 1);
+SecDb.close(sec_db);
+
+// =====================================================================
+// Crash + language round (external audit 2026-12-25, CR/LANG):
+// recursive defaults, deep regex nesting, run_argv pipes/timeouts,
+// match guards, set literals vs a variable named set, number
+// round-trip, duplicate map keys, enum scope.
+cr_rec(x := cr_rec()) ==> x;
+check("CR-01 recursive default is a clean depth error, not a crash",
+      throws(() ==> cr_rec()));
+cr_pat <- "";
+repeat 600 times { cr_pat <- cr_pat + "("; }
+cr_pat <- cr_pat + "a";
+repeat 600 times { cr_pat <- cr_pat + ")"; }
+check("CR-02 deeply nested regex is a clean error",
+      throws(() ==> re_match(cr_pat, "a")));
+check("CR-03 run_argv input to exited child does not kill interpreter",
+      run_argv(["true"], "hello").status == 0);
+cr_t0 := now();
+cr_r := run_argv(["sh", "-c", "exec >&- 2>&-; sleep 4"], "", 200);
+check("CR-05 run_argv timeout fires after child closes output",
+      cr_r.timed_out and now() - cr_t0 < 3000);
+check("LANG-02 guard type mismatch skips arm, real error surfaces",
+      (match [1] { n when n < 0 => "neg", _ => "other" }) == "other" and
+      throws(() ==> match 1 { v when (() ==> { assert false, "server expects a token"; -> true; })() => "arm", _ => "fallback" }));
+cr_set := 5;
+check("LANG-04 variable named set does not break set literals",
+      cr_set == 5 and len(#{1, 2, 2}) == 2 and 2 in #{1, 2});
+check("LANG-06 printed numbers round-trip",
+      num(str(0.1 + 0.2)) == 0.1 + 0.2 and str(0.3) == "0.3");
+cr_k := "a";
+check("LANG-07 duplicate map keys throw (computed)",
+      throws(() ==> %{(cr_k): 1, "a": 2}));
+enum CrShape { CrCircle(r), CrSquare(s) }
+cr_inner() ==> { enum CrShape { CrTri(b) } -> CrShape.CrTri(3); }
+cr_v := cr_inner();
+check("LANG-03 inner enum does not clobber outer enum",
+      (match CrShape.CrCircle(2) { CrShape.CrCircle(r) => r, _ => 0 }) == 2 and
+      CrShape.CrCircle(2) is CrShape and
+      not (cr_v is CrShape) and type(cr_v) == "CrShape.CrTri");
+check("LANG-09 module member reads stay live",
+      len(str(C.assert_true)) > 0);
+cr_bytes := chr(255) + chr(254) + "abc";
+check("CR-08 base64 round-trip on high bytes",
+      base64_decode(base64_encode(cr_bytes)) == cr_bytes);
+
 print("audit suite:", passed, "checks passed");

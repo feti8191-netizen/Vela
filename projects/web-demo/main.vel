@@ -1,6 +1,6 @@
 // A website whose backend is Vela.
 //
-// Run from the repository root:
+// Run it from anywhere:
 //     ./vela projects/web-demo/main.vel
 // Then open http://127.0.0.1:8080/ in your browser.
 //
@@ -14,8 +14,18 @@ visits <- 0;
 
 site := Web.site();
 
-// The home page and its files.
-site.files("/static", "projects/web-demo/public");
+// The home page and its files. Find public/ whether we were
+// started from the repository root, from this folder, or as a
+// built app sitting next to its public/ folder.
+public_dir <- script_dir() + "/public";
+repeat _candidate in [script_dir() + "/public", "public",
+                      "projects/web-demo/public"] {
+    when file_exists(_candidate + "/index.html") {
+        public_dir <- _candidate;
+        bail;
+    }
+}
+site.files("/static", public_dir);
 site.page("/", (req) ==> Web.redirect("/static/index.html"));
 
 // A page built by Vela itself, with the name safely escaped.
@@ -30,8 +40,15 @@ site.answer("GET", "/api/visits", (req) ==> {
 });
 
 site.answer("POST", "/api/shout", (req) ==> {
-    words := Web.body_json(req).words;
-    -> Web.json(%{shouted: upper(words) + "!"});
+    _body <- nil;
+    try { _body <- Web.body_json(req); } catch _e { _body <- nil; }
+    when _body == nil or not (_body is map) or not has(_body, "words") or
+         type(_body.words) != "str" {
+        -> Web.reply(400,
+            json_stringify(%{error: "send JSON like {\"words\": \"hello\"}"}),
+            "application/json; charset=utf-8");
+    }
+    -> Web.json(%{shouted: upper(_body.words) + "!"});
 });
 
 site.serve(8080);

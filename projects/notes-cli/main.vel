@@ -19,7 +19,20 @@ store := "notes.json";
 
 load_notes() ==> {
     when not file_exists(store) { -> []; }
-    -> json_parse(read_file(store));
+    _data := json_parse(read_file(store));
+    when not (_data is arr) {
+        print(Term.paint("notes.json is damaged (it should hold a list of notes). " +
+                         "Fix or delete it, then try again.", "red"));
+        exit(1);
+    }
+    repeat _n in _data {
+        when type(_n) != "str" {
+            print(Term.paint("notes.json is damaged (every note should be text). " +
+                             "Fix or delete it, then try again.", "red"));
+            exit(1);
+        }
+    }
+    -> _data;
 };
 
 save_notes(notes) ==> write_file(store, json_stringify(notes));
@@ -66,7 +79,7 @@ main() ==> {
         Term.table(rows);
     } else when command == "done" {
         n := len(parsed.rest) >= 2 ? try_num(parsed.rest[1]) : nil;
-        when n == nil or n < 1 or n > len(notes) {
+        when n == nil or n != floor(n) or n < 1 or n > len(notes) {
             print(Term.paint("Pick a note number from the list.", "yellow"));
             -> false;
         }

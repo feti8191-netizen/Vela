@@ -36,7 +36,10 @@ request(method, url, opts := %{}) ==> {
 // get(url, opts := %{}) / post(url, body, opts := %{})
 get(url, opts := %{}) ==> request("GET", url, opts);
 post(url, body, opts := %{}) ==> {
-    _o <- opts;
+    // Copy opts: maps are shared, and adding body must never
+    // change the caller's map (it would leak into their next call).
+    _o <- %{};
+    repeat _k in keys(opts) { _o[_k] <- opts[_k]; }
     _o["body"] <- body;
     -> request("POST", url, _o);
 };
@@ -52,9 +55,13 @@ get_json(url, opts := %{}) ==> {
 
 // post_json(url, value, opts := %{}) -> response map
 post_json(url, value, opts := %{}) ==> {
-    _o <- opts;
+    // Copy opts and headers for the same reason as post().
+    _o <- %{};
+    repeat _k in keys(opts) { _o[_k] <- opts[_k]; }
     _h <- %{};
-    when has(_o, "headers") { _h <- _o.headers; }
+    when has(_o, "headers") {
+        repeat _k in keys(_o.headers) { _h[_k] <- _o.headers[_k]; }
+    }
     _h["Content-Type"] <- "application/json";
     _o["headers"] <- _h;
     -> post(url, json_stringify(value), _o);
@@ -132,7 +139,18 @@ download(url, path, opts := %{}) ==> {
         _done <- _done + byte_len(_r.body);
         when _progress != nil { _progress(_done, _total); }
         when _total != nil and _done >= _total { bail; }
-        when byte_len(_r.body) < 262144 { bail; }
+        when byte_len(_r.body) < 262144 {
+            // A short piece is the end only when the server never
+            // told us the total; if it did and we are short, the
+            // download was cut off — say so, never save a stub.
+            when _total != nil and _done < _total {
+                throw "http.download: " + url + " stopped at " +
+                      str(_done) + " of " + str(_total) +
+                      " bytes — the partial file is at " + path +
+                      " (retry with resume: true)";
+            }
+            bail;
+        }
     }
     when _sha != nil {
         _actual := sha256_file(path);

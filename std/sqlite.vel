@@ -2,6 +2,13 @@
 // runtime; a clean named error if it is absent). open(path) or
 // open(":memory:"); exec(db, sql, params) binds ? placeholders from an
 // array and returns rows as an array of maps; close(db) releases it.
+//
+// IMPORTANT: with ? parameters, exec runs exactly ONE statement and
+// throws if a second statement follows the ';' — that is what stops
+// concatenated SQL from smuggling in a "drop table". Without
+// parameters, several statements in one call DO all run (handy for
+// schema setup), so never build that string from user input; bind
+// values with ? instead.
 open(path) ==> {
     when type(path) != "str" or path is empty { throw "sqlite.open expects a database path"; }
     -> sqlite_open(path);

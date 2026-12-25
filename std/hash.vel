@@ -37,7 +37,6 @@ hmac_sha256(key, message) ==> {
     -> _hash_hmac(key, message);
 };
 
-
 // pbkdf2_sha256(password, salt, rounds := 100000) -> hex derived key
 pbkdf2_sha256(password, salt, rounds := 100000) ==> {
     _hash_need_str("hash.pbkdf2_sha256", password);
@@ -74,23 +73,34 @@ random_bytes(n) ==> {
     -> _hash_random_bytes(n);
 };
 
-// token(n := 32) -> URL-safe random token of about n characters
+// token(n := 32) -> URL-safe random token of exactly n characters.
+// Every character carries a full 6 bits of OS randomness (the hex
+// from random_bytes is packed bit by bit into the base64url
+// alphabet — never routed through chr(), which UTF-8-encodes byte
+// values and quietly halves the entropy). n = 32 is 192 bits; use
+// at least 32 for secrets.
 token(n := 32) ==> {
-    when type(n) != "num" or n < 8 {
-        throw "hash.token: n must be at least 8 — shorter tokens are guessable";
+    when type(n) != "num" or n != floor(n) or n < 8 or n > 4096 {
+        throw "hash.token: n must be a whole number from 8 to 4096 — shorter tokens are guessable";
     }
-    _hex := _hash_random_bytes(floor(n * 3 / 4) + 3);
-    _raw <- "";
+    _alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    _hex := _hash_random_bytes(floor((n * 6 + 7) / 8) + 1);
+    _out <- "";
+    _acc <- 0;
+    _bits <- 0;
     _i <- 0;
-    until _i >= len(_hex) {
-        _hi := index_of("0123456789abcdef", substr(_hex, _i, 1));
-        _lo := index_of("0123456789abcdef", substr(_hex, _i + 1, 1));
-        _raw <- _raw + chr(_hi * 16 + _lo);
-        _i <- _i + 2;
+    until len(_out) >= n {
+        _nib := index_of("0123456789abcdef", substr(_hex, _i, 1));
+        _acc <- (_acc * 16 + _nib) % 4096;
+        _bits <- _bits + 4;
+        _i <- _i + 1;
+        when _bits >= 6 {
+            _bits <- _bits - 6;
+            _idx := floor(_acc / (2 ** _bits)) % 64;
+            _out <- _out + substr(_alpha, _idx, 1);
+        }
     }
-    _b64 <- base64_encode(_raw);
-    _b64 <- replace(replace(replace(_b64, "+", "-"), "/", "_"), "=", "");
-    -> substr(_b64, 0, n);
+    -> _out;
 };
 
 // uuid() -> random version-4 UUID text

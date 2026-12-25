@@ -12,7 +12,7 @@ itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
 training neural nets.
 
-Version **1.3.0** means the language below is implemented and exercised by
+Version **1.3.1** means the language below is implemented and exercised by
 the examples; it does not mean a frozen spec or a package ecosystem — see
 [Honest limits](#honest-limits) and [ROADMAP.md](ROADMAP.md).
 
@@ -307,7 +307,7 @@ print(AI.predict(AI.predict_model(loaded,
       AI.apply_standardizer(split.x_test, scaler))));
 ```
 
-`std/ai.vel` (166 functions) also has CSV/JSON/JSONL/TXT/PGM-PPM
+`std/ai.vel` (169 functions) also has CSV/JSON/JSONL/TXT/PGM-PPM
 loaders with categorical encoding and missing-value handling,
 char/word text datasets + generation, checkpoints with optimizer
 resume, conv/pooling, embeddings, multi-head attention, a
@@ -326,7 +326,7 @@ physics simulation loop choosing actions.
 | `./vela file.vel [args...]` | Run a program; `args()` returns the extra arguments as an array of strings |
 | `./vela file.vel -- [args...]` | Same, but arguments may start with `-` (without `--`, `--help` / `--version` / `--tokens` anywhere are taken by Vela itself, not passed to your program) |
 | `./vela --tokens file.vel` | Dump lexer tokens (`line<TAB>lexeme`) — a debugging aid |
-| `./vela --version` (or `-V`) | Print version (`Vela 1.3.0`) |
+| `./vela --version` (or `-V`) | Print version (`Vela 1.3.1`) |
 | `./vela --help` (or `-h`) | Print help |
 
 Exit code is `0` on success and `1` on any error (syntax error, runtime
@@ -462,14 +462,26 @@ stored value. Most functions return new values; the mutating ones
 | `store` | Embedded key/value document store in one JSON file, atomic-ish writes |
 | `task` | Cooperative tasks + bounded channels (no data races by construction) |
 | `sqlite` | Real SQLite via system libsqlite3: open/exec/query/close with ? parameters |
+| `web` | Build websites: pages, JSON answers, static files, templates; `site.serve(port)` |
+| `gui` | Window apps: label/button/entry/checkbox/slider/canvas in Vela words (Tk underneath) |
+| `term` | Terminal colour/bars/tables/questions; colour off when piped or NO_COLOR |
+| `money` | Exact decimal amount + currency; mixing currencies throws |
+| `duration` | Parse `1h30m`, arithmetic, format |
+| `validate` | Email/phone/url/card shape checks returning `%{ok, reason}` |
+| `geo` | Haversine distance, bearing, geohash/ungeohash |
+| `template` | `{{name}}` render with optional HTML escaping; missing names throw |
+| `diff` | Line diff, `show`, checked `apply` |
+| `glob` | `*`/`?`/`**` matching and file `find` |
+| `unicode` | Grapheme clusters, terminal width, Latin accent normalize |
 
 ## Examples
 
-`examples/` holds 99 `.vel` files: 98 numbered programs plus
+`examples/` holds 103 `.vel` files: 102 numbered programs plus
 `utils_mod.vel`, a helper module used by the module examples. Numbering
 runs 01–65 for language and standard library (there are no 66–69),
-70–80 for visual art, 81–93 for tensors/AI, and 94–102 for the
-grand-sweep tools and exact numbers. Highlights:
+70–80 for visual art, 81–93 for tensors/AI, 94–102 for the
+grand-sweep tools and exact numbers, and 103–106 for comprehensions,
+record defaults, literals, and the everyday std modules. Highlights:
 
 - `01_hello.vel` — first program · `02_bindings.vel` — `:=` vs `<-`
 - `03_functions.vel` / `04_lambdas_pipe.vel` — functions, defaults, pipe
@@ -483,7 +495,7 @@ grand-sweep tools and exact numbers. Highlights:
   `85_ai_digits.vel` — train real neural nets (XOR, moons, regression,
   noisy digit pictures)
 
-All 98 numbered examples currently pass. The broad self-check is:
+All 102 numbered examples currently pass. The broad self-check is:
 
 ```bash
 ./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
@@ -495,8 +507,8 @@ The regression suites live in `audit-tests/`; run them from the repo
 root so `std/...` imports resolve:
 
 ```bash
-./vela audit-tests/audit_suite.vel            # 226 checks in 33 sections
-./vela audit-tests/std_all.vel                # 116 behaviour checks, all 61 std modules
+./vela audit-tests/audit_suite.vel            # regression checks in numbered sections
+./vela audit-tests/std_all.vel                # behaviour checks, all 69 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
@@ -505,8 +517,8 @@ root so `std/...` imports resolve:
 ./vela audit-tests/scenarios_ai.vel           # 136 checks: tensors, autograd, training, checkpoints, layers
 ./vela audit-tests/scenarios_grand.vel        # 77 checks: tail calls, safe regex, csv/date/hash/cli/stream/fs, conv/LSTM/quantize
 ./vela audit-tests/scenarios_keep.vel         # 28 checks: tail positions, markers, forged shapes, tasks, sqlite, profiler
-./vela audit-tests/scenarios_round3.vel       # 49 checks: HTTPS/downloads, web, GUI, standalone build, cycle collector
-./vela audit-tests/scenarios_round4.vel       # 39 checks: debugger, decimal money, event loop, registry solving
+./vela audit-tests/scenarios_round3.vel       # bigint, cycle collector, variadics/spread, sqlite, web helpers, term, local download
+./vela audit-tests/scenarios_round4.vel       # exact decimals and the timer loop (after/every/cancel_timer/run_loop)
 ```
 
 `audit_suite.vel` pins individual promises that once broke (crashes,
@@ -518,6 +530,15 @@ one-call asserts: they prove features work combined. A failure throws
 `FAILED: <name>` and stops at the first broken promise; success
 prints the check count. (`scenarios_system.vel` expects the repo root
 as working directory and no extra command-line arguments.)
+
+`make test` runs the audit suite, `std_all`, every scenario suite,
+the formatter/build/package tool tests
+(`audit-tests/tools_test.sh`), and a `vela fmt --check` over
+`std/`, `examples/`, and `projects/`. Honest limits of the gate:
+live HTTPS against the public internet, GUI windows on a real
+desktop, the debugger's interactive session, and macOS/Windows
+builds are **not** exercised by these suites — they are verified
+manually and say so where they are described.
 
 ## Documentation map
 
@@ -545,7 +566,7 @@ site := Web.site();
 site.page("/", (req) ==> "<h1>Hello from Vela</h1>");
 site.page("/hello/:name", (req) ==>
     "<h1>Hello " + Web.escape(req.params.name) + "</h1>");
-site.answer("GET", "/api/time", (req) ==> Web.json(%{now: time()}));
+site.answer("GET", "/api/time", (req) ==> Web.json(%{now: now()})  // now() is milliseconds since the epoch);
 site.files("/static", "public");
 site.serve(8080);
 ```
@@ -679,13 +700,13 @@ verifies real certificates, and editors can use `vela lsp`
 | Path | Role |
 |------|------|
 | `vela.cpp` | The whole interpreter: lexer, parser, runtime, builtins, art, REPL |
-| `Makefile` | `make` builds `./vela`; `make clean` removes it |
+| `Makefile` | `make` builds `./vela`; `make test` runs the regression gate; `make clean` removes it |
 | `README.md` | This front door |
 | `TUTORIAL.md` | Step-by-step language tutorial |
 | `explain.md` | Narrative explanation of behavior |
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
-| `examples/` | 98 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–102 tools/apps/exact numbers, plus a helper module) |
+| `examples/` | 102 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–106 tools/apps/exact numbers/everyday std, plus a helper module) |
 | `projects/` | Runnable apps: web-demo (website), sail-focus + counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
 | `std/` | 69 standard-library modules written in Vela (685 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |

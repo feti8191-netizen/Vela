@@ -76,41 +76,41 @@ _compress_text_of(bytes) ==> {
             push(_compress_parts, chr(_compress_byte));
             _compress_i <- _compress_i + 1;
         } else {
-        _compress_need <- 1;
-        _compress_cp <- _compress_byte;
-        when _compress_byte >= 194 and _compress_byte <= 223 {
-            _compress_need <- 2; _compress_cp <- _compress_byte - 192;
-        } else when _compress_byte >= 224 and _compress_byte <= 239 {
-            _compress_need <- 3; _compress_cp <- _compress_byte - 224;
-        } else when _compress_byte >= 240 and _compress_byte <= 244 {
-            _compress_need <- 4; _compress_cp <- _compress_byte - 240;
-        } else when _compress_byte >= 128 {
-            throw "decompress(s): corrupt compressed text — the decoded " +
+            _compress_need <- 1;
+            _compress_cp <- _compress_byte;
+            when _compress_byte >= 194 and _compress_byte <= 223 {
+                _compress_need <- 2; _compress_cp <- _compress_byte - 192;
+            } else when _compress_byte >= 224 and _compress_byte <= 239 {
+                _compress_need <- 3; _compress_cp <- _compress_byte - 224;
+            } else when _compress_byte >= 240 and _compress_byte <= 244 {
+                _compress_need <- 4; _compress_cp <- _compress_byte - 240;
+            } else when _compress_byte >= 128 {
+                throw "decompress(s): corrupt compressed text — the decoded " +
                   "bytes are not valid UTF-8 text";
-        }
-        when _compress_i + _compress_need > len(bytes) {
-            throw "decompress(s): corrupt compressed text — the decoded " +
-                  "bytes end in the middle of a character";
-        }
-        _compress_j <- 1;
-        until _compress_j >= _compress_need {
-            _compress_cont := bytes[_compress_i + _compress_j];
-            when _compress_cont < 128 or _compress_cont > 191 {
-                throw "decompress(s): corrupt compressed text — the " +
-                      "decoded bytes are not valid UTF-8 text";
             }
-            _compress_cp <- _compress_cp * 64 + (_compress_cont - 128);
-            _compress_j <- _compress_j + 1;
-        }
-        when (_compress_need == 2 and _compress_cp < 128) or
+            when _compress_i + _compress_need > len(bytes) {
+                throw "decompress(s): corrupt compressed text — the decoded " +
+                  "bytes end in the middle of a character";
+            }
+            _compress_j <- 1;
+            until _compress_j >= _compress_need {
+                _compress_cont := bytes[_compress_i + _compress_j];
+                when _compress_cont < 128 or _compress_cont > 191 {
+                    throw "decompress(s): corrupt compressed text — the " +
+                      "decoded bytes are not valid UTF-8 text";
+                }
+                _compress_cp <- _compress_cp * 64 + (_compress_cont - 128);
+                _compress_j <- _compress_j + 1;
+            }
+            when (_compress_need == 2 and _compress_cp < 128) or
              (_compress_need == 3 and _compress_cp < 2048) or
              (_compress_need == 4 and (_compress_cp < 65536 or _compress_cp > 1114111)) or
              (_compress_cp >= 55296 and _compress_cp <= 57343) {
-            throw "decompress(s): corrupt compressed text — the decoded " +
+                throw "decompress(s): corrupt compressed text — the decoded " +
                   "bytes are not valid UTF-8 text";
-        }
-        push(_compress_parts, chr(_compress_cp));
-        _compress_i <- _compress_i + _compress_need;
+            }
+            push(_compress_parts, chr(_compress_cp));
+            _compress_i <- _compress_i + _compress_need;
         }
     }
     -> join(_compress_parts, "");

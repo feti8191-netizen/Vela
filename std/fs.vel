@@ -9,6 +9,8 @@ _fs_stat := fs_stat;
 _fs_make_dir := make_dir;
 _fs_rename := rename_file;
 _fs_copy := copy_file;
+_fs_remove_tree := fs_remove_tree;
+_fs_is_link := fs_is_link;
 
 // stat(path) -> %{kind, size, modified_sec} or nil when missing
 stat(path) ==> _fs_stat(path);
@@ -64,7 +66,13 @@ walk(dir) ==> {
         _cur := pop(_stack);
         repeat _name in list_dir(_cur) {
             _p := _cur + "/" + _name;
-            when is_dir(_p) { push(_stack, _p); }
+            // Never descend through a symlink: it can point outside
+            // the tree or back into it (an endless loop). A linked
+            // file is listed; a linked folder is not entered.
+            when _fs_is_link(_p) {
+                when is_file(_p) { push(_out, _p); }
+            }
+            else when is_dir(_p) { push(_stack, _p); }
             else when is_file(_p) { push(_out, _p); }
         }
     }
@@ -72,19 +80,15 @@ walk(dir) ==> {
 };
 
 // remove_tree(path) — delete a file or a whole directory tree.
-// Refuses "", ".", "/" and ".." so a typo cannot wipe a project.
+// Native, so it cannot be fooled: symlinks inside the tree are
+// removed as links (their targets are never touched), and the
+// resolved path is refused when it is a filesystem root, the
+// current folder, a folder containing it, or your home folder —
+// however it is spelled ("./", "../", "x/..", "//" included).
 remove_tree(path) ==> {
-    when type(path) != "str" or path == "" or path == "." or
-         path == "/" or path == ".." {
+    when type(path) != "str" {
         throw "fs.remove_tree: refusing to delete '" + str(path) +
               "' — pass a real file or folder path";
     }
-    when is_file(path) { -> remove_file(path); }
-    when not is_dir(path) {
-        throw "fs.remove_tree: '" + path + "' does not exist";
-    }
-    repeat _name in list_dir(path) {
-        remove_tree(path + "/" + _name);
-    }
-    -> remove_file(path);
+    -> _fs_remove_tree(path);
 };

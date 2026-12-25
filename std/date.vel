@@ -77,7 +77,7 @@ _date_check_parts(name, p) ==> {
 
 _date_with_weekday(p) ==> {
     _days := _date_days_from_civil(p.year, p.month, p.day);
-    p["weekday"] <- ((_days + 4) % 7 + 7) % 7; // 1970-01-01 was Thursday
+    p["weekday"] <- ((_days + 4) % 7 + 7) % 7;  // 1970-01-01 was Thursday
     -> p;
 };
 
@@ -165,7 +165,7 @@ format(parts, pattern) ==> {
     _date_check_parts("date.format", parts);
     _p := _date_with_weekday(parts);
     _days := ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    _mons := ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    _mons := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     _h <- 0; _mi <- 0; _s <- 0;
     when has(_p, "hour") { _h <- _p.hour; }
     when has(_p, "minute") { _mi <- _p.minute; }
@@ -208,7 +208,7 @@ add_months(parts, n) ==> {
     _m := _total - _y * 12 + 1;
     _d <- parts.day;
     _max := days_in_month(_y, _m);
-    when _d > _max { _d <- _max; } // Jan 31 + 1 month = Feb 28/29
+    when _d > _max { _d <- _max; }  // Jan 31 + 1 month = Feb 28/29
     _p <- %{
         year: _y, month: _m, day: _d,
         hour: 0, minute: 0, second: 0

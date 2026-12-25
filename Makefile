@@ -7,7 +7,29 @@ all: $(TARGET)
 $(TARGET): vela.cpp
 	$(CXX) $(CXXFLAGS) -o $(TARGET) vela.cpp
 
-clean:
-	rm -f $(TARGET)
+# QA-04: one command runs the regression gate from a clean build:
+# audit suite, std behaviour, scenario programs, CLI tool tests,
+# and a formatter check over the project's own sources.
+test: $(TARGET)
+	./vela audit-tests/audit_suite.vel
+	./vela audit-tests/std_all.vel
+	./vela audit-tests/scenarios_core.vel
+	./vela audit-tests/scenarios_text.vel
+	./vela audit-tests/scenarios_collections.vel
+	./vela audit-tests/scenarios_math.vel
+	./vela audit-tests/scenarios_system.vel
+	./vela audit-tests/scenarios_ai.vel
+	./vela audit-tests/scenarios_grand.vel
+	./vela audit-tests/scenarios_keep.vel
+	./vela audit-tests/scenarios_round3.vel
+	./vela audit-tests/scenarios_round4.vel
+	sh audit-tests/tools_test.sh
+	./vela fmt --check std/*.vel examples/*.vel projects/*/*.vel
 
-.PHONY: all clean
+asan: vela.cpp
+	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -pedantic -fsanitize=address,undefined -o vela-asan vela.cpp
+
+clean:
+	rm -f $(TARGET) vela-asan
+
+.PHONY: all test asan clean

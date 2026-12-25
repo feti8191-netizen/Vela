@@ -4,6 +4,66 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## v1.3.1 — 2026-12-25
+
+Audit-response release. An external audit of v1.2.0 reported 59
+findings (5 critical, 14 high, 21 medium, 19 low). Every finding was
+reproduced against the current tree, fixed at root cause, and pinned
+with regression checks — except QA-03 (splitting the single source
+file), whose move-only split plan is documented in ROADMAP.md.
+Categories: security/data safety, crashes/process control, language
+correctness, built-ins/std, CLI tools, documentation, samples.
+
+### Fixed (external audit, 2026-12-25)
+
+- **Web server hardening**: a reset connection no longer kills the
+  server (SIGPIPE), idle/slow clients are polled concurrently with an
+  overall request deadline and send timeout, truncated bodies are
+  refused, 500 responses no longer leak internal details, and static
+  file serving never serves dotfiles (`.env`, `.git/...`).
+- **`vela build`** refuses to overwrite its source, any bundled
+  import, the icon, or the vela executable, and writes through a
+  temporary file renamed into place.
+- **`fs.remove_tree`** is native: symlinks are removed as links
+  (targets never touched) and roots/current/home folders are refused
+  however the path is spelled. `fs.walk` no longer descends through
+  symlinked folders.
+- **Packages**: every package name (typed, registry, dependency,
+  lockfile) is validated as one path component; plain `http://`
+  sources are refused, archive downloads are https-only (redirects
+  included) and their SHA-256 is recorded in `vela.lock`; a planted
+  `./registry` folder is no longer picked up automatically;
+  `git clone` is called with `--`.
+- **`hash.token`** packs full 6-bit characters from OS randomness
+  (32 chars = 192 bits; the old byte-to-text route halved entropy).
+- **Imports**: a `std/` folder in the current directory can no longer
+  shadow the real standard library beside the executable.
+- **`sqlite_exec`** with `?` parameters runs exactly one statement
+  and throws on a smuggled second statement before executing
+  anything; multi-statement without parameters is documented.
+
+- **Crashes**: recursive default arguments, deeply nested regex,
+  50,000 chained `else when`, nested interpolation, and malformed
+  language-server input are clean errors, never segfaults.
+  `run_argv` cannot kill the interpreter and honors its timeout.
+- **Language**: interpolation rejects extra text instead of
+  discarding it; `match` guards only skip arms on typed mismatches,
+  real errors surface; records and enums are scoped per module/scope;
+  a variable named `set` no longer breaks set literals; UTF-8 BOM
+  files load; printed numbers round-trip; duplicate map keys throw.
+- **Std**: CSV BOM, web form UTF-8 decoding, truncated HTTP
+  responses/downloads throw, `run()` keeps NUL bytes, long `sleep`
+  no longer wraps, reading a folder throws, `http.post` no longer
+  mutates caller options, `web.fill` accepts literal `}}`, HEAD
+  responses carry no body, `script_dir()` added.
+- **Tools**: `vela fmt` can never change string contents (token
+  safety net) and writes atomically; `vela build` bundles selective
+  imports fully and accepts shebang scripts; `pkg remove` validates
+  names; `--help` complete; `make test` and `make asan` added;
+  all 179 project sources are fmt-clean.
+- **Docs**: SPEC/README tables completed (69 modules, 685 exports),
+  stale statements removed, test-coverage claims made honest.
+
 ## v1.3.0 — 2026-12-24
 
 The challenge release: a bug swarm hunted every corner, 19 real bugs

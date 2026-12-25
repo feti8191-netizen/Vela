@@ -3460,7 +3460,6 @@ gru_layer(input_size, hidden_size, device_name := nil) ==> {
     -> _ai_layer;
 };
 
-
 // lstm_layer(input_size, hidden_size, device := nil) — long
 // short-term memory: input/forget/output gates plus a cell state
 // that carries information across long sequences. Forward takes
@@ -4724,7 +4723,7 @@ fit_minmax(x) ==> %{"min": tensor_min(x, 0, true),
                     "range": tensor_max(x, 0, true) - tensor_min(x, 0, true)};
 apply_minmax(x, scaler) ==> {
     _ai_range <- scaler.range;
-    _ai_safe <- _ai_range + _ai_relu_tensor(sign(0 - _ai_range)) + 
+    _ai_safe <- _ai_range + _ai_relu_tensor(sign(0 - _ai_range)) +
                 (1 - _ai_relu_tensor(sign(abs(_ai_range))));
     -> (x - scaler.min) / _ai_safe;
 };
