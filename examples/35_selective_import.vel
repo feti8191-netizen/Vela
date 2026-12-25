@@ -1,3 +1,6 @@
+// 35_selective_import — import { name } from "...".
+// Run from the repo root: ./vela examples/35_selective_import.vel
+
 import { upper, pad } from "std/str.vel";
 print(upper("vela"));
 print(pad(42, 5));

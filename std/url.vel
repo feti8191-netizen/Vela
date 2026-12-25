@@ -73,17 +73,34 @@ decode_component(text) ==> {
         when _b < 128 {
             _out <- _out + chr(_b);
             _k <- _k + 1;
-        } else when _b < 224 and _k + 1 < len(_bytes) {
-            _out <- _out + chr((_b - 192) * 64 + (_bytes[_k + 1] - 128));
-            _k <- _k + 2;
-        } else when _b < 240 and _k + 2 < len(_bytes) {
-            _out <- _out + chr((_b - 224) * 4096 + (_bytes[_k + 1] - 128) * 64 + (_bytes[_k + 2] - 128));
-            _k <- _k + 3;
-        } else when _k + 3 < len(_bytes) {
-            _out <- _out + chr((_b - 240) * 262144 + (_bytes[_k + 1] - 128) * 4096 + (_bytes[_k + 2] - 128) * 64 + (_bytes[_k + 3] - 128));
-            _k <- _k + 4;
         } else {
-            throw "url.decode_component: incomplete UTF-8 in '" + text + "'";
+            _need <- 0;
+            _cp <- 0;
+            when _b >= 194 and _b <= 223 { _need <- 2; _cp <- _b - 192; }
+            else when _b >= 224 and _b <= 239 { _need <- 3; _cp <- _b - 224; }
+            else when _b >= 240 and _b <= 244 { _need <- 4; _cp <- _b - 240; }
+            else {
+                throw "url.decode_component: invalid UTF-8 byte in '" + text + "'";
+            }
+            when _k + _need > len(_bytes) {
+                throw "url.decode_component: incomplete UTF-8 in '" + text + "'";
+            }
+            _j <- 1;
+            until _j >= _need {
+                _cont := _bytes[_k + _j];
+                when _cont < 128 or _cont > 191 {
+                    throw "url.decode_component: invalid UTF-8 in '" + text + "'";
+                }
+                _cp <- _cp * 64 + (_cont - 128);
+                _j <- _j + 1;
+            }
+            when (_need == 2 and _cp < 128) or (_need == 3 and _cp < 2048) or
+                 (_need == 4 and (_cp < 65536 or _cp > 1114111)) or
+                 (_cp >= 55296 and _cp <= 57343) {
+                throw "url.decode_component: invalid UTF-8 in '" + text + "'";
+            }
+            _out <- _out + chr(_cp);
+            _k <- _k + _need;
         }
     }
     -> _out;
@@ -126,8 +143,8 @@ parse(url) ==> {
             }
             _portText := substr(_rest, 1, len(_rest) - 1);
             _port <- try_num(_portText);
-            when _port == nil {
-                throw "url.parse: bad port '" + _portText + "' in '" + url + "'";
+            when _port == nil or _port != floor(_port) or _port < 0 or _port > 65535 {
+                throw "url.parse: bad port '" + _portText + "' in '" + url + "' — a port is a whole number from 0 to 65535";
             }
         }
     } else {
@@ -136,10 +153,16 @@ parse(url) ==> {
             _host <- substr(_authority, 0, _colon);
             _portText := substr(_authority, _colon + 1, len(_authority) - _colon - 1);
             _port <- try_num(_portText);
-            when _port == nil {
-                throw "url.parse: bad port '" + _portText + "' in '" + url + "'";
+            when _port == nil or _port != floor(_port) or _port < 0 or _port > 65535 {
+                throw "url.parse: bad port '" + _portText + "' in '" + url + "' — a port is a whole number from 0 to 65535";
             }
         }
+    }
+    when _host == "" {
+        throw "url.parse: '" + url + "' has no host — expected scheme://host/path";
+    }
+    when contains(_host, " ") or contains(_host, "\t") {
+        throw "url.parse: host '" + _host + "' contains spaces in '" + url + "'";
     }
     _path <- _g[3];
     when _path == "" { _path <- "/"; }
@@ -151,6 +174,9 @@ parse(url) ==> {
 
 // query_map(query) -> map of decoded key -> value (last value wins)
 query_map(query) ==> {
+    when query != nil and type(query) != "str" {
+        throw "url.query_map: query must be text, got " + type(query);
+    }
     _out <- %{};
     when query == nil or query == "" { -> _out; }
     repeat _pair in split(query, "&") {
@@ -194,8 +220,19 @@ build(parts) ==> {
     when has(parts, "port") and parts.port != nil {
         _out <- _out + ":" + str(parts.port);
     }
+    when type(parts.scheme) != "str" or type(parts.host) != "str" or parts.host == "" {
+        throw "url.build: scheme and host must be non-empty text";
+    }
+    when has(parts, "port") and parts.port != nil and
+         (type(parts.port) != "num" or parts.port != floor(parts.port) or parts.port < 0 or parts.port > 65535) {
+        throw "url.build: port must be a whole number from 0 to 65535, got " + str(parts.port);
+    }
     _path <- "/";
-    when has(parts, "path") and parts.path != "" { _path <- parts.path; }
+    when has(parts, "path") and parts.path != "" {
+        when type(parts.path) != "str" { throw "url.build: path must be text"; }
+        _path <- parts.path;
+        when not starts_with(_path, "/") { _path <- "/" + _path; }
+    }
     _out <- _out + _path;
     when has(parts, "query") and parts.query != nil and parts.query != "" {
         _out <- _out + "?" + parts.query;

@@ -1,3 +1,6 @@
+// 75_art_shapes — Shape helpers from std/art.
+// Run from the repo root: ./vela examples/75_art_shapes.vel
+
 import "std/art.vel" as A;
 
 canvas(480, 320);

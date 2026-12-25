@@ -1,3 +1,6 @@
+// 58_std_queue — std/queue, std/check.
+// Run from the repo root: ./vela examples/58_std_queue.vel
+
 import "std/queue.vel" as Q;
 import "std/check.vel" as C;
 

@@ -1,3 +1,6 @@
+// 60_std_counter — std/counter, std/check.
+// Run from the repo root: ./vela examples/60_std_counter.vel
+
 import "std/counter.vel" as Cnt;
 import "std/check.vel" as C;
 

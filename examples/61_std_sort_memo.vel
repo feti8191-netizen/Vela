@@ -1,3 +1,6 @@
+// 61_std_sort_memo — std/sort, std/memo, std/check.
+// Run from the repo root: ./vela examples/61_std_sort_memo.vel
+
 import "std/sort.vel" as Sort;
 import "std/memo.vel" as Memo;
 import "std/check.vel" as C;

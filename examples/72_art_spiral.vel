@@ -1,3 +1,6 @@
+// 72_art_spiral — Spiral drawing.
+// Run from the repo root: ./vela examples/72_art_spiral.vel
+
 canvas(500, 500);
 ground("#050505");
 no_edge();

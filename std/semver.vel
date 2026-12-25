@@ -204,8 +204,12 @@ _semver_compare_idents(a, b) ==> {
     _a_num := _semver_all_digits(a);
     _b_num := _semver_all_digits(b);
     when _a_num and _b_num {
-        when num(a) < num(b) { -> -1; }
-        when num(a) > num(b) { -> 1; }
+        // Compare by length, then text: num() would round identifiers
+        // past 15 digits and call different versions equal.
+        when len(a) < len(b) { -> -1; }
+        when len(a) > len(b) { -> 1; }
+        when a < b { -> -1; }
+        when a > b { -> 1; }
         -> 0;
     }
     when _a_num { -> -1; }
@@ -560,6 +564,9 @@ sort_versions(versions) ==> {
 //   major.minor.(patch+1). Prerelease and build are dropped.
 bump(version, part) ==> {
     _v := _semver_of("semver.bump", version);
+    when _v.major >= 999999999999999 or _v.minor >= 999999999999999 or _v.patch >= 999999999999999 {
+        throw "semver.bump: a version part is already at the largest exact size — bumping would print in scientific notation";
+    }
     when part == "major" {
         _out := str(_v.major + 1) + ".0.0";
         -> _out;

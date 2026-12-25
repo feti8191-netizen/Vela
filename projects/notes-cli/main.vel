@@ -4,7 +4,8 @@
 //     ./vela projects/notes-cli/main.vel add "buy milk"
 //     ./vela projects/notes-cli/main.vel list
 //     ./vela projects/notes-cli/main.vel done 1
-//     ./vela projects/notes-cli/main.vel --help
+//     ./vela projects/notes-cli/main.vel -- --help   (the -- stops
+//     Vela itself from taking --help; a built ./notes takes --help)
 //
 // Build it into a standalone program named `notes`:
 //     ./vela build projects/notes-cli/main.vel --name notes
@@ -101,4 +102,4 @@ main() ==> {
     -> true;
 };
 
-main();
+when not main() { exit(1); }

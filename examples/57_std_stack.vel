@@ -1,3 +1,6 @@
+// 57_std_stack — std/stack, std/check.
+// Run from the repo root: ./vela examples/57_std_stack.vel
+
 import "std/stack.vel" as Stack;
 import "std/check.vel" as C;
 

@@ -379,8 +379,10 @@ print(work());
 ## Modules and the host: explicit reach
 
 Programs split across files with `import`. Paths resolve relative to the
-importing file's directory first, then as written relative to the current
-working directory; modules are cached by resolved path, and circular
+importing file's directory first, then the current working directory,
+then each `VELA_PATH` folder, then beside the `vela` executable (which
+is how `std/` is found from any project folder); modules are cached by
+resolved path, and circular
 imports are a runtime error. Selective import binds only the names you
 list, and asking for a name the module does not provide is an error.
 
@@ -396,7 +398,7 @@ embedded in the interpreter; that keeps it readable and hackable, at the
 honest cost that the files have to be present. TUTORIAL Part E covers
 imports and what ships in `std/`.
 
-The library is 33 modules with 191 public functions, and it follows
+The library is 71 modules with 703 public functions, and it follows
 the same checked-edges stance as the core: bad input throws a message
 naming the function instead of being quietly rounded, clamped,
 swapped, or stringified into a plausible wrong answer, and each
@@ -429,8 +431,11 @@ BMP/PPM) is Part H. Neither is duplicated here.
    drawing, without ceremony.
 
 The limits are the other side of the same choices. Vela is interpreted:
-no compile-to-binary step, no package manager, no separate type-checking
-phase — annotations are runtime checks. It is dynamically typed, so shape
+no compile-to-machine-code step (`vela build` bundles the interpreter
+with your program into one standalone file), no central package
+registry (`vela pkg` fetches from an address or a local registry index
+into `packages/`), and no separate type-checking phase — annotations
+are runtime checks. It is dynamically typed, so shape
 mistakes surface when the code runs, which is exactly why the runtime
 errors are written to be read. And the standard library is files on
 disk, not magic: programs that import `std/…` need those files reachable.

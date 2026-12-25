@@ -14,13 +14,22 @@
 // Use results when failure is an expected answer the caller must
 // handle (bad user input), and throw when it is a bug.
 //
+// Inside a function, `must` propagates a result for you:
+//     adult_age(text) ==> {
+//         age := must parse_age(text);
+//         -> Result.ok(age);
+//     };
+// An ok result unwraps to its value; an err result returns from the
+// enclosing function at once, untouched, and nothing after the must
+// runs. See SPEC 6.8.
+//
 // Conventions: every reader validates the shape. A map that is
 // not a result — %{}, %{ok: true} with no value, a bare number —
 // throws instead of being quietly read as ok or err, so a forged
 // or half-built result cannot slip through a pipeline.
 
 _result_need(r) ==> {
-    when not (r is map) or not (r.ok is bool) or
+    when not (r is map) or not has(r, "ok") or not (r.ok is bool) or
          (r.ok and not has(r, "value")) or
          (not r.ok and not has(r, "error")) or
          (r.ok and has(r, "error")) or (not r.ok and has(r, "value")) or

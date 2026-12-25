@@ -17,6 +17,9 @@
 //   Throws when lo > hi: an empty, backwards range has no honest
 //   answer, so it is never silently "fixed" by swapping.
 clamp(x, lo, hi) ==> {
+    when not (x is num) or not (lo is num) or not (hi is num) {
+        throw "clamp expects numbers, got " + type(x) + ", " + type(lo) + ", " + type(hi);
+    }
     when x != x or lo != lo or hi != hi {
         throw "clamp expects real numbers, not nan";
     }
@@ -32,6 +35,7 @@ clamp(x, lo, hi) ==> {
 // abs_num(x) — absolute value: abs_num(-3) is 3, abs_num(3) is 3.
 //   (Named abs_num because abs is already a builtin.)
 abs_num(x) ==> {
+    when not (x is num) or x != x { throw "abs_num expects a real number, got " + str(x); }
     when x < 0 { -> -x; }
     else { -> x; }
 };
@@ -40,7 +44,7 @@ abs_num(x) ==> {
 //   Note: this shadows the builtin sign inside this module only;
 //   callers reach it as Math.sign(x).
 sign(x) ==> {
-    when x != x { throw "sign expects a real number, not nan"; }
+    when not (x is num) or x != x { throw "sign expects a real number, got " + str(x); }
     when x > 0 { -> 1; }
     else when x < 0 { -> -1; }
     else { -> 0; }
@@ -49,7 +53,7 @@ sign(x) ==> {
 // minmax(a, b) — the pair [smaller, larger], in that order.
 //   minmax(7, 2) is [2, 7]; equal values give [a, b] unchanged.
 minmax(a, b) ==> {
-    when a != a or b != b { throw "minmax expects real numbers, not nan"; }
+    when not (a is num) or not (b is num) or a != a or b != b { throw "minmax expects real numbers, got " + str(a) + " and " + str(b); }
     when a < b { -> [a, b]; }
     else { -> [b, a]; }
 };
@@ -59,12 +63,26 @@ minmax(a, b) ==> {
 //   gives b, and t outside 0..1 deliberately extrapolates past
 //   the ends (lerp(0, 100, 1.5) is 150) — that is real maths,
 //   not an error, so it is documented rather than clamped.
-lerp(a, b, t) ==> a + (b - a) * t;
+lerp(a, b, t) ==> {
+    when not (a is num) or not (b is num) or not (t is num) or a != a or b != b or t != t {
+        throw "lerp expects real numbers, got " + str(a) + ", " + str(b) + ", " + str(t);
+    }
+    _math_out <- a + (b - a) * t;
+    when _math_out != _math_out {
+        // a and b at opposite extremes: b - a overflowed. The
+        // weighted form stays finite for t in 0..1.
+        _math_out <- a * (1 - t) + b * t;
+    }
+    -> _math_out;
+};
 
 // in_range(x, lo, hi) — true when lo <= x <= hi (both ends count).
 //   Throws when lo > hi, for the same reason clamp does: answering
 //   "false" for a backwards range would hide a caller bug.
 in_range(x, lo, hi) ==> {
+    when not (x is num) or not (lo is num) or not (hi is num) {
+        throw "in_range expects numbers, got " + type(x) + ", " + type(lo) + ", " + type(hi);
+    }
     when x != x or lo != lo or hi != hi {
         throw "in_range expects real numbers, not nan";
     }
@@ -99,10 +117,14 @@ odd(n) ==> {
 //   builtin round (whole numbers only) cannot do.
 //   Throws when places is negative or not a whole number.
 round_to(x, places := 0) ==> {
+    when not (x is num) or x != x or x - x != 0 {
+        throw "round_to expects a finite number, got " + str(x);
+    }
     when not (places is num) or places < 0 or places > 300 or places != floor(places) {
         throw "round_to places must be a whole number >= 0, got " +
               str(places);
     }
+    when places > 15 { -> x; }
     _math_scale := 10 ** places;
     -> round(x * _math_scale) / _math_scale;
 };

@@ -148,7 +148,7 @@ parse(text) ==> {
         throw "ini.parse: text must be a string, got " + type(text);
     }
     _t <- text;
-    when starts_with(_t, chr(65279)) { _t <- substr(_t, 3, len(_t) - 3); }
+    when starts_with(_t, chr(65279)) { _t <- substr(_t, 1, len(_t) - 1); }
     _data <- %{};
     _section <- "";
     _lines := split(_t, "\n");
@@ -227,7 +227,7 @@ _ini_escape(value) ==> {
 };
 
 _ini_format_value(value) ==> {
-    _needs_quotes <- value != trim(value) or
+    _needs_quotes <- value != trim(value) or starts_with(value, "'") or
                      contains(value, ";") or contains(value, "#") or
                      contains(value, "\"") or contains(value, "\\") or
                      contains(value, "\n") or contains(value, "\t") or
@@ -257,11 +257,20 @@ stringify(data) ==> {
         when _name != "" { push(_ordered, _name); }
     }
     repeat _section in _ordered {
+        when contains(_section, "]") or contains(_section, "[") or
+             contains(_section, "\n") or contains(_section, "\r") or _section != trim(_section) {
+            throw "ini.stringify: section name '" + _section + "' cannot be written in INI text (no brackets, newlines, or surrounding spaces)";
+        }
         when _section != "" {
             when len(_lines) > 0 { push(_lines, ""); }
             push(_lines, "[" + _section + "]");
         }
         repeat _key in keys(data[_section]) {
+            when _key == "" or contains(_key, "=") or contains(_key, ":") or
+                 contains(_key, "\n") or contains(_key, "\r") or _key != trim(_key) or
+                 starts_with(_key, "[") or starts_with(_key, ";") or starts_with(_key, "#") {
+                throw "ini.stringify: key '" + _key + "' cannot be written in INI text (no = : newlines, or a leading [ ; #)";
+            }
             _value := data[_section][_key];
             when _value is map or _value is arr {
                 throw "ini.stringify: value for '" + _key + "' in section '" +

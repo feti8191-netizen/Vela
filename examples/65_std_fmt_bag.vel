@@ -1,3 +1,6 @@
+// 65_std_fmt_bag — std/fmt, std/bag, std/check.
+// Run from the repo root: ./vela examples/65_std_fmt_bag.vel
+
 import "std/fmt.vel" as F;
 import "std/bag.vel" as Bag;
 import "std/check.vel" as C;

@@ -7,7 +7,7 @@
 //
 // Conventions: xs must be an array — anything else throws instead
 // of, say, counting the characters of a string. On an empty list,
-// mean/min_of/max_of/median/variance/stdev return nil (there is no
+// mean/min_of/max_of/median/variance/stdev/mode return nil (there is no
 // honest number for "the average of nothing"), while sum_sq and
 // count return 0. Non-number elements throw: mean/sum_sq/variance
 // via the arithmetic itself, median by an explicit check.
@@ -26,7 +26,15 @@ _stats_need_list(name, xs) ==> {
 mean(xs) ==> {
     _stats_need_list("mean", xs);
     when len(xs) == 0 { -> nil; }
-    else { -> sum(xs) / len(xs); }
+    _stats_total <- 0;
+    repeat _stats_x in xs {
+        when not (_stats_x is num) or _stats_x != _stats_x or _stats_x - _stats_x != 0 {
+            throw "mean expects finite numbers, got " + str(_stats_x);
+        }
+        // Divide as we go: mean([1e308, 1e308]) is 1e308, not inf.
+        _stats_total <- _stats_total + _stats_x / len(xs);
+    }
+    -> _stats_total;
 };
 
 // min_of(xs) / max_of(xs) — smallest / largest element.
@@ -36,7 +44,7 @@ min_of(xs) ==> {
     when len(xs) == 0 { -> nil; }
     _stats_best <- xs[0];
     repeat _stats_x in xs {
-        when _stats_x != _stats_x { throw "min_of expects real numbers, not nan"; }
+        when not (_stats_x is num) or _stats_x != _stats_x { throw "min_of expects real numbers, got " + str(_stats_x); }
         when _stats_x < _stats_best { _stats_best <- _stats_x; }
     }
     -> _stats_best;
@@ -46,7 +54,7 @@ max_of(xs) ==> {
     when len(xs) == 0 { -> nil; }
     _stats_best <- xs[0];
     repeat _stats_x in xs {
-        when _stats_x != _stats_x { throw "max_of expects real numbers, not nan"; }
+        when not (_stats_x is num) or _stats_x != _stats_x { throw "max_of expects real numbers, got " + str(_stats_x); }
         when _stats_x > _stats_best { _stats_best <- _stats_x; }
     }
     -> _stats_best;
@@ -58,6 +66,9 @@ sum_sq(xs) ==> {
     _stats_need_list("sum_sq", xs);
     _stats_total <- 0;
     repeat _stats_x in xs {
+        when not (_stats_x is num) or _stats_x != _stats_x {
+            throw "sum_sq expects real numbers, got " + str(_stats_x);
+        }
         _stats_total <- _stats_total + _stats_x * _stats_x;
     }
     -> _stats_total;
@@ -78,15 +89,15 @@ median(xs) ==> {
     _stats_need_list("median", xs);
     when len(xs) == 0 { -> nil; }
     repeat _stats_x in xs {
-        when not (_stats_x is num) {
-            throw "median expects numbers, got " + str(_stats_x);
+        when not (_stats_x is num) or _stats_x != _stats_x or _stats_x - _stats_x != 0 {
+            throw "median expects finite numbers, got " + str(_stats_x);
         }
     }
     _stats_sorted := sorted(xs);
     _stats_mid := floor(len(xs) / 2);
     when len(xs) % 2 == 1 { -> _stats_sorted[_stats_mid]; }
     else {
-        -> (_stats_sorted[_stats_mid - 1] + _stats_sorted[_stats_mid]) / 2;
+        -> _stats_sorted[_stats_mid - 1] / 2 + _stats_sorted[_stats_mid] / 2;
     }
 };
 
@@ -116,4 +127,27 @@ stdev(xs) ==> {
     _stats_var := variance(xs);
     when _stats_var == nil { -> nil; }
     else { -> sqrt(_stats_var); }
+};
+
+// mode(xs) — the most frequent value: mode([1, 2, 2, 3]) is 2.
+//   Ties give the smallest of the tied values, so the answer never
+//   depends on input order. Empty list gives nil, like mean/median.
+mode(xs) ==> {
+    _stats_need_list("mode", xs);
+    when len(xs) == 0 { -> nil; }
+    _stats_best <- nil;
+    _stats_best_count <- 0;
+    repeat _stats_x in xs {
+        when not (_stats_x is num) or _stats_x != _stats_x or _stats_x - _stats_x != 0 {
+            throw "mode expects finite numbers, got " + str(_stats_x);
+        }
+        _stats_count <- 0;
+        repeat _stats_y in xs { when _stats_y == _stats_x { _stats_count <- _stats_count + 1; } }
+        when _stats_count > _stats_best_count or
+             (_stats_count == _stats_best_count and _stats_x < _stats_best) {
+            _stats_best <- _stats_x;
+            _stats_best_count <- _stats_count;
+        }
+    }
+    -> _stats_best;
 };

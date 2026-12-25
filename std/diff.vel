@@ -7,7 +7,12 @@
 
 _lines_of(text) ==> {
     when text == "" { -> []; }
-    _lines := split(text, "\n");
+    _lines <- [];
+    repeat _diff_piece in split(text, "\n") {
+        when ends_with(_diff_piece, "\r") {
+            push(_lines, substr(_diff_piece, 0, len(_diff_piece) - 1));
+        } else { push(_lines, _diff_piece); }
+    }
     when _lines[len(_lines) - 1] == "" {
         _out <- [];
         _i <- 0;
@@ -67,8 +72,13 @@ lines(old_text, new_text) ==> {
 
 // show(diff) -> human text with -, + and space prefixes.
 show(d) ==> {
+    when not (d is arr) { throw "diff.show: expected a diff from diff.lines, got " + type(d); }
     _parts <- [];
     repeat _e in d {
+        when not (_e is map) or not has(_e, "kind") or not has(_e, "text") or
+             not contains(["add", "remove", "same"], _e.kind) or not (_e.text is str) {
+            throw "diff.show: every diff entry must be %{kind: \"add\"/\"remove\"/\"same\", text: ...} from diff.lines";
+        }
         _prefix := match _e.kind { "add" => "+", "remove" => "-", _ => " " };
         push(_parts, _prefix + _e.text);
     }
@@ -78,6 +88,9 @@ show(d) ==> {
 // apply(old_text, diff) -> the new text. Throws if the diff does not
 // match old, instead of silently producing garbage.
 apply(old_text, d) ==> {
+    when type(old_text) != "str" or not (d is arr) {
+        throw "diff.apply: expected the old text and a diff from diff.lines";
+    }
     _a := _lines_of(old_text);
     _out <- [];
     _i <- 0;

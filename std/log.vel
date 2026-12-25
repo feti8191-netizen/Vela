@@ -17,7 +17,7 @@ _log_level <- "info";
 _log_sink <- nil;  // nil = stderr
 
 _log_check_level(name, level) ==> {
-    when not has(_log_levels, level) {
+    when type(level) != "str" or not has(_log_levels, level) {
         throw name + ": level must be debug, info, warn or error, got '" +
               str(level) + "'";
     }
@@ -56,6 +56,9 @@ set_sink(fn) ==> {
 
 // to_file(path) — append log lines to a file instead of stderr
 to_file(path) ==> {
+    when type(path) != "str" or path == "" {
+        throw "log.to_file: path must be a non-empty text file path";
+    }
     _p := path;
     set_sink((_line) ==> append_file(_p, _line + "\n"));
     -> nil;
@@ -71,6 +74,9 @@ error(message) ==> _log_emit("error", message);
 // logger.debug/info/warn/error(message), logger.set_level(level)
 make(level := "info", sink := nil) ==> {
     _log_check_level("log.make", level);
+    when sink != nil and not (sink is fn) {
+        throw "log.make: sink must be a function or nil, got " + type(sink);
+    }
     _state <- %{level: level, sink: sink};
     _emit(self, lvl, message) ==> {
         when _log_levels[lvl] < _log_levels[self._state.level] { -> nil; }

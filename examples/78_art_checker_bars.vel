@@ -1,3 +1,6 @@
+// 78_art_checker_bars — Checkerboard and bars.
+// Run from the repo root: ./vela examples/78_art_checker_bars.vel
+
 import "std/art.vel" as A;
 
 canvas(400, 300);

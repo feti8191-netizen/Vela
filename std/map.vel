@@ -140,6 +140,9 @@ invert(m) ==> {
         when not (_map_value is str) and not (_map_value is num) and not (_map_value is bool) {
             throw "map.invert: value at key \"" + k + "\" must be text, a number or a boolean to become a key, got " + type(_map_value);
         }
+        when _map_value is num and _map_value - _map_value != 0 {
+            throw "map.invert: value at key \"" + k + "\" is " + str(_map_value) + " — it cannot become an honest key";
+        }
         _map_new_key := str(_map_value);
         when has(_map_out, _map_new_key) {
             throw "map.invert: keys \"" + _map_out[_map_new_key] + "\" and \"" + k + "\" both have value " + str(_map_value) + ", so inverting would lose one of them";

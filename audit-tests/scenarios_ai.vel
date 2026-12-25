@@ -574,4 +574,32 @@ resume16 := AI.resume("/tmp/vela-test-model.vela-model");
 check("resume returns model+optimizer+metadata",
       resume16.metadata.epoch == 60 and resume16.optimizer != nil);
 
+
+// Auditor 3: empty-dimension broadcast stays empty (was a segfault),
+// and newer autograd ops prove gradients by finite differences.
+check("empty tensor broadcast stays empty",
+      shape(tensor([]) + 1) == [0] and
+      shape(zeros([0, 3]) + zeros([3])) == [0, 3] and
+      shape(zeros([2, 0]) + zeros([1, 1])) == [2, 0]);
+_a3x := AI.variable([[0.3, -1.2, 2.0], [1.5, 0.7, -0.4]]);
+check("gradcheck silu/power/where/concat/permute",
+      AI.gradcheck(() ==> AI.sum_all(AI.silu(_a3x)), _a3x) < 0.000001 and
+      AI.gradcheck(() ==> AI.sum_all(AI.power(_a3x, 3)), _a3x) < 0.000001 and
+      AI.gradcheck(() ==> AI.sum_all(AI.where_var([[1, 0, 1], [0, 1, 0]],
+                                                  _a3x, AI.constant(0.5))),
+                   _a3x) < 0.000001 and
+      AI.gradcheck(() ==> AI.sum_all(AI.concat_vars([_a3x, _a3x], 0)),
+                   _a3x) < 0.000001 and
+      AI.gradcheck(() ==> AI.sum_all(AI.permute(_a3x, [1, 0])), _a3x)
+          < 0.000001);
+check("gradcheck log_softmax/var/bce/huber",
+      AI.gradcheck(() ==> AI.sum_all(AI.log_softmax(_a3x, 1)), _a3x)
+          < 0.000001 and
+      AI.gradcheck(() ==> AI.sum_all(AI.var_axis(_a3x, 1)), _a3x)
+          < 0.000001 and
+      AI.gradcheck(() ==> AI.binary_cross_entropy(
+                       _a3x, [[1, 0, 1], [0, 1, 0]]), _a3x) < 0.000001 and
+      AI.gradcheck(() ==> AI.huber(_a3x, [[0, 0, 0], [1, 1, 1]], 0.5),
+                   _a3x) < 0.0001);
+
 print("scenarios_ai:", passed, "checks passed");

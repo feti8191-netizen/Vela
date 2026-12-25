@@ -22,6 +22,14 @@
 // Throws: xs is not a list; n is not a positive whole number.
 of(xs, n) ==> {
     when not (xs is arr) { throw "chunk.of: xs must be a list, got " + type(xs); }
+    // A bigint size is a whole number too (an integer literal past
+    // 2^53 is one by itself); only its size matters here.
+    when type(n) == "bigint" {
+        when n <= 0 { throw "chunk.of: n must be a positive finite whole number, got " + str(n); }
+        when len(xs) == 0 { -> []; }
+        when n >= len(xs) { -> [xs[0:len(xs)]]; }
+        -> chunks(xs, num(n));
+    }
     when not (n is num) or n != floor(n) or n <= 0 or n - n != 0 {
         throw "chunk.of: n must be a positive finite whole number, got " + str(n);
     }
@@ -39,6 +47,11 @@ of(xs, n) ==> {
 // Throws: xs is not a list; n is not a positive whole number.
 slide(xs, n) ==> {
     when not (xs is arr) { throw "chunk.slide: xs must be a list, got " + type(xs); }
+    when type(n) == "bigint" {
+        when n <= 0 { throw "chunk.slide: n must be a positive finite whole number, got " + str(n); }
+        when n > len(xs) { -> []; }
+        -> windows(xs, num(n));
+    }
     when not (n is num) or n != floor(n) or n <= 0 or n - n != 0 {
         throw "chunk.slide: n must be a positive finite whole number, got " + str(n);
     }

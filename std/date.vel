@@ -42,13 +42,15 @@ _date_civil_from_days(z) ==> {
 
 // is_leap(year) -> bool
 is_leap(year) ==> {
-    when type(year) != "num" { throw "date.is_leap: year must be a number"; }
+    when type(year) != "num" or year != floor(year) or year - year != 0 {
+        throw "date.is_leap: year must be a finite whole number, got " + str(year);
+    }
     -> (year % 4 == 0 and year % 100 != 0) or year % 400 == 0;
 };
 
 // days_in_month(year, month) -> num; throws on month outside 1..12
 days_in_month(year, month) ==> {
-    when month < 1 or month > 12 {
+    when type(month) != "num" or month != floor(month) or month < 1 or month > 12 {
         throw "date.days_in_month: month must be 1..12, got " + str(month);
     }
     _lens := [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -61,9 +63,23 @@ _date_check_parts(name, p) ==> {
         throw name + ": expected date parts map from from_epoch/parse_iso, got " + type(p);
     }
     repeat _f in ["year", "month", "day"] {
-        when not has(p, _f) or type(p[_f]) != "num" {
-            throw name + ": parts is missing a numeric '" + _f + "'";
+        when not has(p, _f) or type(p[_f]) != "num" or p[_f] != floor(p[_f]) or p[_f] - p[_f] != 0 {
+            throw name + ": parts '" + _f + "' must be a finite whole number, got " + str(p[_f]);
         }
+    }
+    repeat _f in ["hour", "minute", "second"] {
+        when has(p, _f) and (type(p[_f]) != "num" or p[_f] != floor(p[_f]) or p[_f] - p[_f] != 0) {
+            throw name + ": parts '" + _f + "' must be a finite whole number, got " + str(p[_f]);
+        }
+    }
+    when has(p, "hour") and (p.hour < 0 or p.hour > 23) {
+        throw name + ": hour must be 0..23, got " + str(p.hour);
+    }
+    when has(p, "minute") and (p.minute < 0 or p.minute > 59) {
+        throw name + ": minute must be 0..59, got " + str(p.minute);
+    }
+    when has(p, "second") and (p.second < 0 or p.second > 60) {
+        throw name + ": second must be 0..60, got " + str(p.second);
     }
     when p.month < 1 or p.month > 12 {
         throw name + ": month must be 1..12, got " + str(p.month);
@@ -83,8 +99,11 @@ _date_with_weekday(p) ==> {
 
 // from_epoch(sec, offset_min := 0) -> parts (UTC unless offset given)
 from_epoch(sec, offset_min := 0) ==> {
-    when type(sec) != "num" {
-        throw "date.from_epoch: sec must be a number, got " + type(sec);
+    when type(sec) != "num" or sec - sec != 0 {
+        throw "date.from_epoch: sec must be a finite number, got " + str(sec);
+    }
+    when type(offset_min) != "num" or offset_min - offset_min != 0 or offset_min < -1440 or offset_min > 1440 {
+        throw "date.from_epoch: offset_min must be finite minutes within a day, got " + str(offset_min);
     }
     _t := floor(sec) + offset_min * 60;
     _days := _date_floor_div(_t, 86400);
@@ -101,6 +120,9 @@ from_epoch(sec, offset_min := 0) ==> {
 // to_epoch(parts, offset_min := 0) -> seconds since 1970-01-01 UTC
 to_epoch(parts, offset_min := 0) ==> {
     _date_check_parts("date.to_epoch", parts);
+    when type(offset_min) != "num" or offset_min - offset_min != 0 or offset_min < -1440 or offset_min > 1440 {
+        throw "date.to_epoch: offset_min must be finite minutes within a day, got " + str(offset_min);
+    }
     _h <- 0; _mi <- 0; _s <- 0;
     when has(parts, "hour") { _h <- parts.hour; }
     when has(parts, "minute") { _mi <- parts.minute; }
@@ -163,7 +185,13 @@ parse_iso(text) ==> {
 // format(parts, pattern) — tokens %Y %m %d %H %M %S %a %b %%
 format(parts, pattern) ==> {
     _date_check_parts("date.format", parts);
-    _p := _date_with_weekday(parts);
+    when type(pattern) != "str" {
+        throw "date.format: pattern must be text like \"%Y-%m-%d\", got " + type(pattern);
+    }
+    _p := _date_with_weekday(%{year: parts.year, month: parts.month, day: parts.day,
+        hour: has(parts, "hour") ? parts.hour : 0,
+        minute: has(parts, "minute") ? parts.minute : 0,
+        second: has(parts, "second") ? parts.second : 0});
     _days := ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     _mons := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     _h <- 0; _mi <- 0; _s <- 0;
@@ -199,10 +227,16 @@ format(parts, pattern) ==> {
 // add_days(parts, n) / add_months(parts, n) -> new parts (input kept)
 add_days(parts, n) ==> {
     _date_check_parts("date.add_days", parts);
+    when type(n) != "num" or n != floor(n) or n - n != 0 {
+        throw "date.add_days: n must be a finite whole number of days, got " + str(n);
+    }
     -> from_epoch(to_epoch(parts) + n * 86400);
 };
 add_months(parts, n) ==> {
     _date_check_parts("date.add_months", parts);
+    when type(n) != "num" or n != floor(n) or n - n != 0 {
+        throw "date.add_months: n must be a finite whole number of months, got " + str(n);
+    }
     _total := parts.year * 12 + (parts.month - 1) + n;
     _y := _date_floor_div(_total, 12);
     _m := _total - _y * 12 + 1;
@@ -230,7 +264,7 @@ diff_days(a, b) ==> {
 // weekday(parts) -> 0 Sunday .. 6 Saturday
 weekday(parts) ==> {
     _date_check_parts("date.weekday", parts);
-    -> _date_with_weekday(parts).weekday;
+    -> _date_with_weekday(%{year: parts.year, month: parts.month, day: parts.day}).weekday;
 };
 
 // day_of_year(parts) -> 1..366

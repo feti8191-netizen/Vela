@@ -1,3 +1,6 @@
+// 52_std_rand_smoke — std/rand, std/check, std/list.
+// Run from the repo root: ./vela examples/52_std_rand_smoke.vel
+
 import "std/rand.vel" as R;
 import "std/check.vel" as C;
 import "std/list.vel" as L;

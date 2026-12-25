@@ -1,0 +1,108 @@
+// must — Result propagation — and richer type annotations.
+// Run from the repo root: ./vela examples/113_must_and_richer_types.vel
+//
+// A function that can fail in an expected way answers a Result:
+// Result.ok(value) or Result.err("what went wrong"). Inside another
+// function, `must` unwraps the ok value — or hands the err straight
+// back to the caller, so the happy path reads top to bottom with no
+// ok-checking ladder between every step.
+
+import "std/result.vel" as Result;
+
+// Richer annotations say what is inside a collection, not just that
+// it is one: arr<str> is a list of text, map<str, num> a map from
+// text to numbers, str? is text-or-nil, num | str is either one.
+// They are checked deeply, at the same moments plain annotations
+// always were: binding, call, return, record construction/assignment.
+record Order {
+    items: arr<str>,
+    prices: map<str, num>,
+    note: str?,
+    ref: num | str,
+}
+
+catalog: map<str, num> := %{pen: 3, notebook: 12, mug: 8};
+
+price_of(name: str) ==> {
+    when not has(catalog, name) {
+        -> Result.err("we do not sell: " + name);
+    }
+    -> Result.ok(catalog[name]);
+};
+
+parse_qty(text: str) ==> {
+    qty := try_num(text);
+    when qty == nil or qty < 1 {
+        -> Result.err("bad quantity: " + text);
+    }
+    -> Result.ok(qty);
+};
+
+// One order line is "name:qty". Both steps can fail; must passes the
+// first failure up untouched, and nothing after it runs.
+line_total(line: str) ==> {
+    parts: arr<str> := split(line, ":");
+    when len(parts) != 2 { -> Result.err("bad line: " + line); }
+    price := must price_of(parts[0]);
+    qty := must parse_qty(parts[1]);
+    -> Result.ok(price * qty);
+};
+
+checkout(lines: arr<str>, note: str?) ==> {
+    totals: arr<num> := [];
+    repeat line in lines {
+        push(totals, must line_total(line));
+    }
+    grand <- 0;
+    repeat t in totals { grand <- grand + t; }
+    order := new Order{
+        items: lines,
+        prices: catalog,
+        note: note,
+        ref: "A-1042",
+    };
+    -> Result.ok(%{order: order, total: grand});
+};
+
+good := checkout(["pen:2", "mug:1"], "gift wrap");
+print(good.ok, good.value.total, good.value.order.note);
+
+bad_item := checkout(["pen:2", "rocket:1"], nil);
+print(bad_item.ok, bad_item.error);
+
+bad_qty := checkout(["pen:two"], nil);
+print(bad_qty.ok, bad_qty.error);
+
+// must also sits inside an expression. On err the rest of the
+// expression never runs — no half-finished arithmetic, no stray
+// side effects after the failure point.
+double_price(name: str) ==> {
+    -> Result.ok(must price_of(name) * 2);
+};
+print(double_price("mug"));
+print(double_price("rocket"));
+
+// Annotations catch wrong shapes where they are written, and the
+// error names the exact spot that does not fit.
+try {
+    scores: arr<num> := [10, "twenty", 30];
+} catch e {
+    print(e);
+}
+try {
+    ages: map<str, num> := %{ada: "old"};
+} catch e {
+    print(e);
+}
+
+// Optional and union annotations in parameters and returns.
+label(ref: num | str, note: str?) : str ==> {
+    when note == nil { -> "ref " + str(ref); }
+    -> "ref " + str(ref) + " (" + note + ")";
+};
+print(label(42, nil));
+print(label("A-1042", "gift wrap"));
+
+// Nesting composes: a map from names to lists of maybe-numbers.
+readings: map<str, arr<num?>> := %{morning: [21, nil, 23], evening: []};
+print(readings.morning);

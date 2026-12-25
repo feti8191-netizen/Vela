@@ -1,3 +1,6 @@
+// 51_std_path — std/path, std/check.
+// Run from the repo root: ./vela examples/51_std_path.vel
+
 import "std/path.vel" as P;
 import "std/check.vel" as C;
 

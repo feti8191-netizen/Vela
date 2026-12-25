@@ -1,3 +1,6 @@
+// 70_art_hello — First canvas: canvas, ground, ink.
+// Run from the repo root: ./vela examples/70_art_hello.vel
+
 canvas(300, 300);
 ground("#1a1a2e");
 ink("#e94560");

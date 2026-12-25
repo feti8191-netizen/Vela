@@ -51,6 +51,14 @@ write_lines(path, lines) ==> {
     when not (lines is arr) {
         throw "fs.write_lines: lines must be a list, got " + type(lines);
     }
+    repeat _fs_line in lines {
+        when type(_fs_line) != "str" {
+            throw "fs.write_lines: every line must be text, got " + type(_fs_line) + " — convert with str(...) first";
+        }
+        when contains(_fs_line, "\n") {
+            throw "fs.write_lines: a line must not contain a newline — split it into separate lines first";
+        }
+    }
     when len(lines) == 0 { -> write_file(path, ""); }
     -> write_file(path, join(lines, "\n") + "\n");
 };
@@ -60,8 +68,12 @@ walk(dir) ==> {
     when not is_dir(dir) {
         throw "fs.walk: '" + str(dir) + "' is not a directory";
     }
+    _root <- dir;
+    until len(_root) <= 1 or not ends_with(_root, "/") {
+        _root <- substr(_root, 0, len(_root) - 1);
+    }
     _out <- [];
-    _stack <- [dir];
+    _stack <- [_root];
     until len(_stack) == 0 {
         _cur := pop(_stack);
         repeat _name in list_dir(_cur) {

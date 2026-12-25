@@ -60,7 +60,9 @@ _store_check_handle(db, fn_name) ==> {
          db["__store"] != true or not _store_has(db, "path") or
          type(db["path"]) != "str" or not _store_has(db, "data") or
          type(db["data"]) != "map" or not _store_has(db, "generation") or
-         type(db["generation"]) != "num" or not _store_has(db, "closed") or
+         type(db["generation"]) != "num" or db["generation"] != floor(db["generation"]) or
+         db["generation"] < 0 or db["generation"] - db["generation"] != 0 or
+         not _store_has(db, "closed") or
          type(db["closed"]) != "bool" {
         throw fn_name + ": db must be a store handle from " +
               "open(path), got " + type(db);
@@ -160,7 +162,7 @@ _store_write_envelope(path, generation, data, fn_name) ==> {
         throw fn_name + ": the store data cannot be written as JSON " +
               "— " + str(e);
     }
-    _store_tmp := path + ".tmp";
+    _store_tmp := path + ".tmp-" + random_bytes(8);
     try {
         write_file(_store_tmp, _store_text);
     } catch e {

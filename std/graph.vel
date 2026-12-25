@@ -282,6 +282,9 @@ dijkstra(g, start) ==> {
         _done[_best] <- true;
         repeat _nbr in _graph_neighbours(g, _best) {
             _candidate := _best_dist + g[_best][_nbr];
+            when _candidate - _candidate != 0 {
+                throw "graph.dijkstra: the shortest distance to '" + _nbr + "' overflowed past the largest finite number — scale the weights down";
+            }
             when not has(_dist, _nbr) or _candidate < _dist[_nbr] {
                 _dist[_nbr] <- _candidate;
                 _prev[_nbr] <- _best;

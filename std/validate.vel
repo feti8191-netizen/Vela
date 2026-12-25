@@ -15,6 +15,14 @@ email(s) ==> {
     when len(_parts) != 2 { -> _bad("email needs exactly one @"); }
     when _parts[0] == "" { -> _bad("email is missing the part before @"); }
     when contains(_s, " ") { -> _bad("email cannot contain spaces"); }
+    when starts_with(_parts[0], ".") or ends_with(_parts[0], ".") or contains(_parts[0], "..") {
+        -> _bad("email part before @ cannot start, end, or double a dot");
+    }
+    repeat _ch in _s {
+        when ord(_ch) < 33 or ord(_ch) == 127 {
+            -> _bad("email cannot contain control characters");
+        }
+    }
     _domain := _parts[1];
     when not contains(_domain, ".") { -> _bad("email domain needs a dot, like example.com"); }
     when starts_with(_domain, ".") or ends_with(_domain, ".") {
@@ -23,6 +31,15 @@ email(s) ==> {
     _labels := split(_domain, ".");
     repeat _label in _labels {
         when _label == "" { -> _bad("email domain has an empty part between dots"); }
+        when starts_with(_label, "-") or ends_with(_label, "-") {
+            -> _bad("email domain parts cannot start or end with a hyphen");
+        }
+        repeat _ch in _label {
+            when not ((_ch >= "a" and _ch <= "z") or (_ch >= "A" and _ch <= "Z") or
+                      (_ch >= "0" and _ch <= "9") or _ch == "-") {
+                -> _bad("email domain contains unexpected character \"" + _ch + "\"");
+            }
+        }
     }
     when len(_labels[len(_labels) - 1]) < 2 { -> _bad("email ending is too short"); }
     -> _ok();
@@ -33,13 +50,20 @@ phone(s) ==> {
     when type(s) != "str" { -> _bad("phone must be text"); }
     _digits <- 0;
     _i <- 0;
+    _open_parens <- 0;
     repeat _ch in trim(s) {
+        when _ch == "(" { _open_parens <- _open_parens + 1; }
+        when _ch == ")" {
+            _open_parens <- _open_parens - 1;
+            when _open_parens < 0 { -> _bad("phone has a closing parenthesis with no opening one"); }
+        }
         when _ch >= "0" and _ch <= "9" { _digits <- _digits + 1; }
         else when _ch == "+" and _i == 0 { }
         else when _ch == " " or _ch == "-" or _ch == "(" or _ch == ")" { }
         else { -> _bad("phone contains unexpected character \"" + _ch + "\""); }
         _i <- _i + 1;
     }
+    when _open_parens != 0 { -> _bad("phone has an unclosed parenthesis"); }
     when _digits < 7 { -> _bad("phone needs at least 7 digits"); }
     when _digits > 15 { -> _bad("phone has more than 15 digits"); }
     -> _ok();
@@ -55,8 +79,24 @@ url(s) ==> {
     };
     when _rest == "" { -> _bad("url must start with http:// or https://"); }
     when contains(_s, " ") { -> _bad("url cannot contain spaces"); }
-    _host := split(split(_rest, "/")[0], ":")[0];
+    _authority := split(split(split(_rest, "/")[0], "?")[0], "#")[0];
+    _host_port := _authority;
+    when contains(_authority, "@") {
+        _at_parts := split(_authority, "@");
+        _host_port <- _at_parts[len(_at_parts) - 1];
+    }
+    _host := split(_host_port, ":")[0];
+    when contains(_host_port, ":") {
+        _port_text := split(_host_port, ":")[1];
+        _port := try_num(_port_text);
+        when _port == nil or _port != floor(_port) or _port < 0 or _port > 65535 {
+            -> _bad("url port must be a whole number from 0 to 65535");
+        }
+    }
     when _host == "" { -> _bad("url is missing a host"); }
+    when starts_with(_host, ".") or ends_with(_host, ".") or contains(_host, "..") {
+        -> _bad("url host cannot start, end, or double a dot");
+    }
     when _host != "localhost" and not contains(_host, ".") {
         -> _bad("url host needs a dot, like example.com");
     }
@@ -89,6 +129,7 @@ card(s) ==> {
         _double <- not _double;
         _i <- _i - 1;
     }
+    when _sum == 0 { -> _bad("card number cannot be all zeros"); }
     when _sum % 10 != 0 { -> _bad("card number fails the checksum — check for a typo"); }
     -> _ok();
 };

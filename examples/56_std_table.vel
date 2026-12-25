@@ -1,3 +1,6 @@
+// 56_std_table — std/table, std/check, std/stats.
+// Run from the repo root: ./vela examples/56_std_table.vel
+
 import "std/table.vel" as T;
 import "std/check.vel" as C;
 import "std/stats.vel" as Stats;

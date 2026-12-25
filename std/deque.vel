@@ -35,6 +35,11 @@ _deque_check(name, d) ==> {
         throw name + ": expected a deque from Deque.empty/from_list, got " +
               type(d);
     }
+    when len(d.buf) == 0 or not (d.head is num) or d.head != floor(d.head) or
+         d.head < 0 or d.head >= len(d.buf) or not (d.count is num) or
+         d.count != floor(d.count) or d.count < 0 or d.count > len(d.buf) {
+        throw name + ": this deque is damaged (head/count do not fit its buffer) — build deques with Deque.empty/from_list and do not edit their insides";
+    }
     -> true;
 };
 
@@ -190,7 +195,7 @@ to_list(d) ==> {
 };
 
 _deque_index(name, d, index) ==> {
-    when not (index is num) or index != floor(index) {
+    when not (index is num) or index != floor(index) or index - index != 0 {
         throw name + ": index must be a whole number, got " + str(index);
     }
     _i <- index;
@@ -224,7 +229,7 @@ set(d, index, x) ==> {
 //   no-op, as is rotating an empty or one-element deque.
 rotate(d, n) ==> {
     _deque_check("deque.rotate", d);
-    when not (n is num) or n != floor(n) {
+    when not (n is num) or n != floor(n) or n - n != 0 {
         throw "deque.rotate: n must be a whole number, got " + str(n);
     }
     when d.count <= 1 { -> d; }

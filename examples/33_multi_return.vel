@@ -1,3 +1,6 @@
+// 33_multi_return — Returning several values and destructuring them.
+// Run from the repo root: ./vela examples/33_multi_return.vel
+
 minmax(xs) ==> {
     when len(xs) == 0 { -> (nil, nil); }
     lo <- xs[0];

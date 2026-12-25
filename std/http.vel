@@ -24,6 +24,20 @@ request(method, url, opts := %{}) ==> {
     when type(method) != "str" or type(url) != "str" {
         throw "http.request: method and url must be strings";
     }
+    when not (opts is map) {
+        throw "http.request: opts must be a map like %{headers: %{...}, timeout_ms: 5000}, got " + type(opts);
+    }
+    repeat _k in keys(opts) {
+        when not contains(["body", "headers", "timeout_ms"], _k) {
+            throw "http.request: unknown option '" + _k + "' — use body, headers, or timeout_ms";
+        }
+    }
+    when has(opts, "headers") and not (opts.headers is map) {
+        throw "http.request: headers must be a map of name -> text";
+    }
+    when has(opts, "timeout_ms") and (type(opts.timeout_ms) != "num" or opts.timeout_ms != floor(opts.timeout_ms) or opts.timeout_ms < 1 or opts.timeout_ms > 3600000) {
+        throw "http.request: timeout_ms must be a whole number from 1 to 3600000, got " + str(opts.timeout_ms);
+    }
     _body <- nil;
     _headers <- nil;
     _timeout <- 10000;
@@ -70,7 +84,9 @@ post_json(url, value, opts := %{}) ==> {
 // download(url, path, opts := %{}) — save a file from the internet.
 // Pieces of 256 KB are written as they arrive, so big files never
 // sit in memory. Redirects are followed. opts:
-//   sha256:   expected fingerprint; mismatch throws and says so
+//   sha256:   expected fingerprint; mismatch deletes the bad file
+//             and throws, so corrupt bytes are never left at path
+//             looking like a finished download
 //   progress: fn(got_bytes, total_bytes_or_nil), called per piece
 //   resume:   true continues a partial file already at path
 // Returns %{path, bytes, status}. A bad status (404...) throws.
@@ -125,10 +141,20 @@ download(url, path, opts := %{}) ==> {
         }
         // 206: one piece of the file.
         when has(_r.headers, "content-range") {
-            _slash := index_of(_r.headers["content-range"], "/");
+            _cr := _r.headers["content-range"];
+            _slash := index_of(_cr, "/");
             when _slash >= 0 {
-                _tail := _r.headers["content-range"][_slash + 1:];
-                when _tail != "*" { _total <- num(_tail); }
+                _tail := _cr[_slash + 1:];
+                when _tail != "*" { _total <- try_num(_tail); }
+                _dash := index_of(_cr, "-");
+                _space := index_of(_cr, " ");
+                when _dash > _space and _space >= 0 {
+                    _start_at := try_num(_cr[_space + 1:_dash]);
+                    when _start_at != nil and _start_at != _done {
+                        throw "http.download: the server sent bytes starting at " + str(_start_at) +
+                              " but " + str(_done) + " were expected — refusing to splice the file together wrongly; retry without resume";
+                    }
+                }
             }
         }
         when _done == 0 {
@@ -155,9 +181,13 @@ download(url, path, opts := %{}) ==> {
     when _sha != nil {
         _actual := sha256_file(path);
         when _actual != _sha {
+            _removed <- true;
+            try { remove_file(path); } catch _http_rm_err { _removed <- false; }
             throw "http.download: " + path + " fingerprint mismatch — " +
                   "expected " + _sha + ", got " + _actual +
-                  ". The file may be corrupt or not the one you wanted.";
+                  ". The file may be corrupt or not the one you wanted" +
+                  (_removed ? ", so it was deleted." :
+                              ", and deleting it failed — remove it yourself.");
         }
     }
     -> %{path: path, bytes: _done, status: 200};
@@ -168,11 +198,26 @@ _follow(from_url, location) ==> {
     when starts_with(location, "http://") or starts_with(location, "https://") {
         -> location;
     }
+    when starts_with(location, "//") {
+        _scheme_at := index_of(from_url, "://");
+        -> from_url[0:_scheme_at] + ":" + location;
+    }
     _scheme_end := index_of(from_url, "://");
     _host_end := index_of(from_url[_scheme_end + 3:], "/");
     _origin := _host_end < 0
         ? from_url
         : from_url[0:_scheme_end + 3 + _host_end];
     when starts_with(location, "/") { -> _origin + location; }
-    -> _origin + "/" + location;
+    _path_at := index_of(from_url[_scheme_end + 3:], "/");
+    when _path_at < 0 { -> _origin + "/" + location; }
+    _path := from_url[_scheme_end + 3 + _path_at:];
+    _q_at := index_of(_path, "?");
+    when _q_at >= 0 { _path <- _path[0:_q_at]; }
+    _last_slash <- 0;
+    _pi <- 0;
+    until _pi >= len(_path) {
+        when _path[_pi] == "/" { _last_slash <- _pi; }
+        _pi <- _pi + 1;
+    }
+    -> _origin + _path[0:_last_slash + 1] + location;
 };

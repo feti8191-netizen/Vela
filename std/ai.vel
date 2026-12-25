@@ -358,6 +358,9 @@ mean_all(a) ==> {
 // so broadcasting back is simple: [32, 10] sum_axis 0 is [1, 10].
 sum_axis(a, axis) ==> {
     _ai_need("sum_axis", a);
+    when not (axis is num) or axis != floor(axis) or axis - axis != 0 {
+        throw "sum_axis: axis must be a finite whole number, got " + str(axis);
+    }
     _ai_ax <- axis;
     when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
     -> _ai_node(sum(a.value, _ai_ax, true), [a], (g) ==> {
@@ -369,6 +372,9 @@ sum_axis(a, axis) ==> {
 // mean_axis(a, axis) — mean along one axis, keeping the axis as 1.
 mean_axis(a, axis) ==> {
     _ai_need("mean_axis", a);
+    when not (axis is num) or axis != floor(axis) or axis - axis != 0 {
+        throw "mean_axis: axis must be a finite whole number, got " + str(axis);
+    }
     _ai_ax <- axis;
     when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
     _ai_n := shape(a.value)[_ai_ax];
@@ -382,6 +388,9 @@ mean_axis(a, axis) ==> {
 // every row sums to 1. Numerically stable (max subtracted first).
 softmax(a, axis := nil) ==> {
     _ai_need("softmax", a);
+    when axis != nil and (not (axis is num) or axis != floor(axis) or axis - axis != 0) {
+        throw "softmax: axis must be a finite whole number, got " + str(axis);
+    }
     _ai_ax <- axis;
     when axis == nil { _ai_ax <- ndim(a.value) - 1; }
     when _ai_ax < 0 { _ai_ax <- _ai_ax + ndim(a.value); }
@@ -476,6 +485,13 @@ zero_grad(params) ==> {
 // tiny epsilon and watch the loss). Returns the largest error;
 // honest gradients land near 1e-9, wrong ones stand out.
 gradcheck(loss_fn, param) ==> {
+    when not (loss_fn is fn) {
+        throw "gradcheck expects a loss function and a parameter — example: AI.gradcheck(() ==> loss, param)";
+    }
+    _ai_need("gradcheck", param);
+    when param.requires_grad == false {
+        throw "gradcheck: this parameter is frozen (requires_grad is false), so it has no analytic gradient to check — pass a trainable AI.variable";
+    }
     zero_grad([param]);
     _ai_loss := loss_fn();
     backward(_ai_loss);
@@ -537,7 +553,20 @@ cross_entropy(logits, labels, label_smoothing := 0, weights := nil, ignore := ni
         throw "cross_entropy labels must be an array with one class per row (" +
               str(shape(logits.value)[0]) + " rows)";
     }
+    when type(label_smoothing) != "num" or label_smoothing < 0 or label_smoothing > 1 or label_smoothing != label_smoothing {
+        throw "cross_entropy: label_smoothing must be from 0 to 1, got " + str(label_smoothing);
+    }
     _ai_classes := shape(logits.value)[1];
+    when weights != nil {
+        when not (weights is arr) or len(weights) != _ai_classes {
+            throw "cross_entropy: weights must be an array with one weight per class (" + str(_ai_classes) + ")";
+        }
+        repeat _ai_w in weights {
+            when type(_ai_w) != "num" or _ai_w < 0 or _ai_w - _ai_w != 0 {
+                throw "cross_entropy: every class weight must be a finite number >= 0, got " + str(_ai_w);
+            }
+        }
+    }
     when shape(logits.value)[0] == 0 {
         throw "cross_entropy: empty batch — there is nothing to learn from zero rows";
     }
@@ -572,8 +601,12 @@ cross_entropy(logits, labels, label_smoothing := 0, weights := nil, ignore := ni
         _ai_weight_total <- 0;
         _ai_rows <- [];
         repeat _ai_label in labels {
-            push(_ai_rows, [weights[_ai_label]]);
-            _ai_weight_total <- _ai_weight_total + weights[_ai_label];
+            when ignore != nil and _ai_label == ignore {
+                push(_ai_rows, [0]);
+            } else {
+                push(_ai_rows, [weights[_ai_label]]);
+                _ai_weight_total <- _ai_weight_total + weights[_ai_label];
+            }
         }
         _ai_row_weight <- tensor(_ai_rows, device(logits.value));
     }
@@ -610,6 +643,10 @@ cross_entropy(logits, labels, label_smoothing := 0, weights := nil, ignore := ni
 // size steady through a layer (Glorot): randn scaled by
 // sqrt(2 / (in + out)). Good init is half of training.
 xavier(fan_in, fan_out, device_name := nil) ==> {
+    when not (fan_in is num) or not (fan_out is num) or fan_in < 1 or fan_out < 1 or
+         fan_in != floor(fan_in) or fan_out != floor(fan_out) or fan_in - fan_in != 0 or fan_out - fan_out != 0 {
+        throw "xavier expects positive whole sizes — example: AI.xavier(784, 128)";
+    }
     _ai_scale := sqrt(2 / (fan_in + fan_out));
     when device_name == nil { -> randn([fan_in, fan_out]) * _ai_scale; }
     -> randn([fan_in, fan_out], device_name) * _ai_scale;
@@ -618,6 +655,10 @@ xavier(fan_in, fan_out, device_name := nil) ==> {
 // he(fan_in, fan_out, device) — init tuned for relu layers:
 // randn scaled by sqrt(2 / fan_in).
 he(fan_in, fan_out, device_name := nil) ==> {
+    when not (fan_in is num) or not (fan_out is num) or fan_in < 1 or fan_out < 1 or
+         fan_in != floor(fan_in) or fan_out != floor(fan_out) or fan_in - fan_in != 0 or fan_out - fan_out != 0 {
+        throw "he expects positive whole sizes — example: AI.he(784, 128)";
+    }
     _ai_scale := sqrt(2 / fan_in);
     when device_name == nil { -> randn([fan_in, fan_out]) * _ai_scale; }
     -> randn([fan_in, fan_out], device_name) * _ai_scale;
@@ -657,8 +698,13 @@ gelu_layer() ==> %{"kind": "gelu", "forward": (x) ==> gelu(x)};
 // flatten_layer() — [batch, h, w, c] -> [batch, h*w*c] for the
 // bridge from conv layers to linear layers.
 flatten_layer() ==> %{"kind": "flatten",
-    "forward": (x) ==> reshape(x, [shape(x.value)[0],
-                                   numel(x.value) / shape(x.value)[0]])};
+    "forward": (x) ==> {
+        when ndim(x.value) == 0 {
+            throw "flatten expects at least a 1-D tensor, got a scalar";
+        }
+        when ndim(x.value) == 1 { -> reshape(x, [1, numel(x.value)]); }
+        -> reshape(x, [shape(x.value)[0], numel(x.value) / shape(x.value)[0]]);
+    }};
 
 // sequential(layers) — run layers in order: the classic stack.
 sequential(layers) ==> {
@@ -785,6 +831,15 @@ sgd(params, lr, momentum := 0.9, weight_decay := 0, nesterov := false) ==> {
     when not (params is arr) or len(params) == 0 {
         throw "sgd expects a non-empty params array from AI.params_of(model)";
     }
+    when type(momentum) != "num" or momentum < 0 or momentum >= 1 or momentum != momentum {
+        throw "sgd momentum must be from 0 up to (not including) 1, got " + str(momentum);
+    }
+    when type(weight_decay) != "num" or weight_decay < 0 or weight_decay - weight_decay != 0 {
+        throw "sgd weight_decay must be a finite number >= 0, got " + str(weight_decay);
+    }
+    when lr - lr != 0 {
+        throw "sgd learning rate must be finite, got " + str(lr);
+    }
     _ai_velocity <- [];
     repeat _ai_p in params { push(_ai_velocity, zeros(shape(_ai_p.value), device(_ai_p.value))); }
     _ai_opt := %{"kind": "sgd", "lr": lr, "momentum": momentum,
@@ -824,6 +879,16 @@ adam(params, lr, weight_decay := 0, beta1 := 0.9, beta2 := 0.999, eps := nil) ==
         throw "adam expects a non-empty params array from AI.params_of(model)";
     }
     when eps == nil { eps <- 0.00000001; }
+    when type(beta1) != "num" or beta1 < 0 or beta1 >= 1 or beta1 != beta1 or
+         type(beta2) != "num" or beta2 < 0 or beta2 >= 1 or beta2 != beta2 {
+        throw "adam beta1 and beta2 must each be from 0 up to (not including) 1, got " + str(beta1) + " and " + str(beta2);
+    }
+    when type(eps) != "num" or eps <= 0 or eps - eps != 0 {
+        throw "adam eps must be a finite number above 0, got " + str(eps);
+    }
+    when type(weight_decay) != "num" or weight_decay < 0 or weight_decay - weight_decay != 0 or lr - lr != 0 {
+        throw "adam weight_decay must be finite and >= 0 and lr must be finite";
+    }
     _ai_m <- [];
     _ai_v <- [];
     repeat _ai_p in params {
@@ -891,6 +956,11 @@ _ai_take_rows(x, indices) ==> {
 blobs(n, classes := nil, spread := nil) ==> {
     when classes == nil { classes <- 3; }
     when spread == nil { spread <- 0.6; }
+    when type(n) != "num" or n != floor(n) or n < 1 or n - n != 0 or
+         type(classes) != "num" or classes != floor(classes) or classes < 1 or classes - classes != 0 or
+         type(spread) != "num" or spread < 0 or spread - spread != 0 {
+        throw "blobs expects a positive whole n, a positive whole class count, and a finite spread >= 0 — example: AI.blobs(300, 3)";
+    }
     _ai_centers := randn([classes, 2]) * 3;
     _ai_rows <- [];
     _ai_labels <- [];
@@ -917,6 +987,10 @@ blobs(n, classes := nil, spread := nil) ==> {
 // hidden layers earn their keep.
 moons(n, noise := nil) ==> {
     when noise == nil { noise <- 0.1; }
+    when type(n) != "num" or n != floor(n) or n < 2 or n - n != 0 or
+         type(noise) != "num" or noise < 0 or noise - noise != 0 {
+        throw "moons expects a whole n of at least 2 and a finite noise >= 0 — example: AI.moons(200)";
+    }
     _ai_half := floor(n / 2);
     _ai_rows <- [];
     _ai_labels <- [];
@@ -944,6 +1018,10 @@ moons(n, noise := nil) ==> {
 // circles(n, noise := nil) — one ring inside another: radius decides.
 circles(n, noise := nil) ==> {
     when noise == nil { noise <- 0.08; }
+    when type(n) != "num" or n != floor(n) or n < 2 or n - n != 0 or
+         type(noise) != "num" or noise < 0 or noise - noise != 0 {
+        throw "circles expects a whole n of at least 2 and a finite noise >= 0 — example: AI.circles(200)";
+    }
     _ai_half := floor(n / 2);
     _ai_rows <- [];
     _ai_labels <- [];
@@ -983,9 +1061,14 @@ split_data(x, y, train_ratio := nil) ==> {
         throw "split_data: x has " + str(shape(x)[0]) + " rows but y has " +
               str(len(y)) + " labels";
     }
+    when shape(x)[0] < 2 {
+        throw "split_data needs at least 2 rows so both sides can hold data, got " + str(shape(x)[0]);
+    }
     _ai_n := shape(x)[0];
     _ai_order := _ai_shuffle_indices(_ai_n);
     _ai_cut := floor(_ai_n * train_ratio);
+    when _ai_cut < 1 { _ai_cut <- 1; }
+    when _ai_cut >= _ai_n { _ai_cut <- _ai_n - 1; }
     _ai_train_idx <- [];
     _ai_test_idx <- [];
     _ai_y_train <- [];
@@ -1007,7 +1090,7 @@ split_data(x, y, train_ratio := nil) ==> {
 // each %{"x": tensor, "y": labels}. Training on batches instead
 // of everything at once is how real models learn from big data.
 batches(x, y, size) ==> {
-    when not (x is tensor) or not (y is arr) or size < 1 {
+    when not (x is tensor) or not (y is arr) or type(size) != "num" or size < 1 or size != floor(size) or size - size != 0 {
         throw "batches expects (tensor x, array y, batch size)";
     }
     when len(y) != shape(x)[0] {
@@ -1064,6 +1147,17 @@ accuracy(logits, labels) ==> {
 // what you want to see filled.
 confusion(logits, labels, classes) ==> {
     _ai_pred := predict(logits);
+    when type(classes) != "num" or classes != floor(classes) or classes < 1 or classes - classes != 0 {
+        throw "confusion: classes must be a positive whole number, got " + str(classes);
+    }
+    when not (labels is arr) or len(labels) != len(_ai_pred) {
+        throw "confusion needs one label per row (" + str(len(_ai_pred)) + " rows)";
+    }
+    repeat _ai_label in labels {
+        when type(_ai_label) != "num" or _ai_label != floor(_ai_label) or _ai_label < 0 or _ai_label >= classes {
+            throw "confusion: label " + str(_ai_label) + " is not a class from 0 to " + str(classes - 1);
+        }
+    }
     _ai_counts <- zeros([classes, classes]);
     _ai_i <- 0;
     repeat _ai_label in labels {
@@ -1084,6 +1178,12 @@ confusion(logits, labels, classes) ==> {
 // loss_fn() returns a scalar loss variable. Returns the loss
 // history (one number per epoch) so progress is data, not vibes.
 train(epochs, loss_fn, optimizer, params, log_every := nil, stopper := nil) ==> {
+    when type(epochs) != "num" or epochs != floor(epochs) or epochs < 0 or epochs - epochs != 0 {
+        throw "train: epochs must be a finite whole number >= 0, got " + str(epochs);
+    }
+    when not (loss_fn is fn) {
+        throw "train expects a loss function — example: AI.train(100, () ==> AI.mse(model.forward(x), y), opt, params)";
+    }
     _ai_history <- [];
     _ai_epoch <- 1;
     until _ai_epoch > epochs {
@@ -2252,6 +2352,10 @@ build_vocab(tokens, min_count := 1, max_size := nil) ==> {
     when not (tokens is arr) or len(tokens) == 0 {
         throw "build_vocab expects a non-empty array of tokens";
     }
+    when type(min_count) != "num" or min_count != floor(min_count) or min_count < 1 or
+         (max_size != nil and (type(max_size) != "num" or max_size != floor(max_size) or max_size < 1)) {
+        throw "build_vocab: min_count and max_size must be positive whole numbers";
+    }
     _ai_counts := %{};
     repeat _ai_token in tokens {
         _ai_key := str(_ai_token);
@@ -2727,6 +2831,10 @@ dropout(p) ==> {
 // — normalize each feature over the batch while training, keep
 // running statistics for eval. Gamma/beta are learned.
 batch_norm(features, momentum := 0.1, eps := nil, device_name := nil) ==> {
+    when type(features) != "num" or features != floor(features) or features < 1 or features - features != 0 or
+         type(momentum) != "num" or momentum < 0 or momentum > 1 or momentum != momentum {
+        throw "batch_norm expects a positive whole feature count and momentum from 0 to 1 — example: AI.batch_norm(128)";
+    }
     when eps == nil { eps <- 0.00001; }
     _ai_layer := %{"kind": "batch_norm", "features": features,
                    "momentum": momentum, "eps": eps, "training": true,
@@ -2764,6 +2872,9 @@ batch_norm(features, momentum := 0.1, eps := nil, device_name := nil) ==> {
 // each row over its features (transformers' norm; no batch
 // statistics, same in train and eval).
 layer_norm(features, eps := nil, device_name := nil) ==> {
+    when type(features) != "num" or features != floor(features) or features < 1 or features - features != 0 {
+        throw "layer_norm expects a positive whole feature count — example: AI.layer_norm(128)";
+    }
     when eps == nil { eps <- 0.00001; }
     _ai_layer := %{"kind": "layer_norm", "features": features, "eps": eps,
                    "training": true,
@@ -2987,6 +3098,9 @@ conv2d(in_channels, out_channels, kernel, device_name := nil,
 // max_pool2d(size := 2) — keep the strongest signal in each
 // size×size window; gradients route to the winning pixel.
 max_pool2d(size := 2) ==> {
+    when type(size) != "num" or size != floor(size) or size < 1 or size - size != 0 {
+        throw "max_pool2d size must be a positive whole number, got " + str(size);
+    }
     _ai_layer := %{"kind": "max_pool2d", "size": size};
     _ai_layer["forward"] <- (x) ==> {
         _ai_need("max_pool2d", x);
@@ -3061,8 +3175,15 @@ max_pool2d(size := 2) ==> {
 permute(a, axes) ==> {
     _ai_need("permute", a);
     _ai_shape := shape(a.value);
-    when len(axes) != len(_ai_shape) {
+    when not (axes is arr) or len(axes) != len(_ai_shape) {
         throw "permute: axes must name every axis of " + _T.shape_text(a.value);
+    }
+    repeat _ai_ax in axes {
+        _ai_seen <- 0;
+        repeat _ai_other in axes { when _ai_other == _ai_ax { _ai_seen <- _ai_seen + 1; } }
+        when type(_ai_ax) != "num" or _ai_ax != floor(_ai_ax) or _ai_ax < 0 or _ai_ax >= len(_ai_shape) or _ai_seen != 1 {
+            throw "permute: axes must list each axis of " + _T.shape_text(a.value) + " exactly once, got " + str(axes);
+        }
     }
     _ai_out_shape <- [];
     repeat _ai_ax in axes { push(_ai_out_shape, _ai_shape[_ai_ax]); }
@@ -3292,6 +3413,9 @@ scaled_dot_product_attention(q, k, v, causal := false) ==> {
 // attention_layer(dim, heads, device := nil) — multi-head
 // self-attention over [batch, seq, dim]. dim must divide by heads.
 attention_layer(dim, heads, device_name := nil, causal := false) ==> {
+    when type(dim) != "num" or type(heads) != "num" or dim != floor(dim) or heads != floor(heads) or dim < 1 or heads < 1 {
+        throw "attention_layer expects positive whole dim and heads — example: AI.attention_layer(64, 4)";
+    }
     when dim % heads != 0 {
         throw "attention_layer: dim " + str(dim) +
               " must divide evenly by heads " + str(heads);
@@ -3508,7 +3632,14 @@ lstm_layer(input_size, hidden_size, device_name := nil) ==> {
 // power(a, n) — elementwise a^n with gradient.
 power(a, n) ==> {
     _ai_need("power", a);
-    -> _ai_node(a.value ** n, [a], (g) ==> {
+    when type(n) != "num" or n != n {
+        throw "power: exponent must be a real number, got " + str(n);
+    }
+    _ai_pow_value := a.value ** n;
+    when numel(_ai_pow_value) > 0 and sum(_ai_pow_value - _ai_pow_value) != 0 {
+        throw "power: the result contains nan/inf (a negative base with a fractional exponent, or overflow) — check the input";
+    }
+    -> _ai_node(_ai_pow_value, [a], (g) ==> {
         _ai_accumulate(a, g * n * (a.value ** (n - 1)));
         -> true;
     });
@@ -3531,6 +3662,9 @@ clip_act(a, low, high) ==> {
 
 leaky_relu(a, slope := 0.01) ==> {
     _ai_need("leaky_relu", a);
+    when type(slope) != "num" or slope != slope or slope - slope != 0 {
+        throw "leaky_relu: slope must be a finite number, got " + str(slope);
+    }
     _ai_out := _ai_relu_tensor(a.value) + slope * (a.value - _ai_relu_tensor(a.value));
     -> _ai_node(_ai_out, [a], (g) ==> {
         _ai_mask := _ai_relu_tensor(sign(a.value)) + slope * _ai_relu_tensor(sign(0 - a.value));
@@ -3551,6 +3685,9 @@ silu(a) ==> {
 // concat_vars(vars, axis := 0) — join variables along an axis
 // (skip connections, feature fusion); grads split back apart.
 concat_vars(vars, axis := 0) ==> {
+    when not (vars is arr) or len(vars) == 0 {
+        throw "concat_vars needs a non-empty array of variables";
+    }
     _ai_values <- [];
     repeat _ai_v in vars { _ai_need("concat_vars", _ai_v); push(_ai_values, _ai_v.value); }
     _ai_out := concat(_ai_values, axis);
@@ -3566,12 +3703,44 @@ concat_vars(vars, axis := 0) ==> {
     });
 };
 
-// where_var(mask, a, b) — pick from a where mask is 1, else b.
-// mask is a 0/1 tensor (broadcasting applies).
+// _ai_mask_numbers(xs) — nested true/false/0/1 list -> nested
+// numbers for where_var, with errors naming where_var.
+_ai_mask_numbers(xs) ==> {
+    _ai_out <- [];
+    repeat _ai_item in xs {
+        when _ai_item is arr {
+            push(_ai_out, _ai_mask_numbers(_ai_item));
+        } else {
+            when type(_ai_item) == "bool" {
+                push(_ai_out, _ai_item ? 1 : 0);
+            } else {
+                when type(_ai_item) != "num" {
+                    throw "where_var mask entries must be 0, 1, true or false, got " + type(_ai_item);
+                }
+                push(_ai_out, _ai_item);
+            }
+        }
+    }
+    -> _ai_out;
+};
+
+// where_var(mask, a, b) — pick from a where mask is 1 (or true),
+// else b. mask is a 0/1 tensor, a list of 0/1 numbers, or a list
+// of true/false (broadcasting applies). Anything else throws an
+// error naming where_var, never a bare tensor(...) complaint.
 where_var(mask, a, b) ==> {
     _ai_need("where_var", a); _ai_need("where_var", b);
     _ai_m <- mask;
-    when mask is arr { _ai_m <- tensor(mask); }
+    when mask is arr {
+        _ai_m <- tensor(_ai_mask_numbers(mask));
+    } else {
+        when type(mask) != "tensor" {
+            throw "where_var mask must be a 0/1 tensor or a list of 0/1 or true/false, got " + type(mask);
+        }
+    }
+    when numel(_ai_m) > 0 and (tensor_min(_ai_m) < 0 or tensor_max(_ai_m) > 1 or sum(_ai_m - _ai_m) != 0) {
+        throw "where_var mask entries must be 0 or 1 (or true/false)";
+    }
     _ai_out := _ai_m * a.value + (1 - _ai_m) * b.value;
     -> _ai_node(_ai_out, [a, b], (g) ==> {
         _ai_accumulate(a, _ai_reduce_to(g * _ai_m, shape(a.value)));
@@ -3617,6 +3786,9 @@ binary_cross_entropy(logits, targets) ==> {
               _T.shape_text(_ai_target) + " must match logits " +
               _T.shape_text(logits.value);
     }
+    when numel(_ai_target) > 0 and (tensor_min(_ai_target) < 0 or tensor_max(_ai_target) > 1 or sum(_ai_target - _ai_target) != 0) {
+        throw "binary_cross_entropy: every target must be from 0 to 1";
+    }
     _ai_x := logits.value;
     _ai_loss_value := mean(clip(_ai_x, 0, 1000000) - _ai_x * _ai_target +
                            _ai_log(1 + _ai_exp(0 - abs(_ai_x))));
@@ -3642,6 +3814,9 @@ mae(pred, target) ==> {
 
 huber(pred, target, delta := 1) ==> {
     _ai_need("huber", pred);
+    when type(delta) != "num" or delta <= 0 or delta - delta != 0 {
+        throw "huber: delta must be a finite number above 0, got " + str(delta);
+    }
     _ai_target <- constant(target, device(pred.value));
     when shape(_ai_target.value) != shape(pred.value) {
         throw "huber: target shape " + _T.shape_text(_ai_target.value) +
@@ -3664,6 +3839,9 @@ huber(pred, target, delta := 1) ==> {
 // l2_penalty(params, strength) — weight decay as a loss term you
 // can add: loss = data_loss + AI.l2_penalty(params, 0.0001).
 l2_penalty(params, strength) ==> {
+    when not (params is arr) or type(strength) != "num" or strength < 0 or strength - strength != 0 {
+        throw "l2_penalty expects a params array and a finite strength >= 0, got " + str(strength);
+    }
     _ai_total <- constant(tensor(0));
     repeat _ai_p in params {
         _ai_total <- add(_ai_total, sum_all(mul(_ai_p, _ai_p)));
@@ -3679,8 +3857,11 @@ sample(logits, temperature := 1, top_k := nil) ==> {
     _ai_row <- logits;
     when is_variable(logits) { _ai_row <- logits.value; }
     when ndim(_ai_row) == 2 { _ai_row <- _ai_row[0]; }
-    when temperature <= 0 {
-        throw "sample: temperature must be positive (use AI.predict for greedy)";
+    when type(temperature) != "num" or temperature <= 0 or temperature - temperature != 0 {
+        throw "sample: temperature must be a finite positive number (use AI.predict for greedy)";
+    }
+    when top_k != nil and (type(top_k) != "num" or top_k != floor(top_k) or top_k < 1) {
+        throw "sample: top_k must be a positive whole number, got " + str(top_k);
     }
     _ai_probs := _ai_softmax_tensor(_ai_row / temperature, 0);
     _ai_list <- to_list(_ai_probs);
@@ -3736,6 +3917,9 @@ check_finite(params) ==> {
 // norm before clipping. The standard guard against exploding
 // gradients in text/recurrent training.
 clip_grad_norm(params, max_norm) ==> {
+    when not (params is arr) or type(max_norm) != "num" or max_norm <= 0 or max_norm - max_norm != 0 {
+        throw "clip_grad_norm expects a params array and a finite max_norm above 0, got " + str(max_norm);
+    }
     _ai_total <- 0;
     repeat _ai_p in params {
         when _ai_p.grad != nil {
@@ -3804,6 +3988,10 @@ warmup_schedule(optimizer, warmup_steps, total_steps) ==>
 // Keep the best weights yourself: save when update reports a new
 // best via stopper.best / stopper.improved.
 early_stopper(patience, min_delta := 0) ==> {
+    when type(patience) != "num" or patience != floor(patience) or patience < 1 or
+         type(min_delta) != "num" or min_delta < 0 or min_delta - min_delta != 0 {
+        throw "early_stopper expects a whole patience of at least 1 and a finite min_delta >= 0";
+    }
     _ai_stopper := %{"kind": "early_stopper", "patience": patience,
                      "best": nil, "bad": 0, "improved": false};
     _ai_stopper["update"] <- (loss_value) ==> {
@@ -3864,7 +4052,13 @@ classification_metrics(logits, labels, classes) ==> {
 // scores: the chance a random positive outscores a random
 // negative. 0.5 is guessing, 1.0 is perfect ranking.
 roc_auc(scores, labels) ==> {
+    when not (labels is arr) or len(labels) == 0 {
+        throw "roc_auc needs a non-empty labels array";
+    }
     _ai_score_list <- scores;
+    when scores is arr and len(scores) != len(labels) {
+        throw "roc_auc needs one score per label (" + str(len(labels)) + " labels)";
+    }
     when scores is tensor { _ai_score_list <- to_list(flatten(scores)); }
     _ai_pos <- 0; _ai_neg <- 0;
     repeat _ai_label in labels {
@@ -3900,8 +4094,12 @@ roc_auc(scores, labels) ==> {
 regression_metrics(pred, target) ==> {
     _ai_pred <- pred;
     when is_variable(pred) { _ai_pred <- pred.value; }
+    when _ai_pred is arr { _ai_pred <- tensor(_ai_pred); }
     _ai_target <- target;
     when target is arr { _ai_target <- tensor(target); }
+    when numel(_ai_pred) == 0 or numel(_ai_pred) != numel(_ai_target) {
+        throw "regression_metrics needs the same non-zero number of predictions and targets";
+    }
     _ai_diff := flatten(_ai_pred) - flatten(_ai_target);
     _ai_mae := mean(abs(_ai_diff));
     _ai_rmse := sqrt(mean(_ai_diff * _ai_diff));
@@ -3957,6 +4155,10 @@ stratified_split(x, y, train_ratio := nil) ==> {
 // epoch end; loader.reset() starts a fresh (reshuffled) epoch.
 // The DataLoader shape, without worker processes.
 data_loader(x, y, batch_size, shuffle := true) ==> {
+    when not (x is tensor) or not (y is arr) or type(batch_size) != "num" or
+         batch_size != floor(batch_size) or batch_size < 1 or batch_size - batch_size != 0 {
+        throw "data_loader expects (tensor x, array y, positive whole batch_size) — example: AI.data_loader(x, y, 32)";
+    }
     when len(y) != shape(x)[0] {
         throw "data_loader: x has " + str(shape(x)[0]) + " rows but y has " +
               str(len(y)) + " labels";
@@ -3997,9 +4199,19 @@ data_loader(x, y, batch_size, shuffle := true) ==> {
 
 // add_noise(x, scale) / flip_images(x, width, channels := 1) —
 // augmentation: teach invariance by showing varied copies.
-add_noise(x, scale) ==> x + randn(shape(x)) * scale;
+add_noise(x, scale) ==> {
+    when not (x is tensor) or type(scale) != "num" or scale < 0 or scale - scale != 0 {
+        throw "add_noise expects a tensor and a finite scale >= 0, got " + str(scale);
+    }
+    -> x + randn(shape(x)) * scale;
+};
 
 flip_images(x, width, channels := 1) ==> {
+    when not (x is tensor) or ndim(x) != 2 or type(width) != "num" or width != floor(width) or width < 1 or
+         type(channels) != "num" or channels != floor(channels) or channels < 1 or
+         shape(x)[1] % (width * channels) != 0 {
+        throw "flip_images expects a 2-D tensor whose row length divides by width*channels, with positive whole width/channels";
+    }
     _ai_rows <- [];
     _ai_n <- 0;
     until _ai_n >= shape(x)[0] {
@@ -4439,6 +4651,10 @@ split_by_time(x, y, train_ratio := 0.8) ==> {
 // model per fold, return mean test accuracy: one honest number
 // instead of one lucky split.
 folds(x, y, k := 5) ==> {
+    when not (x is tensor) or not (y is arr) or len(y) != shape(x)[0] or
+         type(k) != "num" or k != floor(k) or k < 2 or k > shape(x)[0] {
+        throw "folds expects (tensor x, array y, whole k from 2 to the row count) — example: AI.folds(x, y, 5)";
+    }
     _ai_order <- _ai_shuffle_indices(shape(x)[0]);
     _ai_out <- [];
     _ai_fold <- 0;
@@ -4517,6 +4733,9 @@ report(logits, labels, classes) ==> {
 };
 
 best_threshold(scores, labels) ==> {
+    when not (scores is arr) or not (labels is arr) or len(scores) == 0 or len(scores) != len(labels) {
+        throw "best_threshold needs the same non-zero number of scores and labels";
+    }
     _ai_best <- 0.5; _ai_best_f1 <- -1;
     _ai_t <- 0.05;
     until _ai_t >= 1 {
@@ -4543,6 +4762,9 @@ best_threshold(scores, labels) ==> {
 // class_weights(labels) — balanced weights for cross_entropy.
 // oversample(x, y) — duplicate minority rows (TRAIN split only!).
 class_weights(labels) ==> {
+    when not (labels is arr) or len(labels) == 0 {
+        throw "class_weights needs a non-empty labels array";
+    }
     _ai_counts <- %{};
     repeat _ai_label in labels {
         _ai_key <- str(_ai_label);
@@ -4560,6 +4782,9 @@ class_weights(labels) ==> {
 };
 
 oversample(x, y) ==> {
+    when not (x is tensor) or not (y is arr) or len(y) == 0 or len(y) != shape(x)[0] {
+        throw "oversample expects (tensor x, array y) with one label per row and at least one row";
+    }
     _ai_by <- %{};
     _ai_i <- 0;
     repeat _ai_label in y {
@@ -4731,6 +4956,11 @@ apply_minmax(x, scaler) ==> {
 // knn_predict(x_train, y_train, x_test, k := 3) — the baseline
 // every model must beat before it earns its complexity.
 knn_predict(x_train, y_train, x_test, k := 3) ==> {
+    when not (x_train is tensor) or not (x_test is tensor) or not (y_train is arr) or
+         len(y_train) != shape(x_train)[0] or type(k) != "num" or k != floor(k) or
+         k < 1 or k > shape(x_train)[0] {
+        throw "knn_predict expects (tensor x_train, array y_train, tensor x_test, whole k from 1 to the training row count)";
+    }
     _ai_out <- [];
     _ai_i <- 0;
     until _ai_i >= shape(x_test)[0] {

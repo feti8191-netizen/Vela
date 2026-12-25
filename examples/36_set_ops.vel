@@ -1,3 +1,6 @@
+// 36_set_ops — union, intersect, difference.
+// Run from the repo root: ./vela examples/36_set_ops.vel
+
 a := #{1, 2, 3};
 b := #{3, 4, 5};
 print("union", union(a, b));

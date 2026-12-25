@@ -1,0 +1,84 @@
+// Flows: lazy generators in Vela words.
+// `flow name(params) { give value; ... }` declares a flow. Calling it
+// does NOT run the body — it answers a flow value. The body then runs
+// one `give` at a time, only when someone pulls the next value with
+// repeat, a comprehension, a spread, or flow.next().
+
+// The next numbers, one at a time. Nothing runs until the repeat.
+flow count_from(start) {
+    n <- start;
+    loop {
+        give n;
+        n <- n + 1;
+    }
+}
+
+seen := [];
+repeat n in count_from(10) {
+    push(seen, n);
+    when len(seen) == 4 { stop; }   // stopping early closes the flow
+}
+print(seen);                        // [10, 11, 12, 13]
+
+// A flow that ends on its own, pulled by hand with .next().
+// next() answers %{done, value}, so giving nil is never confused
+// with finishing.
+flow squares(n) : num {
+    repeat i from 1 through n {
+        give i * i;
+    }
+}
+
+sq := squares(3);
+print(sq.next());                   // %{"done": false, "value": 1}
+print(sq.next().value);             // 4
+print([...sq]);                     // [9] — spread pulls the rest
+
+// Comprehensions and the collection builtins pull flows too.
+print([x + 100 repeat x in squares(4)]);   // [101, 104, 109, 116]
+print(sum(squares(4)));                    // 30
+
+// Flows can pull other flows, building a pipeline. Each stage only
+// runs when the next stage asks it for a value.
+flow evens(source) {
+    repeat x in source {
+        when x % 2 == 0 { give x; }
+    }
+}
+
+flow take(source, n) {
+    taken <- 0;
+    repeat x in source {
+        taken <- taken + 1;
+        give x;
+        when taken == n { -> ; }
+    }
+}
+
+print([...take(evens(count_from(1)), 4)]);  // [2, 4, 6, 8]
+
+// defer is the cleanup story: it runs when the flow ends, when the
+// consumer stops early, and when the body fails — exactly once.
+flow readings() {
+    defer print("sensor closed");
+    give 21;
+    give 22;
+    give 23;
+}
+
+repeat r in readings() {
+    print("reading", r);
+    stop;                           // early stop still closes the sensor
+}
+
+// A flow is single-use: pulling a finished one again is an honest
+// error, not a silent empty loop. Call the flow again for a fresh one.
+done_flow := squares(2);
+print([...done_flow]);              // [1, 4]
+try {
+    repeat x in done_flow { print(x); }
+} catch e {
+    print("reuse:", e);
+}
+print(done_flow.done);              // true
+print(type(squares(1)));            // flow

@@ -1,3 +1,6 @@
+// 54_std_logic_encode — std/logic, std/encode, std/check.
+// Run from the repo root: ./vela examples/54_std_logic_encode.vel
+
 import "std/logic.vel" as Logic;
 import "std/encode.vel" as Enc;
 import "std/check.vel" as C;

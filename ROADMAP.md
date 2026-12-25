@@ -7,14 +7,15 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 
 ## Status snapshot (2026-12-25)
 
-- Version **1.3.1** (`./vela --version`). "1.x" means the language in the
+- Version **1.4.0** (`./vela --version`). "1.x" means the language in the
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **103/103 numbered examples pass** (01–65 language/std, 70–80 art,
-  81–93 tensors/AI, 94–107 tools/apps/exact numbers/everyday std/set snapshots, plus a helper module), including
+- **108/108 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–93 tensors/AI, 94–113 tools/apps/exact numbers/everyday std/set/flows/must
+  snapshots/contracts/checks, plus a helper module), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **69 standard-library modules** in `std/` — 685 public functions,
+- **71 standard-library modules** in `std/` — 703 public functions,
   each module header documenting its contract (bad input throws a
   named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.
@@ -24,7 +25,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   regression gate is committed in `audit-tests/` with documented run
   commands (README Tests section), or simply `make test`:
   `audit_suite.vel` (regression checks in numbered sections),
-  `std_all.vel` (behaviour checks over all 69 std modules), ten
+  `std_all.vel` (144 behaviour checks over all 71 std modules), ten
   `scenarios_*.vel` suites of whole small programs with exact
   expected outputs, `tools_test.sh` (formatter/build/package CLI
   behaviour in temp folders), and `vela fmt --check` over the
@@ -76,7 +77,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   executable (so `std/` works from any project folder).
 - **Builtins** — collections, strings (UTF-8 aware), math, JSON, regex,
   hex/base64, files, environment, and process execution (`run(...)`).
-- **Standard library** — 69 modules in `std/`, including web, gui,
+- **Standard library** — 71 modules in `std/`, including web, gui,
   term, csv, date,
   hash, url, log, cli, test, stream, fs, regex, and http
   (cert-verified HTTPS and downloads shipped 2026-12-23).
@@ -145,7 +146,7 @@ checkable, and the examples staying green is a condition of every item.
    listed in the README/TUTORIAL; no undocumented module surface.
    (Largely met by the 2026-12-21 std lock-in: scenario suites cover
    every public function in real programs, and README/TUTORIAL/SPEC
-   list all 685. The standing part is keeping new functions to the
+   list all 703. The standing part is keeping new functions to the
    same bar.)
 7. **Import ergonomics.** Done 2026-12-22: resolution is importing
    file's folder → working directory → `VELA_PATH` → beside the `vela`

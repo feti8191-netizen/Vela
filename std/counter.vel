@@ -29,6 +29,7 @@ empty() ==> %{};
 //   starting from 0 for a new key. Mutates and returns c.
 //   (The parameter is amount, not by: by is a keyword.)
 inc(c, key, amount := 1) ==> {
+    when not (c is map) { throw "counter.inc: c must be a counter (a map), got " + type(c); }
     when not (key is str) {
         throw "counter.inc: key must be text, got " + type(key);
     }
@@ -44,6 +45,7 @@ inc(c, key, amount := 1) ==> {
 // get_count(c, key) — key's count, or 0 when the key was never
 //   counted. Throws when a present value is not a number.
 get_count(c, key) ==> {
+    when not (c is map) { throw "counter.get_count: c must be a counter (a map), got " + type(c); }
     when not (key is str) {
         throw "counter.get_count: key must be text, got " + type(key);
     }
@@ -57,6 +59,7 @@ get_count(c, key) ==> {
 // total(c) — the sum of every count: total of an empty counter
 //   is 0. Throws when any stored value is not a number.
 total(c) ==> {
+    when not (c is map) { throw "counter.total: c must be a counter (a map), got " + type(c); }
     _counter_total <- 0;
     repeat _counter_key in keys(c) {
         _counter_need_num("total value for " + str(_counter_key),
@@ -72,6 +75,7 @@ total(c) ==> {
 //   every run: among equal counts the alphabetically first key
 //   wins. Throws when any stored value is not a number.
 most_common(c) ==> {
+    when not (c is map) { throw "counter.most_common: c must be a counter (a map), got " + type(c); }
     _counter_best_key <- nil;
     _counter_best <- nil;
     repeat _counter_key in keys(c) {

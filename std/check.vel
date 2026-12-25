@@ -69,8 +69,8 @@ assert_near(a, b, tolerance := 0.000001, msg := "assert_near failed") ==> {
     when tolerance != tolerance or a != a or b != b {
         throw "assert_near expects real numbers, not nan";
     }
-    when tolerance < 0 {
-        throw "assert_near tolerance must not be negative, got " +
+    when tolerance < 0 or tolerance - tolerance != 0 {
+        throw "assert_near tolerance must be finite and not negative, got " +
               str(tolerance);
     }
     _check_diff <- a - b;
@@ -86,6 +86,9 @@ assert_near(a, b, tolerance := 0.000001, msg := "assert_near failed") ==> {
 // assert_throws(body, part := "", msg) — pass when body() throws;
 // when part is given, the error text must contain it.
 assert_throws(body, part := "", msg := "assert_throws failed") ==> {
+    when not (part is str) {
+        throw "assert_throws expects the expected error text as a string, got " + type(part);
+    }
     when not (body is fn) {
         throw "assert_throws expects a function, got " + type(body);
     }

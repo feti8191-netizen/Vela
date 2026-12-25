@@ -1,3 +1,6 @@
+// 64_std_iter — std/iter, std/check.
+// Run from the repo root: ./vela examples/64_std_iter.vel
+
 import "std/iter.vel" as Iter;
 import "std/check.vel" as C;
 

@@ -1,3 +1,6 @@
+// 50_std_check — std/check, std/math, std/list.
+// Run from the repo root: ./vela examples/50_std_check.vel
+
 import "std/check.vel" as C;
 import "std/math.vel" as M;
 import "std/list.vel" as L;

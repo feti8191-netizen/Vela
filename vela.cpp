@@ -67,6 +67,7 @@ struct Stmt;
 struct BlockStmt;
 struct Function;
 struct NativeFunction;
+struct FlowState; // a running `flow` instance (defined after Interpreter)
 struct Interpreter;
 struct Env;
 
@@ -380,6 +381,17 @@ private:
             }
             (void)digitsStart;
             t.lexeme = dec;
+            // An integer literal past 2^53 cannot be held exactly by a
+            // double, so it is an exact bigint even without the n
+            // suffix (9007199254740993 means itself, never ...992).
+            if (dec.size() > 16 ||
+                (dec.size() == 16 && dec > "9007199254740992")) {
+                if (pos < src.size() && src[pos] == 'n' &&
+                    !(pos + 1 < src.size() &&
+                      (std::isalnum((unsigned char)src[pos + 1]) || src[pos + 1] == '_')))
+                    pos++;
+                t.big = true; return t;
+            }
             if (pos < src.size() && src[pos] == 'n' &&
                 !(pos + 1 < src.size() &&
                   (std::isalnum((unsigned char)src[pos + 1]) || src[pos + 1] == '_'))) {
@@ -438,6 +450,23 @@ private:
             t.dec = true;
             t.line = l;
             return t;
+        }
+        // Same exactness rule for decimal integer literals: past
+        // 2^53 a plain double would silently round the digits the
+        // programmer wrote, so the literal is an exact bigint
+        // (like JSON parsing already does for big ids). A decimal
+        // point or exponent still means a plain double.
+        if (text.find_first_not_of("0123456789") == std::string::npos) {
+            std::string digits = text;
+            size_t first = digits.find_first_not_of('0');
+            digits = first == std::string::npos ? "0" : digits.substr(first);
+            if (digits.size() > 16 ||
+                (digits.size() == 16 && digits > "9007199254740992")) {
+                t.lexeme = digits;
+                t.big = true;
+                t.line = l;
+                return t;
+            }
         }
         // strtod, not stod: stod throws for subnormals (1e-320 is a
         // valid double). Only overflow to inf is out of range.
@@ -1026,7 +1055,7 @@ static DecVal decDiv(const DecVal& a, const DecVal& b, bool& ok) {
 }
 
 struct Value {
-    enum class Kind { Nil, Num, Str, Bool, Arr, Map, Range, Func, Native, Tensor, Big, Dec };
+    enum class Kind { Nil, Num, Str, Bool, Arr, Map, Range, Func, Native, Tensor, Big, Dec, Flow };
 
     Kind kind = Kind::Nil;
     double n = 0.0;
@@ -1042,6 +1071,7 @@ struct Value {
         std::shared_ptr<NativeFunction> native;
         std::shared_ptr<TensorData> tensor;
         std::shared_ptr<BigInt> big;
+        std::shared_ptr<FlowState> flow;
     };
     double rangeStart = 0.0, rangeEnd = 0.0, rangeStep = 1.0;
     bool rangeIncl = false;
@@ -1068,6 +1098,7 @@ private:
             case Kind::Native: native.~shared_ptr(); break;
             case Kind::Tensor: tensor.~shared_ptr(); break;
             case Kind::Big: case Kind::Dec: big.~shared_ptr(); break;
+            case Kind::Flow: flow.~shared_ptr(); break;
             default: break;
         }
         kind = Kind::Nil;
@@ -1087,6 +1118,7 @@ private:
             case Kind::Native: new (&native) auto(o.native); break;
             case Kind::Tensor: new (&tensor) auto(o.tensor); break;
             case Kind::Big: case Kind::Dec: new (&big) auto(o.big); break;
+            case Kind::Flow: new (&flow) auto(o.flow); break;
             default: break;
         }
     }
@@ -1102,6 +1134,7 @@ private:
             case Kind::Native: new (&native) auto(std::move(o.native)); break;
             case Kind::Tensor: new (&tensor) auto(std::move(o.tensor)); break;
             case Kind::Big: case Kind::Dec: new (&big) auto(std::move(o.big)); break;
+            case Kind::Flow: new (&flow) auto(std::move(o.flow)); break;
             default: break;
         }
         o.kind = Kind::Nil;
@@ -1120,6 +1153,7 @@ public:
     static Value Tensor(std::shared_ptr<TensorData> t);
     static Value Big(BigInt v);
     static Value Dec(DecVal v);
+    static Value Flow(std::shared_ptr<FlowState> f);
 
     bool isNil() const { return kind == Kind::Nil; }
     std::string toString(bool nested = false) const;
@@ -1157,6 +1191,9 @@ Value Value::Dec(DecVal v) {
     x.decScale = v.scale;
     new (&x.big) auto(std::make_shared<BigInt>(std::move(v.coeff)));
     return x;
+}
+Value Value::Flow(std::shared_ptr<FlowState> f) {
+    Value x; x.kind = Kind::Flow; new (&x.flow) auto(std::move(f)); return x;
 }
 static DecVal decOf(const Value& v) { return DecVal{*v.big, v.decScale}; }
 static bool toDecimal(const Value& v, DecVal& out); // defined after numToString
@@ -1497,6 +1534,11 @@ struct TailCallSignal { Value callee; std::vector<Value> args; int line = 0; std
 struct BreakSignal    {};
 struct ContinueSignal {};
 struct ErrorSignal    { Value value; int line = 0; };
+// Closing a suspended flow unwinds its body with this signal: blocks
+// run their plain + when-done defers (a clean early end), and user
+// try/catch cannot catch it, so cleanup cannot be skipped or a value
+// given while closing.
+struct FlowCloseSignal {};
 
 // ---------------------------------------------------------------------------
 // Expression AST
@@ -1583,6 +1625,16 @@ struct UnaryExpr : Expr {
     ExprPtr operand;
     UnaryExpr(std::string o, ExprPtr e, int l)
         : op(std::move(o)), operand(std::move(e)) { line = l; }
+    Value eval(const EnvPtr& env, Interpreter& I) override;
+};
+
+// must expr — Result propagation: unwrap an ok result, or return the
+// err result from the enclosing function at once (see MustExpr::eval).
+// `must` is a contextual word, never a reserved keyword: a variable or
+// function actually named must keeps working (see Parser::unary).
+struct MustExpr : Expr {
+    ExprPtr operand;
+    MustExpr(ExprPtr e, int l) : operand(std::move(e)) { line = l; }
     Value eval(const EnvPtr& env, Interpreter& I) override;
 };
 
@@ -1889,6 +1941,7 @@ struct ForEachStmt : Stmt {
 };
 
 struct FuncDeclStmt : Stmt {
+    bool isFlow = false; // `flow name(params) { give ...; }`
     std::string name;
     std::vector<Param> params;
     std::string returnType;
@@ -1899,6 +1952,15 @@ struct FuncDeclStmt : Stmt {
                  std::string rt, std::shared_ptr<BlockStmt> b, int l)
         : name(std::move(n)), params(std::move(p)),
           returnType(std::move(rt)), body(std::move(b)) { line = l; }
+    Value exec(const EnvPtr& env, Interpreter& I) override;
+};
+
+// give expr; — hand one value to whoever is pulling this flow and
+// pause here until they ask for the next one. Only directly inside a
+// flow body (see GiveStmt::exec for the honest errors elsewhere).
+struct GiveStmt : Stmt {
+    ExprPtr value;
+    GiveStmt(ExprPtr v, int l) : value(std::move(v)) { line = l; }
     Value exec(const EnvPtr& env, Interpreter& I) override;
 };
 
@@ -2037,6 +2099,11 @@ struct Function {
     // function and may use `answer` for the value it returns.
     std::vector<ContractClause> needs;
     std::vector<ContractClause> promises;
+    // A flow function: calling it answers a lazy flow value instead of
+    // running the body; the body runs one `give` at a time as the
+    // consumer pulls. returnType (when written) checks every given
+    // value; promises are rejected at parse time (no single answer).
+    bool isFlow = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -2277,6 +2344,7 @@ struct Interpreter {
     inline static thread_local int depth = 0;
     int maxDepth = 2000;
     inline static thread_local int tryDepth = 0;   // >0 inside try: tail calls must not skip catch
+    inline static thread_local int noMustDepth = 0; // >0 in contract clauses / declaration defaults: must has no function to return from there
     inline static thread_local int funcDepth = 0;  // >0 inside a user function body
     std::mt19937_64 rng;
     std::unordered_map<std::string, std::string> recordTokenNames; // token -> record name (all versions)
@@ -2396,7 +2464,7 @@ struct Interpreter {
         // may still be unwinding through interpreter state.
         for (auto& t : tasks) if (t->th.joinable()) t->th.join();
     }
-    ~Interpreter() { shutdownTasks(); }
+    ~Interpreter() { shutdownFlows(); shutdownTasks(); }
     struct ChannelState { std::deque<Value> q; size_t cap = 0; };
     std::unordered_map<long long, std::shared_ptr<ChannelState>> channels;
     long long nextChannelId = 1;
@@ -2424,12 +2492,89 @@ struct Interpreter {
     long long nextTimerId = 1;
     bool loopStopped = false;
 
+    // ---- Flows (lazy generators: `flow name(...) { give x; }`) ----
+    // A flow body runs on its own thread, parked at each `give`, but
+    // the handshake guarantees exactly one thread executes Vela at a
+    // time: the consumer parks while the flow runs and vice versa.
+    // Interpreter state that belongs to one execution (defers, module
+    // loading stacks, check collection, record-invariant guard) is
+    // swapped in/out at every hand-off, so a suspended flow's defers
+    // can never be run or popped by its consumer. Thread-local state
+    // (call stack, returning, tail-call stash, depth) is already
+    // per-thread by construction.
+    struct FlowContext {
+        std::vector<DeferEntry> defers;
+        int deferDepth = 0;
+        std::vector<void*> invariantChecking;
+        std::vector<PendingCheck> pendingChecks;
+        int checkDepth = 0;
+        std::vector<std::string> dirStack;
+        std::vector<std::string> fileStack;
+        std::vector<const std::string*> funcFiles;
+    };
+    FlowContext captureFlowContext();
+    void installFlowContext(FlowContext&& ctx);
+    std::vector<std::weak_ptr<FlowState>> flows; // for shutdown cleanup
+    long long liveFlows = 0; // started, not yet finished (thread cap)
+    Value makeFlow(const std::shared_ptr<Function>& fn,
+                   std::vector<Value>& args, int line);
+    // Pull one value: true + out, or false when the flow is finished.
+    // Throws the body's error (with its stack), or a reuse error when
+    // the flow already finished/was closed/failed on an earlier pull.
+    bool flowPull(const std::shared_ptr<FlowState>& st, int line, Value& out);
+    // Close early: unwind the body so its defers run. Idempotent on a
+    // finished flow; a defer failure during close propagates.
+    void flowClose(const std::shared_ptr<FlowState>& st, int line);
+    std::exception_ptr flowCloseQuiet(const std::shared_ptr<FlowState>& st, int line);
+    void shutdownFlows();
+    // Shared pull/close handshake. Caller has checked the state.
+    void flowDrive(const std::shared_ptr<FlowState>& st, int line, bool close,
+                   bool& hasValue, Value& out);
+    void checkCallableShape(const std::shared_ptr<Function>& fn,
+                            const std::vector<Value>& args, int line);
+
     Interpreter();
     void run(const std::vector<StmtPtr>& program);
     Value call(const Value& callee, std::vector<Value>& args, int line);
-    Value callOnce(const Value& callee, std::vector<Value>& args, int line);
+    // runFlowBody: only the flow runner passes true, to run a flow
+    // function's body instead of answering a fresh lazy flow value.
+    Value callOnce(const Value& callee, std::vector<Value>& args, int line,
+                   bool runFlowBody = false);
     EnvPtr loadModule(const std::string& path, int line);
 };
+
+// One live flow instance. The body thread and the pulling thread hand
+// control back and forth through `resume`; `state` is only touched
+// under `m`, except read-only printing of a suspended/finished flow.
+struct FlowState {
+    enum class State { Fresh, Suspended, Running, Done, Closed, Failed };
+    std::mutex m;
+    std::condition_variable cv;
+    State state = State::Fresh;
+    bool resume = false;        // consumer -> body: run to next give/end
+    bool closeRequested = false;
+    bool closing = false;       // close unwind in flight: give is an error
+    bool yielded = false;       // body -> consumer: yieldedValue is ready
+    Value yieldedValue;
+    std::exception_ptr error;   // body failure, rethrown to the puller
+    std::vector<std::pair<std::string, int>> errorFrames; // body call stack
+    std::shared_ptr<Function> fn;
+    std::vector<Value> args;
+    int callLine = 1;
+    int nestDepth = 0;          // flows pulling flows (thread-chain cap)
+    int giveFuncDepth = -1;     // funcDepth of the body frame itself
+    std::thread th;
+    bool joined = false;
+    Interpreter::FlowContext ctx; // this flow's swapped-out interp state
+    bool ctxValid = false;
+    std::string displayName() const {
+        return (fn && !fn->name.empty()) ? fn->name : std::string("<flow>");
+    }
+};
+// The flow whose body is running on this thread, if any. `give` is
+// only legal directly in that body: same funcDepth, not in a defer.
+static thread_local FlowState* g_currentFlow = nullptr;
+static thread_local int g_flowNest = 0;
 
 static thread_local Interpreter* g_activeInterp = nullptr;
 static std::vector<std::string> g_programArgs;
@@ -2721,6 +2866,17 @@ static std::string valueToString(const Value& root, bool nested) {
                           ? ("<fn " + v.func->name + ">") : "<fn>";
                 return true;
             case Value::Kind::Native: out = "<native fn>"; return true;
+            case Value::Kind::Flow: {
+                out = "<flow " + v.flow->displayName();
+                switch (v.flow->state) {
+                    case FlowState::State::Done:   out += " done"; break;
+                    case FlowState::State::Closed: out += " closed"; break;
+                    case FlowState::State::Failed: out += " failed"; break;
+                    default: break;
+                }
+                out += ">";
+                return true;
+            }
             case Value::Kind::Tensor: out = tensorToString(*v.tensor); return true;
             case Value::Kind::Big: out = bigToString(*v.big); return true;
             case Value::Kind::Dec: out = decToString(decOf(v)); return true;
@@ -2932,6 +3088,7 @@ static bool valuesEqual(const Value& a0, const Value& b0) {
                     return false;
                 break;
             case Value::Kind::Func:   if (a.func != b.func) return false; break;
+            case Value::Kind::Flow:   if (a.flow != b.flow) return false; break;
             case Value::Kind::Native: if (a.native != b.native) return false; break;
             case Value::Kind::Big:
                 if (bigCmp(*a.big, *b.big) != 0) return false;
@@ -2994,6 +3151,7 @@ static std::string typeName(const Value& v) {
         case Value::Kind::Func: return "fn";
         case Value::Kind::Native: return "fn";
         case Value::Kind::Tensor: return "tensor";
+        case Value::Kind::Flow: return "flow";
         case Value::Kind::Big: return "bigint";
         case Value::Kind::Dec: return "decimal";
     }
@@ -3096,6 +3254,12 @@ static std::string setKey(const Value& v, int depth = 0) {
         case Value::Kind::Func:
         case Value::Kind::Native:
             return typeName(v) + "\x1f" + v.toString(true);
+        case Value::Kind::Flow: {
+            char buf[40];
+            std::snprintf(buf, sizeof(buf), "flow\x1f%p",
+                          static_cast<const void*>(v.flow.get()));
+            return buf;
+        }
         case Value::Kind::Tensor: {
             std::string out = "tensor\x1f" + tensorShapeText(v.tensor->shape) + "\x1f";
             for (double d : v.tensor->data) {
@@ -3135,9 +3299,9 @@ static double rangeCount(double s, double e, double st, bool incl) {
     return std::ceil(span - 1e-9);
 }
 
-static void checkType(const Value& v, const std::string& type, int line,
-                      const EnvPtr& env, Interpreter& I, bool isReturn = false) {
-    if (type.empty() || type == "any") return;
+static bool matchesSimpleType(const Value& v, const std::string& type,
+                              const EnvPtr& env, Interpreter& I) {
+    if (type.empty() || type == "any") return true;
     bool ok = false;
     if      (type == "num")  ok = v.kind == Value::Kind::Num;
     else if (type == "str")  ok = v.kind == Value::Kind::Str;
@@ -3151,6 +3315,7 @@ static void checkType(const Value& v, const std::string& type, int line,
     else if (type == "bigint") ok = v.kind == Value::Kind::Big;
     else if (type == "decimal") ok = v.kind == Value::Kind::Dec;
     else if (type == "tensor") ok = v.kind == Value::Kind::Tensor;
+    else if (type == "flow") ok = v.kind == Value::Kind::Flow;
     else {
         // Record / trait / enum annotations accept exactly what `is`
         // accepts: scoped declaration identity, trait impls, payload
@@ -3208,11 +3373,214 @@ static void checkType(const Value& v, const std::string& type, int line,
         }
     }
 
-    if (!ok) {
+    return ok;
+}
+
+// Richer annotations: arr<num>, map<str, num>, set<str>, num? (num or
+// nil), num | str (either), and any nesting of those —
+// map<str, arr<num?>>, arr<num | str>, arr<arr<num>>. The parser stores
+// every annotation as one canonical string (see Parser::parseTypeName);
+// this is the matching half. Annotations are checked at binding, call,
+// return, and record construction/assignment — the same moments plain
+// annotations always were — and the check is deep: every element, map
+// value, and set member must fit, or the error names the exact spot.
+struct TypeNode {
+    enum class Kind { Name, Optional, Union, Generic } kind = Kind::Name;
+    std::string name;                 // Name / Generic base ("arr", "Point")
+    std::vector<TypeNode> args;       // Optional: 1, Union: 2+, Generic: 1-2
+    std::string text;                 // canonical spelling, for errors
+};
+
+struct TypeTextParser {
+    std::string s;
+    size_t pos = 0;
+    int line = 1;
+    int depth = 0;
+    [[noreturn]] void bad(const std::string& why) {
+        throw RuntimeError(line, "bad type annotation '" + s + "': " + why +
+            " — examples: arr<num>, map<str, num>, num?, num | str");
+    }
+    void skip() { while (pos < s.size() && s[pos] == ' ') pos++; }
+    bool eat(char c) { skip(); if (pos < s.size() && s[pos] == c) { pos++; return true; } return false; }
+    std::string ident() {
+        skip();
+        size_t begin = pos;
+        while (pos < s.size() && (std::isalnum((unsigned char)s[pos]) || s[pos] == '_')) pos++;
+        if (pos == begin) bad("expected a type name");
+        return s.substr(begin, pos - begin);
+    }
+    TypeNode parseUnion() {
+        TypeNode first = parsePostfix();
+        skip();
+        if (pos >= s.size() || s[pos] != '|') return first;
+        TypeNode u;
+        u.kind = TypeNode::Kind::Union;
+        u.args.push_back(std::move(first));
+        while (eat('|')) u.args.push_back(parsePostfix());
+        for (size_t i = 0; i < u.args.size(); i++) {
+            if (i) u.text += " | ";
+            u.text += u.args[i].text;
+        }
+        return u;
+    }
+    TypeNode parsePostfix() {
+        TypeNode n = parsePrimary();
+        if (eat('?')) {
+            TypeNode o;
+            o.kind = TypeNode::Kind::Optional;
+            o.text = n.text + "?";
+            o.args.push_back(std::move(n));
+            return o;
+        }
+        return n;
+    }
+    TypeNode parsePrimary() {
+        if (++depth > 64) bad("nested too deeply");
+        TypeNode n;
+        n.name = ident();
+        n.text = n.name;
+        if (eat('.')) { // qualified enum variant: Shape.Circle
+            std::string member = ident();
+            n.name += "." + member;
+            n.text = n.name;
+        }
+        if (eat('<')) {
+            if (n.name != "arr" && n.name != "array" && n.name != "map" && n.name != "set")
+                bad("only arr, map and set take <...> after the name, not '" + n.name + "'");
+            n.kind = TypeNode::Kind::Generic;
+            n.args.push_back(parseUnion());
+            while (eat(',')) n.args.push_back(parseUnion());
+            if (!eat('>')) bad("expected '>' to close the <...> part");
+            size_t want = n.name == "map" ? 2 : 1;
+            if (n.args.size() != want)
+                bad(n.name == "map"
+                    ? "map takes two types, key and value — write map<str, num>"
+                    : "'" + n.name + "' takes one type inside <...> — write " + n.name + "<num>");
+            if (n.name == "map" &&
+                !(n.args[0].kind == TypeNode::Kind::Name &&
+                  (n.args[0].name == "str" || n.args[0].name == "any")))
+                bad("map keys are always str in Vela — write map<str, " + n.args[1].text + ">");
+            n.text = n.name + "<";
+            for (size_t i = 0; i < n.args.size(); i++) {
+                if (i) n.text += ", ";
+                n.text += n.args[i].text;
+            }
+            n.text += ">";
+        }
+        depth--;
+        return n;
+    }
+    TypeNode parse() {
+        TypeNode n = parseUnion();
+        skip();
+        if (pos != s.size()) bad("unexpected '" + s.substr(pos) + "' after the type");
+        return n;
+    }
+};
+
+// On a mismatch, `detail` says where: "element 1: expected num, got
+// str", "key \"age\": expected num, got str", or a plain expected/got.
+static bool matchesTypeNode(const Value& v, const TypeNode& n,
+                            const EnvPtr& env, Interpreter& I,
+                            std::string& detail) {
+    switch (n.kind) {
+        case TypeNode::Kind::Name:
+            if (matchesSimpleType(v, n.name, env, I)) return true;
+            detail = "expected " + n.text + ", got " + typeName(v);
+            return false;
+        case TypeNode::Kind::Optional: {
+            if (v.kind == Value::Kind::Nil) return true;
+            if (matchesTypeNode(v, n.args[0], env, I, detail)) return true;
+            // Keep the deep spot for arr<num>?; for num? the plain
+            // expected/got already says everything.
+            if (n.args[0].kind == TypeNode::Kind::Name)
+                detail = "expected " + n.text + ", got " + typeName(v);
+            return false;
+        }
+        case TypeNode::Kind::Union: {
+            for (const auto& a : n.args) {
+                std::string inner;
+                if (matchesTypeNode(v, a, env, I, inner)) return true;
+            }
+            detail = "expected " + n.text + ", got " + typeName(v);
+            return false;
+        }
+        case TypeNode::Kind::Generic: {
+            auto locate = [&](const std::string& where, const std::string& inner) {
+                detail = where + (inner.rfind("expected ", 0) == 0 ? ": " : ", ") + inner;
+            };
+            if (n.name == "arr" || n.name == "array") {
+                if (v.kind != Value::Kind::Arr) {
+                    detail = "expected " + n.text + ", got " + typeName(v);
+                    return false;
+                }
+                for (size_t i = 0; i < v.arr->size(); i++) {
+                    std::string inner;
+                    if (!matchesTypeNode((*v.arr)[i], n.args[0], env, I, inner)) {
+                        locate("element " + std::to_string(i), inner);
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (n.name == "set") {
+                if (!isSetMap(v)) {
+                    detail = "expected " + n.text + ", got " + typeName(v);
+                    return false;
+                }
+                for (const auto& kv : *v.map) {
+                    if (kv.first == "__set") continue;
+                    std::string inner;
+                    if (!matchesTypeNode(kv.second, n.args[0], env, I, inner)) {
+                        locate("member " + kv.second.toString(true), inner);
+                        return false;
+                    }
+                }
+                return true;
+            }
+            // map<str, V>: a plain map only — a record, enum payload,
+            // set, or module namespace is not a map of values, however
+            // its insides are stored.
+            bool plainMap = v.kind == Value::Kind::Map && !isSetMap(v) &&
+                !v.map->count("__record") && !v.map->count("__tag") &&
+                !v.map->count("__enum") && !v.map->count("__module");
+            if (!plainMap) {
+                detail = "expected " + n.text + ", got " + typeName(v);
+                return false;
+            }
+            for (const auto& kv : *v.map) {
+                std::string inner;
+                if (!matchesTypeNode(kv.second, n.args[1], env, I, inner)) {
+                    locate("key " + quoteString(kv.first), inner);
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void checkType(const Value& v, const std::string& type, int line,
+                      const EnvPtr& env, Interpreter& I, bool isReturn = false) {
+    if (type.empty() || type == "any") return;
+    bool rich = type.find_first_of("<>?|") != std::string::npos;
+    if (!rich) {
+        if (matchesSimpleType(v, type, env, I)) return;
         throw RuntimeError(line, std::string(isReturn ? "return" : "binding") +
                                     " type mismatch: expected " + type +
                                     ", got " + typeName(v));
     }
+    TypeTextParser parser{type, 0, line, 0};
+    TypeNode node = parser.parse();
+    std::string detail;
+    if (matchesTypeNode(v, node, env, I, detail)) return;
+    std::string msg = std::string(isReturn ? "return" : "binding") +
+                      " type mismatch: expected " + node.text +
+                      ", got " + typeName(v);
+    if (!detail.empty() && detail != "expected " + node.text + ", got " + typeName(v))
+        msg += " (" + detail + ")";
+    throw RuntimeError(line, msg);
 }
 
 // Truncating whole value (slice bounds/steps truncate fractions for
@@ -3847,7 +4215,18 @@ static std::vector<long long> broadcastShape(const std::vector<long long>& a,
     for (size_t i = 0; i < nd; i++) {
         long long da = i + a.size() >= nd ? a[i + a.size() - nd] : 1;
         long long db = i + b.size() >= nd ? b[i + b.size() - nd] : 1;
-        if (da == db || da == 1 || db == 1) out[i] = std::max(da, db);
+        if (da == 0 || db == 0) {
+            // A zero dimension broadcasts only with 0 or 1 and the
+            // result stays empty (NumPy rule). Taking max(0, 1) = 1
+            // here made tensor([]) + 1 read past the empty data.
+            if (da == 0 && (db == 0 || db == 1)) out[i] = 0;
+            else if (db == 0 && da == 1) out[i] = 0;
+            else
+                throw RuntimeError(line,
+                    "tensor shapes " + tensorShapeText(a) + " and " + tensorShapeText(b) +
+                    " cannot broadcast for '" + op + "' — dimensions must match or be 1");
+        }
+        else if (da == db || da == 1 || db == 1) out[i] = std::max(da, db);
         else
             throw RuntimeError(line,
                 "tensor shapes " + tensorShapeText(a) + " and " + tensorShapeText(b) +
@@ -4381,6 +4760,10 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         throw RuntimeError(line, "unknown operator '" + op + "'");
     }
     if (op == "in") {
+        if (b.kind == Value::Kind::Flow)
+            throw RuntimeError(line,
+                "cannot test membership in a flow without consuming it "
+                "— repeat over it, or spread it first: x in [...flow]");
         if (b.kind == Value::Kind::Tensor) {
             if (!isNumeric(a))
                 throw TypeMismatchError(line, "'in' on a tensor expects a number on the left — example: 3 in tensor([1, 3])");
@@ -4495,6 +4878,10 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
 }
 
 static Value indexGet(const Value& obj, const Value& idx, int line) {
+    if (obj.kind == Value::Kind::Flow)
+        throw RuntimeError(line,
+            "a flow cannot be indexed — pull values with repeat, "
+            "flow.next(), or spread it: [...flow][0]");
     if (obj.kind == Value::Kind::Tensor) {
         const TensorData& t = *obj.tensor;
         if (t.shape.empty())
@@ -4816,6 +5203,54 @@ Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     throw RuntimeError(line, "unknown unary operator '" + op + "'");
 }
 
+Value MustExpr::eval(const EnvPtr& env, Interpreter& I) {
+    // must is a return in expression clothing, so it needs a function
+    // to return from. Checked before the operand runs: a misplaced
+    // must must not fire the fallible call's side effects first.
+    if (I.noMustDepth > 0)
+        throw RuntimeError(line,
+            "'must' does not work inside a needs/promises/always clause "
+            "or a parameter/field default — there is no enclosing "
+            "function for it to return the err from. Move the fallible "
+            "step into the function body: x := must parse_age(text);");
+    if (I.funcDepth == 0)
+        throw RuntimeError(line,
+            "'must' only works inside a function — it hands the err "
+            "result back from the enclosing function. At top level, "
+            "check r.ok yourself or use Result.unwrap(r) from "
+            "std/result.vel. Example inside a function: "
+            "x := must parse_age(text);");
+    // The operand call is never a tail call: must has to look at the
+    // result before deciding, so the frame must still be here.
+    I.tailArmed = false;
+    Value r = operand->eval(env, I);
+    // Exactly the std/result shape: %{ok: true, value: v} or
+    // %{ok: false, error: e} — nothing more, nothing less. A forged
+    // or half-built map is a plain error here, never quietly read as
+    // ok or err (the same rule std/result's own readers enforce).
+    bool shape = r.kind == Value::Kind::Map && !isSetMap(r) &&
+                 r.map->size() == 2;
+    if (shape) {
+        auto okIt = r.map->find("ok");
+        shape = okIt != r.map->end() && okIt->second.kind == Value::Kind::Bool &&
+                r.map->count(okIt->second.b ? "value" : "error") == 1;
+    }
+    if (!shape)
+        throw RuntimeError(line,
+            "'must' needs a result from Result.ok(...) / Result.err(...) "
+            "(std/result.vel), got " + typeName(r) + " " + r.toString(true) +
+            " — example: x := must parse_age(text); where parse_age "
+            "answers Result.ok(age) or Result.err(\"not a number\")");
+    if (r.map->at("ok").b) return r.map->at("value");
+    // Err: return it from the enclosing function right now. Throwing
+    // the return signal (instead of setting the returning flag) stops
+    // the rest of the enclosing expression too — in
+    // `must f() + side_effect()` the right side never runs — while
+    // blocks still run their defers (when-done included: this is a
+    // return, not a failure) and try/catch does not catch it.
+    throw ReturnSignal{r};
+}
+
 static void syncModuleMap(Value& obj, Interpreter& I);
 void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut,
                        const Value* pipeValue) {
@@ -4880,6 +5315,16 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
                     throw RuntimeError(line, "spread of a range into a call is too large");
                 for (long long k = 0; k < count; k++)
                     eargs.push_back({"", Value::Num(v.rangeStart + k * v.rangeStep)});
+            } else if (v.kind == Value::Kind::Flow) {
+                Value item;
+                size_t pulled = 0;
+                while (I.flowPull(v.flow, line, item)) {
+                    eargs.push_back({"", item});
+                    if (++pulled > 1000000) {
+                        I.flowCloseQuiet(v.flow, line);
+                        throw RuntimeError(line, "spread of a flow into a call is too large");
+                    }
+                }
             } else {
                 throw RuntimeError(line, "spread in a call expects an array, e.g. f(...xs) — got " +
                                              typeName(v));
@@ -5011,8 +5456,10 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
             } else if (fn->params[i].defaultValue) {
                 if (++I.depth > I.maxDepth) { I.depth--; throw RuntimeError(line, "maximum call depth exceeded (limit " + std::to_string(I.maxDepth) + ")"); }
                 Value d;
+                I.noMustDepth++;
                 try { d = fn->params[i].defaultValue->eval(tmp, I); }
-                catch (...) { I.depth--; throw; }
+                catch (...) { I.noMustDepth--; I.depth--; throw; }
+                I.noMustDepth--;
                 I.depth--;
                 ordered.push_back(d);
                 tmp->define(fn->params[i].name, d, false);
@@ -5168,6 +5615,44 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
             return Value::Nil();
         }
         return it->second;
+    }
+    if (obj.kind == Value::Kind::Flow) {
+        auto st = obj.flow;
+        if (field == "done")
+            return Value::Bool(st->state == FlowState::State::Done ||
+                               st->state == FlowState::State::Closed ||
+                               st->state == FlowState::State::Failed);
+        if (field == "next" || field == "close") {
+            // A native bound to this one flow instance. next() answers
+            // %{done: false, value: x}, or %{done: true, value: nil}
+            // on the pull that finds the end — so giving nil is never
+            // confused with finishing. Pulling again after that is a
+            // reuse error (a flow is single-use).
+            auto native = std::make_shared<NativeFunction>();
+            native->displayName = field;
+            bool isNext = field == "next";
+            int l = line;
+            Interpreter* interp = &I;
+            native->fn = [st, isNext, l, interp](std::vector<Value>& args) -> Value {
+                if (!args.empty())
+                    throw RuntimeError(l, std::string("flow.") +
+                        (isNext ? "next" : "close") + "() takes no arguments");
+                if (!isNext) {
+                    interp->flowClose(st, l);
+                    return Value::Nil();
+                }
+                Value out;
+                bool has = interp->flowPull(st, l, out);
+                auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+                (*m)["done"] = Value::Bool(!has);
+                (*m)["value"] = has ? out : Value::Nil();
+                return Value::Map(m);
+            };
+            return Value::Native(native);
+        }
+        if (optional) return Value::Nil();
+        throw RuntimeError(line, "a flow has no field '" + field +
+            "' — use repeat x in flow, flow.next(), flow.close(), or flow.done");
     }
     if (obj.kind == Value::Kind::Tensor) {
         const TensorData& t = *obj.tensor;
@@ -5486,7 +5971,7 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
     // returns true even if its type was declared in another module.
     static const char* builtins[] = {"num", "str", "bool", "arr", "array", "map",
                                      "set", "range", "fn", "function", "nil", "any", "tensor",
-                                     "bigint", "decimal"};
+                                     "bigint", "decimal", "flow"};
     bool known = false;
     for (const char* b : builtins) if (this->typeName == b) known = true;
     if (!known && env->findRecord(this->typeName)) known = true;
@@ -5498,7 +5983,7 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
     }
     if (!known)
         throw RuntimeError(line, "unknown type '" + this->typeName + "' in 'is' check — built-in types are " +
-                                     "num, bigint, decimal, str, bool, arr, map, set, range, fn, nil, tensor (or a record/enum you declared); " +
+                                     "num, bigint, decimal, str, bool, arr, map, set, range, fn, nil, tensor, flow (or a record/enum you declared); " +
                                      "check the spelling");
     return Value::Bool(false);
 }
@@ -6356,8 +6841,21 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
                             t.device));
                     }
                 }
+            } else if (val.kind == Value::Kind::Flow) {
+                Value item;
+                size_t pulled = 0;
+                while (I.flowPull(val.flow, line, item)) {
+                    v->push_back(item);
+                    if (++pulled > 10000000) {
+                        I.flowCloseQuiet(val.flow, line);
+                        throw RuntimeError(line,
+                            "spread of this flow would build over 10000000 "
+                            "values — too many to hold in memory; repeat "
+                            "over the flow and stop early instead");
+                    }
+                }
             } else {
-                throw RuntimeError(line, "spread expects array, set, range or tensor");
+                throw RuntimeError(line, "spread expects array, set, range, tensor or flow");
             }
         } else {
             v->push_back(val);
@@ -6419,8 +6917,24 @@ Value SetLiteralExpr::eval(const EnvPtr& env, Interpreter& I) {
 
 
 // Snapshot any iterable the way repeat does, for comprehensions.
-static std::vector<Value> iterableSnapshot(const Value& it, int line) {
+static std::vector<Value> iterableSnapshot(const Value& it, int line, Interpreter& I) {
     std::vector<Value> out;
+    if (it.kind == Value::Kind::Flow) {
+        // A comprehension builds a whole collection, so it pulls the
+        // flow to the end (like every other source it snapshots).
+        Value item;
+        while (I.flowPull(it.flow, line, item)) {
+            out.push_back(item);
+            if (out.size() > 10000000) {
+                I.flowCloseQuiet(it.flow, line);
+                throw RuntimeError(line,
+                    "comprehension over this flow would build over "
+                    "10000000 values — too many to hold in memory; "
+                    "repeat over the flow and stop early instead");
+            }
+        }
+        return out;
+    }
     if (it.kind == Value::Kind::Arr) return *it.arr;
     if (it.kind == Value::Kind::Range) {
         double step = it.rangeStep == 0 ? 1.0 : it.rangeStep;
@@ -6494,7 +7008,7 @@ Value CompExpr::eval(const EnvPtr& env, Interpreter& I) {
             return;
         }
         const CompClause& cl = clauses[ci];
-        for (const Value& item : iterableSnapshot(cl.source->eval(scope, I), line)) {
+        for (const Value& item : iterableSnapshot(cl.source->eval(scope, I), line, I)) {
             EnvPtr iter = makeEnv(scope);
             iter->define(cl.var, item, false);
             if (cl.guard && !truthy(cl.guard->eval(iter, I))) continue;
@@ -6544,20 +7058,25 @@ static bool evalContractClause(const ContractClause& clause, const EnvPtr& env,
     // actually run, not become the enclosing function's tail call.
     bool tail = I.tailArmed;
     I.tailArmed = false;
+    I.noMustDepth++;
     try {
         v = clause.expr->eval(env, I);
     } catch (const RuntimeError& e) {
+        I.noMustDepth--;
         I.tailArmed = tail;
         problem = e.what();
         return false;
     } catch (const ErrorSignal& e) {
+        I.noMustDepth--;
         I.tailArmed = tail;
         problem = "thrown " + e.value.toString(false);
         return false;
     } catch (...) {
+        I.noMustDepth--;
         I.tailArmed = tail;
         throw;
     }
+    I.noMustDepth--;
     I.tailArmed = tail;
     if (v.kind != Value::Kind::Bool) {
         problem = "it answered " + v.toString(true) + " (" + typeName(v) +
@@ -6612,8 +7131,39 @@ std::exception_ptr Interpreter::runDefers(size_t mark, bool failed) {
         Value savedReturnValue = returnValue;
         returning = false;
         returnValue = Value::Nil();
+        // Same for a pending tail call: `-> f();` stashes f for the
+        // trampoline before defers run, so without parking, a defer
+        // that returns (or must-propagates an err) was silently
+        // overridden by the stashed call answering instead. Park the
+        // stash; restore it only when the defer finishes cleanly —
+        // a defer error or return replaces the outer return, tail
+        // call included. A tail call stashed by the defer's own
+        // `-> g();` stays, so the trampoline still answers with g().
+        bool savedTailPending = tailPending;
+        Value savedTailCallee = std::move(tailCallee);
+        std::vector<Value> savedTailArgs = std::move(tailArgs);
+        int savedTailLine = tailLine;
+        auto savedTailTypes = std::move(tailReturnTypes);
+        auto savedTailPromises = std::move(tailPromises);
+        tailPending = false;
+        tailCallee = Value::Nil();
+        tailArgs.clear();
+        tailReturnTypes.clear();
+        tailPromises.clear();
+        bool deferThrew = false;
         try { d.body->exec(d.env, *this); }
-        catch (...) { if (!firstError) firstError = std::current_exception(); }
+        catch (...) {
+            deferThrew = true;
+            if (!firstError) firstError = std::current_exception();
+        }
+        if (!deferThrew) {
+            tailPending = savedTailPending;
+            tailCallee = std::move(savedTailCallee);
+            tailArgs = std::move(savedTailArgs);
+            tailLine = savedTailLine;
+            tailReturnTypes = std::move(savedTailTypes);
+            tailPromises = std::move(savedTailPromises);
+        }
         returning = savedReturning;
         returnValue = savedReturnValue;
         deferDepth--;
@@ -6689,6 +7239,12 @@ Value BlockStmt::exec(const EnvPtr& env, Interpreter& I) {
         if (auto e = I.runDefers(deferMark, false)) std::rethrow_exception(e);
         throw;
     } catch (const ContinueSignal&) {
+        if (auto e = I.runDefers(deferMark, false)) std::rethrow_exception(e);
+        throw;
+    } catch (const FlowCloseSignal&) {
+        // Closing a flow early is a clean end: plain + when-done
+        // defers run, when-failed do not. A defer failure replaces
+        // the close and propagates to whoever closed it.
         if (auto e = I.runDefers(deferMark, false)) std::rethrow_exception(e);
         throw;
     } catch (...) {
@@ -7009,6 +7565,53 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
         }
     };
 
+    if (it.kind == Value::Kind::Flow) {
+        // Pull one value at a time: the body and the flow body take
+        // turns, so an endless flow with `stop` inside works. Leaving
+        // early (stop, -> return, or an error in the body) closes the
+        // flow so its defers run; exhausting it runs them too.
+        auto bindItem = [&](EnvPtr iter, const Value& v) {
+            if (!destructure.empty()) {
+                if (v.kind == Value::Kind::Arr) {
+                    if (v.arr->size() < destructure.size())
+                        throw RuntimeError(line, "cannot destructure " +
+                            std::to_string(v.arr->size()) + " values into " +
+                            std::to_string(destructure.size()) + " names in repeat");
+                    for (size_t i = 0; i < destructure.size(); i++)
+                        iter->define(destructure[i], (*v.arr)[i], false);
+                } else if (v.kind == Value::Kind::Map) {
+                    for (size_t i = 0; i < destructure.size(); i++) {
+                        auto kit = v.map->find(std::to_string(i));
+                        iter->define(destructure[i],
+                                     kit == v.map->end() ? Value::Nil() : kit->second,
+                                     false);
+                    }
+                } else {
+                    throw RuntimeError(line, "cannot destructure value in repeat (need array or pair)");
+                }
+            } else {
+                iter->define(var, v, false);
+            }
+        };
+        try {
+            Value item;
+            while (I.flowPull(it.flow, line, item)) {
+                EnvPtr iter = makeEnv(env);
+                bindItem(iter, item);
+                if (!runBody(iter)) {
+                    I.flowClose(it.flow, line);
+                    break;
+                }
+            }
+        } catch (...) {
+            // Body/destructure error with the flow still suspended:
+            // close it so cleanup runs, original error wins.
+            std::exception_ptr orig = std::current_exception();
+            rethrowWithDefer(orig, I.flowCloseQuiet(it.flow, line));
+        }
+        return Value::Nil();
+    }
+
     if (it.kind == Value::Kind::Arr) {
         std::vector<Value> snapshot = *it.arr;
         for (const auto& v : snapshot) {
@@ -7227,6 +7830,7 @@ Value FuncDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     fn->needs = needs;
     fn->promises = promises;
     fn->body = body;
+    fn->isFlow = isFlow;
     fn->closure = env;
     gcRegisterEnvChain(env);
     if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
@@ -7242,12 +7846,18 @@ Value ReturnStmt::exec(const EnvPtr& env, Interpreter& I) {
     if (value && I.funcDepth > 0 && I.tryDepth == 0) {
         // Tail position flows through match arms, ternary branches and
         // the right side of ?? — not only a bare call.
-        bool tailCapable = dynamic_cast<CallExpr*>(value.get()) ||
+        // No tail call directly in a flow body: the trampoline would
+        // run the target at the body's own funcDepth, where a `give`
+        // inside it would wrongly suspend this flow.
+        bool inFlowBody = g_currentFlow &&
+                          I.funcDepth == g_currentFlow->giveFuncDepth;
+        bool tailCapable = !inFlowBody &&
+                           (dynamic_cast<CallExpr*>(value.get()) ||
                            dynamic_cast<MatchExpr*>(value.get()) ||
                            dynamic_cast<TernaryExpr*>(value.get()) ||
                            dynamic_cast<PipeExpr*>(value.get()) ||
                            (dynamic_cast<BinaryExpr*>(value.get()) &&
-                            dynamic_cast<BinaryExpr*>(value.get())->op == "??");
+                            dynamic_cast<BinaryExpr*>(value.get())->op == "??"));
         I.tailArmed = tailCapable;
         Value v;
         try { v = value->eval(env, I); } catch (...) { I.tailArmed = false; throw; }
@@ -7281,6 +7891,52 @@ Value AssertStmt::exec(const EnvPtr& env, Interpreter& I) {
 
 Value DeferStmt::exec(const EnvPtr& env, Interpreter& I) {
     I.defers.push_back({env, body, kind});
+    return Value::Nil();
+}
+
+Value GiveStmt::exec(const EnvPtr& env, Interpreter& I) {
+    FlowState* st = g_currentFlow;
+    if (!st)
+        throw RuntimeError(line,
+            "'give' only works inside a flow body — example: "
+            "flow count(n) { repeat i from 1 through n { give i; } }");
+    if (I.funcDepth != st->giveFuncDepth)
+        throw RuntimeError(line,
+            "'give' only works directly in the flow body, not inside a "
+            "function called from it — return the value to the flow and "
+            "give it there");
+    if (I.deferDepth > 0)
+        throw RuntimeError(line,
+            "'give' cannot run inside a defer — cleanup cannot hand "
+            "out more values");
+    if (st->closing)
+        throw RuntimeError(line, "flow '" + st->displayName() +
+            "' is closing — it cannot give more values");
+    Value v = value->eval(env, I);
+    const std::string& want = st->fn->returnType;
+    if (!want.empty() && want != "any") {
+        try { checkType(v, want, line, st->fn->closure, I, true); }
+        catch (const RuntimeError&) {
+            throw RuntimeError(line, "flow '" + st->displayName() +
+                "' gave " + v.toString(true) + " (" + typeName(v) +
+                ") but every give must be " + want);
+        }
+    }
+    // Hand the value over and park until the consumer pulls again
+    // (or closes us, which unwinds from exactly here).
+    bool close = false;
+    {
+        std::unique_lock<std::mutex> lk(st->m);
+        st->yieldedValue = v;
+        st->yielded = true;
+        st->resume = false;
+        st->state = FlowState::State::Suspended;
+        st->cv.notify_all();
+        st->cv.wait(lk, [&] { return st->resume; });
+        close = st->closeRequested;
+        if (close) st->closing = true;
+    }
+    if (close) throw FlowCloseSignal{};
     return Value::Nil();
 }
 
@@ -7805,7 +8461,10 @@ Value RecordConstructExpr::eval(const EnvPtr& env, Interpreter& I) {
             for (const auto& d : rt->defaults) if (d.first == df.first) def = d.second;
             if (!def)
                 throw RuntimeError(line, "record '" + typeName + "' is missing field '" + df.first + "'");
-            (*m)[df.first] = def->eval(rt->declEnv ? rt->declEnv : env, I);
+            I.noMustDepth++;
+            try { (*m)[df.first] = def->eval(rt->declEnv ? rt->declEnv : env, I); }
+            catch (...) { I.noMustDepth--; throw; }
+            I.noMustDepth--;
             fit = m->find(df.first);
         }
         checkType(fit->second, df.second, line, env, I);
@@ -7853,6 +8512,286 @@ static void checkPromises(const PendingPromise& pending, const Value& answer,
             "' broke its promises — it answered " + answer.toString(true) +
             ", which its promises clause does not allow. The fault is in '" +
             name + "', not in the caller");
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Flows: lazy generators (`flow name(params) { give value; ... }`)
+// ---------------------------------------------------------------------------
+// The body runs on its own thread, parked at each `give`. The
+// handshake below is the whole concurrency story: exactly one thread
+// executes Vela at a time (the consumer parks in flowDrive while the
+// body runs; the body parks in GiveStmt while the consumer runs), so
+// shared interpreter state needs no locks around evaluation — only
+// the per-execution context swap in flowDrive. This is the same
+// one-runner discipline cooperative tasks use, applied to suspension
+// instead of scheduling. A CPS transform would have to rewrite every
+// statement/expression form; the thread keeps give legal anywhere a
+// statement is legal in the body (loops, try, match arms via blocks).
+Interpreter::FlowContext Interpreter::captureFlowContext() {
+    FlowContext c;
+    c.defers = std::move(defers); defers.clear();
+    c.deferDepth = deferDepth; deferDepth = 0;
+    c.invariantChecking = std::move(invariantChecking); invariantChecking.clear();
+    c.pendingChecks = std::move(pendingChecks); pendingChecks.clear();
+    c.checkDepth = checkDepth; checkDepth = 0;
+    c.dirStack = std::move(dirStack); dirStack.clear();
+    c.fileStack = std::move(fileStack); fileStack.clear();
+    c.funcFiles = std::move(funcFiles); funcFiles.clear();
+    return c;
+}
+void Interpreter::installFlowContext(FlowContext&& c) {
+    defers = std::move(c.defers);
+    deferDepth = c.deferDepth;
+    invariantChecking = std::move(c.invariantChecking);
+    pendingChecks = std::move(c.pendingChecks);
+    checkDepth = c.checkDepth;
+    dirStack = std::move(c.dirStack);
+    fileStack = std::move(c.fileStack);
+    funcFiles = std::move(c.funcFiles);
+}
+
+Value Interpreter::makeFlow(const std::shared_ptr<Function>& fn,
+                            std::vector<Value>& args, int line) {
+    // Arity/shape errors are reported at the call, like a function;
+    // defaults, parameter types, needs, and the body itself are lazy
+    // and run on the first pull.
+    checkCallableShape(fn, args, line);
+    auto st = std::make_shared<FlowState>();
+    st->fn = fn;
+    st->args = args;
+    st->callLine = line;
+    st->nestDepth = g_flowNest + 1;
+    if (flows.size() > 1024) {
+        flows.erase(std::remove_if(flows.begin(), flows.end(),
+                    [](const std::weak_ptr<FlowState>& w) { return w.expired(); }),
+                    flows.end());
+    }
+    flows.push_back(st);
+    return Value::Flow(st);
+}
+
+static void flowRunner(Interpreter* I, std::shared_ptr<FlowState> st) {
+    g_activeInterp = I;
+    g_currentFlow = st.get();
+    g_flowNest = st->nestDepth;
+    {
+        std::unique_lock<std::mutex> lk(st->m);
+        st->cv.wait(lk, [&] { return st->resume; });
+    }
+    st->giveFuncDepth = Interpreter::funcDepth + 1;
+    Value callee = Value::Func(st->fn);
+    std::vector<Value> args = st->args;
+    FlowState::State finalState = FlowState::State::Done;
+    std::exception_ptr error;
+    std::vector<std::pair<std::string, int>> frames;
+    try {
+        Value result = I->callOnce(callee, args, st->callLine, true);
+        if (!result.isNil())
+            throw RuntimeError(st->callLine,
+                "flow '" + st->displayName() + "' answered " +
+                result.toString(true) +
+                " with '->' — a flow hands values out one at a time with "
+                "give; use '-> ;' to finish early");
+    } catch (const FlowCloseSignal&) {
+        finalState = FlowState::State::Closed;
+    } catch (...) {
+        finalState = FlowState::State::Failed;
+        error = std::current_exception();
+        for (const auto& f : Interpreter::errorStack)
+            frames.push_back({f.owned.empty() && f.name ? *f.name : f.owned, f.line});
+        if (frames.empty())
+            frames.push_back({st->displayName(), st->callLine});
+        Interpreter::errorStackLive = false;
+    }
+    // Drop every Value local BEFORE signalling: after the signal the
+    // consumer runs Vela again, and destroying shared containers here
+    // would race with it.
+    args.clear();
+    callee = Value::Nil();
+    {
+        std::lock_guard<std::mutex> lk(st->m);
+        st->state = finalState;
+        st->error = error;
+        st->errorFrames = std::move(frames);
+        st->resume = false;
+        st->yielded = false;
+    }
+    st->cv.notify_all();
+    g_currentFlow = nullptr;
+}
+
+void Interpreter::flowDrive(const std::shared_ptr<FlowState>& st, int line,
+                            bool close, bool& hasValue, Value& out) {
+    hasValue = false;
+    bool startThread = false;
+    {
+        std::lock_guard<std::mutex> lk(st->m);
+        if (st->state == FlowState::State::Fresh) {
+            // Depth is the pull chain, not the creation site: a relay
+            // flow created at top level still nests when an outer flow
+            // body is the one pulling it.
+            if (g_flowNest + 1 > st->nestDepth) st->nestDepth = g_flowNest + 1;
+            if (st->nestDepth > 256)
+                throw RuntimeError(line, "flows nested too deeply (limit 256 flows pulling flows) — flatten the pipeline");
+            if (liveFlows >= 1024)
+                throw RuntimeError(line, "too many flows running at once (limit 1024) — close flows you are done with (flow.close())");
+            startThread = true;
+            liveFlows++;
+        }
+        st->closeRequested = close;
+        if (close) st->closing = true;
+        st->yielded = false;
+        st->resume = true;
+        st->state = FlowState::State::Running;
+    }
+    FlowContext consumerCtx = captureFlowContext();
+    if (st->ctxValid) installFlowContext(std::move(st->ctx));
+    else installFlowContext(FlowContext{});
+    st->ctxValid = false;
+    if (startThread) {
+        try {
+            st->th = std::thread(flowRunner, this, st);
+        } catch (...) {
+            st->ctx = captureFlowContext();
+            st->ctxValid = true;
+            installFlowContext(std::move(consumerCtx));
+            {
+                std::lock_guard<std::mutex> lk(st->m);
+                st->state = FlowState::State::Failed;
+                st->resume = false;
+            }
+            liveFlows--;
+            throw RuntimeError(line, "could not start flow '" + st->displayName() + "' (thread creation failed)");
+        }
+    }
+    st->cv.notify_all();
+    std::exception_ptr error;
+    std::vector<std::pair<std::string, int>> frames;
+    bool finished = false;
+    {
+        std::unique_lock<std::mutex> lk(st->m);
+        st->cv.wait(lk, [&] { return st->state != FlowState::State::Running; });
+        hasValue = st->yielded;
+        if (hasValue) out = st->yieldedValue;
+        st->yieldedValue = Value::Nil();
+        finished = st->state == FlowState::State::Done ||
+                   st->state == FlowState::State::Closed ||
+                   st->state == FlowState::State::Failed;
+        if (st->state == FlowState::State::Failed) {
+            error = st->error;
+            frames = st->errorFrames;
+        }
+    }
+    st->ctx = captureFlowContext();
+    st->ctxValid = true;
+    installFlowContext(std::move(consumerCtx));
+    if (finished && st->th.joinable() && !st->joined) {
+        st->th.join();
+        st->joined = true;
+        liveFlows--;
+    }
+    if (error) {
+        // The body's stack, under the puller's frames: one trace from
+        // the consumer down into the flow, like a normal call.
+        errorStack.clear();
+        for (const auto& f : callStack) {
+            FrameInfo fi;
+            fi.owned = f.owned.empty() && f.name ? *f.name : f.owned;
+            fi.line = f.line;
+            errorStack.push_back(std::move(fi));
+        }
+        for (const auto& fr : frames) {
+            FrameInfo fi;
+            fi.owned = fr.first;
+            fi.line = fr.second;
+            errorStack.push_back(std::move(fi));
+        }
+        errorStackLive = true;
+        std::rethrow_exception(error);
+    }
+}
+
+bool Interpreter::flowPull(const std::shared_ptr<FlowState>& st, int line, Value& out) {
+    {
+        std::lock_guard<std::mutex> lk(st->m);
+        switch (st->state) {
+            case FlowState::State::Running:
+                throw RuntimeError(line, "flow '" + st->displayName() +
+                    "' is already running — a flow cannot pull itself");
+            case FlowState::State::Done:
+            case FlowState::State::Closed:
+            case FlowState::State::Failed: {
+                std::string how = st->state == FlowState::State::Done ? "already finished"
+                                : st->state == FlowState::State::Closed ? "already closed"
+                                : "already failed";
+                throw RuntimeError(line, "flow '" + st->displayName() + "' is " + how +
+                    " — a flow is single-use; call " + st->displayName() +
+                    "(...) again for a fresh one");
+            }
+            default: break;
+        }
+    }
+    bool has = false;
+    flowDrive(st, line, false, has, out);
+    return has;
+}
+
+void Interpreter::flowClose(const std::shared_ptr<FlowState>& st, int line) {
+    {
+        std::lock_guard<std::mutex> lk(st->m);
+        switch (st->state) {
+            case FlowState::State::Done:
+            case FlowState::State::Closed:
+            case FlowState::State::Failed:
+                return; // closing a finished flow is a no-op
+            case FlowState::State::Fresh:
+                st->state = FlowState::State::Closed; // body never ran
+                return;
+            case FlowState::State::Running:
+                throw RuntimeError(line, "flow '" + st->displayName() +
+                    "' is running — it cannot close itself");
+            default: break;
+        }
+    }
+    bool has = false;
+    Value out;
+    flowDrive(st, line, true, has, out);
+}
+
+std::exception_ptr Interpreter::flowCloseQuiet(const std::shared_ptr<FlowState>& st, int line) {
+    // A running flow cannot be closed from inside itself; the error
+    // already in flight is the one that matters.
+    {
+        std::lock_guard<std::mutex> lk(st->m);
+        if (st->state == FlowState::State::Running) return nullptr;
+    }
+    try { flowClose(st, line); }
+    catch (...) { return std::current_exception(); }
+    return nullptr;
+}
+
+void Interpreter::shutdownFlows() {
+    // Abandoned suspended flows still get their cleanup: close every
+    // flow that never finished so its defers run before we go.
+    auto registered = flows;
+    flows.clear();
+    for (auto& w : registered) {
+        auto st = w.lock();
+        if (!st) continue;
+        if (auto e = flowCloseQuiet(st, st->callLine)) {
+            try { std::rethrow_exception(e); }
+            catch (const RuntimeError& re) {
+                std::cerr << "flow '" << st->displayName()
+                          << "' cleanup failed: " << re.what() << "\n";
+            } catch (const ErrorSignal& es) {
+                std::cerr << "flow '" << st->displayName()
+                          << "' cleanup failed: " << es.value.toString(false) << "\n";
+            } catch (...) {
+                std::cerr << "flow '" << st->displayName() << "' cleanup failed\n";
+            }
+        }
     }
 }
 
@@ -7945,30 +8884,12 @@ Value Interpreter::call(const Value& calleeIn, std::vector<Value>& argsIn, int l
     }
 }
 
-Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int line) {
-    if (callee.kind == Value::Kind::Native) {
-        // A native that calls back into user code (map/filter/reduce/...)
-        // uses several C++ stack frames per Vela level. Charge extra
-        // depth so callback-routed recursion hits the clean limit
-        // instead of overflowing the real stack (segfault at ~1800).
-        depth += 2;
-        struct NativeDepthGuard { int& d; ~NativeDepthGuard() { d -= 2; } } ndg{depth};
-        try {
-            return callee.native->fn(args);
-        } catch (const RuntimeError& e) {
-        tailPending = false; tailCallee = Value::Nil(); tailArgs.clear();
-        tailReturnTypes.clear(); tailPromises.clear();
-            // Builtins do not know the caller's line; attach it here so
-            // every error points at the line that caused it.
-            if (e.line == 0) throw RuntimeError(line, e.what());
-            throw;
-        }
-    }
-    if (callee.kind != Value::Kind::Func) {
-        throw TypeMismatchError(line, "cannot call a value of type " + typeName(callee) + " (need a function)");
-    }
-
-    auto fn = callee.func;
+// Parameter-shape validation shared by plain calls and flow
+// creation: duplicate names, variadic placement, trailing defaults,
+// arity. Runs no user code, so a flow can check it at call time
+// while staying lazy about defaults/types/needs/body.
+void Interpreter::checkCallableShape(const std::shared_ptr<Function>& fn,
+                                    const std::vector<Value>& args, int line) {
     if (!fn->checked) {
     // A repeated parameter name would silently shadow the earlier one
     for (size_t i = 0; i < fn->params.size(); i++)
@@ -8018,7 +8939,37 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
                                      : required < fn->params.size() ? " to " + std::to_string(fn->params.size()) : "") +
                                     " arguments, got " + std::to_string(args.size()));
     }
+}
 
+Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int line,
+                            bool runFlowBody) {
+    if (callee.kind == Value::Kind::Native) {
+        // A native that calls back into user code (map/filter/reduce/...)
+        // uses several C++ stack frames per Vela level. Charge extra
+        // depth so callback-routed recursion hits the clean limit
+        // instead of overflowing the real stack (segfault at ~1800).
+        depth += 2;
+        struct NativeDepthGuard { int& d; ~NativeDepthGuard() { d -= 2; } } ndg{depth};
+        try {
+            return callee.native->fn(args);
+        } catch (const RuntimeError& e) {
+        tailPending = false; tailCallee = Value::Nil(); tailArgs.clear();
+        tailReturnTypes.clear(); tailPromises.clear();
+            // Builtins do not know the caller's line; attach it here so
+            // every error points at the line that caused it.
+            if (e.line == 0) throw RuntimeError(line, e.what());
+            throw;
+        }
+    }
+    if (callee.kind != Value::Kind::Func) {
+        throw TypeMismatchError(line, "cannot call a value of type " + typeName(callee) + " (need a function)");
+    }
+
+    auto fn = callee.func;
+    if (fn->isFlow && !runFlowBody) return makeFlow(fn, args, line);
+    checkCallableShape(fn, args, line);
+    bool hasVariadic = !fn->params.empty() && fn->params.back().variadic;
+    size_t fixedCount = hasVariadic ? fn->params.size() - 1 : fn->params.size();
     // Depth guard BEFORE default evaluation: f(x := f()) recursed
     // through defaults without ever counting depth and segfaulted.
     DepthGuard guard(depth);
@@ -8039,7 +8990,10 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
         } else if (i < args.size() && i < fixedCount) {
             argVal = args[i];
         } else if (fn->params[i].defaultValue) {
-            argVal = fn->params[i].defaultValue->eval(callEnv, *this);
+            noMustDepth++;
+            try { argVal = fn->params[i].defaultValue->eval(callEnv, *this); }
+            catch (...) { noMustDepth--; throw; }
+            noMustDepth--;
         } else {
             throw RuntimeError(line, "missing argument '" + fn->params[i].name + "'");
         }
@@ -8095,6 +9049,11 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
         }
     } pg{*this, profiling ? (fn->name.empty() ? std::string("<lambda>") : fn->name) : std::string(),
          profiling ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}, profiling};
+    struct NoMustReset {
+        int saved;
+        NoMustReset() : saved(Interpreter::noMustDepth) { Interpreter::noMustDepth = 0; }
+        ~NoMustReset() { Interpreter::noMustDepth = saved; }
+    } noMustReset;
     funcDepth++;
     try {
         funcFiles.push_back(&fn->sourceFile);
@@ -8105,6 +9064,15 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
     } catch (const ReturnSignal& r) {
         returning = false;
         result = r.value;
+    } catch (const FlowCloseSignal&) {
+        // Closing a flow: clean unwind, no error stack, defers already
+        // ran in the blocks this passed through.
+        tailPending = false; tailCallee = Value::Nil(); tailArgs.clear();
+        tailReturnTypes.clear(); tailPromises.clear();
+        returning = false;
+        funcDepth--;
+        callStack.pop_back();
+        throw;
     } catch (const BreakSignal&) {
         tailPending = false; tailCallee = Value::Nil(); tailArgs.clear();
         tailReturnTypes.clear(); tailPromises.clear();
@@ -8175,7 +9143,10 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
             tailPromises.push_back({fn->name, fn->promises, promiseEnv, line});
         return Value::Nil();
     }
-    checkType(result, fn->returnType, line, fn->closure, *this, true);
+    // A flow's type annotation checks every given value (GiveStmt),
+    // not the nil it finishes with; promises are parse-rejected.
+    if (!fn->isFlow)
+        checkType(result, fn->returnType, line, fn->closure, *this, true);
     if (!fn->promises.empty())
         checkPromises({fn->name, fn->promises, promiseEnv, line}, result, *this);
     return result;
@@ -9046,6 +10017,20 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         nf->fn = std::move(f);
         builtins->define(name, Value::Native(nf), true);
     };
+    // Array-or-flow snapshot for the collection builtins that consume
+    // a whole sequence (map/filter/reduce/sum/sorted): a flow is
+    // pulled to the end. any/all pull one at a time instead, so they
+    // can stop (and close) an endless flow early.
+    auto arrOrFlow = [this](const Value& v, const char* what) -> std::vector<Value> {
+        if (v.kind == Value::Kind::Arr) return *v.arr;
+        if (v.kind == Value::Kind::Flow) {
+            std::vector<Value> out;
+            Value item;
+            while (flowPull(v.flow, 0, item)) out.push_back(item);
+            return out;
+        }
+        throw RuntimeError(0, std::string(what) + " expects an array or a flow");
+    };
 
     def("print", [](std::vector<Value>& args) -> Value {
         for (size_t i = 0; i < args.size(); i++) {
@@ -9084,6 +10069,8 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                 throw RuntimeError(0, "len of a scalar tensor — use numel(t) for the total count");
             return Value::Num(static_cast<double>(v.tensor->shape[0]));
         }
+        if (v.kind == Value::Kind::Flow)
+            throw RuntimeError(0, "a flow has no length until it runs — repeat over it, or spread it: len([...flow])");
         throw RuntimeError(0, "len expects a string, array, map, set, range, or tensor");
     });
 
@@ -9355,7 +10342,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Bool(v.map->count(args[1].s) > 0);
     });
 
-    def("sum", [](std::vector<Value>& args) -> Value {
+    def("sum", [this, arrOrFlow](std::vector<Value>& args) -> Value {
         if (!args.empty() && args[0].kind == Value::Kind::Tensor) {
             const TensorData& t = *args[0].tensor;
             if (args.size() == 1) {
@@ -9369,13 +10356,14 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             }
             throw RuntimeError(0, "sum(tensor) or sum(tensor, axis) — example: sum(x, 0)");
         }
-        if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "sum expects an array or a tensor");
+        if (args.size() != 1)
+            throw RuntimeError(0, "sum expects an array, a flow, or a tensor");
+        std::vector<Value> items = arrOrFlow(args[0], "sum");
         bool anyDec = false;
-        for (const auto& v : *args[0].arr) if (v.kind == Value::Kind::Dec) anyDec = true;
+        for (const auto& v : items) if (v.kind == Value::Kind::Dec) anyDec = true;
         if (anyDec) {
             DecVal total{BigInt{}, 0};
-            for (const auto& v : *args[0].arr) {
+            for (const auto& v : items) {
                 DecVal d;
                 if (!toDecimal(v, d)) throw RuntimeError(0, "sum expects an array of numbers");
                 int sc = std::max(total.scale, d.scale);
@@ -9386,7 +10374,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         double total = 0.0;
         bool anyBig = false;
         BigInt bigTotal;
-        for (const auto& v : *args[0].arr) {
+        for (const auto& v : items) {
             if (v.kind == Value::Kind::Big) {
                 if (!anyBig) {
                     bool ok = false;
@@ -9410,10 +10398,10 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Num(total);
     });
 
-    def("map", [this](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "map expects an array and a function");
-        std::vector<Value> snapshot = *args[0].arr;
+    def("map", [this, arrOrFlow](std::vector<Value>& args) -> Value {
+        if (args.size() != 2)
+            throw RuntimeError(0, "map expects an array or flow and a function");
+        std::vector<Value> snapshot = arrOrFlow(args[0], "map");
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         out->reserve(snapshot.size());
         for (auto& v : snapshot) {
@@ -9423,10 +10411,10 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Arr(out);
     });
 
-    def("filter", [this](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "filter expects an array and a function");
-        std::vector<Value> snapshot = *args[0].arr;
+    def("filter", [this, arrOrFlow](std::vector<Value>& args) -> Value {
+        if (args.size() != 2)
+            throw RuntimeError(0, "filter expects an array or flow and a function");
+        std::vector<Value> snapshot = arrOrFlow(args[0], "filter");
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (auto& v : snapshot) {
             std::vector<Value> a{v};
@@ -9435,11 +10423,11 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Arr(out);
     });
 
-    def("reduce", [this](std::vector<Value>& args) -> Value {
-        if (args.size() != 3 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "reduce expects an array, a function, and an initial value");
+    def("reduce", [this, arrOrFlow](std::vector<Value>& args) -> Value {
+        if (args.size() != 3)
+            throw RuntimeError(0, "reduce expects an array or flow, a function, and an initial value");
         Value acc = args[2];
-        std::vector<Value> snapshot = *args[0].arr;
+        std::vector<Value> snapshot = arrOrFlow(args[0], "reduce");
         for (auto& v : snapshot) {
             std::vector<Value> a{acc, v};
             acc = call(args[1], a, 0);
@@ -9639,16 +10627,18 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                 return Value::Bool(args[0].map->count(args[1].s) > 0);
             return Value::Bool(false);
         }
+        if (args[0].kind == Value::Kind::Flow)
+            throw RuntimeError(0, "cannot test membership in a flow without consuming it — repeat over it, or spread it first: contains([...flow], x)");
         // Ranges and tensors answer contains() exactly like `in`.
         if (args[0].kind == Value::Kind::Range || args[0].kind == Value::Kind::Tensor)
             return applyBinary("in", args[1], args[0], 0);
         throw RuntimeError(0, "contains expects an array, string, map, set, range, or tensor");
     });
 
-    def("sorted", [this](std::vector<Value>& args) -> Value {
-        if (args.empty() || args.size() > 2 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "sorted expects an array and an optional compare function");
-        auto out = gcMake<std::vector<Value>>(GcKind::Arr, *args[0].arr);
+    def("sorted", [this, arrOrFlow](std::vector<Value>& args) -> Value {
+        if (args.empty() || args.size() > 2)
+            throw RuntimeError(0, "sorted expects an array or flow and an optional compare function");
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr, arrOrFlow(args[0], "sorted"));
         if (args.size() == 2) {
             Value cmp = args[1];
             auto less = [&](const Value& a, const Value& b) {
@@ -9735,8 +10725,26 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     });
 
     def("any", [this](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "any expects (array, fn)");
+        if (args.size() != 2)
+            throw RuntimeError(0, "any expects (array or flow, fn)");
+        if (args[0].kind == Value::Kind::Flow) {
+            try {
+                Value item;
+                while (flowPull(args[0].flow, 0, item)) {
+                    std::vector<Value> a{item};
+                    if (truthy(call(args[1], a, 0))) {
+                        flowClose(args[0].flow, 0);
+                        return Value::Bool(true);
+                    }
+                }
+            } catch (...) {
+                std::exception_ptr orig = std::current_exception();
+                rethrowWithDefer(orig, flowCloseQuiet(args[0].flow, 0));
+            }
+            return Value::Bool(false);
+        }
+        if (args[0].kind != Value::Kind::Arr)
+            throw RuntimeError(0, "any expects (array or flow, fn)");
         for (auto& v : *args[0].arr) {
             std::vector<Value> a{v};
             if (truthy(call(args[1], a, 0))) return Value::Bool(true);
@@ -9745,8 +10753,26 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     });
 
     def("all", [this](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "all expects (array, fn)");
+        if (args.size() != 2)
+            throw RuntimeError(0, "all expects (array or flow, fn)");
+        if (args[0].kind == Value::Kind::Flow) {
+            try {
+                Value item;
+                while (flowPull(args[0].flow, 0, item)) {
+                    std::vector<Value> a{item};
+                    if (!truthy(call(args[1], a, 0))) {
+                        flowClose(args[0].flow, 0);
+                        return Value::Bool(false);
+                    }
+                }
+            } catch (...) {
+                std::exception_ptr orig = std::current_exception();
+                rethrowWithDefer(orig, flowCloseQuiet(args[0].flow, 0));
+            }
+            return Value::Bool(true);
+        }
+        if (args[0].kind != Value::Kind::Arr)
+            throw RuntimeError(0, "all expects (array or flow, fn)");
         for (auto& v : *args[0].arr) {
             std::vector<Value> a{v};
             if (!truthy(call(args[1], a, 0))) return Value::Bool(false);
@@ -10163,6 +11189,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 case Value::Kind::Func:
                 case Value::Kind::Native:
                     throw RuntimeError(0, "json_stringify: a function has no JSON form — remove it or replace it with data first");
+                case Value::Kind::Flow:
+                    throw RuntimeError(0, "json_stringify: a flow has no JSON form — spread it first: json_stringify([...flow])");
             }
             return "null";
         };
@@ -10984,6 +12012,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("getenv", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "getenv expects a string name");
+        // A NUL byte would silently truncate the name at the C
+        // boundary and read a different variable than asked for.
+        if (args[0].s.empty() || args[0].s.find('=') != std::string::npos ||
+            args[0].s.find('\0') != std::string::npos)
+            throw RuntimeError(0, "getenv expects a variable name (non-empty, without '=' or NUL bytes)");
         const char* v = std::getenv(args[0].s.c_str());
         if (!v) return Value::Nil();
         return Value::Str(v);
@@ -10991,6 +12024,13 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("setenv", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "setenv expects (name, value) strings");
+        // Same truncation guard: never store a shorter name/value
+        // than the caller wrote and pretend it worked.
+        if (args[0].s.empty() || args[0].s.find('=') != std::string::npos ||
+            args[0].s.find('\0') != std::string::npos)
+            throw RuntimeError(0, "setenv expects a variable name (non-empty, without '=' or NUL bytes)");
+        if (args[1].s.find('\0') != std::string::npos)
+            throw RuntimeError(0, "setenv value cannot contain NUL bytes (environment values are plain text)");
 #ifdef _WIN32
         _putenv_s(args[0].s.c_str(), args[1].s.c_str());
 #else
@@ -11856,6 +12896,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         int status = 0;
         {
             std::istringstream hs(head); std::string ver; hs >> ver >> status;
+            if (ver.rfind("HTTP/", 0) != 0 || status < 100 || status > 599) {
+                throw RuntimeError(0, "http_request: " + host +
+                                      " sent a malformed response (bad status line)");
+            }
         }
         auto headers = gcMake<std::map<std::string, Value>>(GcKind::Map);
         bool chunked = false;
@@ -12058,6 +13102,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             size_t headEnd = std::string::npos;
             long long contentLength = -1; // -1: header not parsed yet
             bool badLength = false;
+            bool chunked = false;
             std::chrono::steady_clock::time_point deadline;
         };
         std::vector<Client> clients;
@@ -12074,6 +13119,15 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             if (c.headEnd == std::string::npos) {
                 respond(client, 400, "text/plain; charset=utf-8",
                         "bad request", nullptr, false);
+                finishClient(i);
+                return;
+            }
+            if (c.chunked) {
+                // Chunked request bodies are not decoded here;
+                // say so instead of handing the handler an empty body.
+                respond(client, 501, "text/plain; charset=utf-8",
+                        "chunked request bodies are not supported; send Content-Length",
+                        nullptr, false);
                 finishClient(i);
                 return;
             }
@@ -12152,6 +13206,14 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     auto sit = out.map->find("status");
                     if (sit != out.map->end() && sit->second.kind == Value::Kind::Num)
                         status = (int)sit->second.n;
+                    if (status < 100 || status > 599) {
+                        std::cerr << "http_serve handler error: status "
+                                  << status << " is not a valid HTTP status\n";
+                        respond(client, 500, "text/plain; charset=utf-8",
+                                "internal error", nullptr, headOnly);
+                        finishClient(i);
+                        return;
+                    }
                     auto bit = out.map->find("body");
                     if (bit != out.map->end() && bit->second.kind == Value::Kind::Str)
                         respBody = bit->second.s;
@@ -12198,7 +13260,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                     if (clients.size() < 128)
                         clients.push_back(Client{client, "", std::string::npos,
-                            -1, false, now + std::chrono::seconds(10)});
+                            -1, false, false, now + std::chrono::seconds(10)});
                     else close(client); // shed load rather than grow forever
                 }
             }
@@ -12233,6 +13295,14 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                             std::string name = line.substr(0, colon);
                             for (auto& ch : name)
                                 ch = std::tolower((unsigned char)ch);
+                            if (name == "transfer-encoding") {
+                                std::string v = line.substr(colon + 1);
+                                for (auto& ch : v)
+                                    ch = std::tolower((unsigned char)ch);
+                                if (v.find("chunked") != std::string::npos)
+                                    c.chunked = true;
+                                continue;
+                            }
                             if (name != "content-length") continue;
                             std::string value = line.substr(colon + 1);
                             size_t b = value.find_first_not_of(" \t");
@@ -12248,7 +13318,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     }
                 }
                 bool complete = c.headEnd != std::string::npos &&
-                    (c.badLength || c.contentLength > 16 * 1024 * 1024 ||
+                    (c.chunked || c.badLength || c.contentLength > 16 * 1024 * 1024 ||
                      (long long)(c.raw.size() - c.headEnd - 4) >= c.contentLength);
                 if (complete || eof) {
                     dispatch((size_t)i);
@@ -13281,6 +14351,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     // data races on interpreter state by construction. yield_task and
     // blocking channel operations hand the turn to the next task.
     def("spawn_task", [this](std::vector<Value>& args) -> Value {
+        if (g_currentFlow)
+            throw RuntimeError(0, "spawn_task inside a flow is not supported — spawn the task outside and give its results");
         if (args.empty() || (args[0].kind != Value::Kind::Func && args[0].kind != Value::Kind::Native))
             throw RuntimeError(0, "spawn_task expects a function, then its arguments");
         auto st = std::make_shared<TaskState>();
@@ -13335,6 +14407,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Num(id);
     });
     def("yield_task", [this](std::vector<Value>&) -> Value {
+        if (g_currentFlow)
+            throw RuntimeError(0, "yield_task inside a flow is not supported — give a value to hand control back instead");
         // Find current task by turn token (only the turn holder runs).
         int id = taskTurn;
         if (id < 0) throw RuntimeError(0, "yield_task only works inside a spawned task");
@@ -13355,6 +14429,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Nil();
     });
     def("run_tasks", [this](std::vector<Value>&) -> Value {
+        if (g_currentFlow)
+            throw RuntimeError(0, "run_tasks inside a flow is not supported — run tasks outside the flow");
         if (taskTurn >= 0) throw RuntimeError(0, "run_tasks cannot be called from inside a task");
         {
             std::lock_guard<std::mutex> lk(*taskMutex);
@@ -13426,6 +14502,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     // Wake one blocked task (called with taskMutex held by caller paths
     // that then notify). Returns true if a task was unblocked.
     def("chan_send", [this, chanOf](std::vector<Value>& args) -> Value {
+        if (g_currentFlow)
+            throw RuntimeError(0, "chan_send inside a flow is not supported — give values to the consumer instead");
         if (args.size() != 2) throw RuntimeError(0, "chan_send expects a channel and a value");
         auto cs = chanOf(args[0], "chan_send");
         int id = taskTurn;
@@ -13456,6 +14534,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Nil();
     });
     def("chan_recv", [this, chanOf](std::vector<Value>& args) -> Value {
+        if (g_currentFlow)
+            throw RuntimeError(0, "chan_recv inside a flow is not supported — receive outside and pass values in");
         if (args.size() != 1) throw RuntimeError(0, "chan_recv expects a channel");
         auto cs = chanOf(args[0], "chan_recv");
         int id = taskTurn;
@@ -13833,6 +14913,7 @@ private:
     std::vector<Token> toks;
     size_t pos = 0;
     int desCounter = 0;
+    int pendingTypeGt = 0; // extra '>' owed by a '>>' in arr<arr<num>>
     // Enums declared earlier in this file: name -> (variant, arity) in
     // declaration order. Lets `vela check` judge exhaustiveness without
     // running the program. Sequential and scope-naive by design: a
@@ -13930,13 +15011,90 @@ private:
         return advance();
     }
 
-    std::string typeName() {
-        Token t = expect(Tok::Ident, "expected type name");
-        return t.lexeme;
+    // Type annotations, stored as one canonical string:
+    //   num  str  Point  Shape.Circle        plain names
+    //   arr<num>  map<str, num>  set<str>    element / value / member type
+    //   num?                                 num or nil
+    //   num | str                            either one
+    // Nesting composes: map<str, arr<num?>>, arr<num | str>,
+    // arr<arr<num>>. checkType (above) is the matching half; it parses
+    // this same grammar back out of the stored string.
+    bool matchTypeGt() {
+        if (pendingTypeGt > 0) { pendingTypeGt--; return true; }
+        if (match(Tok::Gt)) return true;
+        // arr<arr<num>> lexes the closing pair as one '>>' shift token:
+        // spend half now, owe the other half to the outer <...>.
+        if (match(Tok::Shr)) { pendingTypeGt++; return true; }
+        return false;
+    }
+    std::string parseTypeAnnotation(const std::string& what) {
+        std::string first = parseTypePostfix(what);
+        if (check(Tok::PipeOp))
+            throw ParseError(peek().line,
+                "in a type annotation write a single '|' for either-or "
+                "(num | str), not '|>' — |> is the pipe operator");
+        if (!check(Tok::Pipe)) return first;
+        std::string out = first;
+        while (match(Tok::Pipe)) out += " | " + parseTypePostfix(what);
+        return out;
+    }
+    std::string parseTypePostfix(const std::string& what) {
+        std::string base = parseTypePrimary(what);
+        bool optional = false;
+        while (match(Tok::Question)) optional = true; // num?? means num?
+        return optional ? base + "?" : base;
+    }
+    std::string parseTypePrimary(const std::string& what) {
+        DepthGuard guard(exprDepth, 2048, peek().line);
+        if (match(Tok::Nil)) return "nil";
+        Token name = expect(Tok::Ident, what +
+            " — examples: num, str, arr<num>, map<str, num>, num?, num | str");
+        std::string base = name.lexeme;
+        if (match(Tok::Dot)) { // qualified enum variant: Shape.Circle
+            base += "." + expect(Tok::Ident,
+                "expected variant name after '.' in type — example: Shape.Circle").lexeme;
+            if (check(Tok::Lt))
+                throw ParseError(peek().line,
+                    "bad type annotation: only arr, map and set take "
+                    "<...> after the name, not '" + base + "'");
+            return base;
+        }
+        if (!match(Tok::Lt)) return base;
+        if (base != "arr" && base != "array" && base != "map" && base != "set")
+            throw ParseError(name.line,
+                "bad type annotation: only arr, map and set take <...> "
+                "after the name, not '" + base +
+                "' — examples: arr<num>, map<str, num>, set<str>");
+        std::vector<std::string> args;
+        args.push_back(parseTypeAnnotation("expected a type inside <...>"));
+        while (match(Tok::Comma))
+            args.push_back(parseTypeAnnotation("expected a type inside <...>"));
+        if (!matchTypeGt())
+            throw ParseError(peek().line,
+                "expected '>' to close the type annotation — example: arr<num>");
+        size_t want = base == "map" ? 2 : 1;
+        if (args.size() != want)
+            throw ParseError(name.line,
+                base == "map"
+                    ? "bad type annotation: map takes two types, key and "
+                      "value — write map<str, num>"
+                    : "bad type annotation: '" + base + "' takes one type "
+                      "inside <...> — write " + base + "<num>");
+        if (base == "map" && args[0] != "str" && args[0] != "any")
+            throw ParseError(name.line,
+                "bad type annotation: map keys are always str in Vela — "
+                "write map<str, " + args[1] + ">");
+        std::string out = base + "<";
+        for (size_t i = 0; i < args.size(); i++) {
+            if (i) out += ", ";
+            out += args[i];
+        }
+        return out + ">";
     }
 
     // Contextual keywords: needs / promises / always / check / failed /
-    // done / answer are ordinary identifiers everywhere except the one
+    // done / answer / flow / give are ordinary identifiers everywhere
+    // except the one
     // place each is expected, so existing programs may use them as
     // variable, parameter, and field names.
     bool peekIdent(const char* word, size_t off = 0) const {
@@ -14091,6 +15249,73 @@ private:
             }
             return std::make_shared<DeferStmt>(body, l, kind);
         }
+        // flow name(params) [: type] [needs ...] { body } — a lazy
+        // generator. Only this exact shape is a flow declaration, so
+        // `flow := 1;`, `flow()` calls, and a variable named flow keep
+        // working. The type, when written, checks every given value.
+        if (peekIdent("flow") && peek(1).type == Tok::Ident &&
+            peek(2).type == Tok::LParen) {
+            int l = advance().line; // flow
+            Token name = advance();
+            advance(); // (
+            std::vector<Param> params;
+            if (!check(Tok::RParen)) {
+                do {
+                    Param prm;
+                    if (match(Tok::DotDotDot)) prm.variadic = true;
+                    prm.name = expect(Tok::Ident, "expected parameter name in flow").lexeme;
+                    if (match(Tok::Colon))
+                        prm.type = parseTypeAnnotation("expected parameter type in flow");
+                    if (match(Tok::Define)) prm.defaultValue = expression();
+                    params.push_back(std::move(prm));
+                } while (match(Tok::Comma) && !check(Tok::RParen));
+            }
+            expect(Tok::RParen, "expected ')' after flow parameters — example: flow count(n) { give n; }");
+            std::string rt = "any";
+            if (match(Tok::Colon))
+                rt = parseTypeAnnotation("expected the type every give must match, e.g. flow count(n) : num { give n; }");
+            std::vector<ContractClause> needs, promises;
+            parseContracts(needs, promises);
+            if (!promises.empty())
+                throw ParseError(l,
+                    "a flow cannot have promises — it gives many values, "
+                    "not one answer; use needs for the caller's side, or a "
+                    ": type after the parameters to check every give");
+            if (!check(Tok::LBrace))
+                throw ParseError(peek().line,
+                    "expected '{' to start the flow body — example: "
+                    "flow count(n) { repeat i from 1 through n { give i; } }");
+            auto body = block();
+            match(Tok::Semi);
+            auto decl = std::make_shared<FuncDeclStmt>(
+                name.lexeme, std::move(params), std::move(rt), body, l);
+            decl->isFlow = true;
+            decl->needs = std::move(needs);
+            return decl;
+        }
+        // give expr; — only when a value follows. `give := 1;`,
+        // `give <- 2;`, `give()`, `give.x`, and `give[0]` stay
+        // ordinary uses of a variable named give.
+        if (peekIdent("give")) {
+            Tok after = peek(1).type;
+            bool startsValue =
+                after == Tok::Number || after == Tok::String ||
+                after == Tok::Ident || after == Tok::True ||
+                after == Tok::False || after == Tok::Nil ||
+                after == Tok::Minus || after == Tok::Bang ||
+                after == Tok::Tilde || after == Tok::LBracket ||
+                after == Tok::MapOpen || after == Tok::SetOpen ||
+                after == Tok::New || after == Tok::Match;
+            if (startsValue) {
+                int l = advance().line;
+                ExprPtr v = expression();
+                expect(Tok::Semi, "expected ';' after give value — example: give i;");
+                return std::make_shared<GiveStmt>(v, l);
+            }
+            if (after == Tok::Semi)
+                throw ParseError(peek().line,
+                    "give needs a value — example: give i; (give nil; to hand out nil)");
+        }
         // check "name" { ... } — only this exact shape is a check
         // block; check(...) calls and a variable named check are
         // untouched.
@@ -14147,7 +15372,7 @@ private:
                 if (check(Tok::Colon) || check(Tok::Define)) {
                     std::string ftype = "any";
                     if (match(Tok::Colon))
-                        ftype = expect(Tok::Ident, "expected field type").lexeme;
+                        ftype = parseTypeAnnotation("expected field type");
                     fields.push_back({fname.lexeme, ftype});
                     if (match(Tok::Define))
                         defaults.push_back({fname.lexeme, expression()});
@@ -14165,14 +15390,14 @@ private:
                         Param p;
                         if (match(Tok::DotDotDot)) p.variadic = true;
                         p.name = expect(Tok::Ident, "expected param").lexeme;
-                        if (match(Tok::Colon)) p.type = expect(Tok::Ident, "type").lexeme;
+                        if (match(Tok::Colon)) p.type = parseTypeAnnotation("expected parameter type");
                         if (match(Tok::Define)) p.defaultValue = expression();
                         params.push_back(std::move(p));
                     } while (match(Tok::Comma) && !check(Tok::RParen));
                 }
                 expect(Tok::RParen, "expected ')' after method params");
                 std::string retType = "any";
-                if (match(Tok::Colon)) retType = expect(Tok::Ident, "expected return type").lexeme;
+                if (match(Tok::Colon)) retType = parseTypeAnnotation("expected return type");
                 std::vector<ContractClause> mNeeds, mPromises;
                 parseContracts(mNeeds, mPromises);
                 expect(Tok::DefineFunc, "expected '==>' after method params");
@@ -14220,13 +15445,13 @@ private:
                         Param prm;
                         if (match(Tok::DotDotDot)) prm.variadic = true;
                         prm.name = expect(Tok::Ident, "expected param name").lexeme;
-                        if (match(Tok::Colon)) prm.type = expect(Tok::Ident, "expected type").lexeme;
+                        if (match(Tok::Colon)) prm.type = parseTypeAnnotation("expected parameter type");
                         if (match(Tok::Define)) prm.defaultValue = expression();
                         sig.params.push_back(std::move(prm));
                     } while (match(Tok::Comma) && !check(Tok::RParen));
                 }
                 expect(Tok::RParen, "expected ')' after trait method params");
-                if (match(Tok::Colon)) sig.returnType = expect(Tok::Ident, "expected return type").lexeme;
+                if (match(Tok::Colon)) sig.returnType = parseTypeAnnotation("expected return type");
                 std::vector<ContractClause> tNeeds, tPromises;
                 parseContracts(tNeeds, tPromises);
                 if ((!tNeeds.empty() || !tPromises.empty()) && !check(Tok::DefineFunc))
@@ -14284,14 +15509,14 @@ private:
                         Param p;
                         if (match(Tok::DotDotDot)) p.variadic = true;
                         p.name = expect(Tok::Ident, "expected param").lexeme;
-                        if (match(Tok::Colon)) p.type = expect(Tok::Ident, "type").lexeme;
+                        if (match(Tok::Colon)) p.type = parseTypeAnnotation("expected parameter type");
                         if (match(Tok::Define)) p.defaultValue = expression();
                         params.push_back(std::move(p));
                     } while (match(Tok::Comma) && !check(Tok::RParen));
                 }
                 expect(Tok::RParen, "expected ')'");
                 std::string retType = "any";
-                if (match(Tok::Colon)) retType = expect(Tok::Ident, "expected return type").lexeme;
+                if (match(Tok::Colon)) retType = parseTypeAnnotation("expected return type");
                 std::vector<ContractClause> mNeeds, mPromises;
                 parseContracts(mNeeds, mPromises);
                 expect(Tok::DefineFunc, "expected '==>' after method params");
@@ -14400,8 +15625,7 @@ private:
                 p.variadic = variadic;
                 if (check(Tok::Colon)) {
                     advance();
-                    if (!check(Tok::Ident)) { ok = false; break; }
-                    p.type = advance().lexeme;
+                    p.type = parseTypeAnnotation("expected parameter type");
                 }
                 if (check(Tok::Define)) {
                     advance();
@@ -14418,8 +15642,7 @@ private:
         std::string rt = "any";
         if (check(Tok::Colon)) {
             advance();
-            if (!check(Tok::Ident)) { pos = save; return nullptr; }
-            rt = advance().lexeme;
+            rt = parseTypeAnnotation("expected return type");
         }
         std::vector<ContractClause> needs, promises;
         parseContracts(needs, promises);
@@ -14600,8 +15823,15 @@ private:
                 hasIndex = true;
             } else if (check(Tok::Dot)) {
                 advance();
-                Token fname = expect(Tok::Ident, "expected field name");
-                target = std::make_shared<FieldExpr>(target, fname.lexeme, false, name.line);
+                // flow.next() at statement start reaches here first.
+                std::string fname;
+                if (check(Tok::Skip) && peek().lexeme == "next") {
+                    advance();
+                    fname = "next";
+                } else {
+                    fname = expect(Tok::Ident, "expected field name").lexeme;
+                }
+                target = std::make_shared<FieldExpr>(target, fname, false, name.line);
                 hasIndex = true;
             } else break;
         }
@@ -14609,8 +15839,7 @@ private:
         std::string type = "any";
         if (!hasIndex && check(Tok::Colon)) {
             advance();
-            if (!check(Tok::Ident)) { pos = save; return nullptr; }
-            type = advance().lexeme;
+            type = parseTypeAnnotation("expected type after ':'");
         }
 
         if (check(Tok::Define) || check(Tok::Bind)) {
@@ -15014,6 +16243,25 @@ private:
             ExprPtr e = unary();
             return std::make_shared<UnaryExpr>(op.lexeme, e, op.line);
         }
+        // must expr — Result propagation. Contextual, like needs /
+        // always: only `must` directly before a value-starting token
+        // is the operator, so must := 5, must(x), must[0], must + 1 and
+        // print(must) all keep meaning the user's own must. The operand
+        // is a postfix chain (must f(), must r, must results[0],
+        // must must f()); operators after it stay outside:
+        // must f() + 1 is (must f()) + 1.
+        if (peekIdent("must")) {
+            Tok next = peek(1).type;
+            if (next == Tok::Ident || next == Tok::New || next == Tok::Match ||
+                next == Tok::MapOpen || next == Tok::SetOpen ||
+                next == Tok::String || next == Tok::Number ||
+                next == Tok::True || next == Tok::False || next == Tok::Nil) {
+                int l = advance().line;
+                // must must f() unwraps a double-wrapped result.
+                ExprPtr operand = peekIdent("must") ? unary() : postfix();
+                return std::make_shared<MustExpr>(operand, l);
+            }
+        }
         return power();
     }
 
@@ -15061,12 +16309,24 @@ private:
                 }
             } else if (check(Tok::Dot)) {
                 int l = advance().line;
-                Token name = expect(Tok::Ident, "expected field name after '.'");
-                e = std::make_shared<FieldExpr>(e, name.lexeme, false, l);
+                // `next` is the skip keyword, but after a dot it is a
+                // field name: flow.next() pulls one value.
+                if (check(Tok::Skip) && peek().lexeme == "next") {
+                    advance();
+                    e = std::make_shared<FieldExpr>(e, "next", false, l);
+                } else {
+                    Token name = expect(Tok::Ident, "expected field name after '.'");
+                    e = std::make_shared<FieldExpr>(e, name.lexeme, false, l);
+                }
             } else if (check(Tok::OptDot)) {
                 int l = advance().line;
-                Token name = expect(Tok::Ident, "expected field name after '?.'");
-                e = std::make_shared<FieldExpr>(e, name.lexeme, true, l);
+                if (check(Tok::Skip) && peek().lexeme == "next") {
+                    advance();
+                    e = std::make_shared<FieldExpr>(e, "next", true, l);
+                } else {
+                    Token name = expect(Tok::Ident, "expected field name after '?.'");
+                    e = std::make_shared<FieldExpr>(e, name.lexeme, true, l);
+                }
             } else if (check(Tok::LParen)) {
                 int l = advance().line;
                 std::vector<CallArg> args;
@@ -15369,8 +16629,7 @@ private:
                     p.variadic = variadic;
                     if (check(Tok::Colon)) {
                         advance();
-                        if (!check(Tok::Ident)) { ok = false; break; }
-                        p.type = advance().lexeme;
+                        p.type = parseTypeAnnotation("expected parameter type");
                     }
                     if (check(Tok::Define)) {
                         advance();
@@ -15385,12 +16644,34 @@ private:
                 advance();
                 std::string rt = "any";
                 bool hasRt = false;
-                if (check(Tok::Colon) && peek(1).type == Tok::Ident &&
-                    (peek(2).type == Tok::DefineFunc || peekIdent("needs", 2) ||
-                     peekIdent("promises", 2))) {
-                    advance();
-                    rt = advance().lexeme;
-                    hasRt = true;
+                if (check(Tok::Colon)) {
+                    size_t rtSave = pos;
+                    int gtSave = pendingTypeGt;
+                    try {
+                        advance(); // ':'
+                        std::string cand = parseTypeAnnotation("expected return type");
+                        if (check(Tok::DefineFunc) || peekIdent("needs") ||
+                            peekIdent("promises")) {
+                            rt = cand;
+                            hasRt = true;
+                        } else {
+                            pos = rtSave;
+                            pendingTypeGt = gtSave;
+                        }
+                    } catch (const ParseError&) {
+                        // Not a lambda annotation after all (a ternary
+                        // branch, a comparison) — unless a ==> ahead
+                        // says this really was a lambda with a bad type.
+                        bool arrowAhead = false;
+                        for (size_t i = rtSave; i < toks.size(); i++) {
+                            if (toks[i].type == Tok::DefineFunc) { arrowAhead = true; break; }
+                            if (toks[i].type == Tok::Semi || toks[i].type == Tok::RBrace ||
+                                toks[i].type == Tok::Eof) break;
+                        }
+                        if (arrowAhead) throw;
+                        pos = rtSave;
+                        pendingTypeGt = gtSave;
+                    }
                 }
                 std::vector<ContractClause> needs, promises;
                 if (check(Tok::DefineFunc) || peekIdent("needs") || peekIdent("promises"))
@@ -16283,6 +17564,14 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
     }
     if (!mainPath.empty()) I.loadingModules.insert(mainPath);
     g_activeInterp = &I;
+    auto printProfile = [&]() {
+        if (!g_profile) return;
+        std::vector<std::pair<std::string, std::pair<long long, double>>> rows(I.profile.begin(), I.profile.end());
+        std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.second.second > b.second.second; });
+        std::cerr << "\nprofile (function, calls, seconds):\n";
+        for (auto& r : rows)
+            std::cerr << "  " << r.first << "  " << r.second.first << "  " << r.second.second << "\n";
+    };
     try {
         Lexer lex(srcClean);
         std::vector<Token> toks = lex.scan();
@@ -16298,13 +17587,7 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
         } else {
             I.run(prog);
         }
-        if (g_profile) {
-            std::vector<std::pair<std::string, std::pair<long long, double>>> rows(I.profile.begin(), I.profile.end());
-            std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.second.second > b.second.second; });
-            std::cerr << "\nprofile (function, calls, seconds):\n";
-            for (auto& r : rows)
-                std::cerr << "  " << r.first << "  " << r.second.first << "  " << r.second.second << "\n";
-        }
+        printProfile();
         g_activeInterp = nullptr;
         // A failed check block is a failed run, even though the
         // program itself finished cleanly.
@@ -16317,10 +17600,13 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
         reportError("parse error", e.line, e.what());
     } catch (const RuntimeError& e) {
         reportError("runtime error", e.line, e.what());
+        printProfile();
     } catch (const ErrorSignal& e) {
         reportError("thrown error", e.line, e.value.toString(false));
+        printProfile();
     } catch (const std::exception& e) {
         reportError("error", 0, e.what());
+        printProfile();
     }
     g_activeInterp = nullptr;
     return 1;
@@ -16549,6 +17835,77 @@ static std::string formatLineSpacing(const std::string& t) {
             i++; continue;
         }
         if (code.compare(i, 3, "...") == 0) { out += "..."; i += 3; continue; }
+        // Richer type annotations keep their tight spelling:
+        // arr<num>, map<str, num>, arr<arr<num>>, num | str. Without
+        // this, '<' / '>' read as comparison operators and fmt would
+        // space them out. Only after an annotation ':' on this line,
+        // only for arr/array/map/set, and only when the <...> really
+        // holds types and ends where an annotation can end — a real
+        // comparison (arr < num > other) is left alone.
+        auto annotationColon = [&]() {
+            size_t colon = out.rfind(':');
+            if (colon == std::string::npos) return false;
+            if (colon + 1 < out.size() && out[colon + 1] == '=') return false; // :=
+            return out.find(';', colon) == std::string::npos;
+        };
+        if (c == '<' && annotationColon() &&
+            (lastWord() == "arr" || lastWord() == "array" ||
+             lastWord() == "map" || lastWord() == "set")) {
+            int depth = 0;
+            size_t j = i;
+            bool typeChars = true, sawIdent = false;
+            for (; j < code.size(); j++) {
+                char d = code[j];
+                if (std::isalnum((unsigned char)d) || d == '_') { sawIdent = true; continue; }
+                if (d == ' ' || d == '\t' || d == ',' || d == '?' || d == '|' || d == '.') continue;
+                if (d == '<') { depth++; continue; }
+                if (d == '>') { if (--depth == 0) { j++; break; } continue; }
+                typeChars = false; break;
+            }
+            bool endsWell = false;
+            if (typeChars && sawIdent && depth == 0) {
+                size_t k = j;
+                while (k < code.size() && (code[k] == ' ' || code[k] == '\t')) k++;
+                if (k >= code.size()) endsWell = true;
+                else if (code[k] == ',' || code[k] == ')' || code[k] == ']' ||
+                         code[k] == '}' || code[k] == '?' || code[k] == '|')
+                    endsWell = true;
+                else if (code.compare(k, 2, ":=") == 0 ||
+                         code.compare(k, 3, "==>") == 0)
+                    endsWell = true;
+                else if (code.compare(k, 6, "needs ") == 0 ||
+                         code.compare(k, 9, "promises ") == 0 ||
+                         code.compare(k, 7, "always ") == 0)
+                    endsWell = true;
+            }
+            if (endsWell) {
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                for (size_t m = i; m < j; m++) {
+                    char d = code[m];
+                    if (d == ' ' || d == '\t') continue;
+                    if (d == ',') { out += ", "; continue; }
+                    if (d == '|') { out += " | "; continue; }
+                    out += d;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Union annotations space their single '|': num | str.
+        if (c == '|' && i + 1 < code.size() && code[i + 1] != '|' &&
+            code[i + 1] != '>' && annotationColon() &&
+            (std::isalnum((unsigned char)lastNonSpace()) ||
+             lastNonSpace() == '?' || lastNonSpace() == '>')) {
+            size_t k = i + 1;
+            while (k < code.size() && (code[k] == ' ' || code[k] == '\t')) k++;
+            if (k < code.size() &&
+                (std::isalpha((unsigned char)code[k]) || code[k] == '_')) {
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                out += " | ";
+                i = k;
+                continue;
+            }
+        }
         bool matched = false;
         for (const char* op : ops) {
             size_t n = std::strlen(op);
@@ -16593,8 +17950,8 @@ static std::string formatLineSpacing(const std::string& t) {
             if (c == '}' &&
                 ((kind == 'B' &&
                   (prev == ';' || prev == ',' || prev == '{' || prev == '"' ||
-                   prev == '}' || std::isalnum((unsigned char)prev) ||
-                   prev == '_')) ||
+                   prev == '}' || prev == '?' || prev == '>' ||
+                   std::isalnum((unsigned char)prev) || prev == '_')) ||
                  (kind == 0 && (prev == ';' || prev == ','))))
                 out += ' ';
             out += c; i++; continue;
@@ -16882,11 +18239,43 @@ static int buildApp(int argc, char** argv) {
                      "vela build app.vel --name MyApp [--icon icon.png]\n";
         return 1;
     }
+    {
+        struct stat ast;
+        if (::stat(appPath.c_str(), &ast) == 0 && S_ISDIR(ast.st_mode)) {
+            std::cerr << "error: " << appPath << " is a folder, not a program file\n";
+            return 1;
+        }
+    }
     bool ok = false;
     std::string mainSrc = readWholeFile(appPath, ok);
     if (!ok) {
         std::cerr << "error: cannot open " << appPath << "\n";
         return 1;
+    }
+    if (!name.empty()) {
+        // --name names the app (and the default output file); it is
+        // not a path. Use -o for a path. Control characters would
+        // also break/inject lines into the .desktop file.
+        bool badName = name == "." || name == "..";
+        for (unsigned char c : name)
+            if (c == '/' || c == '\\' || c < 0x20 || c == 0x7f) badName = true;
+        if (badName) {
+            std::cerr << "error: --name '" << name
+                      << "' must be a plain app name (no slashes or "
+                         "control characters) — use -o <path> for a path\n";
+            return 1;
+        }
+    }
+    if (!icon.empty()) {
+        // Validate the icon up front: a missing icon must not leave
+        // a half-finished build behind after printing "built".
+        bool iconOk = false;
+        readWholeFile(icon, iconOk);
+        struct stat ist;
+        if (!iconOk || (::stat(icon.c_str(), &ist) == 0 && S_ISDIR(ist.st_mode))) {
+            std::cerr << "error: cannot open icon " << icon << "\n";
+            return 1;
+        }
     }
     if (name.empty()) {
         std::string base = appPath;
@@ -17511,7 +18900,7 @@ static int runLsp() {
             caps.set("hoverProvider", LspJson::boolean(true));
             LspJson serverInfo = LspJson::object();
             serverInfo.set("name", LspJson::str("vela lsp"));
-            serverInfo.set("version", LspJson::str("1.3.1"));
+            serverInfo.set("version", LspJson::str("1.4.0"));
             LspJson result = LspJson::object();
             result.set("capabilities", caps);
             result.set("serverInfo", serverInfo);
@@ -17567,9 +18956,9 @@ static int runLsp() {
             }
             std::string text = docs.count(uri) ? docs[uri] : "";
             auto lines = lspLines(text);
-            if (lineNo < (int)lines.size())
+            if (lineNo >= 0 && lineNo < (int)lines.size())
                 prefixLine = lines[lineNo].substr(
-                    0, std::min(character, (int)lines[lineNo].size()));
+                    0, std::max(0, std::min(character, (int)lines[lineNo].size())));
             auto addItem = [&](const std::string& label, int kind,
                                const std::string& detail) {
                 LspJson item = LspJson::object();
@@ -17630,6 +19019,7 @@ static int runLsp() {
                     "throw", "try", "catch", "record", "new", "match",
                     "import", "as", "enum", "defer", "by", "until",
                     "needs", "promises", "always", "check", "answer",
+                    "flow", "give", "must",
                     "unless", "trait", "impl", "for", "draw", "true",
                     "false", "nil", "and", "or", "not", nullptr};
                 for (int i = 0; keywords[i]; i++)
@@ -17713,9 +19103,9 @@ static int runLsp() {
             std::string text = docs.count(uri) ? docs[uri] : "";
             auto lines = lspLines(text);
             std::string word;
-            if (lineNo < (int)lines.size()) {
+            if (lineNo >= 0 && lineNo < (int)lines.size()) {
                 const std::string& line = lines[lineNo];
-                int start = std::min(character, (int)line.size());
+                int start = std::max(0, std::min(character, (int)line.size()));
                 while (start > 0 &&
                        (std::isalnum((unsigned char)line[start - 1]) ||
                         line[start - 1] == '_')) start--;
@@ -17796,6 +19186,9 @@ int main(int argc, char** argv) {
     if (argc >= 2) {
         std::string verb = argv[1];
         auto readFile = [](const std::string& p, std::string& out) -> bool {
+            struct stat rst;
+            if (::stat(p.c_str(), &rst) == 0 && S_ISDIR(rst.st_mode))
+                return false; // a folder is not a program file
             std::ifstream in(p);
             if (!in) return false;
             std::stringstream ss; ss << in.rdbuf(); out = ss.str(); return true;
@@ -17804,14 +19197,18 @@ int main(int argc, char** argv) {
             std::string file;
             for (int i = 2; i < argc; i++) {
                 std::string a = argv[i];
-                if (a == "--break" && i + 1 < argc) {
-                    int n = std::atoi(argv[++i]);
-                    if (n <= 0) { std::cerr << "error: --break needs a line number above 0\n"; return 1; }
-                    g_debugBreaks.insert(n);
-                } else if (a.rfind("--break=", 0) == 0) {
-                    int n = std::atoi(a.c_str() + 8);
-                    if (n <= 0) { std::cerr << "error: --break needs a line number above 0\n"; return 1; }
-                    g_debugBreaks.insert(n);
+                if (a == "--break" || a.rfind("--break=", 0) == 0) {
+                    std::string numText;
+                    if (a == "--break") {
+                        if (i + 1 >= argc) { std::cerr << "error: --break needs a line number above 0\n"; return 1; }
+                        numText = argv[++i];
+                    } else numText = a.substr(8);
+                    char* endp = nullptr;
+                    long n = std::strtol(numText.c_str(), &endp, 10);
+                    if (!endp || *endp != '\0' || n <= 0 || n > 100000000) {
+                        std::cerr << "error: --break needs a line number above 0\n"; return 1;
+                    }
+                    g_debugBreaks.insert((int)n);
                 }
                 else if (file.empty()) file = a;
                 else g_programArgs.push_back(a);
@@ -17827,13 +19224,23 @@ int main(int argc, char** argv) {
             return runSource(src, false, dir, file);
         }
         if (verb == "build") return buildApp(argc, argv);
-        if (verb == "lsp") return runLsp();
+        if (verb == "lsp") {
+            if (argc > 2) {
+                std::cerr << "error: vela lsp takes no arguments (it speaks LSP on stdin/stdout)\n";
+                return 1;
+            }
+            return runLsp();
+        }
         if (verb == "fmt") {
             bool checkOnly = false;
             std::vector<std::string> files;
             for (int i = 2; i < argc; i++) {
                 std::string a = argv[i];
                 if (a == "--check") checkOnly = true;
+                else if (a.size() > 1 && a[0] == '-') {
+                    std::cerr << "error: unknown option '" << a
+                              << "' for vela fmt (only --check)\n"; return 1;
+                }
                 else files.push_back(a);
             }
             if (files.empty()) { std::cerr << "error: vela fmt needs a file: vela fmt program.vel [--check]\n"; return 1; }
@@ -17860,10 +19267,21 @@ int main(int argc, char** argv) {
                     if (formatted != src) { std::cout << "needs formatting: " << f << "\n"; bad++; }
                     else std::cout << "ok " << f << "\n";
                 } else if (formatted != src) {
+                    // Format through a symlink: renaming over the link
+                    // would replace it with a plain file and leave the
+                    // real target unformatted.
+                    std::string target = f;
+                    {
+                        struct stat lst;
+                        if (::lstat(f.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+                            char resolved[PATH_MAX];
+                            if (realpath(f.c_str(), resolved)) target = resolved;
+                        }
+                    }
                     // TOOL-07: write a temp file beside the target,
                     // check it, then rename over — an interruption
                     // or full disk never truncates the source.
-                    std::string tmp = f + ".vela-fmt-tmp-" +
+                    std::string tmp = target + ".vela-fmt-tmp-" +
                                       std::to_string((long long)::getpid());
                     bool wrote = false;
                     {
@@ -17873,9 +19291,9 @@ int main(int argc, char** argv) {
                         wrote = out.good();
                     }
                     struct stat st;
-                    if (wrote && ::stat(f.c_str(), &st) == 0)
+                    if (wrote && ::stat(target.c_str(), &st) == 0)
                         ::chmod(tmp.c_str(), st.st_mode & 0777);
-                    if (!wrote || std::rename(tmp.c_str(), f.c_str()) != 0) {
+                    if (!wrote || std::rename(tmp.c_str(), target.c_str()) != 0) {
                         std::remove(tmp.c_str());
                         std::cerr << "error: could not write " << f << "\n";
                         bad++; continue;
@@ -17893,6 +19311,18 @@ int main(int argc, char** argv) {
             // so you give the address (a git repo or a .zip/.tar.gz
             // file). vela.lock records exactly what was fetched.
             std::string sub = argc >= 3 ? argv[2] : "";
+            {
+                int maxArgs = -1;
+                if (sub == "list") maxArgs = 3;
+                else if (sub == "init" || sub == "search" ||
+                         sub == "remove" || sub == "update") maxArgs = 4;
+                else if (sub == "add") maxArgs = 5;
+                if (maxArgs >= 0 && argc > maxArgs) {
+                    std::cerr << "error: unexpected argument '" << argv[maxArgs]
+                              << "' for vela pkg " << sub << "\n";
+                    return 1;
+                }
+            }
             auto shellQuote = [](const std::string& s) {
                 std::string out = "'";
                 for (char c : s) {
@@ -18131,6 +19561,14 @@ int main(int argc, char** argv) {
                                          "refusing; use https:// or git@\n";
                             return 1;
                         }
+                        if (kv.second.source.find("::") != std::string::npos ||
+                            (!kv.second.source.empty() &&
+                             kv.second.source[0] == '-')) {
+                            std::cerr << "error: registry source for "
+                                      << kv.first << " uses a transport "
+                                         "Vela refuses\n";
+                            return 1;
+                        }
                         std::string dest = "packages/" + kv.first;
                         struct stat st2;
                         if (::stat(dest.c_str(), &st2) == 0) {
@@ -18149,6 +19587,8 @@ int main(int argc, char** argv) {
                         else
                             rc = runCmd("cp -r " + shellQuote(src) + " " + shellQuote(dest));
                         if (rc != 0) {
+                            std::error_code ec;
+                            std::filesystem::remove_all(dest, ec);
                             std::cerr << "error: fetching " << kv.first
                                       << " from " << src << " failed\n";
                             return 1;
@@ -18184,6 +19624,16 @@ int main(int argc, char** argv) {
                     }
                     if (manifest.find("[dependencies]") == std::string::npos)
                         manifest += "\n[dependencies]\n";
+                    {
+                        // Re-adding a name replaces its line instead of
+                        // stacking duplicate keys in vela.toml.
+                        std::string kept, line;
+                        std::istringstream min(manifest);
+                        std::string prefix = std::string(argv[3]) + " = ";
+                        while (std::getline(min, line))
+                            if (line.rfind(prefix, 0) != 0) kept += line + "\n";
+                        manifest = kept;
+                    }
                     manifest += std::string(argv[3]) + " = \"" + argv[4] + "\"\n";
                     std::ofstream out("vela.toml"); out << manifest;
                     std::cout << "added " << argv[3] << " = " << argv[4] << "\n";
@@ -18194,6 +19644,25 @@ int main(int argc, char** argv) {
                                  "refused — use https:// or git@ so the "
                                  "download cannot be tampered with\n";
                     return 1;
+                }
+                {
+                    // Only transports that fetch code: https, ssh
+                    // (git@ / ssh://), an explicit file://, or a local
+                    // path. git's ext::/fd:: transports run arbitrary
+                    // commands and are never a package source.
+                    bool okScheme =
+                        first.rfind("https://", 0) == 0 ||
+                        first.rfind("git@", 0) == 0 ||
+                        first.rfind("ssh://", 0) == 0 ||
+                        first.rfind("file://", 0) == 0 ||
+                        (first.find("::") == std::string::npos &&
+                            first.find("://") == std::string::npos);
+                    if (!okScheme) {
+                        std::cerr << "error: package source '" << first
+                                  << "' uses a transport Vela refuses — "
+                                     "use https://, git@, ssh:// or file://\n";
+                        return 1;
+                    }
                 }
                 if (!first.empty() && first[0] == '-') {
                     std::cerr << "error: package source must not start with '-'\n";
@@ -18240,6 +19709,7 @@ int main(int argc, char** argv) {
                                         shellQuote(archive) + " " +
                                         shellQuote(first);
                     if (runCmd(fetch) != 0) {
+                        std::remove(archive.c_str());
                         std::cerr << "error: downloading " << first
                                   << " failed (needs curl and network)\n";
                         return 1;
@@ -18250,9 +19720,27 @@ int main(int argc, char** argv) {
                         ? "unzip -q -o " + shellQuote(archive) + " -d " + shellQuote(dest)
                         : "tar -xzf " + shellQuote(archive) + " -C " + shellQuote(dest);
                     if (runCmd(unpack) != 0) {
+                        // No half-installed package, no leftover download.
+                        std::error_code ec;
+                        std::filesystem::remove_all(dest, ec);
+                        std::remove(archive.c_str());
                         std::cerr << "error: unpacking " << first
                                   << " failed (needs unzip/tar)\n";
                         return 1;
+                    }
+                    {
+                        // Strip symlinks the archive planted: a package
+                        // must not point outside its own folder.
+                        std::error_code ec;
+                        for (auto it = std::filesystem::recursive_directory_iterator(
+                                 dest, std::filesystem::directory_options::skip_permission_denied, ec);
+                             !ec && it != std::filesystem::recursive_directory_iterator();
+                             it.increment(ec)) {
+                            if (it->is_symlink(ec)) {
+                                std::filesystem::remove(it->path(), ec);
+                                ec.clear();
+                            }
+                        }
                     }
                     // Record the archive fingerprint in vela.lock so a
                     // later reinstall can be checked against it.
@@ -18265,6 +19753,8 @@ int main(int argc, char** argv) {
                     std::string clone = "git clone --depth 1 -- " +
                                         shellQuote(first) + " " + shellQuote(dest);
                     if (runCmd(clone) != 0) {
+                        std::error_code ec;
+                        std::filesystem::remove_all(dest, ec);
                         std::cerr << "error: git clone of " << first
                                   << " failed (needs git and network)\n";
                         return 1;
@@ -18389,8 +19879,13 @@ int main(int argc, char** argv) {
             bool withChecks = false;
             std::vector<std::string> checkFiles;
             for (int i = 2; i < argc; i++) {
-                if (std::string(argv[i]) == "--checks") withChecks = true;
-                else checkFiles.push_back(argv[i]);
+                std::string a = argv[i];
+                if (a == "--checks") withChecks = true;
+                else if (a.size() > 1 && a[0] == '-') {
+                    std::cerr << "error: unknown option '" << a
+                              << "' for vela check (only --checks)\n"; return 1;
+                }
+                else checkFiles.push_back(a);
             }
             if (checkFiles.empty()) { std::cerr << "error: vela check needs a file: vela check program.vel [--checks]\n"; return 1; }
             int bad = 0;
@@ -18440,6 +19935,10 @@ int main(int argc, char** argv) {
             return bad ? 1 : 0;
         }
         if (verb == "test") {
+            if (argc > 3) {
+                std::cerr << "error: vela test takes one directory or file, not '"
+                          << argv[3] << "'\n"; return 1;
+            }
             std::string dir = argc >= 3 ? argv[2] : ".";
             std::vector<std::string> files;
             if (DIR* d = opendir(dir.c_str())) {
@@ -18543,7 +20042,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (argsOnly) {
-            g_programArgs.push_back(a);
+            if (path.empty()) path = a;
+            else g_programArgs.push_back(a);
         } else if (a == "--") {
             argsOnly = true;
         } else if (a == "--profile") {
@@ -18551,7 +20051,7 @@ int main(int argc, char** argv) {
         } else if (a == "--tokens") {
             dumpTokens = true;
         } else if (a == "--version" || a == "-V") {
-            std::cout << "Vela 1.3.1\n";
+            std::cout << "Vela 1.4.0\n";
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::cout << "Vela — interpreted programming language\n"
@@ -18582,9 +20082,23 @@ int main(int argc, char** argv) {
     }
 
     if (path.empty()) {
+        if (g_profile || dumpTokens || argsOnly) {
+            std::cerr << "error: "
+                      << (dumpTokens ? "--tokens" : g_profile ? "--profile" : "--")
+                      << " needs a program file: vela "
+                      << (dumpTokens ? "--tokens " : g_profile ? "--profile " : "-- ")
+                      << "program.vel\n";
+            return 1;
+        }
         repl(); return 0;
     }
-
+    {
+        struct stat pst;
+        if (::stat(path.c_str(), &pst) == 0 && S_ISDIR(pst.st_mode)) {
+            std::cerr << "error: " << path << " is a folder, not a program file\n";
+            return 1;
+        }
+    }
     std::ifstream in(path);
     if (!in) {
         std::cerr << "error: cannot open " << path << "\n";
@@ -18596,10 +20110,15 @@ int main(int argc, char** argv) {
 
     if (dumpTokens) {
         setSource(src);
-        Lexer lex(src);
-        auto toks = lex.scan();
-        for (const auto& tok : toks) {
-            std::cout << tok.line << "\t" << tok.lexeme << "\n";
+        try {
+            Lexer lex(src);
+            auto toks = lex.scan();
+            for (const auto& tok : toks) {
+                std::cout << tok.line << "\t" << tok.lexeme << "\n";
+            }
+        } catch (const ParseError& e) {
+            reportError("parse error", e.line, e.what());
+            return 1;
         }
         return 0;
     }

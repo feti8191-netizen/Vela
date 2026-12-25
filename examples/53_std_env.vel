@@ -1,3 +1,6 @@
+// 53_std_env — std/env, std/check.
+// Run from the repo root: ./vela examples/53_std_env.vel
+
 import "std/env.vel" as E;
 import "std/check.vel" as C;
 

@@ -75,8 +75,8 @@ ngon(cx, cy, r, n, rot := 0) ==> {
         throw "art.ngon expects a number of sides, got " + type(n);
     }
     when n < 3 { -> nil; }
-    when n != floor(n) {
-        throw "art.ngon sides must be a whole number, got " + str(n);
+    when n != floor(n) or n - n != 0 or n > 10000 {
+        throw "art.ngon sides must be a whole number from 3 to 10000, got " + str(n);
     }
     _art_pts <- [];
     repeat _art_i from 0 through n - 1 {
@@ -94,8 +94,8 @@ ngon(cx, cy, r, n, rot := 0) ==> {
 //   anything else throws (previously points 0 or 1 fell through to
 //   a confusing "poly needs at least 3 points" from the builtin).
 star(cx, cy, r_outer, r_inner, points := 5) ==> {
-    when type(points) != "num" or points < 2 or points != floor(points) {
-        throw "art.star points must be a whole number of at least 2, got " + str(points);
+    when type(points) != "num" or points < 2 or points != floor(points) or points - points != 0 or points > 10000 {
+        throw "art.star points must be a whole number from 2 to 10000, got " + str(points);
     }
     _art_pts <- [];
     _art_n := points * 2;
@@ -122,6 +122,9 @@ star(cx, cy, r_outer, r_inner, points := 5) ==> {
 checker(cell, c0, c1) ==> {
     when type(cell) != "num" or cell <= 0 or cell != cell or cell > 1000000000 {
         throw "art.checker cell must be a positive finite number, got " + str(cell);
+    }
+    when art_width() / cell > 10000 or art_height() / cell > 10000 {
+        throw "art.checker cell is too small for this canvas — it would paint over 10000 rows or columns";
     }
     _art_cols := ceil(art_width() / cell);
     _art_rows := ceil(art_height() / cell);

@@ -6,14 +6,15 @@
 // A duration is a map %{seconds: n}; seconds may be fractional.
 
 _dur_check(d) ==> {
-    when type(d) != "map" or not has(d, "__duration") {
+    when type(d) != "map" or not has(d, "__duration") or not has(d, "seconds") or
+         type(d.seconds) != "num" or d.seconds - d.seconds != 0 {
         throw "duration: expected a duration from Dur.parse or Dur.minutes(...)";
     }
     -> d;
 };
 _of_seconds(n) ==> %{__duration: true, seconds: n};
 
-seconds(n) ==> { when type(n) != "num" { throw "duration.seconds: expected a number"; } -> _of_seconds(n); };
+seconds(n) ==> { when type(n) != "num" or n - n != 0 { throw "duration.seconds: expected a finite number, got " + str(n); } -> _of_seconds(n); };
 minutes(n) ==> seconds(n * 60);
 hours(n) ==> seconds(n * 3600);
 days(n) ==> seconds(n * 86400);
@@ -40,7 +41,11 @@ parse(text) ==> {
             throw "duration.parse: expected a number at \"" + substr(_s, _i, len(_s) - _i) +
                   "\" in \"" + text + "\"";
         }
-        _num := num(substr(_s, _start, _i - _start));
+        _num_text := substr(_s, _start, _i - _start);
+        _num := try_num(_num_text);
+        when _num == nil or _num - _num != 0 {
+            throw "duration.parse: '" + _num_text + "' is not a number in \"" + text + "\"";
+        }
         when _i >= len(_s) {
             throw "duration.parse: missing unit after " + str(_num) + " in \"" + text +
                   "\" — use w, d, h, m or s";
@@ -68,7 +73,7 @@ total_hours(d) ==> _dur_check(d).seconds / 3600;
 add(a, b) ==> _of_seconds(_dur_check(a).seconds + _dur_check(b).seconds);
 sub(a, b) ==> _of_seconds(_dur_check(a).seconds - _dur_check(b).seconds);
 times(d, k) ==> {
-    when type(k) != "num" { throw "duration.times: multiplier must be a number"; }
+    when type(k) != "num" or k - k != 0 { throw "duration.times: multiplier must be a finite number"; }
     -> _of_seconds(_dur_check(d).seconds * k);
 };
 compare(a, b) ==> {
@@ -89,6 +94,14 @@ format(d) ==> {
             push(_parts, str(_n) + _u[0]);
             _sec <- _sec - _n * _u[1];
         }
+    }
+    when _sec > 0 and len(_parts) > 0 and len(_parts) < 2 {
+        push(_parts, str(_sec) + "s");
+    }
+    when _sec > 0 and len(_parts) == 2 and _sec != floor(_sec) {
+        // Keep the fractional tail instead of silently dropping it:
+        // 90.5s is "1m 30.5s", never "1m 30s".
+        _parts[1] <- str(try_num(substr(_parts[1], 0, len(_parts[1]) - 1)) + _sec) + "s";
     }
     when len(_parts) == 0 { push(_parts, str(_sec) + "s"); }
     -> _sign + join(_parts, " ");

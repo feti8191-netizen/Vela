@@ -172,3 +172,22 @@ chunks(xs, n) ==> {
     when len(_list_piece) > 0 { push(_list_chunks, _list_piece); }
     -> _list_chunks;
 };
+// zip_lists(xs, ys) — pair the two lists up position by position:
+// zip_lists([1, 2], ["a", "b"]) is [[1, "a"], [2, "b"]]. The lists
+// must be the same length; a mismatch throws instead of silently
+// dropping the tail of the longer one.
+zip_lists(xs, ys) ==> {
+    when not (xs is arr) { throw "list.zip_lists: xs must be a list, got " + type(xs); }
+    when not (ys is arr) { throw "list.zip_lists: ys must be a list, got " + type(ys); }
+    when len(xs) != len(ys) {
+        throw "list.zip_lists: the lists must be the same length, got " +
+              str(len(xs)) + " and " + str(len(ys));
+    }
+    _list_pairs <- [];
+    _list_i <- 0;
+    until _list_i >= len(xs) {
+        push(_list_pairs, [xs[_list_i], ys[_list_i]]);
+        _list_i <- _list_i + 1;
+    }
+    -> _list_pairs;
+};

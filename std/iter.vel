@@ -9,6 +9,10 @@
 //   })                                                  // [20]
 //
 // Conventions for this module:
+//   * xs may be a list or a flow (`flow name(...) { give x; }`): a
+//     flow is pulled to the end, one value at a time, so these work
+//     on lazy sequences too. A flow is single-use, so it is spent
+//     afterwards, exactly as after a repeat over it.
 //   * Nothing here changes the list you pass in. filter_map and
 //     enumerate_list return new lists; foreach is for side effects
 //     (printing, adding into a bag/map you own) and returns nil.
@@ -20,7 +24,7 @@
 // side effect; f's return value is ignored. Returns nil.
 // Throws: xs is not a list; f is not a function; f itself throws.
 foreach(xs, f) ==> {
-    when not (xs is arr) { throw "iter.foreach: xs must be a list, got " + type(xs); }
+    when not (xs is arr) and not (xs is flow) { throw "iter.foreach: xs must be a list or a flow, got " + type(xs); }
     when not (f is fn) { throw "iter.foreach: f must be a function, got " + type(f); }
     repeat x in xs { f(x); }
     -> nil;
@@ -32,7 +36,7 @@ foreach(xs, f) ==> {
 // values (e.g. in a pair) when nil is meaningful output.
 // Throws: xs is not a list; f is not a function; f itself throws.
 filter_map(xs, f) ==> {
-    when not (xs is arr) { throw "iter.filter_map: xs must be a list, got " + type(xs); }
+    when not (xs is arr) and not (xs is flow) { throw "iter.filter_map: xs must be a list or a flow, got " + type(xs); }
     when not (f is fn) { throw "iter.filter_map: f must be a function, got " + type(f); }
     _iter_out <- [];
     repeat x in xs {
@@ -48,7 +52,7 @@ filter_map(xs, f) ==> {
 // building a map from a list are all folds.
 // Throws: xs is not a list; f is not a function; f itself throws.
 fold(xs, init, f) ==> {
-    when not (xs is arr) { throw "iter.fold: xs must be a list, got " + type(xs); }
+    when not (xs is arr) and not (xs is flow) { throw "iter.fold: xs must be a list or a flow, got " + type(xs); }
     when not (f is fn) { throw "iter.fold: f must be a function, got " + type(f); }
     _iter_acc <- init;
     repeat x in xs {
@@ -62,7 +66,7 @@ fold(xs, init, f) ==> {
 // Pairs work with std/pair first/second.
 // Throws: xs is not a list.
 enumerate_list(xs) ==> {
-    when not (xs is arr) { throw "iter.enumerate_list: xs must be a list, got " + type(xs); }
+    when not (xs is arr) and not (xs is flow) { throw "iter.enumerate_list: xs must be a list or a flow, got " + type(xs); }
     _iter_out <- [];
     _iter_index <- 0;
     repeat x in xs {

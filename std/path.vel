@@ -63,7 +63,8 @@ join2(a, b) ==> {
 //   have no last segment: basename("/") is "" and basename("") is "".
 //   Repeated slashes collapse: basename("a//b") is "b".
 basename(p) ==> {
-    _path_s <- str(p);
+    when type(p) != "str" { throw "path.basename expects a text path, got " + type(p); }
+    _path_s <- p;
     loop {
         when len(_path_s) > 1 and ends_with(_path_s, "/") { _path_s <- substr(_path_s, 0, len(_path_s) - 1); }
         else { stop; }
@@ -84,7 +85,8 @@ basename(p) ==> {
 //   "a" and dirname("a//b") is "a", dirname("//a/b") is "/a".
 //   "." and ".." segments are kept as written, never resolved.
 dirname(p) ==> {
-    _path_s <- str(p);
+    when type(p) != "str" { throw "path.dirname expects a text path, got " + type(p); }
+    _path_s <- p;
     loop {
         when len(_path_s) > 1 and ends_with(_path_s, "/") { _path_s <- substr(_path_s, 0, len(_path_s) - 1); }
         else { stop; }

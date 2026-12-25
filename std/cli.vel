@@ -24,6 +24,13 @@ parse(argv, spec) ==> {
     when not (argv is arr) or not (spec is arr) {
         throw "cli.parse: argv and spec must both be lists";
     }
+    repeat _s in spec {
+        when not (_s is map) or not has(_s, "name") or not (_s.name is str) or _s.name == "" or
+             not has(_s, "takes") or not (_s.takes is bool) or
+             (has(_s, "short") and (not (_s.short is str) or len(_s.short) != 1)) {
+            throw "cli.parse: every spec entry must be a map like %{name: \"out\", short: \"o\", takes: true} — name is text, takes is true/false, short is one character";
+        }
+    }
     _values <- %{};
     repeat _s in spec {
         when has(_s, "default") { _values[_s.name] <- _s.default; }
@@ -111,6 +118,15 @@ parse(argv, spec) ==> {
 
 // help_text(spec, prog, about := "") -> usage text
 help_text(spec, prog, about := "") ==> {
+    when not (spec is arr) or not (prog is str) or not (about is str) {
+        throw "cli.help_text: spec must be a list, prog and about must be text";
+    }
+    repeat _s in spec {
+        when not (_s is map) or not has(_s, "name") or not (_s.name is str) or
+             not has(_s, "takes") or not (_s.takes is bool) {
+            throw "cli.help_text: every spec entry must be a map like %{name: \"out\", takes: true}";
+        }
+    }
     _lines <- ["Usage: " + prog + " [options]"];
     when about != "" { push(_lines, ""); push(_lines, about); }
     push(_lines, "");
@@ -131,6 +147,9 @@ help_text(spec, prog, about := "") ==> {
 
 // require(values, name) -> the value, or throw naming the option
 require(values, name) ==> {
+    when not (values is map) or not (name is str) {
+        throw "cli.require: values must be the map from cli.parse and name must be text";
+    }
     when not has(values, name) or values[name] == nil {
         throw "cli: missing required option --" + name;
     }

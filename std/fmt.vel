@@ -38,6 +38,9 @@
 //            first), width is negative/fractional/not a number, or fill
 //            is empty/not a string.
 num_pad(n, width, fill := "0") ==> {
+    when type(n) == "num" and n - n != 0 {
+        throw "num_pad(n, width, fill): n must be finite, got " + str(n);
+    }
     when type(n) != "num" {
         throw "num_pad(n, width, fill): n must be a number, got " + type(n) +
               " — convert it first, e.g. with try_num(text) and a nil check";

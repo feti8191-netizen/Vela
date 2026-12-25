@@ -123,6 +123,9 @@ stringify_pretty(v, indent := "  ") ==> {
         // method values are skipped, matching stringify. A hand-made
         // map carrying __record is a plain map (forged shapes are
         // rejected by the interpreter) and takes the map path above.
+        when type(value) == "set" {
+            throw "stringify_pretty(v, indent): a set has no JSON form — convert it to a list first";
+        }
         when type(value) != "nil" and type(value) != "bool" and
              type(value) != "num" and type(value) != "str" and
              type(value) != "arr" and type(value) != "map" and

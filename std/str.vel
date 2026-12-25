@@ -88,6 +88,9 @@ pad(s, w, fill := "0") ==> {
         _str_left <- floor(_str_left / 2);
         when _str_left > 0 { _str_chunk <- _str_chunk + _str_chunk; }
     }
+    when fill == "0" and starts_with(_str_text, "-") {
+        -> "-" + substr(_str_pattern, 0, _str_missing) + substr(_str_text, 1, len(chars(_str_text)) - 1);
+    }
     -> substr(_str_pattern, 0, _str_missing) + _str_text;
 };
 

@@ -4,11 +4,15 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
-## Unreleased — 2026-12-25 language-research round
+## v1.4.0 — 2026-12-25
 
-Ideas researched across Rattle, Gleam, Roc, Mojo, Zig, Carbon, Vale,
-Hylo, Rust, Go, Python, Ruby, JS, C/C++, SQL, Lua, Elixir — rebuilt
-in exact Vela words, nothing borrowed as spelling.
+Language-research round plus std/tools/docs audits. Ideas researched
+across Rattle, Gleam, Roc, Mojo, Zig, Carbon, Vale, Hylo, Rust, Go,
+Python, Ruby, JS, C/C++, SQL, Lua, Elixir — rebuilt in exact Vela
+words, nothing borrowed as spelling. Gate: audit suite 486, std
+146 checks across 71 modules (703 public functions), all 108
+numbered examples, scenario suites, tools tests, formatter check,
+and a 1000-program fuzz with no crashes.
 
 - **Contracts** (Rattle): `needs` / `promises answer ...` with
   caller/function blame, record `always` invariants with rollback.
@@ -20,10 +24,26 @@ in exact Vela words, nothing borrowed as spelling.
   `Plus` operator trait for same-record `a + b`.
 - **Destructuring defaults**, map spread, interpolation format
   specs exact for decimal/bigint, `peek` debugging.
-- **std/each + std/cache** (71 modules, 700 functions).
-- Examples 108-110. Audit 400, std 131/71, make test green.
+- **`must` Result propagation** (Rust `?` / Gleam `use`, in Vela
+  words): `x := must fallible();` unwraps ok or returns the err from
+  the enclosing function at once — rest of the expression included,
+  defers as for a plain return, `try`/`catch` does not catch it.
+  Contextual word: a variable named `must` keeps working.
+- **Richer type annotations**: `arr<num>`, `map<str, num>`,
+  `set<str>`, `num?`, `num | str`, nested (`map<str, arr<num?>>`),
+  checked deeply in variables, parameters, returns, and record
+  fields, with errors naming the exact element/key/member.
+- **Flows** (lazy generators): `flow name(params) { give value; }`
+  — calling answers a lazy single-use flow value; `repeat`,
+  comprehensions, spreads, `flow.next()`/`close()`/`done`, and
+  `map`/`filter`/`reduce`/`sum`/`sorted`/`any`/`all` pull it one
+  value at a time. `defer` cleanup on exhaustion, early stop, close,
+  consumer error, and body failure; reuse is an honest error.
+  Example 111, SPEC §6.7.
+- **std/each + std/cache** (71 modules, 703 functions).
+- Examples 108-113 (108 numbered).
 
-## Unreleased — 2026-12-25 deep session
+### Deep session (same release)
 
 - **Defer + return fixed**: a function called from a `defer` while
   the enclosing return was pending used to see that pending return,
@@ -37,7 +57,7 @@ in exact Vela words, nothing borrowed as spelling.
   Semantics unchanged: defers run per frame, return types and
   `promises` still bind the final answer, errors leave no stale
   tail call behind.
-- **Two std modules** (71 total, 700 public functions): `each`
+- **Two std modules** (71 total, 703 public functions): `each`
   (enumerable `keep`/`map_by`/`sum_by`/`tally_by`/`take_while`/
   `flat_map`/`scan`) and `cache` (bounded LRU cache with
   `get_or`, promotion on hit, least-recently-used eviction).
@@ -61,6 +81,31 @@ in exact Vela words, nothing borrowed as spelling.
   examples (103 ship, with new `107_set_snapshots.vel`); TUTORIAL test
   counts and SPEC's stale set/truthiness limits brought current.
   Audit suite 283 → 291 checks.
+
+- **Exact integer literals**: an integer literal past 2^53 is an
+  exact bigint by itself (`9007199254740993` means itself, hex and
+  binary included), never a silently rounded double; a decimal
+  point or exponent still means a plain double. `std/chunk` sizes
+  accept bigint counts.
+- **`std/each` accepts flows**: `keep`/`map_by`/`sum_by`/`tally_by`/
+  `take_while`/`flat_map`/`scan` pull a flow one value at a time
+  (an endless flow works with `take_while`); `flat_map` answers may
+  be flows too.
+- **`env.set` contract pinned**: stores `str(value)` for this
+  process only (`nil` becomes the text `"nil"`, no unset); a NUL
+  byte in name or value throws instead of silently truncating at
+  the operating-system boundary (native `getenv`/`setenv` too).
+- **`http.download` sha256 mismatch deletes the bad file** before
+  throwing, so corrupt bytes never sit at the target path looking
+  like a finished download.
+- **`AI.where_var` true/false masks work**, and bad masks throw an
+  error naming `where_var` instead of a bare `tensor(...)`
+  complaint; mask entries outside 0/1 throw.
+- **Dataset makers reject empty shapes** (`AI.blobs(3, 0)` and
+  friends throw a named error; empty-dimension tensor broadcast
+  stays empty instead of crashing) — regression-pinned in std_all
+  and scenarios_ai.
+- Docs counts corrected to 108 numbered examples; version 1.4.0.
 
 ## v1.3.1 — 2026-12-25
 

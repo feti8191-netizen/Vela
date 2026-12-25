@@ -1,3 +1,6 @@
+// 76_art_bars — Bar chart from data.
+// Run from the repo root: ./vela examples/76_art_bars.vel
+
 canvas(400, 240);
 ground("#111");
 vals := [40, 80, 55, 120, 90, 150, 70];

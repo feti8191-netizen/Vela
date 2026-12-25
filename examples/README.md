@@ -1,6 +1,6 @@
 # Vela examples
 
-104 `.vel` files: 103 numbered examples (`01`–`65`, `70`–`107`; there are
+109 `.vel` files: 108 numbered examples (`01`–`65`, `70`–`110`; there are
 no `66`–`69`) plus `utils_mod.vel`, the helper module imported by
 `21_modules.vel`.
 
@@ -149,7 +149,7 @@ These write `.bmp` files into the current directory.
 | [92_ai_tiny_gpt.vel](92_ai_tiny_gpt.vel) | Tiny GPT (attention/transformer) learns and generates text |
 | [93_ai_training_tools.vel](93_ai_training_tools.vel) | Stratified split, loader, scheduler, clipping, metrics, freeze, transform |
 
-## Tools and exact numbers (94–110)
+## Tools and exact numbers (94–113)
 
 | File | Shows |
 |------|-------|
@@ -170,3 +170,5 @@ These write `.bmp` files into the current directory.
 | [108_match_traits_plus.vel](108_match_traits_plus.vel) | Exhaustive enum/bool match, or/range patterns, trait default methods, same-record Plus |
 | [109_contracts_checks.vel](109_contracts_checks.vel) | Contracts (`needs`/`promises`/`answer`), record `always` invariants, `defer when done/failed`, `check` blocks |
 | [110_defaults_spread_format_peek.vel](110_defaults_spread_format_peek.vel) | Destructuring defaults (absent fires, present nil stays), map spread with later-wins, interpolation format specs exact for decimal/bigint, `peek` debug prints |
+| [111_flows.vel](111_flows.vel) | Flows: lazy generators (`flow`/`give`), `next()`, pipelines, defer cleanup, single-use errors |
+| [113_must_and_richer_types.vel](113_must_and_richer_types.vel) | `must` Result propagation (unwrap ok, return err at once) and richer annotations: `arr<num>`, `map<str, num>`, `str?`, `num \| str` |

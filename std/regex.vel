@@ -19,22 +19,52 @@ _re_split := re_split;
 _re_replace := re_replace;
 
 // matches(pattern, text) -> bool (search, not full match)
-matches(pattern, text) ==> _re_match(pattern, text);
+matches(pattern, text) ==> {
+    when type(pattern) != "str" or type(text) != "str" {
+        throw "regex.matches: pattern and text must both be text";
+    }
+    -> _re_match(pattern, text);
+};
 
 // find(pattern, text) -> %{text, start, end, groups} or nil
-find(pattern, text) ==> _re_find(pattern, text);
+find(pattern, text) ==> {
+    when type(pattern) != "str" or type(text) != "str" {
+        throw "regex.find: pattern and text must both be text";
+    }
+    -> _re_find(pattern, text);
+};
 
 // groups(pattern, text) -> [whole, g1, ...] or nil
-groups(pattern, text) ==> _re_groups(pattern, text);
+groups(pattern, text) ==> {
+    when type(pattern) != "str" or type(text) != "str" {
+        throw "regex.groups: pattern and text must both be text";
+    }
+    -> _re_groups(pattern, text);
+};
 
 // find_all(pattern, text) -> arr of match strings
-find_all(pattern, text) ==> _re_find_all(pattern, text);
+find_all(pattern, text) ==> {
+    when type(pattern) != "str" or type(text) != "str" {
+        throw "regex.find_all: pattern and text must both be text";
+    }
+    -> _re_find_all(pattern, text);
+};
 
 // split(pattern, text) -> arr of pieces
-split(pattern, text) ==> _re_split(pattern, text);
+split(pattern, text) ==> {
+    when type(pattern) != "str" or type(text) != "str" {
+        throw "regex.split: pattern and text must both be text";
+    }
+    -> _re_split(pattern, text);
+};
 
 // replace(pattern, text, replacement) — $0 whole, $1..$9 groups, $$ literal
-replace(pattern, text, replacement) ==> _re_replace(pattern, text, replacement);
+replace(pattern, text, replacement) ==> {
+    when type(pattern) != "str" or type(text) != "str" or type(replacement) != "str" {
+        throw "regex.replace: pattern, text and replacement must all be text";
+    }
+    -> _re_replace(pattern, text, replacement);
+};
 
 // escape(text) -> text with regex specials escaped, for literal search
 escape(text) ==> {

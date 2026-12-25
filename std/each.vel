@@ -1,6 +1,9 @@
-// std/each — enumerable helpers: walk a list with a function and
-// get a new list (or one answer) back. The everyday companions to
-// std/iter (fold/filter_map/foreach/enumerate_list).
+// std/each — enumerable helpers: walk a list (or a flow — values
+// are pulled one at a time, so an endless flow works with
+// take_while) with a function and get a new list (or one answer)
+// back. The everyday companions to std/iter
+// (fold/filter_map/foreach/enumerate_list). A flow passed here is
+// consumed: it is single-use, exactly as with repeat.
 //
 // Import:
 //   import "std/each.vel" as Each;
@@ -17,14 +20,16 @@
 //     function throws, that error passes through unchanged.
 
 _each_check(name, xs, f) ==> {
-    when not (xs is arr) { throw "each." + name + ": xs must be a list, got " + type(xs); }
+    when not (xs is arr) and type(xs) != "flow" {
+        throw "each." + name + ": xs must be a list or flow, got " + type(xs);
+    }
     when not (f is fn) { throw "each." + name + ": f must be a function, got " + type(f); }
     -> true;
 };
 
 // keep(xs, pred) — new list of the items where pred(item) is truthy,
 // in order. keep([], pred) is [].
-// Throws: xs is not a list; pred is not a function; pred itself throws.
+// Throws: xs is not a list or flow; pred is not a function; pred itself throws.
 keep(xs, pred) ==> {
     _each_check("keep", xs, pred);
     _each_out <- [];
@@ -37,7 +42,7 @@ keep(xs, pred) ==> {
 // map_by(xs, f) — new list of f(item) for every item, in order:
 // map_by([1, 2], (x) ==> x * 10) is [10, 20]. Unlike
 // iter.filter_map, a nil answer is kept as nil.
-// Throws: xs is not a list; f is not a function; f itself throws.
+// Throws: xs is not a list or flow; f is not a function; f itself throws.
 map_by(xs, f) ==> {
     _each_check("map_by", xs, f);
     _each_out <- [];
@@ -50,7 +55,7 @@ map_by(xs, f) ==> {
 // f must answer a number (plain, bigint or decimal all add exactly
 // the way + adds them); anything else throws instead of silently
 // concatenating text the way "a" + "b" would.
-// Throws: xs is not a list; f is not a function; f answers a
+// Throws: xs is not a list or flow; f is not a function; f answers a
 // non-number; f itself throws.
 sum_by(xs, f) ==> {
     _each_check("sum_by", xs, f);
@@ -62,6 +67,9 @@ sum_by(xs, f) ==> {
             throw "each.sum_by: f must answer a number, got " +
                   type(_each_value) + " for item " + str(x);
         }
+        when _each_value is num and _each_value != _each_value {
+            throw "each.sum_by: f answered nan for item " + str(x) + " — nan would poison the total";
+        }
         _each_total <- _each_total + _each_value;
     }
     -> _each_total;
@@ -72,7 +80,7 @@ sum_by(xs, f) ==> {
 // Keys must be text (map keys always are); wrap numbers with str()
 // yourself when that is really what you mean, so 1 and "1" never
 // collide by accident. tally_by([], f) is %{}.
-// Throws: xs is not a list; f is not a function; f answers a
+// Throws: xs is not a list or flow; f is not a function; f answers a
 // non-text key; f itself throws.
 tally_by(xs, f) ==> {
     _each_check("tally_by", xs, f);
@@ -97,7 +105,7 @@ tally_by(xs, f) ==> {
 // take_while([2, 4, 5, 6], (x) ==> x % 2 == 0) is [2, 4], and pred
 // is never called on the 6. For "keep going until the data changes
 // shape" reads — a header block, a run of small readings.
-// Throws: xs is not a list; pred is not a function; pred itself throws.
+// Throws: xs is not a list or flow; pred is not a function; pred itself throws.
 take_while(xs, pred) ==> {
     _each_check("take_while", xs, pred);
     _each_out <- [];
@@ -108,19 +116,19 @@ take_while(xs, pred) ==> {
     -> _each_out;
 };
 
-// flat_map(xs, f) — f(item) must answer a list; the answers are
+// flat_map(xs, f) — f(item) must answer a list or flow; the answers are
 // joined into one list, in order: flat_map([1, 2], (x) ==> [x, x])
 // is [1, 1, 2, 2]. One item can become zero, one or many items —
 // splitting lines into words is the classic use.
-// Throws: xs is not a list; f is not a function; f answers a
+// Throws: xs is not a list or flow; f is not a function; f answers a
 // non-list; f itself throws.
 flat_map(xs, f) ==> {
     _each_check("flat_map", xs, f);
     _each_out <- [];
     repeat x in xs {
         _each_part := f(x);
-        when not (_each_part is arr) {
-            throw "each.flat_map: f must answer a list, got " +
+        when not (_each_part is arr) and type(_each_part) != "flow" {
+            throw "each.flat_map: f must answer a list or flow, got " +
                   type(_each_part) + " for item " + str(x);
         }
         repeat y in _each_part { push(_each_out, y); }
@@ -133,7 +141,7 @@ flat_map(xs, f) ==> {
 // scan([1, 2, 3], 0, (total, x) ==> total + x) is [1, 3, 6]
 // (running totals). scan([], init, f) is [] — init itself is not
 // included, so the answer is always as long as xs.
-// Throws: xs is not a list; f is not a function; f itself throws.
+// Throws: xs is not a list or flow; f is not a function; f itself throws.
 scan(xs, init, f) ==> {
     _each_check("scan", xs, f);
     _each_acc <- init;

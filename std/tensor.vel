@@ -73,7 +73,13 @@ trace(x) ==> sum(diag(x));
 // sqrt of the sum of squares. l2_norm(tensor([3, 4])) is 5.
 l2_norm(x) ==> {
     _tensor_need("l2_norm", x);
-    -> sqrt(sum(x * x));
+    when numel(x) == 0 { -> 0; }
+    // Scale by the largest magnitude first: l2 of [1e200, 1e200]
+    // is about 1.41e200, not inf, and normalize must not give zeros.
+    _tensor_peak <- tensor_max(abs(x));
+    when _tensor_peak == 0 { -> 0; }
+    _tensor_scaled := x / _tensor_peak;
+    -> _tensor_peak * sqrt(sum(_tensor_scaled * _tensor_scaled));
 };
 
 // normalize(x) — scale so the whole tensor has length 1.
@@ -93,14 +99,29 @@ normalize_rows(x) ==> {
     when ndim(x) != 2 {
         throw "normalize_rows expects a 2-D tensor, got shape " + shape_text(x);
     }
-    _tensor_lengths := sqrt(sum(x * x, 1, true));
+    when shape(x)[0] == 0 { -> x; }
+    _tensor_peaks <- [];
+    repeat _tensor_row in to_list(x) {
+        _tensor_peak <- 0;
+        repeat _tensor_v in _tensor_row {
+            when abs(_tensor_v) > _tensor_peak { _tensor_peak <- abs(_tensor_v); }
+        }
+        push(_tensor_peaks, [_tensor_peak]);
+    }
+    _tensor_peak_t <- tensor(_tensor_peaks, device(x));
+    _tensor_safe_peaks <- [];
+    repeat _tensor_p in _tensor_peaks {
+        push(_tensor_safe_peaks, [_tensor_p[0] == 0 ? 1 : _tensor_p[0]]);
+    }
+    _tensor_scaled := x / tensor(_tensor_safe_peaks, device(x));
+    _tensor_lengths := sqrt(sum(_tensor_scaled * _tensor_scaled, 1, true));
     // rows with length 0 divide by 1 instead of 0
     _tensor_rows <- [];
     repeat _tensor_len in flatten(_tensor_lengths) {
         when _tensor_len == 0 { push(_tensor_rows, [1]); }
         else { push(_tensor_rows, [_tensor_len]); }
     }
-    -> x / tensor(_tensor_rows, device(x));
+    -> _tensor_scaled / tensor(_tensor_rows, device(x));
 };
 
 // standardize(x) — shift/scale each column to mean 0, spread 1,
@@ -136,9 +157,14 @@ cosine(a, b) ==> {
         throw "cosine expects the same shape, got " + shape_text(a) +
               " and " + shape_text(b);
     }
-    _tensor_denom := l2_norm(a) * l2_norm(b);
-    when _tensor_denom == 0 { -> 0; }
-    -> sum(a * b) / _tensor_denom;
+    when numel(a) == 0 { -> 0; }
+    _tensor_peak_a <- tensor_max(abs(a));
+    _tensor_peak_b <- tensor_max(abs(b));
+    when _tensor_peak_a == 0 or _tensor_peak_b == 0 { -> 0; }
+    _tensor_sa := a / _tensor_peak_a;
+    _tensor_sb := b / _tensor_peak_b;
+    -> sum(_tensor_sa * _tensor_sb) /
+       (sqrt(sum(_tensor_sa * _tensor_sa)) * sqrt(sum(_tensor_sb * _tensor_sb)));
 };
 
 // distance(a, b) — straight-line distance between two tensors
@@ -159,6 +185,9 @@ column(x, j) ==> {
     when ndim(x) != 2 {
         throw "column expects a 2-D tensor, got shape " + shape_text(x);
     }
+    when type(j) != "num" or j != floor(j) or j < 0 or j >= shape(x)[1] {
+        throw "column: j must be a column from 0 to " + str(shape(x)[1] - 1) + ", got " + str(j);
+    }
     -> flatten(transpose(x)[j]);
 };
 
@@ -170,7 +199,7 @@ one_hot(labels, classes) ==> {
     when not (labels is arr) {
         throw "one_hot expects an array of class numbers, got " + type(labels);
     }
-    when not (classes is num) or classes < 1 or classes != floor(classes) {
+    when not (classes is num) or classes < 1 or classes != floor(classes) or classes - classes != 0 or classes > 1000000 {
         throw "one_hot classes must be a whole number of 1 or more";
     }
     _tensor_out <- zeros([len(labels), classes]);
@@ -196,6 +225,9 @@ one_hot(labels, classes) ==> {
 all_close(a, b, tolerance) ==> {
     _tensor_need("all_close", a);
     _tensor_need("all_close", b);
+    when type(tolerance) != "num" or tolerance < 0 or tolerance != tolerance {
+        throw "all_close: tolerance must be a real number >= 0, got " + str(tolerance);
+    }
     when shape(a) != shape(b) { -> false; }
     _tensor_diff := abs(a - b);
     when numel(_tensor_diff) == 0 { -> true; }

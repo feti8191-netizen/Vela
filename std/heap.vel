@@ -36,6 +36,15 @@ _heap_check(name, h) ==> {
         throw name + ": expected a heap from Heap.make_min/make_max/" +
               "make_heap/from_list, got " + type(h);
     }
+    repeat _heap_item in h.items {
+        when not (_heap_item is arr) or len(_heap_item) != 3 or
+             not (_heap_item[1] is num) {
+            throw name + ": this heap is damaged (an item is not [priority, order, value]) — build heaps with Heap.make_min/make_max/from_list";
+        }
+    }
+    when not (h.next_seq is num) or h.next_seq != floor(h.next_seq) or h.next_seq < 0 {
+        throw name + ": this heap is damaged (next_seq is not a whole number >= 0)";
+    }
     when h.order != "min" and h.order != "max" {
         throw name + ": heap order must be \"min\" or \"max\", got " +
               str(h.order);

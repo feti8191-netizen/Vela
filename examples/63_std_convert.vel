@@ -1,3 +1,6 @@
+// 63_std_convert — std/convert, std/check.
+// Run from the repo root: ./vela examples/63_std_convert.vel
+
 import "std/convert.vel" as Conv;
 import "std/check.vel" as C;
 

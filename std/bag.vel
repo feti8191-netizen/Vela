@@ -26,9 +26,9 @@
 //     and count_of instead of being silently reinterpreted.
 //   * add CHANGES the bag you pass in (and returns it, so calls can
 //     chain). count_of, to_list and size only read.
-//   * Counts are whole numbers and only ever grow through add;
-//     amount must be a positive whole number. To take items out,
-//     build a fresh bag or track removals in your own map.
+//   * Counts are whole numbers; add grows them and remove shrinks
+//     them (removing more than the bag holds throws). amount must
+//     be a positive whole number in both.
 //   * Bad input throws with a message naming the function.
 
 // empty() — a new empty bag, ready for add.
@@ -148,4 +148,30 @@ size(b) ==> {
         _bag_total <- _bag_total + b[_bag_key];
     }
     -> _bag_total;
+};
+
+// remove(b, item, amount := 1) — take amount copies of item out of
+// b IN PLACE and return b itself, the mirror of add. Removing the
+// last copy leaves a zero count, which count_of/size/to_list read
+// as absent. Throws: b is not a map; amount is not a positive
+// finite whole number; item could never be in a bag; or b holds
+// fewer than amount copies (nothing is removed then).
+remove(b, item, amount := 1) ==> {
+    when not (b is map) { throw "bag.remove: b must be a bag (a map), got " + type(b); }
+    when not (amount is num) or amount != floor(amount) or amount <= 0 or
+         amount - amount != 0 {
+        throw "bag.remove: amount must be a positive finite whole number, got " + str(amount);
+    }
+    _bag_have := count_of(b, item);
+    when _bag_have < amount {
+        throw "bag.remove: the bag holds " + str(_bag_have) + " of " + str(item) +
+              ", so " + str(amount) + " cannot be removed";
+    }
+    _bag_key <- "";
+    when item is str { _bag_key <- "str:" + item; }
+    else when item is num { _bag_key <- "num:" + str(item); }
+    else when item is bool { _bag_key <- "bool:" + str(item); }
+    else { _bag_key <- "nil:"; }
+    b[_bag_key] <- _bag_have - amount;
+    -> b;
 };

@@ -32,7 +32,7 @@ _wrap(text, code) ==> _on()
 // paint(text, colour) — colour is a name: red, green, yellow, blue,
 // magenta, cyan, white, grey, black. Unknown names throw.
 paint(text, colour) ==> {
-    when not has(_colours, colour) {
+    when type(colour) != "str" or not has(_colours, colour) {
         throw "term.paint: unknown colour '" + colour +
               "' (red, green, yellow, blue, magenta, cyan, white, grey, black)";
     }
@@ -47,6 +47,9 @@ underline(text) ==> _wrap(text, 4);
 // there (1,1 is top-left). hide_cursor/show_cursor for animations.
 clear() ==> { when _on() { _out("\u001b[2J\u001b[H"); } -> true; };
 move_to(column, row) ==> {
+    when type(column) != "num" or type(row) != "num" or column != floor(column) or row != floor(row) or column < 1 or row < 1 {
+        throw "term.move_to: column and row must be whole numbers from 1";
+    }
     when _on() { _out("\u001b[" + str(row) + ";" + str(column) + "H"); }
     -> true;
 };
@@ -62,6 +65,10 @@ size() ==> {
 // bar(done, total, width := 24) — draw a progress bar on its own
 // line. Call it again with bigger done to redraw in place.
 bar(done, total, width := 24) ==> {
+    when type(done) != "num" or type(total) != "num" or done != done or total != total or
+         type(width) != "num" or width != floor(width) or width < 1 or width > 10000 {
+        throw "term.bar: done/total must be real numbers and width a whole number from 1 to 10000";
+    }
     _share <- total <= 0 ? 1 : done / total;
     when _share > 1 { _share <- 1; }
     when _share < 0 { _share <- 0; }
@@ -79,20 +86,31 @@ bar(done, total, width := 24) ==> {
 // spin(step) — one frame of a waiting spinner, for your own loop:
 //     repeat i in (0 to 40) { Term.spin(i); sleep(0.08); }
 spin(step) ==> {
+    when type(step) != "num" or step != floor(step) or step - step != 0 {
+        throw "term.spin: step must be a finite whole number, got " + str(step);
+    }
     _frames := ["|", "/", "-", "\\"];
-    when _on() { _out("\r" + _frames[step % 4] + " "); }
+    _frame_at <- step % 4;
+    when _frame_at < 0 { _frame_at <- _frame_at + 4; }
+    when _on() { _out("\r" + _frames[_frame_at] + " "); }
     -> true;
 };
 
 // table(rows) — print rows (a list of lists) lined up in columns.
 // The first row is the heading.
 table(rows) ==> {
+    when not (rows is arr) { throw "term.table: rows must be a list of lists, got " + type(rows); }
     when len(rows) == 0 { -> true; }
+    _cols <- 0;
+    repeat row in rows {
+        when not (row is arr) { throw "term.table: every row must be a list, got " + type(row); }
+        when len(row) > _cols { _cols <- len(row); }
+    }
     _widths <- [];
-    repeat cell in rows[0] { push(_widths, 0); }
+    repeat i in (0 to _cols) { push(_widths, 0); }
     repeat row in rows {
         repeat i in (0 to len(row)) {
-            _w := len(str(row[i]));
+            _w := len(chars(str(row[i])));
             when _w > _widths[i] { _widths[i] <- _w; }
         }
     }
@@ -100,7 +118,7 @@ table(rows) ==> {
         _line <- "";
         repeat i in (0 to len(rows[r])) {
             _cell <- str(rows[r][i]);
-            _pad := _widths[i] - len(_cell);
+            _pad := _widths[i] - len(chars(_cell));
             repeat j in (0 to _pad) { _cell <- _cell + " "; }
             _line <- _line + (i == 0 ? "" : "  ") + _cell;
         }
@@ -127,6 +145,9 @@ confirm(question) ==> {
 // choose(question, options) — numbered list; returns the picked
 // option. Keeps asking until the answer is a valid number.
 choose(question, options) ==> {
+    when not (options is arr) or len(options) == 0 {
+        throw "term.choose: options must be a non-empty list";
+    }
     print(question);
     repeat i in (0 to len(options)) {
         print("  " + str(i + 1) + ") " + str(options[i]));

@@ -207,6 +207,17 @@ E.set("VELA_SCENARIO_SYSTEM_NUM", 42);
 check("set stores str(value)", E.get("VELA_SCENARIO_SYSTEM_NUM") == "42");
 check("bad variable names throw",
       throws(() ==> E.get("A=B")) and throws(() ==> E.set("", "x")));
+// Documented contract (std/env header + SPEC): set stores
+// str(value) for this process only — nil becomes the text "nil",
+// it does not unset — and a NUL byte throws instead of silently
+// truncating at the operating-system boundary.
+E.set("VELA_SCENARIO_SYSTEM_NIL", nil);
+check("set(nil) stores the text nil, does not unset",
+      E.get("VELA_SCENARIO_SYSTEM_NIL") == "nil");
+check("set with a NUL byte throws, stores nothing truncated",
+      throws(() ==> E.set("VELA_SCENARIO_SYSTEM_NUL", "a" + chr(0) + "b"))
+      and E.get("VELA_SCENARIO_SYSTEM_NUL") == nil
+      and throws(() ==> E.get("A" + chr(0) + "B")));
 check("platform is a known name", platform_known);
 
 argv := E.argv();
@@ -366,5 +377,30 @@ check("hardening: sleep inf throws, table record row throws, join2 empty-a strip
       throws(() ==> T.col([new _HardRow{name: "Ada", age: 36}], "name")) and
       P.join2("", "/b") == "b" and
       throws(() ==> A.checker(INF, "#000000", "#ffffff")));
+
+
+// Auditor 3: systems hostile-input regressions.
+import "../std/sqlite.vel" as _A3Db;
+import "../std/task.vel" as _A3Task;
+import "../std/web.vel" as _A3Web;
+_a3db := _A3Db.open(":memory:");
+_A3Db.exec(_a3db, "create table t (id integer, name text)");
+_A3Db.exec(_a3db, "insert into t values (?, ?)",
+           [1, "x'; drop table t; --"]);
+check("sqlite bound parameter cannot inject",
+      _A3Db.exec(_a3db, "select name from t")[0].name ==
+          "x'; drop table t; --" and
+      throws(() ==> _A3Db.exec(_a3db,
+          "insert into t values (?); drop table t", [2])));
+_A3Db.close(_a3db);
+_a3ch := _A3Task.channel(1);
+_a3a := _A3Task.spawn(() ==> { _A3Task.send(_a3ch, 41); -> 1; });
+_a3b := _A3Task.spawn(() ==> _A3Task.recv(_a3ch) + 1);
+_A3Task.run();
+check("task channel handoff", _A3Task.result(_a3a) == 1 and
+      _A3Task.result(_a3b) == 42);
+check("web escape neutralizes markup",
+      _A3Web.escape("<script>\"x\"</script>") ==
+          "&lt;script&gt;&quot;x&quot;&lt;/script&gt;");
 
 print("scenarios_system_ok", passed, "checks");

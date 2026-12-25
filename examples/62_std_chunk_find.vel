@@ -1,3 +1,6 @@
+// 62_std_chunk_find — std/chunk, std/find, std/check.
+// Run from the repo root: ./vela examples/62_std_chunk_find.vel
+
 import "std/chunk.vel" as Chunk;
 import "std/find.vel" as Find;
 import "std/check.vel" as C;

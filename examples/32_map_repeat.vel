@@ -1,3 +1,6 @@
+// 32_map_repeat — repeat [k, v] in map.
+// Run from the repo root: ./vela examples/32_map_repeat.vel
+
 m := %{name: "Ada", year: 1815};
 repeat [k, v] in m {
     print(k, "=", v);

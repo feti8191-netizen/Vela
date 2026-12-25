@@ -2,7 +2,7 @@
 
 Vela is an **interpreted**, dynamically typed language with its own syntax.
 This document is the topical reference for the language as implemented by
-`vela.cpp` (version `Vela 1.3.1`): lexical structure, values, bindings,
+`vela.cpp` (version `Vela 1.4.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
 the 192 built-in functions, the 58-module standard library, and known
@@ -51,11 +51,13 @@ defer by until unless draw true false nil
 ```
 
 Not keywords (contextual identifiers, usable as ordinary names): `times`,
-`self`, `empty`, the type names (`num`, `str`, …), and the contract/test
-words `needs`, `promises`, `always`, `check`, `failed`, `done`, `answer` —
+`self`, `empty`, the type names (`num`, `str`, …), the contract/test
+words `needs`, `promises`, `always`, `check`, `failed`, `done`, `answer`,
+the flow words `flow`, `give` (§6.7), and `must` (§6.8) —
 each means something special only in the one place it is expected
 (§5.2, §5.4, §6.6, §8.1), so `needs := 1;`, a parameter named `answer`,
-and a record field named `always` all keep working. Note `for` is
+a record field named `always`, and a variable named `must` all keep
+working. Note `for` is
 reserved but is **not** a loop; it appears only in `impl T for P` (§8.4),
 so `for i in xs { }` is a parse error.
 
@@ -136,6 +138,7 @@ the trailing `;` may be omitted (§12.2).
 | set | `set` | `#{1, 2, 3}`, `set(...)` |
 | range | `range` | `1 to 5`, `1 through 5 by 2`, `range(...)` |
 | function | `fn` | user functions, lambdas, and native built-ins |
+| flow | `flow` | calling a `flow` declaration (§6.7); a lazy, single-use sequence |
 | record instance | the record name, e.g. `Point` | `new Point{x: 3, y: 4}` |
 | enum value | `"Enum.Variant"` for payload variants | `Shape.Circle(2)`; unit variants are plain strings (§8.3) |
 
@@ -145,11 +148,18 @@ push(b, 3);` also changes what `a` sees.
 
 ### 2.2 Numbers
 
-Numbers are IEEE-754 doubles; there is no integer type. Integers are exact
-only up to 2^53. Printing uses 15 significant digits: `0.1 + 0.2` prints
-`0.3`, whole numbers print without `.0` below 1e15 and in exponent form at
-or above it (`1e15` prints `1e+15`), `9007199254740993` prints
-`9.00719925474099e+15`, and `-0` prints `0`.
+Numbers are IEEE-754 doubles; there is no separate integer type, but
+exact kinds sit beside them. A plain double holds integers exactly
+only up to 2^53, so an integer literal past 2^53 is an exact
+`bigint` by itself: `9007199254740993` means itself (type `bigint`,
+`9007199254740993 + 1` is `9007199254740994`), never the rounded
+double `9007199254740992` — the same rule JSON parsing uses for big
+ids. The `n` suffix forces bigint at any size (`123n`, `0xFFn`); a
+decimal point or exponent still means a plain double
+(`9007199254740993.0`, `9e15`). Printing uses 15 significant digits:
+`0.1 + 0.2` prints `0.3`, whole numbers print without `.0` below
+1e15 and in exponent form at or above it (`1e15` prints `1e+15`),
+and `-0` prints `0`.
 
 `nan`, `inf`, and `-inf` exist (from `sqrt(-1)`, `INF`, `log(0)`), but
 division and modulo by zero throw, so `1 / 0` never yields `inf`.
@@ -279,20 +289,59 @@ count += 10;   // compound assignment, §4.3
 ### 3.3 Type annotations
 
 `x: num := 5;` and `x: num <- 5;` are checked **once, at binding time
-only**: after `z: num <- 5;`, the later `z <- "s";` is legal. Parameter
-and return annotations (§6.1) and record fields (§8.1) are checked at call,
-return, and construction/assignment respectively. A `map` annotation
-rejects sets and vice versa. An unknown annotation name is not rejected up
-front; it fails as a mismatch against the value's type name
-(`y: Ponit := 5;` throws "binding type mismatch: expected Ponit, got num").
+only**: after `z: num <- 5;`, the later `z <- "s";` is legal (and
+mutating a checked list afterwards, `push(scores, "x")`, is not
+rechecked either). Parameter and return annotations (§6.1) and record
+fields (§8.1) are checked at call, return, and construction/assignment
+respectively. A `map` annotation rejects sets and vice versa. An
+unknown annotation name is not rejected up front; it fails as a
+mismatch against the value's type name (`y: Ponit := 5;` throws
+"binding type mismatch: expected Ponit, got num").
+
+Annotations can say what is **inside** a value, not just its outer kind:
+
+```vela
+scores: arr<num> := [10, 20, 30];        // every element a num
+ages: map<str, num> := %{ada: 36};       // every value a num
+tags: set<str> := #{"a", "b"};           // every member a str
+nick: str? := nil;                       // str or nil
+ref: num | str := "A-1042";              // either one
+grid: arr<arr<num>> := [[1, 2], [3]];    // nesting composes
+table: map<str, arr<num?>> := %{a: [1, nil]};
+mixed: arr<num | str> := [1, "two"];
+```
+
+- `arr<T>` / `array<T>`, `map<str, T>`, and `set<T>` check **every**
+  element, value, and member at the same moments plain annotations are
+  checked (binding, call, return, record construction/assignment,
+  trait/impl methods, lambdas, variadic `...rest: arr<num>`). An empty
+  collection fits any element type. `map<str, T>` accepts only a plain
+  map — a record, enum payload, set, or module namespace is rejected
+  even though those are stored as maps inside.
+- `T?` is `T` or `nil`; `A | B` is either (write a single `|`, not
+  `|>`). Both compose with the generic forms and with record, trait,
+  and enum names (`arr<Point>`, `Point?`, `arr<Shape.Circle>`).
+- Only `arr`, `array`, `map`, and `set` take `<...>`; `arr`/`set` take
+  one type, `map` takes two, and the map key type must be `str` (map
+  keys are always strings). Anything else is a parse error naming the
+  fix (`Point<num>`, `arr<num, str>`, and `map<num, num>` all throw
+  with an example of the right spelling).
+- A mismatch names the exact spot: `scores: arr<num> := [10, "twenty"]`
+  throws "binding type mismatch: expected arr<num>, got arr (element 1:
+  expected num, got str)"; map values name their key, set members name
+  the member, and nested mismatches give the whole path
+  (`element 1, element 1: ...`).
+- `is` (§2.7) still takes plain type names only; richer annotations
+  are for bindings, parameters, returns, and fields.
 
 ### 3.4 Destructuring and tuples
 
 ```vela
 [a, b] := [1, 2];
 [first, ...rest] := [1, 2, 3];        // first = 1, rest = [2, 3]
-%{"name": name} := %{"name": "Ada"};  // bare keys also work: %{name: name}
-[a, b := 0, ...rest] := [1];          // a = 1, b = 0, rest = []
+%{"name": who} := %{"name": "Ada"};   // bare keys also work: %{name: who}
+[only, missing := 0, ...tail] := [1]; // only = 1, missing = 0, tail = []
+user := %{};
 %{name: n := "anon"} := user;         // n = "anon" only if user has no name
 %{name := "anon"} := user;            // shorthand: variable takes the key's name
 ```
@@ -339,7 +388,7 @@ Tightest binding last. Operands and arguments evaluate left to right.
 | 14 | `<<` `>>` | shifts |
 | 15 | `+` `-` | |
 | 16 | `*` `/` `%` | |
-| 17 | unary `-` `!`/`not` `~` | |
+| 17 | unary `-` `!`/`not` `~`, `must` (§6.8) | `must` takes a postfix operand: `must f() + 1` is `(must f()) + 1` |
 | 18 | `**` | right-associative; binds tighter than unary minus |
 | 19 | index, slice, `.field`, `?.field`, call | postfix |
 
@@ -465,6 +514,8 @@ repeat 3 times { print("hi"); }
   - string — by character.
   - set — yields the members themselves, in sorted order, from a snapshot
     taken first (`repeat x in #{3, 1, 2}` prints `1`, `2`, `3`).
+  - flow — pulls one value at a time (§6.7); no snapshot, so an endless
+    flow with `stop` inside works. Leaving early closes the flow.
 - `repeat N times { }`: `N` may be a literal, a variable, or any
   parenthesised expression (`repeat (len(items)) times { }`), read once;
   the count must be a whole number.
@@ -642,6 +693,157 @@ conditions. Each condition must answer `true` or `false`.
   error named. Contract failures are ordinary catchable runtime errors
   reported at the call site.
 
+### 6.7 Flows: lazy generators (`flow` / `give`)
+
+```vela
+flow count_from(start) {
+    n <- start;
+    loop {
+        give n;
+        n <- n + 1;
+    }
+}
+
+seen := [];
+repeat n in count_from(10) {
+    push(seen, n);
+    when len(seen) == 4 { stop; }
+}
+print(seen);                        // [10, 11, 12, 13]
+```
+
+- `flow name(params) [: type] [needs ...] { body }` declares a flow.
+  Parameters work exactly as in §6.2 (defaults, named arguments,
+  `...rest`, type annotations). The optional `: type` after the
+  parameters checks **every given value**. `needs` is allowed;
+  `promises` is a parse error (a flow gives many values, not one
+  answer). `flow` and `give` are contextual (§1.3): only the exact
+  shapes `flow name(...) { ... }` and `give expr;` are special, so
+  variables named `flow`/`give` keep working.
+- **Calling a flow does not run its body.** It answers a flow value
+  (`type(x)` is `"flow"`, `x is flow`, prints `<flow name>`). Arity
+  and parameter-shape errors are reported at the call, like a
+  function; defaults, parameter types, `needs`, and the body run
+  lazily on the first pull. Each call is an independent instance with
+  its own locals; closures capture by reference as usual (§6.3).
+- `give expr;` hands one value to whoever is pulling and pauses the
+  body there until the next pull. It is legal anywhere a statement is
+  legal **directly in the flow body** (loops, `when`, `try`, nested
+  blocks). `give` outside a flow, inside a function called from the
+  body, or inside a `defer` is a runtime error naming the fix.
+  Falling off the end or `-> ;` finishes the flow; `-> value;` with a
+  non-`nil` value is an error (give it instead).
+- **Pulling.** `repeat x in flow` (including `repeat [a, b] in flow`
+  destructuring), comprehensions, `[...flow]` spread, `f(...flow)`
+  call spread, pipes, and the collection builtins `map`/`filter`/
+  `reduce`/`sum`/`sorted` (pull to the end) and `any`/`all` (pull
+  until decided, then close) all consume flows. Comprehensions and
+  spreads build a whole collection, so they pull to the end — an
+  endless flow there never finishes (spread/comprehension cap at
+  10,000,000 values and then throw, closing the flow). `std/iter`
+  functions accept a flow wherever they accept a list.
+- `flow.next()` pulls one value by hand and answers
+  `%{done: false, value: x}`, or `%{done: true, value: nil}` on the
+  pull that finds the end — so giving `nil` is never confused with
+  finishing. `flow.done` is true once the flow has finished, been
+  closed, or failed. `flow.close()` ends it early (below); closing a
+  finished flow is a no-op, and closing a flow that was never pulled
+  never runs its body.
+- **A flow is single-use.** Pulling again after it finished, was
+  closed, or failed — by `next()`, `repeat`, spread, anything — is a
+  runtime error ("flow 'x' is already finished — a flow is
+  single-use; call x(...) again for a fresh one"), never a silent
+  empty sequence. Pulling part-way with `next()` and then repeating
+  over the same flow continues where it left off; that is still the
+  one use. A flow cannot pull or close itself.
+- **Cleanup is `defer`.** Defers in the body run exactly once: on
+  exhaustion, on early `stop`/`->` return/error in the consumer
+  (which closes the flow), on `flow.close()`, and at program end for
+  a flow that was abandoned mid-stream. Closing is a clean end:
+  plain and `defer when done` run, `defer when failed` does not, and
+  a `try`/`catch` in the body cannot swallow the close. If the body
+  fails, plain and `when failed` defers run. A defer failure during
+  close propagates to whoever closed it; when an error is already in
+  flight, that error wins and the cleanup failure is named in it
+  (§5.2). Pipelines clean up innermost-stage first.
+- **Errors propagate with their stack.** A `throw` or runtime error
+  in the body surfaces at the pull that caused it, catchable there,
+  with `stack_trace()` showing the consumer frames above the flow
+  frames, like an ordinary call. After a failure the flow is spent.
+- A flow has no length or index and cannot be membership-tested
+  without consuming it: `len(flow)`, `flow[0]`, `x in flow`,
+  `contains(flow, x)`, and `json_stringify(flow)` throw naming the
+  consuming alternative (`len([...flow])`, …). Equality is identity.
+  Flows are truthy.
+- Limits: at most 1024 flows running (started, not finished) at once
+  and 256 flows deep in a pull chain (flows pulling flows); exceeding
+  either is a catchable runtime error, not a crash. `spawn_task`,
+  `yield_task`, `run_tasks`, `chan_send`, and `chan_recv` inside a
+  flow body throw — do that work outside and give the results.
+  There is no anonymous flow literal and no flow record method;
+  declare a named flow and call it (a method may return one).
+
+### 6.8 `must`: Result propagation
+
+A function whose failure is an expected answer returns a Result from
+`std/result.vel`: `Result.ok(value)` or `Result.err("what went
+wrong")` — plain maps `%{ok: true, value: ...}` /
+`%{ok: false, error: ...}`. Inside another function, **`must`
+unwraps an ok result, or returns the err result from the enclosing
+function at once**:
+
+```vela
+import "std/result.vel" as Result;
+
+parse_age(text) ==> {
+    n := try_num(text);
+    when n == nil { -> Result.err("age is not a number: " + text); }
+    -> Result.ok(n);
+};
+adult_age(text) ==> {
+    age := must parse_age(text);   // err? adult_age answers it now
+    when age < 18 { -> Result.err("too young"); }
+    -> Result.ok(age);
+};
+print(adult_age("21"));            // %{"ok": true, "value": 21}
+print(adult_age("nope"));          // %{"error": "age is not...", "ok": false}
+```
+
+- `must expr` is an expression. Its operand is a postfix chain
+  (`must f()`, `must r`, `must results[0]`, `must must f()` for a
+  double-wrapped result); operators after it stay outside
+  (`must f() + 1` is `(must f()) + 1`, and on err the `+ 1` side —
+  including any calls in it — never runs). It works in expression-body
+  functions, lambdas, loops, comprehensions, match arms, and ternary
+  branches; the enclosing function is the nearest one, so a lambda's
+  `must` returns from the lambda.
+- On err, **nothing after the `must` runs**: not the rest of the
+  expression, statement, loop, or function. Defers run exactly as for
+  a plain `->` return (plain and `defer when done` run, `defer when
+  failed` does not — this is a return, not a failure), and
+  `try`/`catch` does **not** catch it. The err map is returned
+  untouched, so the original error message reaches the caller as
+  written. A `must` inside a `defer` replaces the pending return,
+  like `->` inside a defer.
+- The operand must be exactly a Result shape. A non-Result, or a
+  forged/half-built map (`%{ok: true}` with no value, both `value`
+  and `error`, extra keys), is a plain runtime error naming the fix —
+  never quietly read as ok or err (the same rule `std/result`'s own
+  readers enforce). `must Result.ok(nil)` unwraps to `nil`.
+- `must` outside a function is a runtime error (checked before the
+  operand runs, so its side effects never fire): at top level, check
+  `r.ok` yourself or use `Result.unwrap(r)`. It is likewise an error
+  inside a `needs`/`promises`/`always` clause or a parameter/field
+  default, where there is no enclosing function to return from. In a
+  flow body (§6.7) an ok result unwraps, but an err is a runtime
+  error — a flow gives many values and has no single answer to hand
+  the err back as.
+- `must` is contextual (§1.3), not a keyword: only `must` directly
+  before a value is the operator, so `must := 5;`, `must(x)`,
+  `must[0]`, `must + 1`, and `print(must)` keep meaning your own
+  `must`. A parenthesised operand is therefore a call — write
+  `must f()`, not `must (f())`.
+
 ## 7. Collections and strings
 
 ### 7.1 Arrays
@@ -749,9 +951,11 @@ p.x <- 10;              // typed field assignment
   the type (keeping earlier impl methods and trait impls); old instances
   are then not `is` the new type. `impl Point { ... }` (§8.4) adds
   methods only to instances constructed **after** the impl.
-- Type annotations accept exactly what `is` accepts: record, trait, and
+- Type annotations accept every name `is` accepts — record, trait, and
   enum (payload and unit variant) types work in bindings, parameters,
-  return types, and record fields.
+  return types, and record fields — plus the richer forms of §3.3
+  (`arr<str>`, `map<str, num>`, `str?`, `num | str`) in all of those
+  places, field defaults included.
 
 ### 8.2 Forged shapes (known limit)
 
@@ -969,7 +1173,9 @@ try {
 `throw e;` raises any value. `try { } catch e { }` binds a thrown value
 as-is (any type) and a runtime error as its message **string**. `catch { }`
 without a name discards it. Division/modulo by zero, failed asserts, and
-the other runtime errors in this SPEC are all catchable this way.
+the other runtime errors in this SPEC are all catchable this way. One
+thing `catch` never sees is a `must` err (§6.8): that is a return from
+the enclosing function, not a throw.
 
 ### 10.2 Error report format
 
@@ -1055,7 +1261,7 @@ Full signatures are in §13.9.
 ./vela test [dir|file.vel]  run *_test.vel / test_*.vel files and .vel
                             files with top-level check blocks, checks on
 ./vela --tokens file.vel    dump line + lexeme per token
-./vela --version            (also -V) prints "Vela 1.3.1"
+./vela --version            (also -V) prints "Vela 1.4.0"
 ./vela --help               (also -h)
 ```
 
@@ -1189,11 +1395,11 @@ backtracking engines hang.
 | `push(xs, v)` | Mutates `xs`; returns `nil` |
 | `pop(xs)` | Removes/returns last element; throws on empty |
 | `keys(m)` / `values(m)` / `has(m, k)` | Map only; internal marker keys on sets/records/enums are hidden |
-| `sum(xs)` | Sum of numbers |
-| `map(xs, f)` / `filter(xs, f)` | New array; callback gets one argument |
-| `reduce(xs, f, init)` | Callback gets accumulator and item |
-| `any(xs, f)` / `all(xs, f)` | Bool |
-| `sorted(xs[, cmp])` | New array; numbers or strings only without `cmp`; `cmp` may return a number or bool; `nan` cannot be ordered and a `cmp` returning `nan` throws |
+| `sum(xs)` | Sum of numbers; `xs` may be an array or a flow (§6.7) |
+| `map(xs, f)` / `filter(xs, f)` | New array; callback gets one argument; `xs` may be a flow |
+| `reduce(xs, f, init)` | Callback gets accumulator and item; `xs` may be a flow |
+| `any(xs, f)` / `all(xs, f)` | Bool; over a flow, pulls until decided, then closes it |
+| `sorted(xs[, cmp])` | New array (`xs` may be a flow); numbers or strings only without `cmp`; `cmp` may return a number or bool; `nan` cannot be ordered and a `cmp` returning `nan` throws |
 | `reverse(x)` | New array, or reversed string (by character) |
 | `zip(a, b)` | Pairs, truncated to the shorter input |
 | `enumerate(xs)` | `[[0, x], [1, y], ...]` |
@@ -1347,7 +1553,7 @@ beside each group; signatures may change with the wrapper.
 | `read_key term_size write_out` | `std/term.vel` |
 | `byte_len canonical_path fs_is_link fs_remove_tree` | `std/fs.vel` / `std/path.vel` helpers |
 
-## 14. Standard library (71 modules, 700 public functions)
+## 14. Standard library (71 modules, 703 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`, or by
@@ -1387,7 +1593,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 700 exported names are exactly the public functions.
+leaked). The 703 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
@@ -1408,7 +1614,7 @@ leaked). The 700 exported names are exactly the public functions.
 | `std/gui.vel` | `window` | Window apps: label/button/entry/checkbox/slider/canvas in Vela words (Tk underneath; needs display + Tk libs) |
 | `std/term.vel` | `paint bold dim underline clear move_to hide_cursor show_cursor size bar spin table ask confirm choose key` | Terminal colour/bars/tables/questions; colour off when piped or NO_COLOR |
 | `std/art.vel` | `pick_ink blob ring ngon star checker bar` | Drawing helpers on the global canvas (§11); canvas state they set stays set. `checker(cell, c0, c1)` draws exactly `ceil(w/cell)` × `ceil(h/cell)` squares (partial at the edges) and throws when `cell` is not positive — `cell` 0 used to loop forever. `star` points must be a whole number ≥ 2; fractional `ngon` sides throw |
-| `std/bag.vel` | `empty add count_of to_list size` | Multiset; `add` mutates. Keys are typed: `1` and `"1"` are different items with different counts, and `to_list` returns items in their original kind (numbers stay numbers). Items must be text/number/bool/nil; amount must be a positive whole number |
+| `std/bag.vel` | `empty add remove count_of to_list size` | Multiset; `add` mutates. Keys are typed: `1` and `"1"` are different items with different counts, and `to_list` returns items in their original kind (numbers stay numbers). Items must be text/number/bool/nil; amount must be a positive whole number |
 | `std/check.vel` | `assert_true assert_false assert_eq assert_nil assert_near assert_throws assert_contains assert_not_eq` | Return `true` on pass, throw the message (a string) on failure. `assert_near(a, b, tolerance)` is for computed decimals; negative tolerance or non-numbers throw |
 | `std/chunk.vel` | `of slide` | `of` = consecutive pieces, `slide` = overlapping windows; neither mutates. A size that is not a positive whole number **throws** (it used to quietly give `[]`) |
 | `std/convert.vel` | `to_num to_str to_bool to_int` | `to_num`/`to_int` answer `nil` for no numeric meaning and never throw; `to_num(true)` is `1`, `to_num(false)` is `0`; `to_int` truncates toward zero and answers `nil` for inf/nan. `to_bool` accepts only recognized forms — `"true"/"1"/"yes"/"on"`, `"false"/"0"/"no"/"off"/""` (case/space-insensitive), bools, numbers (0 false, nan throws), `nil` false — and **throws** on anything else (`"maybe"`, `"2"`, `[]`) instead of calling it true |
@@ -1422,7 +1628,7 @@ leaked). The 700 exported names are exactly the public functions.
 | `std/each.vel` | `keep map_by sum_by tally_by take_while flat_map scan` | Enumerable companions to `iter`; nothing mutates the input. `sum_by` answers must be numbers and `tally_by` keys text — both throw instead of guessing; `take_while` stops calling its predicate at the first rejection; `scan` keeps every accumulator step |
 | `std/cache.vel` | `make has_key get put get_or size keys_lru clear` | Bounded LRU cache with text keys; `put`/`get`/`get_or`/`clear` mutate, a hit promotes, overflow evicts the least recently used key. Stored `nil` counts as present; capacity must be a whole number ≥ 1 |
 | `std/json.vel` | `parse stringify stringify_pretty` | `stringify_pretty(v, indent := "  ")` is the indented form for files humans read; empty maps/lists stay `{}`/`[]`. All three validate and throw named errors: bad JSON, trailing junk, and values with no JSON form (function/range/enum/nan/inf/cycle) never become silent `null` |
-| `std/list.vel` | `head head_or tail last last_or sum_list map_list filter_list uniq flat len_list is_empty take drop rev sorted_list chunks` | Nothing mutates; returned lists are new (items shared). `head`/`last` answer `nil` when empty — `head_or`/`last_or` take a fallback. `take`/`drop` **throw** on negative or fractional counts. Own `chunks` implementation; shadows the built-in inside the module |
+| `std/list.vel` | `head head_or tail last last_or sum_list map_list filter_list uniq flat len_list is_empty take drop rev sorted_list chunks zip_lists` | Nothing mutates; returned lists are new (items shared). `head`/`last` answer `nil` when empty — `head_or`/`last_or` take a fallback. `take`/`drop` **throw** on negative or fractional counts. Own `chunks` implementation; shadows the built-in inside the module |
 | `std/logic.vel` | `all_true any_true none_true if_then` | Truthiness per element; empty list: `all_true`/`none_true` true, `any_true` false. `if_then` arguments evaluate eagerly — it is not a conditional |
 | `std/map.vel` | `get put key_list value_list size_map has_key merge map_values pick omit invert` | `put` mutates; everything else returns new maps. See below |
 | `std/math.vel` | `clamp abs_num sign minmax lerp in_range even odd round_to` | `clamp`/`in_range` **throw** on reversed bounds (`lo > hi`) instead of swapping or answering false; `even`/`odd` throw on fractional numbers. `round_to(x, places := 0)` rounds halves away from zero; negative/fractional `places` throws. `sign` shadows the built-in inside the module |
@@ -1432,11 +1638,11 @@ leaked). The 700 exported names are exactly the public functions.
 | `std/queue.vel` | `empty enqueue take_front front size is_empty` | FIFO held as a plain array. `enqueue` mutates and returns the same queue; `take_front` returns `[value, new_queue]` and does **not** mutate — keep the returned queue. Non-array input throws |
 | `std/rand.vel` | `unit int_between pick chance shuffle` | No seed API: test bounds/membership, never exact values. `int_between(lo, hi)` is inclusive and **throws** on reversed or fractional bounds (no silent swap). `chance(p)` throws outside 0..1 (`chance(0)` always false, `chance(1)` always true); `shuffle` returns a new array, input unchanged; `pick([])` is `nil` |
 | `std/range.vel` | `ints ints_by` | Inclusive at both ends, plain lists. An empty span is `[]`, but `ints_by` step 0 **throws**; fractional bounds/step throw |
-| `std/result.vel` | `ok err is_ok is_err unwrap_or unwrap map_ok and_then` | Plain maps `%{ok: true, value: ...}` / `%{ok: false, error: ...}`, shape-validated by every reader: a forged or half-built result (`%{}`, `%{ok: true}` with no value) throws instead of being read as ok/err. `unwrap` throws the error message on `err`; `and_then` chains result-returning steps and throws if a step returns a non-result |
+| `std/result.vel` | `ok err is_ok is_err unwrap_or unwrap map_ok and_then` | Plain maps `%{ok: true, value: ...}` / `%{ok: false, error: ...}`, shape-validated by every reader: a forged or half-built result (`%{}`, `%{ok: true}` with no value) throws instead of being read as ok/err. `unwrap` throws the error message on `err`; `and_then` chains result-returning steps and throws if a step returns a non-result. Inside a function, `must` (§6.8) unwraps an ok result or returns the err from the enclosing function at once |
 | `std/set.vel` | `new_set from_list to_list add remove has_item unite common without` | `add`/`remove` mutate in place and return the set; `unite`/`common`/`without` return new sets. Membership is typed (`1` ≠ `"1"`). `to_list` order is not promised — sort it yourself when order matters |
 | `std/sort.vel` | `asc desc sorted_copy by_key by_key_desc` | Every function returns a new list; input never changes. Sorting is **stable**, including `desc`/`by_key_desc` — equal items/keys keep their original order (ties never flip). `by_key`/`by_key_desc` sort maps/records/pairs by a key function; keys must be all numbers or all text |
 | `std/stack.vel` | `empty push_s pop_s peek size is_empty` | LIFO held as a plain array; `push_s`/`pop_s` mutate. `pop_s` on empty gives `nil`, unlike built-in `pop`. Non-array input throws |
-| `std/stats.vel` | `mean min_of max_of sum_sq count median variance stdev` | Empty input: `mean`/`min_of`/`max_of`/`median`/`variance`/`stdev` give `nil`, `sum_sq`/`count` give 0. `median` averages the two middle values on an even count and does not reorder the input. `variance` is **population** variance (divide by n, not n−1); `stdev` is its square root. Non-array input and non-number elements throw |
+| `std/stats.vel` | `mean min_of max_of sum_sq count median variance stdev mode` | Empty input: `mean`/`min_of`/`max_of`/`median`/`variance`/`stdev` give `nil`, `sum_sq`/`count` give 0. `median` averages the two middle values on an even count and does not reorder the input. `variance` is **population** variance (divide by n, not n−1); `stdev` is its square root. Non-array input and non-number elements throw |
 | `std/str.vel` | `upper lower pad pad_end contains_str starts ends strip chars_of replace_all is_blank join_with` | Text arguments must be strings and throw otherwise (padding also accepts a number). Padding follows the exact-width pattern rule (below). `is_blank(nil)` is true on purpose; `is_blank(0)`/`is_blank(false)` throw |
 | `std/table.vel` | `col where_eq nrows` | Array-of-maps rows; nothing mutates, result rows are the same maps. Missing key: `col` gives `nil`, `where_eq` never matches (not even `nil` — only an explicitly stored `nil` matches). Non-array rows, non-string keys, and non-map rows (including records) throw |
 | `std/text.vel` | `lines words count_char repeat_text title_case pad_left pad_right` | `lines` strips the `\r` of CRLF endings (`"a\r\nb"` → `["a", "b"]`). `title_case` starts a word after whitespace **or a hyphen** (`"mary-jane watson"` → `"Mary-Jane Watson"`; apostrophes stay inside a word). `pad_left`/`pad_right` shadow the built-ins inside the module and follow the exact-width pattern rule (below); `repeat_text` requires a whole-number count ≥ 0 and builds by doubling |
@@ -1517,6 +1723,7 @@ character and truncate fractional widths, §13.4.)
 **Comprehensions** use Vela's own words — value first, then clauses:
 
 ```vela
+users := [%{id: "ada", tags: ["math"]}, %{id: "alan", tags: ["code"]}];
 squares := [x * x repeat x in 1 through 10 when x % 2 == 0];
 by_id   := %{u.id: u repeat u in users};
 tags    := #{t repeat u in users repeat t in u.tags};
@@ -1548,7 +1755,7 @@ binary numbers (underscores may separate digits: `0xFF_FF`,
 `std/money.vel` beside the program, in the working directory, or
 beside the executable. Path imports keep working unchanged.
 
-**Everyday std modules** (71 modules, 700 public functions):
+**Everyday std modules** (71 modules, 703 public functions):
 `money` (exact decimal amount + currency; mixing currencies
 throws, plain fractional amounts are refused), `duration`
 (`parse("1h30m")`, arithmetic, `format`), `validate`

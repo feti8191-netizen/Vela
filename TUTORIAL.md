@@ -23,7 +23,7 @@ make
 ```
 
 The build can take a minute or two and prints little while it works; that
-is normal. `./vela --version` should print `Vela 1.3.1`.
+is normal. `./vela --version` should print `Vela 1.4.0`.
 
 **How to read the examples.** Every `vela` block is a complete program.
 After it, an **Output:** block shows exactly what it prints, so you can
@@ -423,7 +423,7 @@ n=42
 
 Division or modulo by zero raises a runtime error (`division by zero`); Part F shows how to catch it.
 
-**How numbers print.** Integers and decimals are one kind (`num`). Whole values print without a decimal point, and long decimals are trimmed:
+**How numbers print.** Integers and decimals are one kind (`num`). Whole values print without a decimal point, and decimals print with enough digits to read back as exactly the same number (so `0.1 + 0.2` honestly shows its binary-floating-point tail):
 
 ```vela
 print(3.0, 1 / 3, 0.1 + 0.2);
@@ -432,7 +432,7 @@ print(3.0, 1 / 3, 0.1 + 0.2);
 **Output:**
 
 ```text
-3 0.333333333333333 0.3
+3 0.3333333333333333 0.30000000000000004
 ```
 
 **Precedence** (what binds tightest): `**` first, then `* / %`, then `+ -`, then comparisons, then `and`, then `or`. When in doubt, use parentheses — they always win and make intent clear.
@@ -1665,63 +1665,89 @@ print(Lib.double(21));
 
 Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single paste-and-run block like the others.)
 
-## E2. What ships in `std/` — all 58 modules
+## E2. What ships in `std/` — all 71 modules
 
 Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. There
-are 608 public functions across the 58 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
+are 703 public functions across the 71 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
 list:
 
 | Module | Functions |
 |--------|-----------|
-| `std/cli.vel` | parse, help_text, require |
-| `std/csv.vel` | parse, parse_rows, stringify, stringify_rows, read, read_rows, write, write_rows |
-| `std/date.vel` | is_leap, days_in_month, from_epoch, to_epoch, now_parts, today, iso, parse_iso, format, add_days, add_months, diff_days, weekday, day_of_year |
-| `std/fs.vel` | stat, is_file, is_dir, exists, make_dir, rename, copy, read_lines, write_lines, walk, remove_tree |
-| `std/hash.vel` | sha256, sha256_file, hmac_sha256, pbkdf2_sha256, matches, random_bytes, token, uuid |
-| `std/http.vel` | request, get, post, get_json, post_json |
-| `std/log.vel` | set_level, level, set_sink, to_file, debug, info, warn, error, make |
-| `std/regex.vel` | matches, find, groups, find_all, split, replace, escape |
-| `std/stream.vel` | make, from_list, count_from, cycle, map, filter, take, drop, zip, enumerate, to_list, each, fold |
-| `std/test.vel` | it, pending, group, run, run_and_exit, clear |
-| `std/url.vel` | encode_component, decode_component, parse, query_map, query_text, build |
-| `std/art.vel` | pick_ink, blob, ring, ngon, star, checker, bar |
-| `std/bag.vel` | empty, add, count_of, to_list, size |
-| `std/check.vel` | assert_true, assert_false, assert_eq, assert_nil, assert_near, assert_throws, assert_contains, assert_not_eq |
+| `std/ai.vel` | abs_act, accuracy, adam, add, add_noise, apply_minmax, apply_recipe, apply_standardizer, attention_layer, backward, bag_of_words, batch_norm, batches, best_threshold, binary_cross_entropy, blobs, build_vocab, check_finite, checkpoint_info, circles, class_weights, classification_metrics, clip_act, clip_grad_norm, clip_grads, clone, concat_vars, confusion, constant, conv2d, cosine_schedule, count_params, cross_entropy, cross_validate, data_loader, dataset_from_function, dataset_from_lists, dataset_from_records, decode_ids, describe_data, detach, div, dropout, early_stopper, embedding, embedding_lookup, encode_tokens, eval_mode, exp_act, export_quantized, find_lr, fit_minmax, fit_recipe, fit_standardizer, flatten_layer, flip_images, folds, forward_no_grad, freeze, gather_rows, gelu, gelu_layer, generate_gpt, generate_text, grad, gradcheck, gru_layer, he, huber, is_variable, knn_predict, l2_penalty, layer, layer_norm, leaky_relu, linear, load, load_csv, load_json, load_jsonl, load_optimizer, load_pgm, load_ppm, load_quantized, load_state, load_text, load_weights, log_act, log_loss, log_softmax, lr_scheduler, lstm_layer, mae, matmul, max_pool2d, mean_all, mean_axis, mlp, moons, mse, mul, neg, oversample, pad_sequences, params_of, parse_csv, parse_csv_records, permute, power, predict, predict_model, probabilities, read_table, regression_metrics, relu, relu_layer, report, reshape, resume, rnn_layer, roc_auc, sample, save, save_weights, scaled_dot_product_attention, sequential, sgd, sigmoid, sigmoid_layer, silu, slice_axis, slice_rows, softmax, split_by_group, split_by_time, split_data, split_rows, sqrt_act, state_of, std_axis, stratified_split, sub, sum_all, sum_axis, summary, tanh_act, tanh_layer, text_dataset, tfidf, tiny_gpt, tokenize_words, train, train_batches, train_mode, train_model, trainable_params, transform_csv, transform_records, transformer_block, transpose, unfreeze, value, var_axis, variable, warmup_schedule, where_var, without_grad, xavier, zero_grad |
+| `std/art.vel` | bar, blob, checker, ngon, pick_ink, ring, star |
+| `std/bag.vel` | add, count_of, empty, remove, size, to_list |
+| `std/cache.vel` | clear, get, get_or, has_key, keys_lru, make, put, size |
+| `std/check.vel` | assert_contains, assert_eq, assert_false, assert_near, assert_nil, assert_not_eq, assert_throws, assert_true |
 | `std/chunk.vel` | of, slide |
-| `std/convert.vel` | to_num, to_str, to_bool, to_int |
-| `std/counter.vel` | empty, inc, get_count, total, most_common |
-| `std/encode.vel` | to_hex, from_hex, to_json, from_json, to_base64, from_base64, escape_html, unescape_html |
-| `std/env.vel` | get, set, platform_name, argv, working_dir |
-| `std/find.vel` | index_of, includes, find_first, find_first_or |
-| `std/fmt.vel` | num_pad, map_line, bracket, repeat_str |
-| `std/io.vel` | read, write, append, exists, remove, list |
-| `std/iter.vel` | foreach, filter_map, fold, enumerate_list |
+| `std/cli.vel` | help_text, parse, require |
+| `std/complex.vel` | abs_c, add, arg, conj, div, equals, exp_c, from_polar, im, is_imaginary, is_real, log_c, magnitude, make, mul, neg, parse, pow_c, re, sqrt_c, sub, to_string |
+| `std/compress.vel` | compress, decompress, is_compressed |
+| `std/convert.vel` | to_bool, to_int, to_num, to_str |
+| `std/counter.vel` | empty, get_count, inc, most_common, total |
+| `std/csv.vel` | parse, parse_rows, read, read_rows, stringify, stringify_rows, write, write_rows |
+| `std/date.vel` | add_days, add_months, day_of_year, days_in_month, diff_days, format, from_epoch, is_leap, iso, now_parts, parse_iso, to_epoch, today, weekday |
+| `std/deque.vel` | clear, empty, from_list, get, is_empty, peek_back, peek_front, pop_back, pop_front, push_back, push_front, rotate, set, size, to_list |
+| `std/diff.vel` | apply, lines, show |
+| `std/duration.vel` | add, compare, days, format, hours, minutes, parse, seconds, sub, times, total_hours, total_minutes, total_seconds, weeks |
+| `std/each.vel` | flat_map, keep, map_by, scan, sum_by, take_while, tally_by |
+| `std/encode.vel` | escape_html, from_base64, from_hex, from_json, to_base64, to_hex, to_json, unescape_html |
+| `std/env.vel` | argv, get, platform_name, set, working_dir |
+| `std/find.vel` | find_first, find_first_or, includes, index_of |
+| `std/fmt.vel` | bracket, map_line, num_pad, repeat_str |
+| `std/fraction.vel` | abs_f, add, compare, denominator, div, equals, is_integer, is_zero, make, mul, neg, numerator, parse, pow_f, reciprocal, sub, to_float, to_num, to_string |
+| `std/fs.vel` | copy, exists, is_dir, is_file, make_dir, read_lines, remove_tree, rename, stat, walk, write_lines |
+| `std/geo.vel` | bearing, distance_km, geohash, ungeohash |
+| `std/glob.vel` | find, matches |
+| `std/graph.vel` | add_edge, add_node, add_undirected, bfs, components, dfs, dijkstra, distances, edge_count, empty, has_cycle, has_node, neighbors, neighbours, node_count, nodes, reachable, shortest_path, toposort, weight |
+| `std/gui.vel` | window |
+| `std/hash.vel` | hmac_sha256, matches, pbkdf2_sha256, random_bytes, sha256, sha256_file, token, uuid |
+| `std/heap.vel` | clear, drain, from_list, is_empty, make_heap, make_max, make_min, peek_h, peek_priority, pop_h, push_h, size, to_list |
+| `std/http.vel` | download, get, get_json, post, post_json, request |
+| `std/ini.vel` | get, get_bool, get_num, has_key, has_section, parse, sections, stringify |
+| `std/io.vel` | append, exists, list, read, remove, write |
+| `std/iter.vel` | enumerate_list, filter_map, fold, foreach |
 | `std/json.vel` | parse, stringify, stringify_pretty |
-| `std/list.vel` | head, head_or, tail, last, last_or, sum_list, map_list, filter_list, uniq, flat, len_list, is_empty, take, drop, rev, sorted_list, chunks |
-| `std/logic.vel` | all_true, any_true, none_true, if_then |
-| `std/map.vel` | get, put, key_list, value_list, size_map, has_key, merge, map_values, pick, omit, invert |
-| `std/math.vel` | clamp, abs_num, sign, minmax, lerp, in_range, even, odd, round_to |
-| `std/memo.vel` | empty, has_key, get, set, get_or, size |
-| `std/pair.vel` | of, first, second, swap |
-| `std/path.vel` | join2, basename, dirname, extension |
-| `std/queue.vel` | empty, enqueue, take_front, front, size, is_empty |
-| `std/rand.vel` | unit, int_between, pick, chance, shuffle |
+| `std/list.vel` | chunks, drop, filter_list, flat, head, head_or, is_empty, last, last_or, len_list, map_list, rev, sorted_list, sum_list, tail, take, uniq, zip_lists |
+| `std/log.vel` | debug, error, info, level, make, set_level, set_sink, to_file, warn |
+| `std/logic.vel` | all_true, any_true, if_then, none_true |
+| `std/map.vel` | get, has_key, invert, key_list, map_values, merge, omit, pick, put, size_map, value_list |
+| `std/math.vel` | abs_num, clamp, even, in_range, lerp, minmax, odd, round_to, sign |
+| `std/memo.vel` | empty, get, get_or, has_key, set, size |
+| `std/money.vel` | add, amount, compare, currency, format, is_money, is_zero, of, round, sub, times, zero |
+| `std/pair.vel` | first, of, second, swap |
+| `std/path.vel` | basename, dirname, extension, join2 |
+| `std/queue.vel` | empty, enqueue, front, is_empty, size, take_front |
+| `std/rand.vel` | chance, int_between, pick, shuffle, unit |
 | `std/range.vel` | ints, ints_by |
-| `std/result.vel` | ok, err, is_ok, is_err, unwrap_or, unwrap, map_ok, and_then |
-| `std/set.vel` | new_set, from_list, to_list, add, remove, has_item, unite, common, without |
-| `std/sort.vel` | asc, desc, sorted_copy, by_key, by_key_desc |
-| `std/stack.vel` | empty, push_s, pop_s, peek, size, is_empty |
-| `std/stats.vel` | mean, min_of, max_of, sum_sq, count, median, variance, stdev |
-| `std/str.vel` | upper, lower, pad, pad_end, contains_str, starts, ends, strip, chars_of, replace_all, is_blank, join_with |
-| `std/table.vel` | col, where_eq, nrows |
-| `std/text.vel` | lines, words, count_char, repeat_text, title_case, pad_left, pad_right |
+| `std/regex.vel` | escape, find, find_all, groups, matches, replace, split |
+| `std/result.vel` | and_then, err, is_err, is_ok, map_ok, ok, unwrap, unwrap_or |
+| `std/rng.vel` | from_state, make_rng |
+| `std/semver.vel` | bump, compare, equals, is_valid, max_version, min_version, parse, satisfies, sort_versions, to_string |
+| `std/set.vel` | add, common, from_list, has_item, new_set, remove, to_list, unite, without |
+| `std/sort.vel` | asc, by_key, by_key_desc, desc, sorted_copy |
+| `std/sqlite.vel` | close, exec, open, query |
+| `std/stack.vel` | empty, is_empty, peek, pop_s, push_s, size |
+| `std/stats.vel` | count, max_of, mean, median, min_of, mode, stdev, sum_sq, variance |
+| `std/store.vel` | all, clear, close, delete, flush, get, has, keys, open, path, put, size |
+| `std/str.vel` | chars_of, contains_str, ends, is_blank, join_with, lower, pad, pad_end, replace_all, starts, strip, upper |
+| `std/stream.vel` | count_from, cycle, drop, each, enumerate, filter, fold, from_list, make, map, take, to_list, zip |
+| `std/table.vel` | col, nrows, where_eq |
+| `std/task.vel` | channel, done, pending, recv, result, run, send, spawn, yield |
+| `std/template.vel` | names, render |
+| `std/tensor.vel` | all_close, column, cosine, describe, diag, distance, is_square, l2_norm, normalize, normalize_rows, one_hot, shape_text, standardize, trace |
+| `std/term.vel` | ask, bar, bold, choose, clear, confirm, dim, hide_cursor, key, move_to, paint, show_cursor, size, spin, table, underline |
+| `std/test.vel` | clear, group, it, pending, run, run_and_exit |
+| `std/text.vel` | count_char, lines, pad_left, pad_right, repeat_text, title_case, words |
 | `std/time.vel` | now_sec, sleep_ms, sleep_sec |
-| `std/util.vel` | identity, default, coalesce, repeat_val |
+| `std/unicode.vel` | count, graphemes, normalize, reverse, width |
+| `std/url.vel` | build, decode_component, encode_component, parse, query_map, query_text |
+| `std/util.vel` | coalesce, default, identity, repeat_val |
+| `std/validate.vel` | card, email, phone, url |
+| `std/web.vel` | body_json, escape, fill, form, json, links, not_found, query, redirect, reply, site, text_of, title |
 
-A few `_`-prefixed helpers (for example `rand._trunc0`) are also
-reachable, because Vela modules export every top-level name. They are
-internal plumbing, not part of the public list above — do not call
-them; they may change without notice.
+Names starting with `_` inside a module are private plumbing: they
+are not exported, so `X._helper` does not reach them. They may
+change without notice — do not rely on them.
 
 ### The std contract: no silent wrong answers
 
@@ -1740,7 +1766,7 @@ they all share are:
   answer `nil` for "nothing there", with `head_or`/`last_or`/
   `find_first_or` taking a fallback for when `nil` is a real item.
 - **Most functions return new values.** The mutating ones —
-  `bag.add`, `counter.inc`, `map.put`, `memo.set`, `queue.enqueue`,
+  `bag.add`, `cache.put`/`get_or`, `counter.inc`, `map.put`, `memo.set`, `queue.enqueue`,
   `set.add`/`remove`, `stack.push_s`/`pop_s` — say so in their
   headers. Careful with `queue.take_front`: it does *not* change your
   queue, it returns `[value, new_queue]`, and you must keep the new
@@ -1816,8 +1842,8 @@ The repository ships its regression suites in `audit-tests/`. Run
 them from the repo root (so `std/...` imports resolve):
 
 ```bash
-./vela audit-tests/audit_suite.vel            # 291 checks in numbered sections
-./vela audit-tests/std_all.vel                # 124 behaviour checks, all 69 std modules
+./vela audit-tests/audit_suite.vel            # 400 checks in numbered sections
+./vela audit-tests/std_all.vel                # 144 behaviour checks, all 71 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
@@ -2443,7 +2469,7 @@ print(save_art("pixel.bmp"));
 
 ```text
 [255, 0, 0]
-0.235371171113327
+0.23537117111332717
 pixel.bmp
 ```
 
@@ -2623,7 +2649,7 @@ print(r >= 0 and r < 1);
 **Output:**
 
 ```text
-3.14159265358979 2.71828182845905 6.28318530717959 inf
+3.141592653589793 2.718281828459045 6.283185307179586 inf
 3 2 3 4 1024
 true
 ```

@@ -29,6 +29,9 @@
 ints(a, b) ==> {
     when not (a is num) or a != floor(a) or a - a != 0 { throw "range.ints: a must be a finite whole number, got " + str(a); }
     when not (b is num) or b != floor(b) or b - b != 0 { throw "range.ints: b must be a finite whole number, got " + str(b); }
+    when b - a > 10000000 {
+        throw "range.ints: that is over 10000000 numbers — build them in pieces or loop with repeat instead of materialising the whole list";
+    }
     _range_out <- [];
     _range_i <- a;
     loop {
@@ -57,6 +60,9 @@ ints_by(a, b, step) ==> {
     when not (b is num) or b != floor(b) or b - b != 0 { throw "range.ints_by: b must be a finite whole number, got " + str(b); }
     when not (step is num) or step != floor(step) or step - step != 0 { throw "range.ints_by: step must be a finite whole number, got " + str(step); }
     when step == 0 { throw "range.ints_by: step must not be 0 — it would never reach the end"; }
+    when (b - a) / step > 10000000 {
+        throw "range.ints_by: that is over 10000000 numbers — build them in pieces or loop with repeat instead";
+    }
     _range_out <- [];
     _range_i <- a;
     when step > 0 {

@@ -43,6 +43,12 @@ parse(text, sep := ",") ==> {
                 } else {
                     _quoted <- false;
                     _i <- _i + 1;
+                    when _i < _n {
+                        _csv_after := substr(_t, _i, 1);
+                        when _csv_after != sep and _csv_after != "\n" and _csv_after != "\r" {
+                            throw "csv.parse: line " + str(_line) + " has text after a closing quote — quote the whole field or remove the quotes";
+                        }
+                    }
                 }
             } else {
                 _field <- _field + _c;
@@ -60,6 +66,13 @@ parse(text, sep := ",") ==> {
             } else when _c == "\n" or _c == "\r" {
                 when _c == "\r" and _i + 1 < _n and substr(_t, _i + 1, 1) == "\n" {
                     _i <- _i + 1;
+                }
+                when len(_row) == 0 and _field == "" {
+                    // A fully blank line carries no row; skip it
+                    // instead of inventing a one-field row.
+                    _line <- _line + 1;
+                    _i <- _i + 1;
+                    skip;
                 }
                 push(_row, _field);
                 _field <- "";
@@ -103,6 +116,13 @@ parse_rows(text, sep := ",") ==> {
     _rows := parse(text, sep);
     when len(_rows) == 0 { -> []; }
     _head := _rows[0];
+    _csv_seen <- %{};
+    repeat _csv_h in _head {
+        when has(_csv_seen, _csv_h) {
+            throw "csv.parse_rows: header '" + _csv_h + "' appears twice — later columns would silently overwrite earlier ones; rename one";
+        }
+        _csv_seen[_csv_h] <- true;
+    }
     _out <- [];
     _r <- 1;
     until _r >= len(_rows) {
@@ -128,6 +148,9 @@ _csv_quote(field, sep) ==> {
 
 // stringify(rows, sep := ",") -> text, one row per line
 stringify(rows, sep := ",") ==> {
+    when type(sep) != "str" or len(sep) != 1 or sep == "\"" or sep == "\n" or sep == "\r" {
+        throw "csv.stringify: sep must be a single character other than a quote or newline, got " + str(sep);
+    }
     when not (rows is arr) {
         throw "csv.stringify: rows must be a list of lists, got " + type(rows);
     }

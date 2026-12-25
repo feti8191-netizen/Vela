@@ -34,14 +34,24 @@ read(path) ==> {
 //   content must be a string; numbers are not converted for you.
 //   Throws when the parent directory is missing, path is a directory,
 //   or the file cannot be opened for writing.
-write(path, content) ==> write_file(path, content);
+write(path, content) ==> {
+    when type(path) != "str" or type(content) != "str" {
+        throw "io.write: path and content must both be text — convert content with str(...) first";
+    }
+    -> write_file(path, content);
+};
 
 // append(path, content) -> nil
 //   Adds content to the end of the file, creating the file if it does
 //   not exist yet. Nothing (no newline) is inserted between the old
 //   contents and content. Throws like write() when it cannot open
 //   the file; the parent directory must already exist.
-append(path, content) ==> append_file(path, content);
+append(path, content) ==> {
+    when type(path) != "str" or type(content) != "str" {
+        throw "io.append: path and content must both be text — convert content with str(...) first";
+    }
+    -> append_file(path, content);
+};
 
 // exists(path) -> bool
 //   true when something readable is at path — a file OR a directory.

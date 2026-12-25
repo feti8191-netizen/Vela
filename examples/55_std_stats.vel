@@ -1,3 +1,6 @@
+// 55_std_stats — std/stats, std/check.
+// Run from the repo root: ./vela examples/55_std_stats.vel
+
 import "std/stats.vel" as Stats;
 import "std/check.vel" as C;
 

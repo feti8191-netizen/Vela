@@ -28,7 +28,10 @@ sha256(text) ==> {
 };
 
 // sha256_file(path) -> hex digest of the file's bytes
-sha256_file(path) ==> _hash_sha256(read_file(path));
+sha256_file(path) ==> {
+    when type(path) != "str" { throw "hash.sha256_file: path must be text, got " + type(path); }
+    -> _hash_sha256(read_file(path));
+};
 
 // hmac_sha256(key, message) -> hex; keyed hash for signing messages
 hmac_sha256(key, message) ==> {
@@ -41,8 +44,8 @@ hmac_sha256(key, message) ==> {
 pbkdf2_sha256(password, salt, rounds := 100000) ==> {
     _hash_need_str("hash.pbkdf2_sha256", password);
     _hash_need_str("hash.pbkdf2_sha256", salt);
-    when type(rounds) != "num" or rounds < 1 or rounds != floor(rounds) {
-        throw "hash.pbkdf2_sha256: rounds must be a whole number >= 1";
+    when type(rounds) != "num" or rounds < 1 or rounds > 10000000 or rounds != floor(rounds) {
+        throw "hash.pbkdf2_sha256: rounds must be a whole number from 1 to 10000000";
     }
     -> _hash_pbkdf2(password, salt, rounds);
 };
@@ -67,8 +70,8 @@ matches(a, b) ==> {
 
 // random_bytes(n) -> hex string of n OS-random bytes (2n chars)
 random_bytes(n) ==> {
-    when type(n) != "num" or n < 0 or n != floor(n) {
-        throw "hash.random_bytes: n must be a whole number >= 0";
+    when type(n) != "num" or n < 0 or n > 1048576 or n != floor(n) {
+        throw "hash.random_bytes: n must be a whole number from 0 to 1048576";
     }
     -> _hash_random_bytes(n);
 };

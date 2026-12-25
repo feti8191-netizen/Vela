@@ -1,3 +1,6 @@
+// 31_traits_impl — trait, impl Trait for Type, inherent impl.
+// Run from the repo root: ./vela examples/31_traits_impl.vel
+
 trait Show {
     show() : str,
 }

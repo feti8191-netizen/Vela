@@ -35,12 +35,16 @@ escape(text) ==> {
     _out <- replace(_out, "<", "&lt;");
     _out <- replace(_out, ">", "&gt;");
     _out <- replace(_out, "\"", "&quot;");
+    _out <- replace(_out, "'", "&#39;");
     -> _out;
 };
 
 // fill(template, values) — "{{name}}" becomes escape(values.name);
 // "{{!name}}" inserts the value as-is (only for HTML you built).
 fill(template, values) ==> {
+    when type(template) != "str" or type(values) != "map" {
+        throw "web.fill: template must be text and values must be a map";
+    }
     _out <- "";
     _rest <- template;
     loop {
@@ -63,20 +67,33 @@ fill(template, values) ==> {
 };
 
 // reply(status, body, content_type) — a full answer with its status.
-reply(status, body, content_type := "text/html; charset=utf-8") ==> %{
-    status: status,
-    headers: %{"content-type": content_type},
-    body: str(body)
+reply(status, body, content_type := "text/html; charset=utf-8") ==> {
+    when type(status) != "num" or status != floor(status) or status < 100 or status > 599 {
+        throw "web.reply: status must be a whole HTTP status from 100 to 599, got " + str(status);
+    }
+    when type(content_type) != "str" or contains(content_type, "\r") or contains(content_type, "\n") {
+        throw "web.reply: content_type must be text without newlines";
+    }
+    -> %{
+        status: status,
+        headers: %{"content-type": content_type},
+        body: str(body)
+    };
 };
 
 // json(value) — answer with JSON, for fetch() calls from the page.
 json(value) ==> reply(200, json_stringify(value), "application/json; charset=utf-8");
 
 // redirect(address) — send the browser to another address.
-redirect(address) ==> %{
-    status: 302,
-    headers: %{"content-type": "text/html; charset=utf-8", location: address},
-    body: ""
+redirect(address) ==> {
+    when type(address) != "str" or address == "" or contains(address, "\r") or contains(address, "\n") {
+        throw "web.redirect: address must be non-empty text without newlines";
+    }
+    -> %{
+        status: 302,
+        headers: %{"content-type": "text/html; charset=utf-8", location: address},
+        body: ""
+    };
 };
 
 // not_found(message) — a plain 404 answer.
@@ -115,6 +132,7 @@ _decode(text) ==> {
 
 // title(html) — the text inside <title>...</title>, or "".
 title(html) ==> {
+    when type(html) != "str" { throw "web.title: html must be text, got " + type(html); }
     _lower := lower(html);
     _a := index_of(_lower, "<title");
     when _a < 0 { -> ""; }
@@ -129,12 +147,29 @@ title(html) ==> {
 
 // links(html) — every href="..." address, in page order.
 links(html) ==> {
+    when type(html) != "str" { throw "web.links: html must be text, got " + type(html); }
     _out <- [];
     _rest <- html;
     loop {
-        _at := index_of(lower(_rest), "href=");
+        _at <- -1;
+        _scan <- 0;
+        _lower_rest := lower(_rest);
+        until _scan >= len(_rest) {
+            _found := index_of(_lower_rest[_scan:], "href");
+            when _found < 0 { _scan <- len(_rest); bail; }
+            _cand := _scan + _found;
+            _before_ok := _cand == 0 or not ((_lower_rest[_cand - 1] >= "a" and _lower_rest[_cand - 1] <= "z") or _lower_rest[_cand - 1] == "-" or _lower_rest[_cand - 1] == "_");
+            _after <- _cand + 4;
+            until _after >= len(_rest) or (_rest[_after] != " " and _rest[_after] != "\t") { _after <- _after + 1; }
+            when _before_ok and _after < len(_rest) and _rest[_after] == "=" {
+                _at <- _after + 1;
+                bail;
+            }
+            _scan <- _cand + 4;
+        }
         when _at < 0 { bail; }
-        _rest <- _rest[_at + 5:];
+        _rest <- _rest[_at:];
+        until len(_rest) == 0 or (_rest[0] != " " and _rest[0] != "\t") { _rest <- _rest[1:]; }
         when len(_rest) > 0 and (_rest[0] == "\"" or _rest[0] == "'") {
             _quote := _rest[0];
             _end := index_of(_rest[1:], _quote);
@@ -148,6 +183,18 @@ links(html) ==> {
 
 // text_of(html) — the readable words: tags removed, spacing tidied.
 text_of(html) ==> {
+    when type(html) != "str" { throw "web.text_of: html must be text, got " + type(html); }
+    _clean <- html;
+    repeat _tag in ["script", "style"] {
+        loop {
+            _open_at := index_of(lower(_clean), "<" + _tag);
+            when _open_at < 0 { bail; }
+            _close_at := index_of(lower(_clean[_open_at:]), "</" + _tag + ">");
+            when _close_at < 0 { _clean <- _clean[0:_open_at]; bail; }
+            _clean <- _clean[0:_open_at] + " " + _clean[_open_at + _close_at + len(_tag) + 3:];
+        }
+    }
+    html <- _clean;
     _out <- "";
     _inside <- false;
     repeat i in (0 to len(html)) {
@@ -160,7 +207,14 @@ text_of(html) ==> {
     repeat word in split(replace(replace(_out, "\n", " "), "\t", " "), " ") {
         when word != "" { push(_words, word); }
     }
-    -> join(_words, " ");
+    _text <- join(_words, " ");
+    _text <- replace(_text, "&lt;", "<");
+    _text <- replace(_text, "&gt;", ">");
+    _text <- replace(_text, "&quot;", "\"");
+    _text <- replace(_text, "&#39;", "'");
+    _text <- replace(_text, "&nbsp;", " ");
+    _text <- replace(_text, "&amp;", "&");
+    -> _text;
 };
 
 // --- the site itself ------------------------------------------------

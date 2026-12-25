@@ -40,6 +40,10 @@ _complex_parts(name, z) ==> {
 };
 
 _complex_make(re, im) ==> {
+    when re != re or im != im or re - re != 0 or im - im != 0 {
+        throw "complex: the result overflowed to " + str(re) + " + " + str(im) +
+              "i — the numbers are too large for exact complex arithmetic here; scale them down first";
+    }
     // Normalise -0 to 0 so printing and equality stay clean.
     _re <- re;
     _im <- im;
@@ -320,6 +324,9 @@ parse(text) ==> {
     }
     when not contains(_t, "i") {
         _value := try_num(_t);
+        when _value != nil and (_value != _value or _value - _value != 0) {
+            throw "complex.parse: '" + text + "' is not a finite complex number";
+        }
         when _value == nil {
             throw "complex.parse: '" + text + "' is not a complex number";
         }
@@ -357,6 +364,9 @@ parse(text) ==> {
     when _split == -1 {
         // Pure imaginary: "4i", "-2.5i".
         _coef := try_num(_body);
+        when _coef != nil and (_coef != _coef or _coef - _coef != 0) {
+            throw "complex.parse: '" + text + "' is not a finite complex number";
+        }
         when _coef == nil {
             throw "complex.parse: '" + text + "' is not a complex number";
         }
@@ -372,6 +382,9 @@ parse(text) ==> {
     else { _im_value <- try_num(_im_text); }
     when _re_value == nil or _im_value == nil {
         throw "complex.parse: '" + text + "' is not a complex number";
+    }
+    when _re_value - _re_value != 0 or _im_value - _im_value != 0 {
+        throw "complex.parse: '" + text + "' is not a finite complex number";
     }
     _z := _complex_make(_re_value, _im_value);
     -> _z;

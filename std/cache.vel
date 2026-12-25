@@ -23,7 +23,7 @@
 // keys. Each call makes a new cache, so two caches never share state.
 // Throws: capacity is not a whole number of at least 1.
 make(capacity) ==> {
-    when type(capacity) != "num" or capacity < 1 or capacity != floor(capacity) {
+    when type(capacity) != "num" or capacity < 1 or capacity != floor(capacity) or capacity - capacity != 0 {
         throw "cache.make: capacity must be a whole number of at least 1, got " +
               str(capacity);
     }

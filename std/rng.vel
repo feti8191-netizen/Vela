@@ -181,7 +181,13 @@ _rng_build(start_state, start_spare, start_has_spare) ==> {
                   ") is greater than hi (" + str(hi) + ")";
         }
         when lo == hi { -> lo; }
-        -> lo + _next_float() * (hi - lo);
+        _span := hi - lo;
+        when _span - _span != 0 {
+            // Opposite extremes: hi - lo overflowed. Blend instead.
+            _t := _next_float();
+            -> lo * (1 - _t) + hi * _t;
+        }
+        -> lo + _next_float() * _span;
     };
 
     _choice <- (xs) ==> {

@@ -716,4 +716,92 @@ check("module locals do not collide with caller globals",
           and _text_out == "mine"
           and _text_cur == "also mine");
 
-print("scenarios_core:", passed, "checks passed (7 scenarios)");
+// =====================================================================
+// SCENARIO 8 — Warehouse fulfilment: must chains + richer annotations
+//
+// A small order pipeline the way a real program writes it: fallible
+// steps answer Results, `must` threads the happy path through three
+// layers without an ok-checking ladder, and arr<...> / map<...> /
+// str? / num | str annotations guard the record, the parameters, and
+// the locals. Exact totals asserted; every failure mode must arrive
+// as the original err, with no partial side effects behind it.
+// =====================================================================
+print("--- Scenario 8: warehouse fulfilment (must + richer types) ---");
+
+import "../std/result.vel" as S8Result;
+
+record S8Order {
+    lines: arr<str>,
+    prices: map<str, num>,
+    note: str?,
+    ref: num | str,
+}
+
+s8_catalog: map<str, num> := %{pen: 300, notebook: 1200, mug: 800};
+s8_stock: map<str, num> := %{pen: 10, notebook: 2, mug: 5};
+s8_reserved <- [];
+
+s8_price(name: str) ==> {
+    when not has(s8_catalog, name) {
+        -> S8Result.err("unknown item: " + name);
+    }
+    -> S8Result.ok(s8_catalog[name]);
+};
+s8_reserve(name: str, qty: num) ==> {
+    when s8_stock[name] < qty {
+        -> S8Result.err("only " + str(s8_stock[name]) + " left of " + name);
+    }
+    s8_stock[name] <- s8_stock[name] - qty;
+    push(s8_reserved, name);
+    -> S8Result.ok(qty);
+};
+s8_line(line: str) ==> {
+    parts: arr<str> := split(line, ":");
+    when len(parts) != 2 { -> S8Result.err("bad line: " + line); }
+    qty := try_num(parts[1]);
+    when qty == nil or qty < 1 { -> S8Result.err("bad qty: " + line); }
+    price := must s8_price(parts[0]);
+    taken := must s8_reserve(parts[0], qty);
+    -> S8Result.ok(price * taken);
+};
+s8_fulfil(lines: arr<str>, note: str?, ref: num | str) ==> {
+    totals: arr<num> := [];
+    repeat line in lines {
+        push(totals, must s8_line(line));
+    }
+    grand <- 0;
+    repeat t in totals { grand <- grand + t; }
+    order := new S8Order{lines: lines, prices: s8_catalog, note: note, ref: ref};
+    -> S8Result.ok(%{order: order, total_cents: grand});
+};
+
+s8_good := s8_fulfil(["pen:2", "mug:1"], "gift wrap", "A-1042");
+check("scenario 8: happy path total is exact",
+      s8_good.ok and s8_good.value.total_cents == 1400);
+check("scenario 8: order record carries note and ref",
+      s8_good.value.order.note == "gift wrap" and
+      s8_good.value.order.ref == "A-1042");
+check("scenario 8: stock reserved exactly once per line",
+      s8_stock.pen == 8 and s8_stock.mug == 4 and
+      s8_reserved == ["pen", "mug"]);
+
+s8_bad_item := s8_fulfil(["notebook:1", "rocket:1"], nil, 7);
+check("scenario 8: unknown item err propagates unchanged",
+      s8_bad_item.ok == false and
+      s8_bad_item.error == "unknown item: rocket");
+check("scenario 8: lines before the failure stay reserved, none after",
+      s8_stock.notebook == 1 and s8_reserved == ["pen", "mug", "notebook"]);
+
+s8_too_many := s8_fulfil(["notebook:5"], nil, 8);
+check("scenario 8: stock err propagates unchanged",
+      s8_too_many.ok == false and
+      s8_too_many.error == "only 1 left of notebook");
+check("scenario 8: failed reserve changed no stock",
+      s8_stock.notebook == 1);
+
+check("scenario 8: richer annotation rejects a wrong element at call",
+      throws(() ==> s8_fulfil(["pen:1", 42], nil, 9)));
+check("scenario 8: record field rejects a wrong map value",
+      throws(() ==> new S8Order{lines: [], prices: %{pen: "free"}, note: nil, ref: 1}));
+
+print("scenarios_core:", passed, "checks passed (8 scenarios)");

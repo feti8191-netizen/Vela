@@ -6,7 +6,8 @@
 // Amounts are exact decimals, never floats, so 0.1 + 0.2 is 0.3.
 
 _money_check(m) ==> {
-    when type(m) != "map" or not has(m, "__money") {
+    when type(m) != "map" or not has(m, "__money") or not has(m, "amount") or
+         type(m.amount) != "decimal" or not has(m, "currency") or type(m.currency) != "str" {
         throw "money: expected a money value from Money.of(amount, currency)";
     }
     -> m;
@@ -32,7 +33,7 @@ of(amount, currency) ==> {
     _amt <- nil;
     when type(amount) == "str" { _amt <- decimal(amount); }
     else when type(amount) == "decimal" { _amt <- amount; }
-    else when type(amount) == "num" and amount == floor(amount) {
+    else when type(amount) == "num" and amount == floor(amount) and amount - amount == 0 {
         _amt <- decimal(str(amount));
     } else {
         throw "money.of: amount must be text like \"12.30\" or a decimal, got " + type(amount);
@@ -57,6 +58,9 @@ sub(a, b) ==> { _money_pair(a, b); -> of(a.amount - b.amount, a.currency); };
 // times(m, k) — scale by a whole number or decimal (tax, quantity).
 times(m, k) ==> {
     _money_check(m);
+    when type(k) == "num" and k - k != 0 {
+        throw "money.times: multiplier must be finite, got " + str(k);
+    }
     when type(k) != "num" and type(k) != "decimal" {
         throw "money.times: multiplier must be a number, got " + type(k);
     }
@@ -71,6 +75,9 @@ is_zero(m) ==> _money_check(m).amount == 0d;
 // round(m, places := 2) — half-even, like decimal_round.
 round(m, places := 2) ==> {
     _money_check(m);
+    when type(places) != "num" or places != floor(places) or places < 0 or places > 30 {
+        throw "money.round: places must be a whole number from 0 to 30, got " + str(places);
+    }
     -> of(decimal_round(m.amount, places), m.currency);
 };
 // format(m) -> "12.30 AED"

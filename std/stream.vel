@@ -39,6 +39,9 @@ from_list(xs) ==> {
 
 // count_from(start, step := 1) — start, start+step, ... forever
 count_from(start, step := 1) ==> {
+    when type(start) != "num" or start - start != 0 or type(step) != "num" or step - step != 0 {
+        throw "stream.count_from: start and step must be finite numbers";
+    }
     _n <- start;
     -> _stream_make(() ==> {
         _v := _n;
@@ -61,19 +64,37 @@ cycle(xs) ==> {
 };
 
 // map(s, f) / filter(s, pred) — lazy transform / keep matching
-map(s, f) ==> _stream_make(() ==> {
+_stream_check(name, s) ==> {
+    when not (s is map) or not has(s, "pull") or not (s.pull is fn) {
+        throw "stream." + name + ": s must be a stream from stream.make/from_list/count_from/cycle";
+    }
+    -> true;
+};
+map(s, f) ==> {
+    _stream_check("map", s);
+    when not (f is fn) { throw "stream.map: f must be a function, got " + type(f); }
+    -> _stream_make(() ==> {
     _v := s.pull();
     when _v == nil { -> nil; }
     -> f(_v);
-});
-filter(s, pred) ==> _stream_make(() ==> {
+    });
+};
+filter(s, pred) ==> {
+    _stream_check("filter", s);
+    when not (pred is fn) { throw "stream.filter: pred must be a function, got " + type(pred); }
+    -> _stream_make(() ==> {
     _v <- s.pull();
     until _v == nil or pred(_v) { _v <- s.pull(); }
     -> _v;
-});
+    });
+};
 
 // take(s, n) — at most n values;  drop(s, n) — skip n first
 take(s, n) ==> {
+    _stream_check("take", s);
+    when type(n) != "num" or n != floor(n) or n < 0 or n - n != 0 {
+        throw "stream.take: n must be a finite whole number >= 0, got " + str(n);
+    }
     _left <- n;
     -> _stream_make(() ==> {
         when _left <= 0 { -> nil; }
@@ -82,6 +103,10 @@ take(s, n) ==> {
     });
 };
 drop(s, n) ==> {
+    _stream_check("drop", s);
+    when type(n) != "num" or n != floor(n) or n < 0 or n - n != 0 {
+        throw "stream.drop: n must be a finite whole number >= 0, got " + str(n);
+    }
     _dropped <- false;
     -> _stream_make(() ==> {
         when not _dropped {
@@ -94,16 +119,21 @@ drop(s, n) ==> {
 };
 
 // zip(a, b) — pairs [x, y] until either stream ends
-zip(a, b) ==> _stream_make(() ==> {
-    _x := a.pull();
-    when _x == nil { -> nil; }
-    _y := b.pull();
-    when _y == nil { -> nil; }
-    -> [_x, _y];
-});
+zip(a, b) ==> {
+    _stream_check("zip", a);
+    _stream_check("zip", b);
+    -> _stream_make(() ==> {
+        _x := a.pull();
+        when _x == nil { -> nil; }
+        _y := b.pull();
+        when _y == nil { -> nil; }
+        -> [_x, _y];
+    });
+};
 
 // enumerate(s) — [index, value] pairs from 0
 enumerate(s) ==> {
+    _stream_check("enumerate", s);
     _i <- 0;
     -> _stream_make(() ==> {
         _v := s.pull();
@@ -116,6 +146,11 @@ enumerate(s) ==> {
 
 // to_list(s, limit := nil) — pull everything; limit caps infinite streams
 to_list(s, limit := nil) ==> {
+    _stream_check("to_list", s);
+    when limit != nil and (type(limit) != "num" or limit != floor(limit) or limit < 0 or limit - limit != 0) {
+        throw "stream.to_list: limit must be a finite whole number >= 0, got " + str(limit);
+    }
+    when limit == 0 { -> []; }
     _out <- [];
     _v <- s.pull();
     until _v == nil {
@@ -128,6 +163,8 @@ to_list(s, limit := nil) ==> {
 
 // each(s, f) — run f on every value;  fold(s, init, f) — reduce
 each(s, f) ==> {
+    _stream_check("each", s);
+    when not (f is fn) { throw "stream.each: f must be a function, got " + type(f); }
     _v <- s.pull();
     until _v == nil {
         f(_v);
@@ -136,6 +173,8 @@ each(s, f) ==> {
     -> nil;
 };
 fold(s, init, f) ==> {
+    _stream_check("fold", s);
+    when not (f is fn) { throw "stream.fold: f must be a function, got " + type(f); }
     _acc <- init;
     _v <- s.pull();
     until _v == nil {

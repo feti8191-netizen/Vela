@@ -1,3 +1,6 @@
+// 74_art_particles — Particles with std/art helpers.
+// Run from the repo root: ./vela examples/74_art_particles.vel
+
 import "std/art.vel" as A;
 
 canvas(400, 400);

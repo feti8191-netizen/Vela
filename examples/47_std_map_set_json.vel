@@ -1,3 +1,6 @@
+// 47_std_map_set_json — std/map, std/set, std/json.
+// Run from the repo root: ./vela examples/47_std_map_set_json.vel
+
 import "std/map.vel" as Map;
 import "std/set.vel" as Set;
 import "std/json.vel" as JSON;

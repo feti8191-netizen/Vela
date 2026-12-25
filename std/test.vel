@@ -13,6 +13,7 @@ _test_prefix <- "";
 
 // it(name, body) — register a test; body throws to fail
 it(name, body) ==> {
+    when type(name) != "str" { throw "test.it: name must be text, got " + type(name); }
     when not (body is fn) {
         throw "test.it: body must be a function, got " + type(body);
     }
@@ -22,15 +23,26 @@ it(name, body) ==> {
 
 // pending(name, why) — register a skipped test with its reason
 pending(name, why := "") ==> {
+    when type(name) != "str" or type(why) != "str" {
+        throw "test.pending: name and why must be text";
+    }
     push(_test_cases, %{name: _test_prefix + name, body: nil, skipped: why});
     -> nil;
 };
 
 // group(name, body) — register tests under a "name > " prefix
 group(name, body) ==> {
+    when type(name) != "str" or not (body is fn) {
+        throw "test.group: name must be text and body must be a function";
+    }
     _old := _test_prefix;
     _test_prefix <- _old + name + " > ";
-    body();
+    try {
+        body();
+    } catch _test_err {
+        _test_prefix <- _old;
+        throw _test_err;
+    }
     _test_prefix <- _old;
     -> nil;
 };

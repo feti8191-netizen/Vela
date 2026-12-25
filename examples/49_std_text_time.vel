@@ -1,3 +1,6 @@
+// 49_std_text_time — std/text, std/time, std/str.
+// Run from the repo root: ./vela examples/49_std_text_time.vel
+
 import "std/text.vel" as T;
 import "std/time.vel" as Time;
 import "std/str.vel" as S;

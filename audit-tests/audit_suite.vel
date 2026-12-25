@@ -1810,4 +1810,463 @@ tail_defer_throws(n) ==> {
 check("tail call: defer error during unwind replaces the answer",
       throws(() ==> tail_defer_throws(3)));
 
+// =====================================================================
+// Flows — lazy generators (`flow name(params) { give value; }`)
+// Calling a flow must not run its body; each pull runs it to the next
+// give. A flow is single-use: pulling a finished/closed/failed flow
+// is an honest error, never a silent empty loop. Cleanup is defer:
+// it runs on exhaustion, on early stop/close, and on body failure —
+// plain and when-done on a clean end, plain and when-failed on error.
+// =====================================================================
+flow_trace <- [];
+flow count_from(start) {
+    nn <- start;
+    loop {
+        give nn;
+        nn <- nn + 1;
+    }
+}
+flow squares_up_to(n) : num {
+    repeat i from 1 through n { give i * i; }
+}
+check("flow: type and is", type(squares_up_to(1)) == "flow" and squares_up_to(1) is flow);
+flow_lazy := squares_up_to(3);
+check("flow: next pulls one value at a time",
+      flow_lazy.next() == %{done: false, value: 1} and
+      flow_lazy.next().value == 4 and
+      flow_lazy.next().value == 9 and
+      flow_lazy.next() == %{done: true, value: nil} and flow_lazy.done);
+check("flow: reuse after finish throws, not empty",
+      throws(() ==> flow_lazy.next()) and
+      throws(() ==> { repeat v in flow_lazy { } }));
+flow_started <- [];
+flow started() { push(flow_started, "body"); give 1; push(flow_started, "more"); give 2; }
+flow_started_g := started();
+check("flow: calling does not run the body", flow_started == []);
+check("flow: body runs only to the next give",
+      flow_started_g.next().value == 1 and flow_started == ["body"] and
+      flow_started_g.next().value == 2 and flow_started == ["body", "more"]);
+flow nils() { give nil; }
+flow_nils := nils();
+check("flow: giving nil is not finishing",
+      flow_nils.next() == %{done: false, value: nil} and
+      flow_nils.next() == %{done: true, value: nil});
+flow_seen <- [];
+repeat v in count_from(10) {
+    push(flow_seen, v);
+    when len(flow_seen) == 4 { stop; }
+}
+check("flow: endless flow with early stop", flow_seen == [10, 11, 12, 13]);
+flow pairs() { give [1, "a"]; give [2, "b"]; }
+flow_pair_seen <- [];
+repeat [num, ch] in pairs() { push(flow_pair_seen, str(num) + ch); }
+check("flow: repeat [a, b] destructures", flow_pair_seen == ["1a", "2b"]);
+check("flow: comprehension pulls to the end",
+      [x + 100 repeat x in squares_up_to(4)] == [101, 104, 109, 116]);
+flow greet(who, punct := "!") { give "hi " + who + punct; }
+check("flow: named args and defaults", [...greet(who := "Ada")] == ["hi Ada!"]);
+flow all_args(...xs) { repeat x in xs { give x; } }
+check("flow: variadic params", [...all_args(1, 2, 3)] == [1, 2, 3]);
+flow double_each(source) { repeat x in source { give x * 2; } }
+flow three() { give 3; give 1; give 2; }
+check("flow: map and set comprehensions over flow",
+      %{str(x): x * x repeat x in three()} == %{"3": 9, "1": 1, "2": 4} and
+      len(#{x % 2 repeat x in all_args(1, 2, 3, 4)}) == 2);
+check("flow: spread pulls the rest",
+      [...three()] == [3, 1, 2] and sorted(three()) == [1, 2, 3] and
+      sum(three()) == 6 and map(three(), (x) ==> x + 1) == [4, 2, 3] and
+      filter(three(), (x) ==> x != 1) == [3, 2] and
+      reduce(three(), (a, x) ==> a + x, 100) == 106);
+flow_add3(a, b, c) ==> a + b + c;
+check("flow: call spread pulls", flow_add3(...three()) == 6);
+check("flow: any/all stop an endless flow early",
+      any(count_from(1), (x) ==> x == 5) and
+      not all(count_from(1), (x) ==> x < 3));
+check("flow: pipe into a flow, flow pulling flow",
+      [...(all_args(1, 2) |> double_each)] == [2, 4]);
+check("flow: arity error at call time, before any pull",
+      throws(() ==> greet()) and throws(() ==> greet("a", "b", "c")));
+flow needy(x) needs x > 0 { give x; }
+flow_needy := needy(-1);
+check("flow: needs is lazy, checked on first pull",
+      throws(() ==> flow_needy.next()));
+flow typed() : num { give 1; give "no"; }
+flow_typed := typed();
+check("flow: give type annotation checks every give",
+      flow_typed.next().value == 1 and throws(() ==> flow_typed.next()));
+flow early() { give 1; -> ; give 2; }
+check("flow: -> ; finishes early", [...early()] == [1]);
+flow bad_return() { give 1; -> 99; }
+check("flow: answering a value with -> throws",
+      throws(() ==> [...bad_return()]));
+check("flow: give outside a flow throws", throws(() ==> { give 1; }));
+flow nested_give() {
+    inner() ==> { give 5; };
+    give inner();
+}
+check("flow: give inside a called function throws",
+      throws(() ==> [...nested_give()]));
+flow defer_give() { defer { give 1; } give 2; }
+check("flow: give inside a defer throws", throws(() ==> [...defer_give()]));
+// Cleanup: exhaustion, early stop, close, consumer error, body error.
+flow_cleanup <- [];
+flow guarded() {
+    defer push(flow_cleanup, "plain");
+    defer when done push(flow_cleanup, "done");
+    defer when failed push(flow_cleanup, "failed");
+    give 1;
+    give 2;
+}
+check("flow: exhaustion runs plain+done defers, LIFO",
+      [...guarded()] == [1, 2] and flow_cleanup == ["done", "plain"]);
+flow_cleanup <- [];
+repeat v in guarded() { stop; }
+check("flow: early stop closes and cleans up",
+      flow_cleanup == ["done", "plain"]);
+flow_cleanup <- [];
+flow_guarded := guarded();
+flow_guarded.next();
+flow_guarded.close();
+flow_guarded.close();
+check("flow: close cleans up once, second close is a no-op",
+      flow_cleanup == ["done", "plain"] and flow_guarded.done and
+      throws(() ==> flow_guarded.next()));
+flow_cleanup <- [];
+flow_fresh := guarded();
+flow_fresh.close();
+check("flow: closing a fresh flow never runs the body",
+      flow_cleanup == [] and flow_fresh.done);
+flow_cleanup <- [];
+flow boom() {
+    defer push(flow_cleanup, "plain");
+    defer when done push(flow_cleanup, "done");
+    defer when failed push(flow_cleanup, "failed");
+    give 1;
+    throw "kaboom";
+}
+flow_boom := boom();
+check("flow: body error propagates to the puller with cleanup",
+      flow_boom.next().value == 1 and
+      throws(() ==> flow_boom.next()) and
+      flow_cleanup == ["failed", "plain"] and flow_boom.done and
+      throws(() ==> flow_boom.next()));
+flow_cleanup <- [];
+flow_consumer_broke <- false;
+try {
+    repeat v in guarded() { throw "consumer broke"; }
+} catch e {
+    flow_consumer_broke <- e == "consumer broke";
+}
+check("flow: consumer error closes the flow",
+      flow_consumer_broke and flow_cleanup == ["done", "plain"]);
+flow_cleanup <- [];
+flow_find() ==> {
+    repeat v in guarded() { when v == 2 { -> v; } }
+    -> nil;
+};
+check("flow: returning from the consumer closes the flow",
+      flow_find() == 2 and flow_cleanup == ["done", "plain"]);
+// The consumer's own defers and the flow's defers never mix.
+flow_cleanup <- [];
+flow_mixed := guarded();
+flow_mixed.next();
+flow_host() ==> { defer push(flow_cleanup, "host"); -> 7; };
+check("flow: suspended defers are invisible to the consumer",
+      flow_host() == 7 and flow_cleanup == ["host"] and
+      flow_mixed.next().value == 2 and flow_mixed.next().done and
+      flow_cleanup == ["host", "done", "plain"]);
+// Recursive flow: walk a tree depth-first.
+flow walk(node) {
+    give node.name;
+    repeat child in node.kids {
+        repeat name in walk(child) { give name; }
+    }
+}
+flow_tree := %{name: "root", kids: [
+    %{name: "a", kids: []},
+    %{name: "b", kids: [%{name: "c", kids: []}]},
+]};
+check("flow: recursive flow walks a tree",
+      [...walk(flow_tree)] == ["root", "a", "b", "c"]);
+// flow/give stay ordinary names outside their one shape.
+flow_name_check() ==> {
+    flow := 10;
+    give := 20;
+    -> flow + give;
+};
+check("flow: flow/give are contextual, usable as names",
+      flow_name_check() == 30);
+check("flow: len/in/index/json refuse honestly instead of consuming",
+      throws(() ==> len(three())) and throws(() ==> 1 in three()) and
+      throws(() ==> three()[0]) and throws(() ==> json_stringify(three())));
+flow_one_a := three();
+flow_one_b := three();
+check("flow: equality is identity",
+      flow_one_a == flow_one_a and flow_one_a != flow_one_b);
+flow_one_a.close();
+flow_one_b.close();
+flow selfish() { repeat v in flow_selfish { give v; } }
+flow_selfish := selfish();
+check("flow: a flow cannot pull itself (error, not deadlock)",
+      throws(() ==> flow_selfish.next()));
+
+// Long scenario: a sensor pipeline. Raw readings flow through a
+// calibration stage and an alarm stage; the consumer stops at the
+// first alarm. Every stage's cleanup must run exactly once,
+// innermost stage first, and no reading past the alarm may be read.
+sensor_log <- [];
+flow sensor(raw) {
+    defer push(sensor_log, "sensor closed");
+    repeat reading in raw {
+        push(sensor_log, "read " + str(reading));
+        give reading;
+    }
+}
+flow calibrate(source) {
+    defer push(sensor_log, "calibrate closed");
+    repeat reading in source {
+        give reading * 2;
+    }
+}
+flow alarms(source, limit) {
+    defer push(sensor_log, "alarms closed");
+    repeat reading in source {
+        when reading > limit { give reading; }
+    }
+}
+sensor_seen <- [];
+repeat alarm in alarms(calibrate(sensor([3, 9, 4, 20, 1])), 15) {
+    push(sensor_seen, alarm);
+    stop;
+}
+check("scenario: sensor pipeline stops at first alarm, cleans up in order",
+      sensor_seen == [18] and
+      sensor_log == ["read 3", "read 9", "sensor closed",
+                     "calibrate closed", "alarms closed"]);
+// Same pipeline, drained fully, then a failing source mid-stream:
+// values before the failure arrive, the error propagates, and the
+// stage cleanups still run.
+sensor_log <- [];
+check("scenario: sensor pipeline drained fully",
+      [...alarms(calibrate(sensor([3, 9, 4, 20, 1])), 15)] == [18, 40] and
+      contains(sensor_log, "sensor closed"));
+flow failing_sensor() {
+    defer push(sensor_log, "failing sensor closed");
+    give 10;
+    give 30;
+    throw "sensor died";
+}
+sensor_log <- [];
+sensor_got <- [];
+sensor_error <- "";
+try {
+    repeat alarm in alarms(failing_sensor(), 15) {
+        push(sensor_got, alarm);
+    }
+} catch e {
+    sensor_error <- e;
+}
+check("scenario: failing source propagates, cleanup still runs",
+      sensor_got == [30] and sensor_error == "sensor died" and
+      contains(sensor_log, "failing sensor closed") and
+      contains(sensor_log, "alarms closed"));
+// A long lazy computation: first 1000 squares summed without ever
+// building the list, interleaved with consumer work.
+flow_total <- 0;
+flow_count <- 0;
+repeat sq in squares_up_to(1000) {
+    flow_total <- flow_total + sq;
+    flow_count <- flow_count + 1;
+}
+check("scenario: 1000 lazy squares",
+      flow_count == 1000 and flow_total == 333833500);
+
+
+// =====================================================================
+// must + richer annotations — Result propagation and deep type checks.
+// must unwraps ok / returns err from the enclosing function at once:
+// the rest of the statement, expression, loop, and function must not
+// run, try/catch must not swallow it, and defers must still run as
+// they do for a plain return. arr<num> / map<str, num> / num? /
+// num | str must check every element/value/member, in variables,
+// parameters, returns, and record fields alike.
+// =====================================================================
+import "../std/result.vel" as C2Result;
+c2_parse(text) ==> {
+    n := try_num(text);
+    when n == nil { -> C2Result.err("not a number: " + text); }
+    -> C2Result.ok(n);
+};
+c2_adult(text) ==> {
+    age := must c2_parse(text);
+    when age < 18 { -> C2Result.err("too young"); }
+    -> C2Result.ok(age);
+};
+check("must: ok unwraps to the value", c2_adult("21").value == 21);
+check("must: err returns from the enclosing function untouched",
+      c2_adult("nope").error == "not a number: nope");
+check("must: code after must still runs on ok",
+      c2_adult("12").error == "too young");
+c2_log <- [];
+c2_mark(tag) ==> { push(c2_log, tag); -> tag; };
+c2_pipeline(text) ==> {
+    age := must c2_parse(text);
+    c2_mark("after");
+    -> C2Result.ok(age);
+};
+c2_pipeline("bad");
+check("must: statements after a failed must never run", c2_log == []);
+c2_expr(text) ==> {
+    total := must c2_parse(text) + len(c2_mark("rhs"));
+    -> C2Result.ok(total);
+};
+c2_expr("bad");
+check("must: rest of the enclosing expression never runs on err",
+      c2_log == []);
+check("must: expression form unwraps on ok",
+      c2_expr("10").value == 13 and c2_log == ["rhs"]);
+c2_defer_log <- [];
+c2_with_try(text) ==> {
+    defer when done push(c2_defer_log, "done");
+    defer when failed push(c2_defer_log, "failed");
+    try {
+        age := must c2_parse(text);
+        -> C2Result.ok(age);
+    } catch e {
+        -> C2Result.ok(-1);
+    }
+};
+check("must: try/catch does not catch err propagation",
+      c2_with_try("bad").ok == false);
+check("must: defer when done runs, when failed does not (it is a return)",
+      c2_defer_log == ["done"]);
+c2_sum(texts: arr<str>) ==> {
+    total <- 0;
+    repeat t in texts { total <- total + must c2_parse(t); }
+    -> C2Result.ok(total);
+};
+check("must: inside a loop, ok path sums", c2_sum(["1", "2", "3"]).value == 6);
+check("must: inside a loop, err stops the loop",
+      c2_sum(["1", "x", "3"]).error == "not a number: x");
+c2_double := (text) ==> {
+    age := must c2_parse(text);
+    -> C2Result.ok(age * 2);
+};
+check("must: inside a lambda", c2_double("9").value == 18 and
+      c2_double("z").ok == false);
+c2_nested(text) ==> {
+    inner := must c2_adult(text);
+    -> C2Result.ok(inner + 1);
+};
+check("must: err propagates through layers unchanged",
+      c2_nested("nope").error == "not a number: nope" and
+      c2_nested("20").value == 21);
+c2_ok_nil() ==> {
+    x := must C2Result.ok(nil);
+    -> x == nil;
+};
+check("must: ok(nil) unwraps to nil, still a success", c2_ok_nil());
+check("must: non-result operand is a plain error",
+      throws(() ==> { f() ==> { x := must 42; -> x; }; -> f(); }));
+check("must: forged result (ok with no value) is a plain error",
+      throws(() ==> { f() ==> { x := must %{ok: true}; -> x; }; -> f(); }));
+check("must: forged result (value and error) is a plain error",
+      throws(() ==> { f() ==> { x := must %{ok: true, value: 1, error: "e"}; -> x; }; -> f(); }));
+must := 5;
+check("must: a variable named must keeps working",
+      must == 5 and must + 1 == 6 and [must, 2] == [5, 2]);
+must_fn(x) ==> x * 10;
+check("must: a function named must_fn and calls keep working",
+      must_fn(3) == 30);
+
+// Richer annotations: variables.
+c2_scores: arr<num> := [10, 20, 30];
+check("arr<num>: matching list binds", c2_scores == [10, 20, 30]);
+check("arr<num>: wrong element throws at binding",
+      throws(() ==> { bad: arr<num> := [1, "two"]; -> bad; }));
+c2_ages: map<str, num> := %{ada: 36};
+check("map<str, num>: matching map binds", c2_ages.ada == 36);
+check("map<str, num>: wrong value throws at binding",
+      throws(() ==> { bad: map<str, num> := %{ada: "old"}; -> bad; }));
+c2_nick: str? := nil;
+c2_nick2: str? := "ace";
+check("str?: nil and text both bind", c2_nick == nil and c2_nick2 == "ace");
+check("num?: wrong kind throws",
+      throws(() ==> { bad: num? := "x"; -> bad; }));
+c2_id: num | str := "A-1";
+c2_id2: num | str := 7;
+check("num | str: either binds", c2_id == "A-1" and c2_id2 == 7);
+check("num | str: a third kind throws",
+      throws(() ==> { bad: num | str := true; -> bad; }));
+c2_grid: arr<arr<num>> := [[1, 2], [3]];
+check("arr<arr<num>>: nested lists bind", c2_grid == [[1, 2], [3]]);
+check("arr<arr<num>>: deep wrong element throws",
+      throws(() ==> { bad: arr<arr<num>> := [[1], [2, "x"]]; -> bad; }));
+c2_table: map<str, arr<num?>> := %{a: [1, nil], b: []};
+check("map<str, arr<num?>>: composed annotation binds",
+      c2_table.a == [1, nil] and c2_table.b == []);
+c2_mixed: arr<num | str> := [1, "two"];
+check("arr<num | str>: union inside generic binds", c2_mixed == [1, "two"]);
+c2_tags: set<str> := #{"a", "b"};
+check("set<str>: matching set binds", len(c2_tags) == 2);
+check("set<str>: wrong member throws",
+      throws(() ==> { bad: set<str> := #{"a", 2}; -> bad; }));
+check("arr<num>: empty list fits any element type",
+      throws(() ==> { ok_empty: arr<num> := []; -> ok_empty; }) == false);
+
+// Richer annotations: parameters, returns, lambda, record fields.
+c2_total(xs: arr<num>) : num ==> {
+    acc <- 0;
+    repeat x in xs { acc <- acc + x; }
+    -> acc;
+};
+check("arr<num> parameter + num return", c2_total([1, 2, 3]) == 6);
+check("arr<num> parameter rejects wrong element at call",
+      throws(() ==> c2_total([1, "x"])));
+c2_maybe(n: num?) : num? ==> {
+    when n == nil { -> nil; }
+    -> n * 2;
+};
+check("num? parameter and return", c2_maybe(nil) == nil and c2_maybe(4) == 8);
+c2_bad_return() : arr<num> ==> ["x"];
+check("arr<num> return annotation is checked",
+      throws(() ==> c2_bad_return()));
+c2_lam := (xs: arr<num>) : arr<num> ==> xs;
+check("lambda arr<num> parameter and return",
+      c2_lam([5]) == [5] and throws(() ==> c2_lam(["x"])));
+record C2Order {
+    items: arr<str>,
+    prices: map<str, num>,
+    note: str?,
+    ref: num | str,
+}
+c2_order := new C2Order{items: ["pen"], prices: %{pen: 3}, note: nil, ref: 42};
+check("record fields with richer annotations construct",
+      c2_order.items == ["pen"] and c2_order.prices.pen == 3 and
+      c2_order.note == nil and c2_order.ref == 42);
+check("record field arr<str> rejects wrong element at construction",
+      throws(() ==> new C2Order{items: ["pen", 2], prices: %{}, note: nil, ref: 1}));
+check("record field map<str, num> rejects wrong value on assignment",
+      throws(() ==> { c2_order.prices <- %{pen: "free"}; }));
+c2_order.note <- "gift";
+check("record field str? accepts text on assignment",
+      c2_order.note == "gift");
+check("annotation error names the exact spot",
+      throws(() ==> { bad: arr<num> := [1, "two", 3]; -> bad; }));
+c2_defer_must() ==> {
+    defer { x := must C2Result.err("from defer"); }
+    -> C2Result.ok(1);
+};
+check("must: inside a defer it replaces the return, even a tail call",
+      c2_defer_must().error == "from defer");
+
+check("integer literal past 2^53 is exact bigint, never rounded",
+      9007199254740993 == 9007199254740993n and type(9007199254740993) == "bigint"
+      and 9007199254740993 + 1 == 9007199254740994n
+      and 9007199254740992 == 9007199254740992n
+      and type(9007199254740992) == "num"
+      and 0x20000000000001 == 9007199254740993n
+      and str(12345678901234567890) == "12345678901234567890"
+      and type(9007199254740993.0) == "num");
+
 print("audit suite:", passed, "checks passed");

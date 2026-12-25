@@ -1,3 +1,6 @@
+// 59_std_pair_result — std/pair, std/result, std/check.
+// Run from the repo root: ./vela examples/59_std_pair_result.vel
+
 import "std/pair.vel" as Pair;
 import "std/result.vel" as Res;
 import "std/check.vel" as C;

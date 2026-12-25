@@ -701,6 +701,13 @@ check("each: take_while/flat_map/scan",
       EachModule.take_while([2, 4, 5, 6], (x) ==> x % 2 == 0) == [2, 4]
       and EachModule.flat_map([1, 2], (x) ==> [x, x]) == [1, 1, 2, 2]
       and EachModule.scan([1, 2, 3], 0, (total, x) ==> total + x) == [1, 3, 6]);
+flow each_flow_nums() { give 1; give 2; give 3; give 4; }
+check("each: flows are pulled one value at a time",
+      EachModule.map_by(each_flow_nums(), (x) ==> x * 10) == [10, 20, 30, 40]
+      and EachModule.keep(each_flow_nums(), (x) ==> x % 2 == 0) == [2, 4]
+      and EachModule.sum_by(each_flow_nums(), (x) ==> x) == 10
+      and EachModule.take_while(each_flow_nums(), (x) ==> x < 3) == [1, 2]
+      and EachModule.flat_map([1, 2], (x) ==> each_flow_nums()) == [1, 2, 3, 4, 1, 2, 3, 4]);
 check("each: bad answers throw",
       throws(() ==> EachModule.sum_by(["a"], (x) ==> x))
       and throws(() ==> EachModule.tally_by([1], (x) ==> x))
@@ -727,6 +734,59 @@ CacheModule.clear(cache_lru);
 check("cache: clear keeps capacity, bad capacity throws",
       CacheModule.size(cache_lru) == 0 and throws(() ==> CacheModule.make(0)));
 done("cache", CacheModule);
+
+// --- audit regressions: edge cases that used to crash or lie -------
+audit_bag := Bag.empty();
+Bag.add(audit_bag, "apple", 3);
+Bag.remove(audit_bag, "apple", 2);
+check("bag.remove shrinks, over-removal throws",
+      Bag.count_of(audit_bag, "apple") == 1
+      and throws(() ==> Bag.remove(audit_bag, "apple", 2)));
+check("stats.mode picks most frequent, smallest on ties",
+      Stats.mode([1, 2, 2, 3]) == 2 and Stats.mode([3, 3, 1, 1]) == 1
+      and Stats.mode([]) == nil);
+check("stats mean/median do not overflow at 1e308",
+      Stats.mean([1e308, 1e308]) == 1e308
+      and Stats.median([1e308, 1e308]) == 1e308
+      and Stats.variance([1e308, 1e308]) == 0);
+check("list.zip_lists pairs positions, mismatch throws",
+      List.zip_lists([1, 2], ["a", "b"]) == [[1, "a"], [2, "b"]]
+      and throws(() ==> List.zip_lists([1], [1, 2])));
+check("ini parses past a byte-order mark",
+      IniModule.parse("\uFEFF[s]\nk = v\n").s.k == "v");
+check("csv rejects junk after a closing quote and duplicate headers",
+      throws(() ==> CsvModule.parse("\"a\"b\n"))
+      and throws(() ==> CsvModule.parse_rows("a,a\n1,2\n")));
+check("date rejects impossible times",
+      throws(() ==> DateModule.parse_iso("2026-01-01T99:00:00")));
+check("duration keeps fractional seconds when formatting",
+      DurationModule.format(DurationModule.seconds(90.5)) == "1m 30.5s");
+check("url decode rejects overlong UTF-8, parse rejects bad ports",
+      throws(() ==> UrlModule.decode("%c0%af"))
+      and throws(() ==> UrlModule.parse("http://example.com:80.5/")));
+check("web.links needs a real href and allows spaces around =",
+      WebModule.links("<a data-href=\"no\" href = 'yes'>x</a>") == ["yes"]);
+check("stream take(0) pulls nothing",
+      StreamModule.to_list(StreamModule.take(
+          StreamModule.count_from(0), 0)) == []);
+check("tensor l2_norm/normalize survive 1e200",
+      TensorModule.l2_norm(tensor([1e200, 1e200])) > 1.4e200
+      and TensorModule.cosine(tensor([1e200, 1e200]),
+                              tensor([1e200, 1e200])) > 0.999999);
+check("ai where_var accepts a true/false mask, bad masks name where_var",
+      to_list(AiModule.where_var([[true, false]],
+          AiModule.variable(tensor([[1, 2]])),
+          AiModule.variable(tensor([[10, 20]]))).value) == [[1, 20]]
+      and throws(() ==> AiModule.where_var([["yes"]],
+          AiModule.variable(tensor([[1]])),
+          AiModule.variable(tensor([[2]]))))
+      and throws(() ==> AiModule.where_var(tensor([2]),
+          AiModule.variable(tensor([1])),
+          AiModule.variable(tensor([2])))));
+check("ai dataset makers reject empty shapes instead of crashing",
+      throws(() ==> AiModule.blobs(3, 0))
+      and throws(() ==> AiModule.moons(1))
+      and throws(() ==> AiModule.data_loader(tensor([[1]]), [0], 0)));
 
 // Every one of the 71 modules must have been exercised above.
 check("std_all: all 71 modules exercised", modules_done == 71);

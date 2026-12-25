@@ -1,3 +1,6 @@
+// 71_art_grid — Grid of shapes with nested repeat.
+// Run from the repo root: ./vela examples/71_art_grid.vel
+
 canvas(400, 400);
 ground("#0d0d0d");
 repeat row from 0 through 7 {

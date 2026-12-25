@@ -189,4 +189,121 @@ VELA
 "$VELA" fmt --check newsyntax.vel >/dev/null || fail "fmt not idempotent on new syntax"
 [ "$("$VELA" newsyntax.vel)" = "14.00 1 0 []" ] || fail "fmt changed new-syntax meaning"
 
+# Builder C2: must Result propagation + richer annotations. Top-level
+# must, a non-Result operand, and malformed annotations are plain
+# errors; fmt keeps arr<num> / map<str, num> / num | str spelling.
+cat > must_top.vel <<'VELA'
+x := must %{ok: true, value: 1};
+VELA
+if "$VELA" must_top.vel >/dev/null 2>must_top.err; then
+    fail "top-level must was accepted"
+fi
+grep -q "'must' only works inside a function" must_top.err ||
+    fail "top-level must error not named"
+cat > must_bad.vel <<'VELA'
+f() ==> { x := must 42; -> x; };
+print(f());
+VELA
+if "$VELA" must_bad.vel >/dev/null 2>must_bad.err; then
+    fail "must of a non-result was accepted"
+fi
+grep -q "'must' needs a result from Result.ok" must_bad.err ||
+    fail "must non-result error not named"
+cat > ann_bad.vel <<'VELA'
+f(xs: arr<num, str>) ==> xs;
+VELA
+if "$VELA" ann_bad.vel >/dev/null 2>ann_bad.err; then
+    fail "arr<num, str> annotation was accepted"
+fi
+grep -q "takes one type inside" ann_bad.err ||
+    fail "bad annotation arity error not named"
+cat > ann_spot.vel <<'VELA'
+scores: arr<num> := [10, "twenty", 30];
+VELA
+if "$VELA" ann_spot.vel >/dev/null 2>ann_spot.err; then
+    fail "arr<num> accepted a string element"
+fi
+grep -q 'expected arr<num>, got arr (element 1: expected num, got str)' ann_spot.err ||
+    fail "annotation error does not name the exact spot"
+cat > ann_fmt.vel <<'VELA'
+f(xs: arr<num>, ages: map<str,num>, ref: num|str) : arr<arr<num>> ==> {
+    grid: arr<arr<num>> := [xs];
+    print(ages, ref);
+    -> grid;
+};
+print(f([1, 2], %{ada: 36}, 7));
+VELA
+"$VELA" fmt ann_fmt.vel >/dev/null
+grep -q 'map<str, num>' ann_fmt.vel || fail "fmt mangled map<str, num>"
+grep -q 'num | str' ann_fmt.vel || fail "fmt mangled num | str"
+grep -q 'arr<arr<num>>' ann_fmt.vel || fail "fmt mangled arr<arr<num>>"
+"$VELA" fmt --check ann_fmt.vel >/dev/null || fail "fmt not idempotent on richer annotations"
+[ "$("$VELA" ann_fmt.vel)" = "%{\"ada\": 36} 7
+[[1, 2]]" ] || fail "fmt changed richer-annotation meaning"
+
+
+# Auditor 3 (tools/AI/systems): hostile-input regressions.
+# Empty-tensor broadcast must stay empty, never crash.
+[ "$("$VELA" -e 'print(tensor([]) + 1); print(zeros([0, 3]) + zeros([3]));')" = "tensor([])
+tensor([])" ] || fail "empty tensor broadcast wrong/crashed"
+# --tokens on a broken file reports, never aborts.
+printf 'print("unterminated);\n' > brokentok.vel
+if "$VELA" --tokens brokentok.vel >/dev/null 2>&1; then
+    fail "--tokens accepted a broken file"
+fi
+# Flags without a program are errors, not a surprise REPL.
+if printf '' | "$VELA" --profile >/dev/null 2>&1; then fail "--profile alone entered REPL"; fi
+if printf '' | "$VELA" --tokens >/dev/null 2>&1; then fail "--tokens alone entered REPL"; fi
+if printf '' | "$VELA" -- >/dev/null 2>&1; then fail "-- alone entered REPL"; fi
+# A folder is not a program for run/check/fmt/build.
+mkdir -p notaprog
+if "$VELA" notaprog >/dev/null 2>&1; then fail "running a folder succeeded"; fi
+if "$VELA" check notaprog >/dev/null 2>&1; then fail "checking a folder succeeded"; fi
+if "$VELA" fmt notaprog >/dev/null 2>&1; then fail "formatting a folder succeeded"; fi
+if "$VELA" build notaprog >/dev/null 2>&1; then fail "building a folder succeeded"; fi
+# Unknown options / extra args are named errors.
+if "$VELA" fmt --bogus x.vel >/dev/null 2>&1; then fail "fmt --bogus accepted"; fi
+if "$VELA" check --bogus x.vel >/dev/null 2>&1; then fail "check --bogus accepted"; fi
+if "$VELA" test a.vel b.vel >/dev/null 2>&1; then fail "test extra arg ignored"; fi
+if "$VELA" lsp extra </dev/null >/dev/null 2>&1; then fail "lsp extra arg ignored"; fi
+if "$VELA" pkg list extra >/dev/null 2>&1; then fail "pkg list extra arg ignored"; fi
+if "$VELA" pkg add 'ext::sh -c true' x >/dev/null 2>&1; then fail "pkg ext:: transport accepted"; fi
+# fmt through a symlink formats the target and keeps the link.
+printf 'x:=1;\nprint(x);\n' > fmt_real.vel
+ln -s fmt_real.vel fmt_link.vel
+"$VELA" fmt fmt_link.vel >/dev/null
+[ -L fmt_link.vel ] || fail "fmt replaced a symlink with a file"
+grep -q 'x := 1;' fmt_real.vel || fail "fmt did not format symlink target"
+# build --name is a name, not a path; missing icon leaves no artifact.
+printf 'print(1);\n' > tiny.vel
+if "$VELA" build tiny.vel --name ../EvilApp >/dev/null 2>&1; then
+    fail "build --name traversal accepted"
+fi
+[ ! -e ../EvilApp ] || fail "build --name wrote outside the folder"
+if "$VELA" build tiny.vel --name NoIconApp --icon nope.png >/dev/null 2>&1; then
+    fail "build with missing icon succeeded"
+fi
+[ ! -e NoIconApp ] || fail "build with missing icon left an artifact"
+# debug --break needs a whole line number.
+if "$VELA" debug tiny.vel --break 2abc </dev/null >/dev/null 2>&1; then
+    fail "debug --break 2abc accepted"
+fi
+# LSP: negative positions must not crash the server.
+python3 - "$VELA" <<'PYEOF'
+import subprocess, sys, json
+def frame(obj):
+    body = json.dumps(obj).encode()
+    return b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+data = b"".join(frame(m) for m in [
+    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},
+    {"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/x.vel","text":"x := 1;\n"}}},
+    {"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///tmp/x.vel"},"position":{"line":-5,"character":-10}}},
+    {"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///tmp/x.vel"},"position":{"line":-1,"character":-1}}},
+    {"jsonrpc":"2.0","id":4,"method":"shutdown"},
+    {"jsonrpc":"2.0","method":"exit"},
+])
+p = subprocess.run([sys.argv[1], "lsp"], input=data, capture_output=True, timeout=20)
+assert p.returncode == 0, f"lsp negative position rc={p.returncode}"
+PYEOF
+
 echo "tools_test: all checks passed"

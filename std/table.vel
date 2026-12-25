@@ -72,5 +72,10 @@ nrows(rows) ==> {
     when type(rows) != "arr" {
         throw "table.nrows expects an array of row maps, got " + type(rows);
     }
+    repeat _table_row in rows {
+        when type(_table_row) != "map" or has(_table_row, "__record") or has(_table_row, "__set") {
+            throw "table.nrows rows must be plain maps (not records or sets), got a row of type " + type(_table_row);
+        }
+    }
     -> len(rows);
 };

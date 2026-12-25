@@ -5,7 +5,7 @@ code** (`std/ai.vel` tiny_gpt: word embeddings + position embeddings +
 transformer blocks with multi-head attention). It learns from simple
 English stories and continues a story you start.
 
-It is **not ChatGPT**. It is a baby brain (~150k parameters) trained
+It is **not ChatGPT**. It is a baby brain (131,407 parameters) trained
 on 250 short simple stories. Expect simple, sometimes silly English:
 real words, real sentences, small mistakes. That is the honest magic
 of a model this small — and every line of it is Vela you can read.
@@ -68,7 +68,7 @@ brain trained on 250 tiny stories should sound like. Train longer
 2. The 750 most common words become the vocabulary.
 3. Training shows the model 40 words and asks: *what word is next?*
    It guesses, measures how wrong it was (the loss), and adjusts
-   its weights with Adam — 3000 times.
+   its weights with Adam — 2500 times in a full run.
 4. Chatting feeds your story start in and samples the next word,
    then the next, with a penalty for repeating itself.
 

@@ -1,3 +1,6 @@
+// 46_std_expanded — std/str, std/list, std/math.
+// Run from the repo root: ./vela examples/46_std_expanded.vel
+
 import "std/str.vel" as S;
 import "std/list.vel" as L;
 import "std/math.vel" as M;

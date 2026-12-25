@@ -32,6 +32,7 @@ render(text, values, escape_html := false) ==> {
             }
             when _end < 0 { throw "template.render: unclosed {{{ in template"; }
             _name := trim(substr(text, _i + 3, _end - _i - 3));
+            when _name == "" { throw "template.render: empty {{{}}} in template"; }
             when not has(values, _name) {
                 throw "template.render: no value named \"" + _name + "\"";
             }
@@ -64,6 +65,7 @@ render(text, values, escape_html := false) ==> {
 
 // names(text) -> sorted list of placeholder names the template needs.
 names(text) ==> {
+    when type(text) != "str" { throw "template.names: text must be a string, got " + type(text); }
     _found <- #{};
     _i <- 0;
     until _i >= len(text) {
@@ -78,7 +80,9 @@ names(text) ==> {
                 _j <- _j + 1;
             }
             when _end < 0 { throw "template.names: unclosed {{ in template"; }
-            _found <- set_add(_found, trim(substr(text, _i + _open, _end - _i - _open)));
+            _tpl_name := trim(substr(text, _i + _open, _end - _i - _open));
+            when _tpl_name == "" { throw "template.names: empty {{}} in template"; }
+            _found <- set_add(_found, _tpl_name);
             _i <- _end + len(_close);
         } else {
             _i <- _i + 1;

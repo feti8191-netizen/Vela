@@ -1,3 +1,6 @@
+// 73_art_noise — Per-pixel noise.
+// Run from the repo root: ./vela examples/73_art_noise.vel
+
 canvas(256, 256);
 repeat y from 0 through 255 {
     repeat x from 0 through 255 {

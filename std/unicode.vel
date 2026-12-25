@@ -25,7 +25,7 @@ graphemes(s) ==> {
     _join_next <- false;
     repeat _ch in s {
         _cpv := _cp(_ch);
-        _attach := _cur != "" and (_join_next or _is_combining(_cpv) or
+        _attach := _cur != "" and ((_cpv == 10 and ends_with(_cur, "\r")) or _join_next or _is_combining(_cpv) or
             _is_variation(_cpv) or _is_skin_tone(_cpv) or _cpv == 0x200D or
             (_is_regional(_cpv) and _regional_open));
         when _attach {
@@ -56,7 +56,8 @@ width(s) ==> {
     _total <- 0;
     repeat _ch in s {
         _cpv := _cp(_ch);
-        when _is_combining(_cpv) or _is_variation(_cpv) or _cpv == 0x200D {
+        when _is_combining(_cpv) or _is_variation(_cpv) or _is_skin_tone(_cpv) or
+             _cpv == 0x200D or _cpv < 32 or (_cpv >= 127 and _cpv < 160) {
             // zero width
         } else when (_cpv >= 0x1100 and _cpv <= 0x115F) or
                     (_cpv >= 0x2E80 and _cpv <= 0x9FFF) or

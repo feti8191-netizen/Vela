@@ -1,3 +1,6 @@
+// 48_std_io_range — std/range, std/io, std/list.
+// Run from the repo root: ./vela examples/48_std_io_range.vel
+
 import "std/range.vel" as R;
 import "std/io.vel" as IO;
 import "std/list.vel" as L;
