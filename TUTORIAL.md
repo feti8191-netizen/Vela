@@ -1816,14 +1816,14 @@ The repository ships its regression suites in `audit-tests/`. Run
 them from the repo root (so `std/...` imports resolve):
 
 ```bash
-./vela audit-tests/audit_suite.vel            # 203 checks in 31 sections
-./vela audit-tests/std_all.vel                # 84 behaviour checks, all 35 std modules
+./vela audit-tests/audit_suite.vel            # 291 checks in numbered sections
+./vela audit-tests/std_all.vel                # 124 behaviour checks, all 69 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
 ./vela audit-tests/scenarios_math.vel         # 113 checks
 ./vela audit-tests/scenarios_system.vel       # 82 checks
-./vela audit-tests/scenarios_ai.vel           # 64 checks: tensors, autograd, training
+./vela audit-tests/scenarios_ai.vel           # 136 checks: tensors, autograd, training, checkpoints, layers
 ```
 
 `audit_suite.vel` pins individual promises (things that once broke:

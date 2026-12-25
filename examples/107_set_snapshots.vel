@@ -1,0 +1,37 @@
+// Sets remember what you put in; division says what it means.
+// Run: ./vela examples/107_set_snapshots.vel
+//
+// A harbour crew logs each boat's sail plan as a list, then keeps
+// editing the list for the next trip. The set of plans already
+// sailed must remember the plan as it was when it went in — not
+// quietly change every time the working list does.
+
+plan <- ["raise", "trim", "tack"];
+sailed := #{plan};
+
+push(plan, "reef");            // tomorrow's plan grows…
+print("sailed plans:", sailed);              // #{["raise", "trim", "tack"]}
+print("yesterday sailed?", ["raise", "trim", "tack"] in sailed);  // true
+print("tomorrow sailed?", plan in sailed);                          // false
+
+// Reading members back hands you a copy to play with; the set
+// itself never changes behind your back. Spread works too.
+repeat copy in sailed { push(copy, "experiment"); }
+print("still sailed?", ["raise", "trim", "tack"] in sailed);  // true
+print("as a list:", [...sailed]);
+
+// The same number written two ways is one member: 2.5 and the
+// exact decimal 2.5d compare equal, so a set holds them once.
+drafts := #{2.5, 2.5d, 0.1, 0.1d};
+print("distinct drafts:", len(drafts));  // 2
+
+// Splitting a bill: a plain number on either side means a plain
+// answer, so nothing is silently cut off.
+crew := 4n;                    // exact headcount
+print("each pays:", 10 / crew);        // 2.5 — not 2
+print("each pays:", 10n / 4);          // 2.5
+
+// Both sides exact means exact: bigint division gives the whole
+// quotient toward zero, and % gives what is left over.
+print("whole shares:", 10n / 4n, "left over:", 10n % 4n);  // 2 2
+print("exact thirds:", 1d / 3d);       // 0.333333333333

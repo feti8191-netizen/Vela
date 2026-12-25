@@ -6,7 +6,7 @@
 language with its own readable syntax — not a Python clone. Fixed names are
 created with `:=`, changeable names with `<-`, functions are declared with
 `==>`, and conditionals read as `when … { … } else { … }`. It ships as a
-single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 98
+single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 103
 numbered example programs, 69 standard-library modules written in Vela
 itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
@@ -476,12 +476,13 @@ stored value. Most functions return new values; the mutating ones
 
 ## Examples
 
-`examples/` holds 103 `.vel` files: 102 numbered programs plus
+`examples/` holds 104 `.vel` files: 103 numbered programs plus
 `utils_mod.vel`, a helper module used by the module examples. Numbering
 runs 01–65 for language and standard library (there are no 66–69),
 70–80 for visual art, 81–93 for tensors/AI, 94–102 for the
-grand-sweep tools and exact numbers, and 103–106 for comprehensions,
-record defaults, literals, and the everyday std modules. Highlights:
+grand-sweep tools and exact numbers, 103–106 for comprehensions,
+record defaults, literals, and the everyday std modules, and 107 for
+set snapshots and honest division. Highlights:
 
 - `01_hello.vel` — first program · `02_bindings.vel` — `:=` vs `<-`
 - `03_functions.vel` / `04_lambdas_pipe.vel` — functions, defaults, pipe
@@ -495,7 +496,7 @@ record defaults, literals, and the everyday std modules. Highlights:
   `85_ai_digits.vel` — train real neural nets (XOR, moons, regression,
   noisy digit pictures)
 
-All 102 numbered examples currently pass. The broad self-check is:
+All 103 numbered examples currently pass. The broad self-check is:
 
 ```bash
 ./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
@@ -706,7 +707,7 @@ verifies real certificates, and editors can use `vela lsp`
 | `explain.md` | Narrative explanation of behavior |
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
-| `examples/` | 102 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–106 tools/apps/exact numbers/everyday std, plus a helper module) |
+| `examples/` | 103 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–107 tools/apps/exact numbers/everyday std/set snapshots, plus a helper module) |
 | `projects/` | Runnable apps: web-demo (website), sail-focus + counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
 | `std/` | 69 standard-library modules written in Vela (685 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |

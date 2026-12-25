@@ -2909,6 +2909,18 @@ static std::string setKey(const Value& v, int depth = 0) {
             return "bigint\x1f" + bigToString(*v.big);
         }
         case Value::Kind::Dec: {
+            // 2.5d == 2.5 and 0.1d == 0.1 (plain numbers convert by
+            // their printed form), so a decimal that a plain number
+            // equals exactly must use that number's key — otherwise
+            // #{2.5, 2.5d} held two members that print and compare
+            // the same, and 2.5 in #{2.5d} was false.
+            {
+                double dv = std::strtod(decToString(decOf(v)).c_str(), nullptr);
+                DecVal asDec;
+                if (std::isfinite(dv) && toDecimal(Value::Num(dv), asDec) &&
+                    decCmp(asDec, decOf(v)) == 0)
+                    return setKey(Value::Num(dv), depth);
+            }
             DecVal d = decOf(v);
             if (d.coeff.sign == 0) return setKey(Value::Num(0), depth);
             while (d.scale > 0 && d.coeff.sign != 0) {
@@ -2960,6 +2972,15 @@ static std::string setKey(const Value& v, int depth = 0) {
     }
     return typeName(v);
 }
+
+// A set holds a snapshot of each member, taken when the member goes
+// in, and hands out a fresh copy when a member comes out (repeat,
+// comprehension, keys/values, spread). Membership is by contents, so
+// the stored value must never change behind its key: before this,
+// xs <- [1, 2]; s := #{xs}; push(xs, 3); printed #{[1, 2, 3]} while
+// [1, 2, 3] in s was false and [1, 2] in s was true. Defined after
+// makeTensor below; iterative and cycle-aware like printing/==.
+static Value snapshotValue(const Value& v);
 
 // How many values a range yields. Iteration is count-based
 // (start + k*step) everywhere, so spread / repeat / len always agree
@@ -3150,6 +3171,55 @@ static Value makeTensor(std::vector<long long> shape, std::vector<double> data,
     t->data = std::move(data);
     t->device = device;
     return Value::Tensor(t);
+}
+
+static Value snapshotValue(const Value& root) {
+    if (root.kind != Value::Kind::Arr && root.kind != Value::Kind::Map &&
+        root.kind != Value::Kind::Tensor)
+        return root; // scalars, strings, ranges, functions: already values
+    // First pass: an empty copy of every container, memoised by
+    // identity so shared parts stay shared and cycles stay cycles.
+    // Second pass: fill the copies. No recursion, so a value nested
+    // 100000 deep snapshots without touching the C++ stack.
+    std::unordered_map<const void*, Value> memo;
+    std::vector<Value> work;
+    auto emptyCopy = [&](const Value& v) -> Value {
+        const void* id = v.kind == Value::Kind::Arr ? (const void*)v.arr.get()
+                       : v.kind == Value::Kind::Map ? (const void*)v.map.get()
+                                                    : (const void*)v.tensor.get();
+        auto it = memo.find(id);
+        if (it != memo.end()) return it->second;
+        Value copy;
+        if (v.kind == Value::Kind::Arr)
+            copy = Value::Arr(gcMake<std::vector<Value>>(GcKind::Arr));
+        else if (v.kind == Value::Kind::Map)
+            copy = Value::Map(gcMake<std::map<std::string, Value>>(GcKind::Map));
+        else
+            copy = makeTensor(v.tensor->shape, v.tensor->data, v.tensor->device);
+        memo.emplace(id, copy);
+        work.push_back(v);
+        return copy;
+    };
+    Value out = emptyCopy(root);
+    while (!work.empty()) {
+        Value v = work.back();
+        work.pop_back();
+        if (v.kind == Value::Kind::Tensor) continue; // data copied above
+        Value copy = emptyCopy(v);
+        auto child = [&](const Value& c) -> Value {
+            if (c.kind == Value::Kind::Arr || c.kind == Value::Kind::Map ||
+                c.kind == Value::Kind::Tensor)
+                return emptyCopy(c);
+            return c;
+        };
+        if (v.kind == Value::Kind::Arr) {
+            copy.arr->reserve(v.arr->size());
+            for (const auto& c : *v.arr) copy.arr->push_back(child(c));
+        } else {
+            for (const auto& kv : *v.map) (*copy.map)[kv.first] = child(kv.second);
+        }
+    }
+    return out;
 }
 
 static std::string tensorToString(const TensorData& t) {
@@ -4123,6 +4193,17 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         if (op == "+") return Value::Big(bigAdd(x, y));
         if (op == "-") return Value::Big(bigSub(x, y));
         if (op == "*") return Value::Big(bigMul(x, y));
+        if (op == "/" && (a.kind == Value::Kind::Num || b.kind == Value::Kind::Num)) {
+            // One plain side means a plain answer: 10 / 4 is 2.5, so
+            // 10 / 4n must not silently truncate to 2 (and 1 / 3n to
+            // 0). Write both sides with n (10n / 4n) for the exact
+            // truncating bigint quotient, or use decimal for exact
+            // fractions. Modulo stays exact below: it loses nothing.
+            double dx = a.kind == Value::Kind::Big ? bigToDouble(*a.big) : a.n;
+            double dy = b.kind == Value::Kind::Big ? bigToDouble(*b.big) : b.n;
+            if (dy == 0.0) throw RuntimeError(line, "division by zero");
+            return Value::Num(dx / dy);
+        }
         if (op == "/" || op == "%") {
             if (y.sign == 0)
                 throw RuntimeError(line, op == "/" ? "division by zero" : "modulo by zero");
@@ -5442,6 +5523,14 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
                         " values — too many to hold in memory; repeat over the range instead of spreading it");
                 for (double k = 0; k < count; k += 1)
                     v->push_back(Value::Num(val.rangeStart + k * step));
+            } else if (val.kind == Value::Kind::Map && isSetMap(val)) {
+                // [...s] spreads members, exactly like repeat x in s
+                // (copies, so mutating the list cannot rewrite s).
+                for (const auto& kv : *val.map) {
+                    if (kv.first.size() >= 2 && kv.first[0] == '_' &&
+                        kv.first[1] == '_') continue;
+                    v->push_back(snapshotValue(kv.second));
+                }
             } else if (val.kind == Value::Kind::Tensor) {
                 // [...t] spreads rows, exactly like repeat x in t:
                 // numbers for 1-D, sub-tensors for higher dimensions.
@@ -5462,7 +5551,7 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
                     }
                 }
             } else {
-                throw RuntimeError(line, "spread expects array, range or tensor");
+                throw RuntimeError(line, "spread expects array, set, range or tensor");
             }
         } else {
             v->push_back(val);
@@ -5490,7 +5579,7 @@ Value SetLiteralExpr::eval(const EnvPtr& env, Interpreter& I) {
     (*m)["__set"] = Value::Str(setToken());
     for (const auto& e : elems) {
         Value v = e->eval(env, I);
-        (*m)[setKey(v)] = v;
+        (*m)[setKey(v)] = snapshotValue(v);
     }
     return Value::Map(m);
 }
@@ -5518,7 +5607,7 @@ static std::vector<Value> iterableSnapshot(const Value& it, int line) {
     if (it.kind == Value::Kind::Map && isSetMap(it)) {
         for (const auto& kv : *it.map)
             if (!(kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_'))
-                out.push_back(kv.second);
+                out.push_back(snapshotValue(kv.second));
         return out;
     }
     if (it.kind == Value::Kind::Map) {
@@ -5561,7 +5650,7 @@ Value CompExpr::eval(const EnvPtr& env, Interpreter& I) {
         if (ci == clauses.size()) {
             Value v = valueExpr->eval(scope, I);
             if (kind == 0) list->push_back(v);
-            else if (kind == 2) (*map)[setKey(v)] = v;
+            else if (kind == 2) (*map)[setKey(v)] = snapshotValue(v);
             else {
                 Value k = keyExpr->eval(scope, I);
                 if (k.kind != Value::Kind::Str)
@@ -6004,7 +6093,9 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
         std::vector<Value> snapshot;
         for (const auto& kv : *it.map) {
             if (kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_') continue;
-            snapshot.push_back(kv.second);
+            // A copy, not the stored member: mutating what repeat
+            // hands you must not rewrite the set behind its key.
+            snapshot.push_back(snapshotValue(kv.second));
         }
         for (const auto& v : snapshot) {
             EnvPtr iter = makeEnv(env);
@@ -7885,7 +7976,8 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             if (v.map->count("__tag") && !kv.first.empty() &&
                 kv.first[0] >= '0' && kv.first[0] <= '9') continue;
             // A set's keys are its members, never the internal encoding.
-            out->push_back(isSetMap(v) ? kv.second : Value::Str(kv.first));
+            out->push_back(isSetMap(v) ? snapshotValue(kv.second)
+                                       : Value::Str(kv.first));
         }
         return Value::Arr(out);
     });
@@ -7896,12 +7988,13 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         Value v = args[0];
         if (g_activeInterp) syncModuleMap(v, *g_activeInterp);
         bool shaped = isShapedMap(v);
+        bool isSet = isSetMap(v);
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         for (const auto& kv : *v.map) {
             if (shaped && isInternalKey(kv.first)) continue;
             if (v.map->count("__tag") && !kv.first.empty() &&
                 kv.first[0] >= '0' && kv.first[0] <= '9') continue;
-            out->push_back(kv.second);
+            out->push_back(isSet ? snapshotValue(kv.second) : kv.second);
         }
         return Value::Arr(out);
     });
@@ -8447,7 +8540,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["__set"] = Value::Str(setToken());
         for (auto& a : args) {
-            (*m)[setKey(a)] = a;
+            (*m)[setKey(a)] = snapshotValue(a);
         }
         return Value::Map(m);
     });
@@ -8461,7 +8554,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("set_add", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map)
             throw RuntimeError(0, "set_add expects (set, value)");
-        (*args[0].map)[setKey(args[1])] = args[1];
+        (*args[0].map)[setKey(args[1])] = snapshotValue(args[1]);
         return args[0];
     });
 

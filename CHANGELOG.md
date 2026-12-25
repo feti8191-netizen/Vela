@@ -4,6 +4,28 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## Unreleased — 2026-12-25 deep session
+
+- **Sets hold snapshots**: a member is copied when it goes in and
+  copied again when it comes out (`repeat`, comprehensions, `[...s]`,
+  `keys`/`values`), so mutating a list after putting it in a set no
+  longer leaves the set printing one thing and answering membership
+  for another (`xs <- [1, 2]; s := #{xs}; push(xs, 3);` keeps
+  `s` as `#{[1, 2]}`). Spread over a set (`[...s]`) now works like
+  `repeat x in s` already did.
+- **Mixed plain/bigint division never truncates silently**:
+  `10 / 4n` and `10n / 4` are `2.5` (a plain side means a plain
+  answer, like `10 / 4`); `10n / 4n` stays the exact truncating
+  quotient `2n`, and mixed `%` stays exact. SPEC §2.2 spells the
+  rule out.
+- **Decimal/plain twins are one set member**: `#{2.5, 2.5d}` has one
+  member and `2.5 in #{2.5d}` is true, matching `2.5 == 2.5d`
+  (`unique` agrees).
+- **Docs counts corrected**: README/examples index said 98 numbered
+  examples (103 ship, with new `107_set_snapshots.vel`); TUTORIAL test
+  counts and SPEC's stale set/truthiness limits brought current.
+  Audit suite 283 → 291 checks.
+
 ## v1.3.1 — 2026-12-25
 
 Audit-response release. An external audit of v1.2.0 reported 59

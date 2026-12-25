@@ -1,6 +1,6 @@
 # Vela examples
 
-99 `.vel` files: 98 numbered examples (`01`–`65`, `70`–`102`; there are
+104 `.vel` files: 103 numbered examples (`01`–`65`, `70`–`107`; there are
 no `66`–`69`) plus `utils_mod.vel`, the helper module imported by
 `21_modules.vel`.
 
@@ -149,7 +149,7 @@ These write `.bmp` files into the current directory.
 | [92_ai_tiny_gpt.vel](92_ai_tiny_gpt.vel) | Tiny GPT (attention/transformer) learns and generates text |
 | [93_ai_training_tools.vel](93_ai_training_tools.vel) | Stratified split, loader, scheduler, clipping, metrics, freeze, transform |
 
-## Tools and exact numbers (94–102)
+## Tools and exact numbers (94–107)
 
 | File | Shows |
 |------|-------|
@@ -162,3 +162,8 @@ These write `.bmp` files into the current directory.
 | [100_decimal_debug_loop.vel](100_decimal_debug_loop.vel) | Exact decimal money, event-loop timers, debugger entry point |
 | [101_exact_numbers.vel](101_exact_numbers.vel) | Exact bigint/decimal everywhere a number works: math, indexes, ranges, repeat, match |
 | [102_honest_answers.vel](102_honest_answers.vel) | Honest answers: named-arg methods/pipes, typed group_by keys, range step printing, strings inside interpolation |
+| [103_comprehensions.vel](103_comprehensions.vel) | Comprehensions in Vela words: list, map, and set forms with guards |
+| [104_record_defaults.vel](104_record_defaults.vel) | Record field defaults, spread copy with overrides, shorthand fields |
+| [105_literals_and_imports.vel](105_literals_and_imports.vel) | Raw strings, hex/binary literals, short std imports |
+| [106_everyday_std.vel](106_everyday_std.vel) | Everyday std: money, duration, validate, geo, template, diff, glob, unicode |
+| [107_set_snapshots.vel](107_set_snapshots.vel) | Sets hold snapshots of members; mixed plain/bigint division never truncates silently |

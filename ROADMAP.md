@@ -11,8 +11,8 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **102/102 numbered examples pass** (01–65 language/std, 70–80 art,
-  81–93 tensors/AI, 94–106 tools/apps/exact numbers/everyday std, plus a helper module), including
+- **103/103 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–93 tensors/AI, 94–107 tools/apps/exact numbers/everyday std/set snapshots, plus a helper module), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
 - **69 standard-library modules** in `std/` — 685 public functions,
   each module header documenting its contract (bad input throws a

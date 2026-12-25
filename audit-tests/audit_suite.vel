@@ -1208,4 +1208,40 @@ cr_bytes := chr(255) + chr(254) + "abc";
 check("CR-08 base64 round-trip on high bytes",
       base64_decode(base64_encode(cr_bytes)) == cr_bytes);
 
+// =====================================================================
+// Sets hold snapshots; mixed division never truncates silently
+// (2026-12-25 deep session). A set member used to be the live list:
+// xs <- [1, 2]; s := #{xs}; push(xs, 3); printed #{[1, 2, 3]} while
+// [1, 2, 3] in s was false. And 10 / 4n truncated to 2 while 10 / 4
+// is 2.5. Both were silent wrong answers; both are pinned here.
+snap_xs <- [1, 2];
+snap_s := #{snap_xs};
+push(snap_xs, 3);
+check("set member is a snapshot of what went in",
+      [1, 2] in snap_s and not ([1, 2, 3] in snap_s) and
+      str(snap_s) == "#{[1, 2]}");
+snap_t := #{[1, 2]};
+repeat snap_m in snap_t { push(snap_m, 9); }
+check("repeat hands out a copy, not the stored member",
+      [1, 2] in snap_t and not ([1, 2, 9] in snap_t));
+snap_u := #{};
+snap_ys <- %{"a": [1]};
+set_add(snap_u, snap_ys);
+push(snap_ys["a"], 2);
+check("set_add snapshots maps too",
+      %{"a": [1]} in snap_u and not (%{"a": [1, 2]} in snap_u));
+snap_spread := [...#{3, 1, 2}];
+check("spread over a set yields its members",
+      sorted(snap_spread) == [1, 2, 3]);
+check("decimal and plain twins are one set member",
+      len(#{2.5, 2.5d}) == 1 and 2.5 in #{2.5d} and 0.1d in #{0.1} and
+      len(unique([2.5, 2.5d, 0.1, 0.1d])) == 2);
+check("mixed plain/bigint division is a plain answer",
+      10 / 4n == 2.5 and 10n / 4 == 2.5 and type(10 / 4n) == "num" and
+      1 / 3n > 0.33 and 1 / 3n < 0.34);
+check("bigint/bigint division still truncates toward zero",
+      10n / 4n == 2n and -7n / 2n == -3n and type(10n / 4n) == "bigint");
+check("mixed modulo stays exact",
+      10 % 4n == 2n and -10n % 4 == -2n);
+
 print("audit suite:", passed, "checks passed");

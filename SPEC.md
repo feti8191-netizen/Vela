@@ -122,6 +122,15 @@ or above it (`1e15` prints `1e+15`), `9007199254740993` prints
 `nan`, `inf`, and `-inf` exist (from `sqrt(-1)`, `INF`, `log(0)`), but
 division and modulo by zero throw, so `1 / 0` never yields `inf`.
 
+Exact kinds divide honestly. `bigint / bigint` is the exact whole
+quotient truncated toward zero (`10n / 4n` is `2n`, `-7n / 2n` is
+`-3n`) and `bigint % bigint` the matching remainder. A plain number on
+either side of `/` makes a plain answer, exactly like plain division:
+`10 / 4n` and `10n / 4` are both `2.5`, never a silently truncated
+`2` — write both sides with `n` for the truncating quotient, or use
+`decimal` for exact fractions (`1d / 3d`). Mixed `%` stays exact
+(`10 % 4n` is `2n`) because a remainder loses nothing.
+
 Prebound immutable constants: `PI`, `E`, `TAU`, `INF`.
 
 ### 2.3 Strings
@@ -137,10 +146,10 @@ so `"é" < "z"` is false. Case mapping is limited; see §7.3 and §15.
 Used by `when`, `unless`, `loop`, `until`, `!`/`not`, `and`/`&&`,
 `or`/`||`, the ternary, `assert`, and `bool(x)`:
 
-- **False:** `nil`, `false`, `0`, `""`, `[]`, `%{}`.
-- **True:** everything else — including `nan`, any range, any function,
-  and an empty set `#{}` (**Known limit**: `#{}` is truthy even though
-  `#{ } is empty` is true; §15).
+- **False:** `nil`, `false`, `0`, `""`, `[]`, `%{}`, and an empty
+  set `#{}`.
+- **True:** everything else — including `nan`, any range, and any
+  function.
 
 ### 2.5 Equality and ordering
 
@@ -528,8 +537,9 @@ and friends return new arrays (§13). Array `+` array throws; use `concat`.
 or `m["name"]`; a missing key reads as `nil` (and `m?.name` also gives
 `nil`). Assign with `m["name"] <- v;` or `m.name <- v;` (index assignment
 creates keys). Keys iterate and print in sorted order. `keys(m)`,
-`values(m)`, and `has(m, k)` work on maps; on sets/records/enums they leak
-internal marker keys (§15), so do not use them there.
+`values(m)`, and `has(m, k)` work on maps; on a set, `keys`/`values`
+give its members (copies, §7.4), never the internal encoding, and
+internal marker keys on records/enums stay hidden.
 
 ### 7.3 Strings
 
@@ -545,14 +555,21 @@ unchanged, and so is everything outside those ranges (Latin Extended
 
 ### 7.4 Sets
 
-`#{1, 2, 3}` or `set(1, 2, 3)`. Membership is typed (`1` ≠ `"1"`).
+`#{1, 2, 3}` or `set(1, 2, 3)`. Membership is typed (`1` ≠ `"1"`) and
+by contents for lists/maps/records. A set holds a **snapshot** of each
+member, taken when the member goes in, and hands out a fresh copy when
+a member comes out (`repeat x in s`, comprehensions, `[...s]`,
+`keys(s)`/`values(s)`): mutating the original afterwards — or mutating
+what you read back — never rewrites the set behind its membership
+(`xs <- [1, 2]; s := #{xs}; push(xs, 3);` leaves `s` as `#{[1, 2]}`).
+The same number written two ways is one member when the values compare
+equal (`#{2.5, 2.5d}` has one member; `1`, `1n`, and `1d` likewise).
 `set_add(s, v)` / `set_remove(s, v)` mutate in place **and return the
 set**; `set_has(s, v)` tests membership; `union`/`intersect`/`difference`
 (aliases `set_union`/`set_intersect`/`set_difference`) return new sets.
 Sets have a fixed shape: a set cannot gain fields; change it only with
-`set_add`/`set_remove`. **Known limits:** iterating a set is broken
-(§5.1), an empty set is truthy (§2.4), and `keys`/`values`/`len` on a set
-leak or miscount internal entries in some cases (§15).
+`set_add`/`set_remove`; an empty set is falsy (§2.4) and `len(s)` is
+the member count.
 
 ### 7.5 Ranges
 
