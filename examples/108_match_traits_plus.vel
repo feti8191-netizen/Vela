@@ -1,0 +1,85 @@
+// Match that covers every case, traits with default methods, and
+// the one operator overload Vela allows: same-record Plus.
+// Run: ./vela examples/108_match_traits_plus.vel
+//
+// A delivery van reports its state as an enum. The match below has
+// no catch-all arm — and needs none, because it covers every
+// variant. Remove one arm and Vela names the missing variant
+// instead of quietly falling through. `vela check` on this file
+// proves the same thing without running it.
+
+enum VanState {
+    Loading(boxes),
+    Driving,
+    Delivered,
+    Broken(reason),
+}
+
+report(state) ==> match state {
+    VanState.Loading(0) => "empty, still loading",
+    VanState.Loading(n) => "loading " + str(n) + " boxes",
+    VanState.Driving | VanState.Delivered => "on the road or done",
+    VanState.Broken(reason) => "broken: " + reason,
+};
+
+print(report(VanState.Loading(0)));
+print(report(VanState.Loading(12)));
+print(report(VanState.Driving));
+print(report(VanState.Broken("flat tyre")));
+
+// Bool matches are exhaustive too: true and false, or a catch-all.
+ready(boxes) ==> match boxes > 0 {
+    true => "ready to roll",
+    false => "nothing loaded yet",
+};
+print(ready(3), "|", ready(0));
+
+// Range patterns use Vela's range words: `through` includes the
+// end, `to` stops before it. Or-patterns join alternatives with |.
+grade(score) ==> match score {
+    90 through 100 => "A",
+    80 through 89 => "B",
+    70 through 79 => "C",
+    0 through 69 => "keep practising",
+    _ => "not a score",
+};
+print("grades:", grade(100), grade(89), grade(70), grade(0), grade(101));
+
+small(n) ==> match n {
+    1 | 2 | 3 => "small",
+    -10 through -1 => "negative",
+    _ => "big",
+};
+print("small:", small(2), small(-4), small(50));
+
+// A trait may give a default method body. The impl only writes
+// what is specific to the record; the default can call the
+// required methods through self. Signatures are checked: arity,
+// parameter names, and annotations must agree with the trait.
+trait Greeter {
+    name() : str,
+    greet(prefix: str) : str ==> prefix + ", " + self.name() + "!",
+}
+
+record Driver { who: str }
+impl Greeter for Driver {
+    name() ==> self.who,
+}
+
+ada := new Driver{who: "Ada"};
+print(ada.greet("Hello"));
+print("driver is Greeter?", ada is Greeter);
+
+// Plus is the only operator overload, and it is same-record only:
+// a Vec plus a Vec is a Vec. There is no == overload — equality
+// stays structural — and built-in types cannot gain impls.
+record Vec { x: num, y: num }
+impl Plus for Vec {
+    plus(other: Vec) : Vec ==> new Vec{x: self.x + other.x, y: self.y + other.y},
+}
+
+route <- new Vec{x: 3, y: 4};
+route += new Vec{x: 1, y: 2};
+print("route:", route.x, route.y);
+print("same route?", route == new Vec{x: 4, y: 6});
+print("vec is Plus?", route is Plus);

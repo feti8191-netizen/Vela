@@ -51,7 +51,11 @@ defer by until unless draw true false nil
 ```
 
 Not keywords (contextual identifiers, usable as ordinary names): `times`,
-`self`, `empty`, and the type names (`num`, `str`, …). Note `for` is
+`self`, `empty`, the type names (`num`, `str`, …), and the contract/test
+words `needs`, `promises`, `always`, `check`, `failed`, `done`, `answer` —
+each means something special only in the one place it is expected
+(§5.2, §5.4, §6.6, §8.1), so `needs := 1;`, a parameter named `answer`,
+and a record field named `always` all keep working. Note `for` is
 reserved but is **not** a loop; it appears only in `impl T for P` (§8.4),
 so `for i in xs { }` is a parse error.
 
@@ -79,6 +83,34 @@ Decimal integers and floats with optional exponent: `42`, `3.14`, `1e3`,
 name := "Ada";
 print("hello ${name}, len ${len(name)}");   // hello Ada, len 3
 ```
+
+- Format spec: `"${expr:spec}"` formats the value instead of plain
+  `str(expr)`. The spec grammar is `[fill][align][width][,][.precision][type]`:
+  align `<` left, `>` right, `^` centre (default: numbers right, text
+  left); width is a minimum width in **characters** (a leading `0`, as in
+  `06`, zero-pads numbers after the sign); `,` groups thousands; `.N` is
+  decimal places for `f`/`%` (or a truncation length for text); type is
+  `f` (fixed), `%` (percent: ×100 plus `%`), or `hex`/`HEX`/`bin`/`oct`
+  for whole numbers. A bad spec is a parse error naming the examples.
+
+```vela
+total := 1234.5d;
+share := 0.125d;
+print("${total:,.2f}");    // 1,234.50
+print("${share:.1%}");     // 12.5%
+print("${1234567n:,}");    // 1,234,567
+print("[${"red":<12}]");   // [red         ]
+print("${255n:hex}");      // ff
+```
+
+  `decimal` and `bigint` formatting is **exact** — it never detours
+  through a plain number, so `${12345678901234567890n:.2f}` keeps every
+  digit and decimal rounding is half-even like `decimal_round`
+  (`${2.675d:.2f}` is `2.68`, `${2.665d:.2f}` is `2.66`). A plain number
+  formats as the double it is. `f`/`%`/`,` need a number and
+  `hex`/`bin`/`oct` need a whole number; anything else throws. The
+  spec colon is told apart from ternary/slice/map colons, so
+  `"${cond ? "yes" : "no":<5}"` and `"${xs[1:2]}"` both work.
 
 ### 1.6 Statement terminators
 
@@ -260,11 +292,24 @@ front; it fails as a mismatch against the value's type name
 [a, b] := [1, 2];
 [first, ...rest] := [1, 2, 3];        // first = 1, rest = [2, 3]
 %{"name": name} := %{"name": "Ada"};  // bare keys also work: %{name: name}
+[a, b := 0, ...rest] := [1];          // a = 1, b = 0, rest = []
+%{name: n := "anon"} := user;         // n = "anon" only if user has no name
+%{name := "anon"} := user;            // shorthand: variable takes the key's name
 ```
 
-Short arrays throw index-out-of-bounds (no `nil` padding); missing map keys
-bind `nil`; strings destructure by character. `a, b := ...` without
-brackets is a parse error.
+A slot may carry a default (`name := expr`). The default fires **only
+when the slot is absent** — an index past the end of the array/string,
+or a key not in the map. A present `nil` is a real value and stays
+`nil`: `%{name: n := "anon"} := %{name: nil}` binds `n` to `nil`, not
+`"anon"`. The default expression is evaluated lazily, only when it
+fires, left to right, and may use names bound earlier in the same
+destructuring (`[a, b := a + 1] := [5]` binds `b` to `6`). Defaults
+work with both `:=` (fixed) and `<-` (mutable) destructuring, and a
+record may be destructured by field name when the slot has a default
+(an absent field fires it). Without a default the old rules stand:
+short arrays throw index-out-of-bounds (no `nil` padding); missing map
+keys bind `nil`; strings destructure by character. `a, b := ...`
+without brackets is a parse error.
 
 Tuples `(1, 2)`, `(1,)`, and `()` are just arrays (`type` is `arr`, they
 print as `[1, 2]`). Multi-return is returning an array/tuple and
@@ -359,6 +404,16 @@ assignment the right-hand side evaluates before the target index.
   a string, set, or map throws. Range spread respects step and direction:
   `[...(0 to 10 by 2)]` is `[0, 2, 4, 6, 8]` and
   `[...(5 through 1 by -1)]` is `[5, 4, 3, 2, 1]`.
+- Spread `...` in a **map** literal copies entries in order; later
+  entries win on shared keys, and the source is never changed:
+  `cfg := %{...defaults, size: 14}` starts from `defaults` and
+  overrides `size`, while `%{size: 1, ...defaults}` lets `defaults`
+  win. Entries evaluate left to right. The copy is shallow (nested
+  values are shared). Spreading a record copies its visible fields
+  only — internals and methods never leak in. Spreading a set, array,
+  or string into a map throws. Writing the same key out twice in one
+  literal is still a duplicate-key error, spread or not; overriding a
+  key that arrived by spread is not a duplicate.
 
 ## 5. Control flow
 
@@ -422,12 +477,22 @@ repeat 3 times { print("hi"); }
   error). Outside a loop they are a runtime error.
 - `defer stmt;` runs at exit of the enclosing **block**, last-in-first-out,
   including on `throw` and on `->` return; inside a loop it is
-  per-iteration. Every defer runs even if one throws. A defer error on
-  a normal exit, `->`, `bail`, or `skip` propagates (catchable); if an
-  error is already in flight, that error wins and the defer failure is
-  named in its message. It accepts only a binding or expression
-  statement (`defer throw "x";` is a parse error). **Known limit:**
-  top-level `defer` (no enclosing block) never runs (§15).
+  per-iteration. Every matching defer runs even if one throws. A defer
+  error on a normal exit, `->`, `bail`, or `skip` propagates (catchable);
+  if an error is already in flight, that error wins and the defer failure
+  is named in its message. The body may be a binding, an expression, or a
+  block (`defer { ... }`); `defer throw "x";` is a parse error.
+- `defer when done stmt;` runs only on a **clean** exit — falling off the
+  end, `->` return, `stop`/`bail`, `next`/`skip`. `defer when failed
+  stmt;` runs only when an error or `throw` leaves the scope. An error
+  caught by a `try` **inside** the scope is a clean exit: `when done`
+  runs, `when failed` does not. Plain `defer` runs either way, and all
+  three share one last-in-first-out order.
+- **Top-level `defer` runs** at the end of the program (and at the end of
+  a module's load), including when the program fails: plain and
+  `when failed` defers run on failure, plain and `when done` on success.
+  When check blocks run (§5.4), they run before top-level defers, and a
+  failed check makes the exit a failed one for `when done`/`when failed`.
 
 ```vela
 trace() ==> {
@@ -445,6 +510,27 @@ print(trace());   // enter / work / leave / done
 `cond` is falsy. `assert (x) == 6;` is a grouped condition. The message may
 be any value (stringified). A failed assert is a runtime error; with no
 message it reports "assertion failed".
+
+### 5.4 `check` blocks
+
+```vela
+double(x) needs x > 0 promises answer == x * 2 ==> x * 2;
+
+check "double works" {
+    assert double(3) == 6;
+}
+```
+
+`check "name" { ... }` is a test block living beside the code it checks.
+It is **skipped on a normal run** and by plain `vela check`; it runs under
+`vela test` and `vela check --checks` (§12.1). Only this exact shape is a
+check block — `check(...)` calls and a variable named `check` are
+untouched. Checks run after the whole program finishes, in the order
+written and in the scope where written, so a check may sit above the
+function it checks; checks in imported modules run too. Each check prints
+`PASS check "name"` or `FAIL check "name": <reason>`, every check runs
+even if an earlier one fails, a summary line follows, and any failure
+makes the exit code 1. If the program itself fails, its checks do not run.
 
 ## 6. Functions
 
@@ -464,9 +550,10 @@ double := (x) ==> x * 2;                // lambda
   returns `nil`); falling off the end returns `nil`. `->` outside a
   function is a runtime error.
 - Lambdas `(params) ==> body` are expressions; a single parameter still
-  needs parentheses (`x ==> x * 2` is a parse error). Lambdas cannot have a
-  return-type annotation; named functions can, and it is checked at return.
-  Parameter annotations are checked at call. Parameters are mutable locals.
+  needs parentheses (`x ==> x * 2` is a parse error). Named functions,
+  lambdas, and record/impl/trait-default methods may carry a return-type
+  annotation (`(x) : num ==> x * 2`), checked at return. Parameter
+  annotations are checked at call. Parameters are mutable locals.
 - A repeated parameter name is an error when the function is called, not a
   silent shadow.
 
@@ -521,6 +608,39 @@ with a bounded stack print. `set_max_depth(n)` changes the limit at
 runtime, clamped to a minimum of 8 (`set_max_depth(5)` yields limit 8; it
 cannot disable the limit), truncates fractions, and returns the clamped
 value. `call_depth()` reports the current depth.
+
+### 6.6 Contracts: `needs` and `promises`
+
+```vela
+withdraw(balance, amount)
+    needs amount > 0, amount <= balance
+    promises answer == balance - amount
+    ==> balance - amount;
+```
+
+Contract clauses sit between the parameters (and return type) and `==>`,
+on named functions, lambdas, and record/impl/trait-default methods.
+Clauses may repeat, and one clause may list several comma-separated
+conditions. Each condition must answer `true` or `false`.
+
+- **`needs` is the caller's obligation.** It is checked after arguments
+  (including defaults) are bound and before the body runs, with the
+  parameters and the function's closure in scope. If it is false, the
+  body never runs and the error blames the caller: "contract broken:
+  caller broke 'withdraw' needs … The fault is in the caller".
+- **`promises` is the function's obligation.** It is checked after the
+  body returns (and after the return-type check), with **`answer` bound
+  to the returned value** and the parameters as they were passed — a
+  body that mutates its parameters cannot move the goalposts. `answer`
+  shadows any parameter literally named `answer`. If it is false, the
+  error blames the function and names the answer it gave. Promises are
+  not checked when the body throws (there is no answer to judge), and
+  they survive tail calls: a tail-calling function's promises bind the
+  final answer.
+- A clause that cannot be evaluated, or does not answer `true`/`false`,
+  is a broken clause and blames whoever wrote it, with the underlying
+  error named. Contract failures are ordinary catchable runtime errors
+  reported at the call site.
 
 ## 7. Collections and strings
 
@@ -603,6 +723,23 @@ p.x <- 10;              // typed field assignment
 - Records have a fixed shape and dot-access only: reading or writing an
   undeclared field throws and lists the real fields; `p["x"]` throws;
   `p?.nope` still gives `nil`. Assigning a declared field checks its type.
+- **`always` invariants.** `always <condition>` inside a record body
+  (repeatable) must hold for every instance: it is checked at
+  construction (including spread construction) and after **every** field
+  assignment, including assignments inside methods. Fields are in scope
+  by their bare names and the record itself as `self`
+  (`always balance >= 0`, `always lo <= hi`, `always self.v >= 0`). A
+  construction that breaks it throws and no record escapes; a field
+  assignment that breaks it throws **and is rolled back**, so a record
+  is never left broken. The error names the record and its field values.
+  An `always` clause must only read the record: one that (through a
+  method) assigns to the same record while it is being checked fails
+  cleanly instead of recursing. A field or method actually named
+  `always` (`always: num`, `always() ==> ...`) still parses as one.
+  Redeclaring a record replaces its invariants for new instances; old
+  instances keep the invariant they were constructed under. Mutating a
+  list/map held in a field (`push(r.items, x)`) is not a field assignment
+  and does not recheck until the next field assignment or construction.
 - Methods get implicit `self`. A field/method name clash, duplicate
   fields, and duplicate methods throw at declaration. An empty record
   declaration is legal.
@@ -648,25 +785,57 @@ print(c, c.r);               // Shape.Circle(2)  2
 ### 8.4 Traits and impl
 
 ```vela
-trait Show {
-    show() : str,
+trait Greeter {
+    name() : str,
+    greet(prefix: str) : str ==> prefix + ", " + self.name() + "!",
 }
-record Point { x: num, y: num }
-impl Show for Point {
-    show() ==> "Point(${self.x}, ${self.y})",
+record Driver { who: str }
+impl Greeter for Driver {
+    name() ==> self.who,          // greet is inherited from the trait
 }
-impl Point {
-    dist() ==> sqrt(self.x ** 2 + self.y ** 2),
+impl Driver {
+    shout() ==> self.greet("HEY"),
 }
+print(new Driver{who: "Ada"}.greet("Hello"));   // Hello, Ada!
 ```
 
-`impl T for P { ... }` checks only that the trait's method **names** exist
-on `P` — defined in the impl, or already on the record (then the impl may
-omit them); arity, parameter types, and return type in the trait signature
-are ignored. `impl P { ... }` adds methods to a record directly. An impl
-method that clashes with a field, duplicates another method in the same
-impl, or would replace an existing record method throws — nothing is
-silently overwritten. `x is T` tests trait membership (§2.7).
+- A trait method may carry a **default body** (`greet(...) ==> ...`, or a
+  block). An impl that omits it inherits the default, which may call the
+  trait's required methods through `self`. An impl method, or a method
+  already on the record, overrides the default. A required method with no
+  default and no impl/record method throws, naming the trait signature.
+- `impl T for P { ... }` checks the whole signature, not just names:
+  arity, parameter names (named arguments make them part of the call),
+  variadic/default shape, and annotations. An impl that omits an
+  annotation inherits the trait's, so calls are still type-checked; a
+  conflicting parameter or return annotation throws. Defining a method
+  the trait does not declare throws (use `impl P { ... }` for extra
+  methods), and one record may implement a trait only once.
+- `impl P { ... }` adds methods to a record directly. An impl method that
+  clashes with a field, duplicates another method in the same impl, or
+  would replace an existing record method throws — nothing is silently
+  overwritten. `x is T` tests trait membership (§2.7). Method return
+  annotations are written before `==>` everywhere:
+  `show() : str ==> "..."`.
+- **Plus is the only operator overload**, and it is same-record only:
+
+  ```vela
+  record Vec { x: num, y: num }
+  impl Plus for Vec {
+      plus(other: Vec) : Vec ==> new Vec{x: self.x + other.x, y: self.y + other.y},
+  }
+  total := new Vec{x: 3, y: 4} + new Vec{x: 1, y: 2};   // Vec{x: 4, y: 6}
+  ```
+
+  `Plus` needs no declaration (declaring `trait Plus` is allowed only
+  with exactly `plus(other)`). `a + b` and `a += b` call `plus` only when
+  both sides are the same record with a checked `impl Plus`; the result
+  must be that record too, or it throws. A plain `plus` method without
+  `impl Plus` is an ordinary method and `+` never calls it. There is
+  **no `==` overload** (equality is always structural) and no other
+  operator overload. Built-in types cannot gain trait or operator impls
+  (`impl Plus for num` throws): `+` on numbers and strings is fixed and
+  cannot be redefined.
 
 ### 8.5 Match
 
@@ -679,14 +848,15 @@ enum Shape { Circle(r), Rect(w, h) }
 score := 85;
 
 describe(s) ==> match s {
-    Status.Ok => "all good",
-    _ => "unknown",
+    Status.Ok | Status.Warn => "fine",
+    Status.Error => "failed",
 };
 
-grade := match {
-    score >= 90 => "A",
-    score >= 80 => "B",
-    _ => "F",
+grade := match score {
+    90 through 100 => "A",
+    80 through 89 => "B",
+    0 to 80 => "keep practising",
+    _ => "not a score",
 };
 
 classify(v) ==> match v {
@@ -700,10 +870,32 @@ classify(v) ==> match v {
 };
 ```
 
-Patterns: literals (negative numbers are not patterns), `_`, bindings,
-array `[a, ...rest]`, map `%{key: pat}`, enum `Shape.Circle(r)`, and
-unit-variant `Color.Red`. No matching arm throws. A block arm may `->`
+Patterns: literals (including negative numbers), `_`, bindings, array
+`[a, ...rest]`, map `%{key: pat}`, enum `Shape.Circle(r)`, unit-variant
+`Color.Red`, **or-patterns** joined with `|` (`Status.Ok | Status.Warn`,
+`1 | 2 | 3`, nested too), and **range patterns** in Vela's range words
+(`0 through 89` includes 89; `0 to 90` stops before 90; bounds are number
+literals, smaller first). No matching arm throws. A block arm may `->`
 return from the enclosing function.
+
+Exhaustiveness:
+
+- A match whose arms reference an enum, or whose subject is an enum
+  value, must cover **every variant** of that enum or end in an
+  unguarded catch-all (`_` or a binding). Otherwise it throws naming the
+  missing variants: `non-exhaustive match on Status — missing
+  Status.Warn, Status.Error`. A payload variant counts as covered only
+  by an unguarded arm whose payload patterns all match anything
+  (`Shape.Circle(r)` covers Circle; `Shape.Circle(0)` and a guarded
+  `Shape.Circle(r) when r > 0` do not).
+- Bool matches are the same: cover `true` and `false`, or add a
+  catch-all; the error names the missing value (`missing false`).
+- `vela check file.vel` reports the same non-exhaustiveness statically
+  when the enum is declared earlier in the file, plus **unreachable
+  arms** (an arm after `_`, a duplicate literal/variant, a range already
+  covered by earlier ranges, a dead or-pattern alternative), each with
+  its line, and exits non-zero. Running the program does not warn about
+  unreachable arms; they simply never run.
 
 Match honesty rules:
 
@@ -714,7 +906,9 @@ Match honesty rules:
   typo. Enum constructors bind named arguments by name
   (`Rect(h := 4, w := 3)`), and unknown/duplicate names throw.
 - A name bound twice in one pattern must match the same value both times
-  (`[a, a]` matches `[1, 1]`, not `[1, 2]`).
+  (`[a, a]` matches `[1, 1]`, not `[1, 2]`). Every or-pattern alternative
+  must bind the same names, and a failed alternative leaves no bindings
+  behind for the next one.
 - A guard that cannot compare its value (e.g. `n < 0` when `n` is a list)
   skips the arm; a guard mistake such as an undefined name is a runtime
   error, not a silent skip.
@@ -856,6 +1050,10 @@ Full signatures are in §13.9.
 ./vela                      REPL
 ./vela file.vel [args...]   run a program; args() returns the args
 ./vela file.vel -- args     args after -- may start with '-'
+./vela check file.vel       parse + diagnostics, do not run
+./vela check --checks file.vel  run the file, then its check blocks (§5.4)
+./vela test [dir|file.vel]  run *_test.vel / test_*.vel files and .vel
+                            files with top-level check blocks, checks on
 ./vela --tokens file.vel    dump line + lexeme per token
 ./vela --version            (also -V) prints "Vela 1.3.1"
 ./vela --help               (also -h)
@@ -892,6 +1090,7 @@ expectation.
 |-----------|-----------|
 | `print(...)` | Space-separated args + newline to stdout; returns `nil` |
 | `eprint(...)` | Like `print`, to stderr |
+| `peek(value[, "label"])` | Debug print: writes `file:line: [label: ]expr = value` to stderr and **returns the value unchanged**, so it can sit inside an expression or a pipe (`total \|> peek`, `total \|> peek("sum")`). The value is evaluated once and returned as-is (not a copy); strings print quoted. A user's own `peek` (variable, function, or selective import such as `std/stack`'s) shadows the built-in and is called normally. A saved reference (`f := peek; f(x)`) prints without file/line/expr |
 | `say(...)` | Alias of `print`; no args prints an empty line |
 | `readline([prompt])` / `ask([prompt])` | Read a line from stdin; `nil` at EOF |
 | `len(x)` | Characters (string), elements (array/set/range), entries (map); throws otherwise |
@@ -1148,7 +1347,7 @@ beside each group; signatures may change with the wrapper.
 | `read_key term_size write_out` | `std/term.vel` |
 | `byte_len canonical_path fs_is_link fs_remove_tree` | `std/fs.vel` / `std/path.vel` helpers |
 
-## 14. Standard library (69 modules, 685 public functions)
+## 14. Standard library (71 modules, 700 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`, or by
@@ -1188,7 +1387,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 685 exported names are exactly the public functions.
+leaked). The 700 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
@@ -1220,6 +1419,8 @@ leaked). The 685 exported names are exactly the public functions.
 | `std/fmt.vel` | `num_pad map_line bracket repeat_str` | `num_pad(-7, 5)` is `"-0007"` — sign-aware zero padding (other fills pad the sign as ordinary text). `repeat_str` throws on negative/fractional counts and builds by doubling. `map_line` rejects non-maps (a set no longer prints its internal markers) |
 | `std/io.vel` | `read write append exists remove list` | `read` on a directory **throws** (the raw built-in silently returned `""`, like an empty file). Failed read/write/append/list throw naming the path; only `exists`/`remove` report failure as `false`. Parent directories are never created |
 | `std/iter.vel` | `foreach filter_map fold enumerate_list` | Nothing mutates the input list. `filter_map` drops `nil` results, so `nil` can never be a kept value |
+| `std/each.vel` | `keep map_by sum_by tally_by take_while flat_map scan` | Enumerable companions to `iter`; nothing mutates the input. `sum_by` answers must be numbers and `tally_by` keys text — both throw instead of guessing; `take_while` stops calling its predicate at the first rejection; `scan` keeps every accumulator step |
+| `std/cache.vel` | `make has_key get put get_or size keys_lru clear` | Bounded LRU cache with text keys; `put`/`get`/`get_or`/`clear` mutate, a hit promotes, overflow evicts the least recently used key. Stored `nil` counts as present; capacity must be a whole number ≥ 1 |
 | `std/json.vel` | `parse stringify stringify_pretty` | `stringify_pretty(v, indent := "  ")` is the indented form for files humans read; empty maps/lists stay `{}`/`[]`. All three validate and throw named errors: bad JSON, trailing junk, and values with no JSON form (function/range/enum/nan/inf/cycle) never become silent `null` |
 | `std/list.vel` | `head head_or tail last last_or sum_list map_list filter_list uniq flat len_list is_empty take drop rev sorted_list chunks` | Nothing mutates; returned lists are new (items shared). `head`/`last` answer `nil` when empty — `head_or`/`last_or` take a fallback. `take`/`drop` **throw** on negative or fractional counts. Own `chunks` implementation; shadows the built-in inside the module |
 | `std/logic.vel` | `all_true any_true none_true if_then` | Truthiness per element; empty list: `all_true`/`none_true` true, `any_true` false. `if_then` arguments evaluate eagerly — it is not a conditional |
@@ -1347,7 +1548,7 @@ binary numbers (underscores may separate digits: `0xFF_FF`,
 `std/money.vel` beside the program, in the working directory, or
 beside the executable. Path imports keep working unchanged.
 
-**Everyday std modules** (69 modules, 685 public functions):
+**Everyday std modules** (71 modules, 700 public functions):
 `money` (exact decimal amount + currency; mixing currencies
 throws, plain fractional amounts are refused), `duration`
 (`parse("1h30m")`, arithmetic, `format`), `validate`

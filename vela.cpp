@@ -81,6 +81,16 @@ struct Param {
     bool variadic = false; // ...rest — collects remaining args into an array
 };
 
+// One contract clause: a `needs` / `promises` condition on a function,
+// or an `always` invariant inside a record. The words needs, promises,
+// always, answer, check, failed and done are contextual identifiers,
+// never reserved keywords, so old programs using them as names keep
+// working (see Parser).
+struct ContractClause {
+    ExprPtr expr;
+    int line = 1;
+};
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -1240,8 +1250,12 @@ struct Vars {
 
 struct TraitMethodSig {
     std::string name;
-    std::vector<std::string> paramNames; // excluding implicit self
+    std::vector<Param> params; // excluding implicit self; types/defaults kept
     std::string returnType = "any";
+    // Default body (`greet() ==> "hi"` in the trait): an impl that omits
+    // the method inherits this function (params include implicit self).
+    std::shared_ptr<Function> defaultFn;
+    int line = 1;
 };
 
 struct RecordType {
@@ -1253,6 +1267,9 @@ struct RecordType {
     // evaluated fresh at each construction in the declaring scope.
     std::vector<std::pair<std::string, ExprPtr>> defaults;
     EnvPtr declEnv;
+    // `always` invariants: checked at construction and after every
+    // field assignment (a failed assignment is rolled back).
+    std::vector<ContractClause> always;
     // method name -> function value template (closure filled at construct)
     std::vector<std::pair<std::string, std::shared_ptr<Function>>> methods;
 };
@@ -1264,6 +1281,7 @@ struct TraitDecl {
 
 struct EnumDeclInfo {
     std::unordered_map<std::string, std::vector<std::string>> variants;
+    std::vector<std::string> variantOrder; // declaration order, for diagnostics
     std::string token;
 };
 
@@ -1465,7 +1483,17 @@ struct CachedEnv {
 // Control-flow signals
 // ---------------------------------------------------------------------------
 struct ReturnSignal   { Value value; };
-struct TailCallSignal { Value callee; std::vector<Value> args; int line = 0; std::vector<std::pair<std::string, EnvPtr>> returnTypes; };
+// A tail-calling function's `promises` still bind the final answer:
+// they travel with the tail call and are checked by Interpreter::call
+// once the trampoline produces the result. env holds the snapshot of
+// the parameters as passed; `answer` is bound there at check time.
+struct PendingPromise {
+    std::string fnName;
+    std::vector<ContractClause> clauses;
+    EnvPtr env;
+    int callLine = 0;
+};
+struct TailCallSignal { Value callee; std::vector<Value> args; int line = 0; std::vector<std::pair<std::string, EnvPtr>> returnTypes; std::vector<PendingPromise> promises; };
 struct BreakSignal    {};
 struct ContinueSignal {};
 struct ErrorSignal    { Value value; int line = 0; };
@@ -1608,7 +1636,13 @@ struct InterpPart {
     bool isLiteral;
     std::string text;
     ExprPtr expr;
+    std::string spec; // format spec after ':' in ${expr:.2f}, empty if none
 };
+
+// Validates an interpolation format spec (defined with the formatter
+// below); the parser uses it to split ${expr:spec} and to reject a
+// bad spec at parse time with a helpful message.
+static bool validFormatSpec(const std::string& spec, std::string& err);
 
 struct StringInterpExpr : Expr {
     std::vector<InterpPart> parts;
@@ -1632,7 +1666,9 @@ struct PipeExpr : Expr {
 
 // Pattern matching
 struct Pattern {
-    enum class PKind { Wildcard, Binding, Literal, Array, Map, EnumData };
+    // Or: alternatives in elems (`Status.Ok | Status.Warn`).
+    // Range: `0 through 89` (inclusive) or `0 to 90` (exclusive end).
+    enum class PKind { Wildcard, Binding, Literal, Array, Map, EnumData, Or, Range };
     PKind kind = PKind::Wildcard;
     std::string bind;
     Value literal;
@@ -1640,6 +1676,8 @@ struct Pattern {
     std::string rest; // for [x, ...rest]
     std::vector<std::pair<std::string, Pattern>> mapEntries;
     std::string enumTag; // "Shape.Circle" for EnumData
+    double rangeLo = 0, rangeHi = 0;
+    bool rangeInclusive = true;
     int line = 1;
 
     bool match(const Value& v, const EnvPtr& binds) const;
@@ -1656,8 +1694,9 @@ struct MatchArm {
 struct MatchExpr : Expr {
     ExprPtr subject;
     std::vector<MatchArm> arms;
-    MatchExpr(ExprPtr s, std::vector<MatchArm> a, int l)
-        : subject(std::move(s)), arms(std::move(a)) { line = l; }
+    bool condStyle = false; // subjectless match { cond => ... }
+    MatchExpr(ExprPtr s, std::vector<MatchArm> a, int l, bool cond = false)
+        : subject(std::move(s)), arms(std::move(a)), condStyle(cond) { line = l; }
     Value eval(const EnvPtr& env, Interpreter& I) override;
 };
 
@@ -1679,8 +1718,43 @@ struct ArrayExpr : Expr {
 };
 
 struct MapExpr : Expr {
-    std::vector<std::pair<ExprPtr, ExprPtr>> pairs;
-    MapExpr(std::vector<std::pair<ExprPtr, ExprPtr>> p, int l) : pairs(std::move(p)) { line = l; }
+    struct Entry {
+        ExprPtr key;   // null when spread
+        ExprPtr value; // the spread source when spread
+        bool spread = false;
+    };
+    std::vector<Entry> entries;
+    MapExpr(std::vector<Entry> e, int l) : entries(std::move(e)) { line = l; }
+    Value eval(const EnvPtr& env, Interpreter& I) override;
+};
+
+// One destructured slot with a default: [a, b := 0] := xs and
+// %{name: n := "anon"} := user. The default fires only when the slot
+// is ABSENT (index past the end / key not in the map); a present nil
+// stays nil. The default expression is evaluated lazily, only then.
+struct DestructureGetExpr : Expr {
+    ExprPtr object;
+    bool isMap;
+    long long index = 0; // array/string/tensor position when !isMap
+    std::string key;     // map key when isMap
+    ExprPtr fallback;
+    DestructureGetExpr(ExprPtr o, long long i, ExprPtr f, int l)
+        : object(std::move(o)), isMap(false), index(i), fallback(std::move(f)) { line = l; }
+    DestructureGetExpr(ExprPtr o, std::string k, ExprPtr f, int l)
+        : object(std::move(o)), isMap(true), key(std::move(k)), fallback(std::move(f)) { line = l; }
+    Value eval(const EnvPtr& env, Interpreter& I) override;
+};
+
+// peek(expr) / peek(expr, "label") / expr |> peek / expr |> peek("label").
+// A special form only while the name `peek` still resolves to the
+// built-in: a user function/variable/import named peek shadows it and
+// is called normally, so existing code with its own peek keeps working.
+struct PeekExpr : Expr {
+    std::vector<CallArg> args; // direct form: (value[, label])
+    ExprPtr pipeValue;         // pipe form: value comes from the left
+    std::string text;          // source text of the value expression
+    PeekExpr(std::vector<CallArg> a, std::string t, int l)
+        : args(std::move(a)), text(std::move(t)) { line = l; }
     Value eval(const EnvPtr& env, Interpreter& I) override;
 };
 
@@ -1717,6 +1791,8 @@ struct LambdaExpr : Expr {
     std::vector<Param> params;
     std::shared_ptr<BlockStmt> body;
     std::string returnType;
+    std::vector<ContractClause> needs;
+    std::vector<ContractClause> promises;
     LambdaExpr(std::vector<Param> p,
                std::shared_ptr<BlockStmt> b, std::string rt, int l)
         : params(std::move(p)), body(std::move(b)), returnType(std::move(rt)) { line = l; }
@@ -1816,6 +1892,8 @@ struct FuncDeclStmt : Stmt {
     std::string name;
     std::vector<Param> params;
     std::string returnType;
+    std::vector<ContractClause> needs;
+    std::vector<ContractClause> promises;
     std::shared_ptr<BlockStmt> body;
     FuncDeclStmt(std::string n, std::vector<Param> p,
                  std::string rt, std::shared_ptr<BlockStmt> b, int l)
@@ -1849,7 +1927,19 @@ struct AssertStmt : Stmt {
 
 struct DeferStmt : Stmt {
     StmtPtr body;
-    DeferStmt(StmtPtr b, int l) : body(std::move(b)) { line = l; }
+    int kind = 0; // 0 = always, 1 = when done, 2 = when failed
+    DeferStmt(StmtPtr b, int l, int k = 0) : body(std::move(b)), kind(k) { line = l; }
+    Value exec(const EnvPtr& env, Interpreter& I) override;
+};
+
+// check "name" { ... } — a test block living beside the code it
+// checks. Skipped on a normal run; collected and run after the
+// program by `vela test` / `vela check --checks` (Interpreter::run).
+struct CheckStmt : Stmt {
+    std::string name;
+    std::shared_ptr<BlockStmt> body;
+    CheckStmt(std::string n, std::shared_ptr<BlockStmt> b, int l)
+        : name(std::move(n)), body(std::move(b)) { line = l; }
     Value exec(const EnvPtr& env, Interpreter& I) override;
 };
 
@@ -1872,6 +1962,7 @@ struct RecordDeclStmt : Stmt {
     std::string name;
     std::vector<std::pair<std::string, std::string>> fields;
     std::vector<std::pair<std::string, ExprPtr>> defaults;
+    std::vector<ContractClause> always;
     // methods: name + function (params include optional self)
     std::vector<std::shared_ptr<Function>> methods;
     RecordDeclStmt(std::string n, std::vector<std::pair<std::string, std::string>> f, int l)
@@ -1942,6 +2033,10 @@ struct Function {
     EnvPtr closure;
     CachedEnv frameCache;
     bool checked = false; // param-shape validation done once, not per call
+    // Contracts: `needs` blames the caller, `promises` blames this
+    // function and may use `answer` for the value it returns.
+    std::vector<ContractClause> needs;
+    std::vector<ContractClause> promises;
 };
 
 // ---------------------------------------------------------------------------
@@ -2195,10 +2290,38 @@ struct Interpreter {
     std::unordered_set<std::string> enumTokenSet;
     // trait declaration id -> record tokens with a checked `impl`
     std::unordered_map<long long, std::unordered_set<std::string>> traitImpls;
+    // Record tokens with a checked `impl Plus for Record`: the ONLY
+    // operator overload in Vela, and only same-record `a + b`.
+    std::unordered_set<std::string> plusImpls;
     std::unordered_map<std::string, EnvPtr> moduleCache;
     std::vector<std::string> dirStack;
-    std::vector<std::pair<EnvPtr, StmtPtr>> defers;
+    struct DeferEntry { EnvPtr env; StmtPtr body; int kind = 0; };
+    std::vector<DeferEntry> defers;
     size_t deferScope = 0;
+    // check "name" { } blocks: collected while running with checks on,
+    // executed after the program finishes (see run()).
+    bool runChecks = false;
+    int checksPassed = 0;
+    int checksFailed = 0;
+    int checkDepth = 0;
+    struct PendingCheck {
+        std::string name;
+        std::shared_ptr<BlockStmt> body;
+        EnvPtr env;
+        int line = 1;
+    };
+    std::vector<PendingCheck> pendingChecks;
+    // Record maps whose `always` is being checked right now, so an
+    // invariant that (through a method) assigns to the same record
+    // fails cleanly instead of recursing forever.
+    std::vector<void*> invariantChecking;
+    // Run defers above mark, LIFO. failed=false runs plain + when-done
+    // defers; failed=true runs plain + when-failed defers. Every
+    // matching defer runs even if one throws; returns the first error.
+    std::exception_ptr runDefers(size_t mark, bool failed);
+    void checkRecordAlways(const std::shared_ptr<RecordType>& rt,
+                           const Value& obj, int line);
+    void runPendingChecks(size_t mark);
     struct FrameInfo {
         const std::string* name = nullptr; // points into Function (alive during call)
         std::string owned; // materialized copy for errorStack snapshots
@@ -2221,6 +2344,20 @@ struct Interpreter {
     }
     std::unordered_set<std::string> loadingModules;
     inline static thread_local bool tailArmed = false; // return position: next call reuses the frame
+    // A tail call is a flag, not a C++ exception: throwing TailCallSignal
+    // per tail call cost ~19us a hop (100k tail calls took ~1.9s, almost
+    // all of it exception unwinding). CallExpr/PipeExpr in tail position
+    // stash callee+args here and answer nil; the returning flag unwinds
+    // blocks/loops/defers exactly as a plain return does, and
+    // Interpreter::call's trampoline consumes the stash and loops.
+    // tailReturnTypes/tailPromises collect each tail-calling frame's
+    // return annotation and promises, which still bind the final answer.
+    inline static thread_local bool tailPending = false;
+    inline static thread_local Value tailCallee;
+    inline static thread_local std::vector<Value> tailArgs;
+    inline static thread_local int tailLine = 0;
+    inline static thread_local std::vector<std::pair<std::string, EnvPtr>> tailReturnTypes;
+    inline static thread_local std::vector<PendingPromise> tailPromises;
     // Return is a flag, not a C++ exception: throwing per return was a
     // major cost in recursive code. ReturnSignal remains only for
     // returns inside defers, where it must replace the outer return.
@@ -2266,6 +2403,7 @@ struct Interpreter {
     std::unordered_map<long long, void*> sqliteDbs;
     long long nextSqliteId = 1;
     std::vector<std::string> fileStack; // module files being loaded
+    std::string mainFile = "<input>"; // display name for peek() in the main program
     // GUI (Tk via dlopen): one window per process, Vela callbacks by name.
     void* guiInterp = nullptr;
     std::unordered_map<std::string, Value> guiCallbacks;
@@ -2297,6 +2435,7 @@ static thread_local Interpreter* g_activeInterp = nullptr;
 static std::vector<std::string> g_programArgs;
 static std::string g_scriptDir = ".";  // folder of the main program
 static bool g_profile = false;
+static bool g_runChecks = false; // vela test / check --checks / --checks
 static bool g_debug = false;
 static std::unordered_set<int> g_debugBreaks;
 struct DebugQuit {};
@@ -4527,6 +4666,47 @@ static void assignIndexTarget(IndexExpr* ie, const EnvPtr& env, Interpreter& I,
     setAt(obj, 0);
 }
 
+// Limited operator overload: `a + b` where a's record has a checked
+// `impl Plus for Record`. Same-record only, result must be that record.
+// No other operator overloads exist: == is always structural equality,
+// and a plain plus() method without impl Plus is never called by +.
+static bool evalPlus(Interpreter& I, const Value& a, const Value& b, int line, Value& out) {
+    if (a.kind != Value::Kind::Map) return false;
+    auto tok = a.map->find("__record_token");
+    if (tok == a.map->end() || tok->second.kind != Value::Kind::Str) return false;
+    if (!I.plusImpls.count(tok->second.s)) return false;
+    auto rtIt = I.recordByToken.find(tok->second.s);
+    std::string recName = rtIt != I.recordByToken.end() ? rtIt->second->name : typeName(a);
+    bool sameRecord = false;
+    if (b.kind == Value::Kind::Map) {
+        auto btok = b.map->find("__record_token");
+        sameRecord = btok != b.map->end() && btok->second.kind == Value::Kind::Str &&
+                     btok->second.s == tok->second.s;
+    }
+    if (!sameRecord)
+        throw TypeMismatchError(line, "operator '+' on " + recName +
+            " (impl Plus) needs another " + recName + " on the right — Plus is "
+            "same-record only, got " + typeName(b));
+    auto mit = a.map->find("plus");
+    if (mit == a.map->end() ||
+        (mit->second.kind != Value::Kind::Func && mit->second.kind != Value::Kind::Native))
+        throw RuntimeError(line, recName + " implements Plus but this value carries no "
+            "plus method — it was built before the impl; build it after impl Plus for " + recName);
+    std::vector<Value> args{a, b};
+    Value result = I.call(mit->second, args, line);
+    bool resultSame = false;
+    if (result.kind == Value::Kind::Map) {
+        auto rtok = result.map->find("__record_token");
+        resultSame = rtok != result.map->end() && rtok->second.kind == Value::Kind::Str &&
+                     rtok->second.s == tok->second.s;
+    }
+    if (!resultSame)
+        throw RuntimeError(line, "impl Plus for " + recName + " plus(other) must return a " +
+            recName + ", got " + typeName(result) + " — Plus is same-record only");
+    out = result;
+    return true;
+}
+
 Value AssignExpr::eval(const EnvPtr& env, Interpreter& I) {
     if (targetKind < 0)
         targetKind = dynamic_cast<VarExpr*>(target.get()) ? 0
@@ -4564,6 +4744,10 @@ Value AssignExpr::eval(const EnvPtr& env, Interpreter& I) {
             slot.s += rhs.s;
             return slot;
         }
+        if (bopCode == OP_ADD) {
+            Value plusOut;
+            if (evalPlus(I, slot, rhs, line, plusOut)) { slot = plusOut; return slot; }
+        }
         slot = applyBinaryCode(bopCode, bop, slot, rhs, line);
         return slot;
     }
@@ -4571,7 +4755,9 @@ Value AssignExpr::eval(const EnvPtr& env, Interpreter& I) {
         auto ie = static_cast<IndexExpr*>(target.get());
         Value cur = ie->eval(env, I);
         Value rhs = value->eval(env, I);
-        Value nv = applyBinaryCode(bopCode, bop, cur, rhs, line);
+        Value nv;
+        if (!(bopCode == OP_ADD && evalPlus(I, cur, rhs, line, nv)))
+            nv = applyBinaryCode(bopCode, bop, cur, rhs, line);
         assignIndexTarget(ie, env, I, nv, line);
         return nv;
     }
@@ -4601,6 +4787,10 @@ Value BinaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false;
     Value l = left->eval(env, I);
     Value r = right->eval(env, I);
+    if (opCode == OP_ADD) {
+        Value plusOut;
+        if (evalPlus(I, l, r, line, plusOut)) return plusOut;
+    }
     return applyBinaryCode(opCode, op, l, r, line);
 }
 
@@ -4846,8 +5036,13 @@ Value CallExpr::eval(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false; // arguments/callee are not in tail position
     Value callee; std::vector<Value> vals;
     prepare(env, I, callee, vals);
-    if (tail && callee.kind == Value::Kind::Func)
-        throw TailCallSignal{callee, vals, line, {}};
+    if (tail && callee.kind == Value::Kind::Func) {
+        I.tailPending = true;
+        I.tailCallee = callee;
+        I.tailArgs = std::move(vals);
+        I.tailLine = line;
+        return Value::Nil(); // placeholder; the trampoline produces the answer
+    }
     return I.call(callee, vals, line);
 }
 
@@ -5308,13 +5503,367 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
     return Value::Bool(false);
 }
 
+// ---------------------------------------------------------------------------
+// Interpolation format specs: ${total:.2f} ${share:.1%} ${n:,}
+// ${name:<12} ${id:hex}
+//
+// Grammar: [fill][align][width][,][.precision][type]
+//   align  < left, > right, ^ centre   (default: numbers right, text left)
+//   width  minimum width in characters; a leading 0 zero-pads numbers
+//   ,      thousands grouping for numbers
+//   .N     fixed/percent decimal places, or text truncation length
+//   type   f fixed, % percent (x100 + %), hex/HEX/bin/oct whole numbers
+// Exact kinds stay exact: decimal/bigint formatting never detours
+// through double, and decimal rounding is half-even like decimal_round.
+// ---------------------------------------------------------------------------
+struct FormatSpec {
+    char align = 0;        // 0, '<', '>', '^'
+    std::string fill = " ";
+    bool hasFill = false;
+    long long width = 0;
+    bool zeroPad = false;
+    bool group = false;
+    long long precision = -1;
+    std::string type;      // "", "f", "%", "hex", "HEX", "bin", "oct"
+};
+
+static bool parseFormatSpec(const std::string& spec, FormatSpec& out, std::string& err) {
+    size_t i = 0;
+    auto isAlign = [](char c) { return c == '<' || c == '>' || c == '^'; };
+    // Optional fill: one character (UTF-8 aware) directly before align.
+    if (spec.size() >= 2 && isAlign(spec[1]) && !std::isdigit((unsigned char)spec[0]) &&
+        spec[0] != '.' && spec[0] != ',') {
+        out.fill = spec.substr(0, 1);
+        out.hasFill = true;
+        i = 1;
+    } else if (spec.size() >= 3) {
+        // Multi-byte fill character, e.g. "·<12".
+        auto chars = utf8Chars(spec);
+        if (chars.size() >= 2 && chars[1].size() == 1 && isAlign(chars[1][0]) &&
+            chars[0].size() > 1) {
+            out.fill = chars[0];
+            out.hasFill = true;
+            i = chars[0].size();
+        }
+    }
+    if (i < spec.size() && isAlign(spec[i])) out.align = spec[i++];
+    size_t widthStart = i;
+    long long width = 0;
+    while (i < spec.size() && std::isdigit((unsigned char)spec[i])) {
+        width = width * 10 + (spec[i] - '0');
+        if (width > 100000) { err = "width is too large (over 100000)"; return false; }
+        i++;
+    }
+    if (i > widthStart) {
+        out.width = width;
+        // A leading zero with more digits after it zero-pads: 06, 012.
+        if (spec[widthStart] == '0' && i - widthStart > 1) out.zeroPad = true;
+    }
+    if (i < spec.size() && spec[i] == ',') { out.group = true; i++; }
+    if (i < spec.size() && spec[i] == '.') {
+        i++;
+        if (i >= spec.size() || !std::isdigit((unsigned char)spec[i])) {
+            err = "'.' needs a number of decimal places after it, e.g. .2f";
+            return false;
+        }
+        long long prec = 0;
+        while (i < spec.size() && std::isdigit((unsigned char)spec[i])) {
+            prec = prec * 10 + (spec[i] - '0');
+            if (prec > 10000) { err = "precision is too large (over 10000)"; return false; }
+            i++;
+        }
+        out.precision = prec;
+    }
+    std::string rest = spec.substr(i);
+    if (rest.empty() || rest == "f" || rest == "%" || rest == "hex" ||
+        rest == "HEX" || rest == "bin" || rest == "oct") {
+        out.type = rest;
+    } else {
+        err = "unknown format type '" + rest + "'";
+        return false;
+    }
+    if (out.zeroPad && out.align) {
+        err = "zero-padding (06) cannot combine with < > ^ alignment";
+        return false;
+    }
+    if ((out.type == "hex" || out.type == "HEX" || out.type == "bin" ||
+         out.type == "oct") && out.precision >= 0) {
+        err = "decimal places (.2) do not apply to " + out.type;
+        return false;
+    }
+    if ((out.type == "hex" || out.type == "HEX" || out.type == "bin" ||
+         out.type == "oct") && out.group) {
+        err = "thousands grouping (,) does not apply to " + out.type;
+        return false;
+    }
+    if (spec.empty()) { err = "the format spec is empty"; return false; }
+    return true;
+}
+
+static bool validFormatSpec(const std::string& spec, std::string& err) {
+    FormatSpec fs;
+    return parseFormatSpec(spec, fs, err);
+}
+
+// Insert thousands separators into the integer part of a decimal text
+// ("-1234567.89" -> "-1,234,567.89"); exponent text is left alone.
+static std::string groupThousands(const std::string& text) {
+    size_t start = (!text.empty() && text[0] == '-') ? 1 : 0;
+    size_t dot = text.find('.', start);
+    size_t intEnd = dot == std::string::npos ? text.size() : dot;
+    if (text.find_first_of("eE", start) != std::string::npos) return text;
+    if (intEnd - start <= 3) return text;
+    std::string out = text.substr(0, start);
+    size_t first = (intEnd - start) % 3;
+    if (first == 0) first = 3;
+    out += text.substr(start, first);
+    for (size_t i = start + first; i < intEnd; i += 3) {
+        out += ',';
+        out += text.substr(i, 3);
+    }
+    out += text.substr(intEnd);
+    return out;
+}
+
+// Whole-number value as an exact BigInt, or false when fractional /
+// non-finite / not a number at all.
+static bool wholeBigInt(const Value& v, BigInt& out) {
+    if (v.kind == Value::Kind::Big) { out = *v.big; return true; }
+    if (v.kind == Value::Kind::Dec) {
+        DecVal d = decOf(v);
+        DecVal whole = decToWhole(d, "round");
+        if (decCmp(d, whole) != 0) return false;
+        out = whole.coeff;
+        return true;
+    }
+    if (v.kind == Value::Kind::Num) {
+        bool ok = false;
+        out = bigFromDouble(v.n, ok);
+        return ok;
+    }
+    return false;
+}
+
+static std::string bigInBase(const BigInt& v, int base, bool upper) {
+    if (v.sign == 0) return "0";
+    BigInt mag = v; mag.sign = 1;
+    BigInt divisor; divisor.sign = 1; divisor.mag = {(uint32_t)base};
+    std::string digits;
+    const char* table = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    while (mag.sign != 0) {
+        BigInt q, r;
+        bigDivModMag(mag, divisor, q, r);
+        digits += table[r.mag.empty() ? 0 : r.mag[0]];
+        mag = q;
+    }
+    if (v.sign < 0) digits += '-';
+    std::reverse(digits.begin(), digits.end());
+    return digits;
+}
+
+static std::string formatWithSpec(const Value& v, const std::string& specText, int line) {
+    FormatSpec fs;
+    std::string err;
+    if (!parseFormatSpec(specText, fs, err))
+        throw RuntimeError(line, "bad format spec ':" + specText + "' — " + err +
+            ". Examples: ${total:.2f} ${share:.1%} ${n:,} ${name:<12} ${id:hex}");
+    bool numeric = isNumeric(v);
+    std::string base;
+    auto needNumber = [&]() {
+        if (!numeric)
+            throw RuntimeError(line, "format spec ':" + specText + "' needs a number, got " +
+                typeName(v) + " — use :<12 style alignment for text");
+    };
+    if (fs.type == "f" || fs.type == "%" || (fs.type.empty() && fs.precision >= 0 && numeric)) {
+        needNumber();
+        long long prec = fs.precision >= 0 ? fs.precision : 6;
+        if (v.kind == Value::Kind::Num) {
+            double x = v.n * (fs.type == "%" ? 100.0 : 1.0);
+            if (std::isnan(x)) base = "nan";
+            else if (std::isinf(x)) base = x > 0 ? "inf" : "-inf";
+            else {
+                std::vector<char> buf((size_t)prec + 512);
+                std::snprintf(buf.data(), buf.size(), "%.*f", (int)prec, x);
+                base = buf.data();
+            }
+        } else {
+            // Exact path: decimal/bigint never detour through double.
+            DecVal d;
+            toDecimal(v, d);
+            bool negative = d.coeff.sign < 0;
+            if (fs.type == "%") {
+                BigInt hundred; hundred.sign = 1; hundred.mag = {100};
+                d.coeff = bigMul(d.coeff, hundred);
+            }
+            base = decToString(decRound(d, (int)prec));
+            // Keep the sign of a value that rounds to zero, like the
+            // plain-number path: -0.001d with .2f is "-0.00".
+            if (negative && (base.empty() || base[0] != '-')) base = "-" + base;
+        }
+        if (fs.group) base = groupThousands(base);
+        if (fs.type == "%") base += '%';
+    } else if (fs.type == "hex" || fs.type == "HEX" || fs.type == "bin" || fs.type == "oct") {
+        needNumber();
+        BigInt whole;
+        if (!wholeBigInt(v, whole))
+            throw RuntimeError(line, "format spec ':" + specText + "' needs a whole number, got " +
+                v.toString(false) + " — round it first with floor(...) or round(...)");
+        int baseN = fs.type == "bin" ? 2 : fs.type == "oct" ? 8 : 16;
+        base = bigInBase(whole, baseN, fs.type == "HEX");
+    } else if (fs.group) {
+        needNumber();
+        if (v.kind == Value::Kind::Num && !std::isfinite(v.n)) {
+            base = numToString(v.n);
+        } else {
+            // Group the exact decimal text: a plain number groups by
+            // its printed form, expanded (1e15 -> 1,000,000,000,000,000).
+            DecVal d;
+            toDecimal(v, d);
+            base = groupThousands(decToString(d));
+        }
+    } else if (fs.precision >= 0) {
+        // Text precision truncates by character, not byte.
+        if (v.kind != Value::Kind::Str)
+            throw RuntimeError(line, "format spec ':" + specText +
+                "' with decimal places needs a number or text, got " + typeName(v));
+        auto chars = utf8Chars(v.s);
+        if ((long long)chars.size() > fs.precision) chars.resize((size_t)fs.precision);
+        for (const auto& c : chars) base += c;
+    } else {
+        base = v.toString(false);
+    }
+    // Width / alignment, counted in characters.
+    long long len = (long long)utf8Chars(base).size();
+    if (fs.width <= len) return base;
+    long long pad = fs.width - len;
+    if (fs.zeroPad && numeric) {
+        // Zeros go after the sign: -0042, not 000-42.
+        size_t signLen = (!base.empty() && base[0] == '-') ? 1 : 0;
+        return base.substr(0, signLen) + std::string((size_t)pad, '0') +
+               base.substr(signLen);
+    }
+    char align = fs.align ? fs.align : (numeric ? '>' : '<');
+    std::string fillText;
+    for (long long i = 0; i < pad; i++) fillText += fs.fill;
+    if (align == '<') return base + fillText;
+    if (align == '>') return fillText + base;
+    long long left = pad / 2;
+    std::string leftText, rightText;
+    for (long long i = 0; i < left; i++) leftText += fs.fill;
+    for (long long i = left; i < pad; i++) rightText += fs.fill;
+    return leftText + base + rightText;
+}
+
 Value StringInterpExpr::eval(const EnvPtr& env, Interpreter& I) {
     std::string out;
     for (const auto& p : parts) {
         if (p.isLiteral) out += p.text;
+        else if (!p.spec.empty()) out += formatWithSpec(p.expr->eval(env, I), p.spec, line);
         else out += p.expr->eval(env, I).toString(false);
     }
     return Value::Str(out);
+}
+
+Value DestructureGetExpr::eval(const EnvPtr& env, Interpreter& I) {
+    I.tailArmed = false;
+    Value obj = object->eval(env, I);
+    if (isMap) {
+        if (obj.kind != Value::Kind::Map)
+            throw RuntimeError(line, "map destructuring needs a map, got " + typeName(obj) +
+                " — example: %{name: n := \"anon\"} := user;");
+        syncModuleMap(obj, I);
+        if (isSetMap(obj))
+            throw RuntimeError(line, "a set cannot be destructured by key — sets have no keys; "
+                                     "use repeat x in s, or sorted(Set.to_list(s)) from std/set.vel first");
+        auto it = obj.map->find(key);
+        // Present (even present-nil) wins; only an absent key — or a
+        // record/enum internal or method slot — fires the default.
+        if (it != obj.map->end() && !isInternalKey(key) &&
+            !(isShapedMap(obj) && (it->second.kind == Value::Kind::Func ||
+                                   it->second.kind == Value::Kind::Native)))
+            return it->second;
+        return fallback->eval(env, I);
+    }
+    if (obj.kind == Value::Kind::Arr) {
+        if (index < (long long)obj.arr->size()) return (*obj.arr)[(size_t)index];
+        return fallback->eval(env, I);
+    }
+    if (obj.kind == Value::Kind::Str) {
+        auto chars = utf8Chars(obj.s);
+        if (index < (long long)chars.size()) return Value::Str(chars[(size_t)index]);
+        return fallback->eval(env, I);
+    }
+    if (obj.kind == Value::Kind::Tensor) {
+        if (!obj.tensor->shape.empty() && index < obj.tensor->shape[0])
+            return indexGet(obj, Value::Num((double)index), line);
+        if (!obj.tensor->shape.empty()) return fallback->eval(env, I);
+        return indexGet(obj, Value::Num((double)index), line); // scalar: honest error
+    }
+    if (obj.kind == Value::Kind::Map) {
+        // Same honest errors as plain positional destructuring.
+        return indexGet(obj, Value::Num((double)index), line);
+    }
+    throw TypeMismatchError(line, "cannot destructure value of type " + typeName(obj) +
+        " by position — example: [a, b := 0] := [1];");
+}
+
+Value PeekExpr::eval(const EnvPtr& env, Interpreter& I) {
+    I.tailArmed = false;
+    Value* peekVal = env->lookup("peek");
+    bool builtin = peekVal && peekVal->kind == Value::Kind::Native &&
+                   peekVal->native->displayName == "peek";
+    if (!builtin) {
+        // A user peek shadows the built-in: call it exactly as written
+        // (pipe form passes the piped value first, like any pipe).
+        if (!peekVal)
+            throw RuntimeError(line, "undefined variable 'peek'");
+        Value callee = *peekVal;
+        std::vector<Value> vals;
+        if (pipeValue) vals.push_back(pipeValue->eval(env, I));
+        for (const auto& a : args) {
+            if (a.spread) {
+                Value v = a.expr->eval(env, I);
+                if (v.kind != Value::Kind::Arr)
+                    throw RuntimeError(line, "spread in a call expects an array, e.g. f(...xs) — got " +
+                                                 typeName(v));
+                for (const auto& e : *v.arr) vals.push_back(e);
+            } else {
+                vals.push_back(a.expr->eval(env, I));
+            }
+        }
+        return I.call(callee, vals, line);
+    }
+    for (const auto& a : args) {
+        if (!a.name.empty())
+            throw RuntimeError(line, "unknown argument name '" + a.name +
+                "' — peek takes positional arguments, e.g. peek(total) or peek(total, \"sum\")");
+        if (a.spread)
+            throw RuntimeError(line, "peek does not take a spread — example: peek(total);");
+    }
+    // Direct: peek(value[, label]). Pipe: value |> peek[(label)].
+    size_t want = pipeValue ? 1 : 2;
+    if (args.size() > want || (!pipeValue && args.empty()))
+        throw RuntimeError(line, "peek expects peek(value) or peek(value, \"label\") — "
+                                 "in a pipe: value |> peek or value |> peek(\"label\")");
+    Value value = pipeValue ? pipeValue->eval(env, I) : args[0].expr->eval(env, I);
+    std::string label;
+    const ExprPtr* labelExpr = nullptr;
+    if (pipeValue && args.size() == 1) labelExpr = &args[0].expr;
+    if (!pipeValue && args.size() == 2) labelExpr = &args[1].expr;
+    if (labelExpr) {
+        Value lv = (*labelExpr)->eval(env, I);
+        if (lv.kind != Value::Kind::Str)
+            throw RuntimeError(line, "peek label must be text, got " + typeName(lv) +
+                " — example: peek(total, \"sum\")");
+        label = lv.s;
+    }
+    std::string file = I.mainFile;
+    if (!I.fileStack.empty()) file = I.fileStack.back();
+    if (!I.funcFiles.empty() && !I.funcFiles.back()->empty()) file = *I.funcFiles.back();
+    std::cerr << file << ":" << line << ": ";
+    if (!label.empty()) std::cerr << label << ": ";
+    std::cerr << text << " = " << value.toString(true) << "\n";
+    return value;
 }
 
 Value RangeExpr::eval(const EnvPtr& env, Interpreter& I) {
@@ -5341,16 +5890,233 @@ Value PipeExpr::eval(const EnvPtr& env, Interpreter& I) {
     if (auto call = dynamic_cast<CallExpr*>(right.get())) {
         Value callee; std::vector<Value> args;
         call->prepare(env, I, callee, args, &leftVal);
-        if (tail && callee.kind == Value::Kind::Func)
-            throw TailCallSignal{callee, args, line, {}};
+        if (tail && callee.kind == Value::Kind::Func) {
+            I.tailPending = true;
+            I.tailCallee = callee;
+            I.tailArgs = std::move(args);
+            I.tailLine = line;
+            return Value::Nil();
+        }
         return I.call(callee, args, line);
     }
     // Otherwise treat right as a function and call it with leftVal
     Value fn = right->eval(env, I);
     std::vector<Value> args{leftVal};
-    if (tail && fn.kind == Value::Kind::Func)
-        throw TailCallSignal{fn, args, line, {}};
+    if (tail && fn.kind == Value::Kind::Func) {
+        I.tailPending = true;
+        I.tailCallee = fn;
+        I.tailArgs = std::move(args);
+        I.tailLine = line;
+        return Value::Nil();
+    }
     return I.call(fn, args, line);
+}
+
+// ---- Match exhaustiveness / pattern shape helpers -------------------------
+static void patternBindNames(const Pattern& p, std::vector<std::string>& out) {
+    if (p.kind == Pattern::PKind::Binding) {
+        if (std::find(out.begin(), out.end(), p.bind) == out.end()) out.push_back(p.bind);
+    }
+    if (!p.rest.empty() && p.rest != "_" &&
+        std::find(out.begin(), out.end(), p.rest) == out.end()) out.push_back(p.rest);
+    for (const auto& e : p.elems) patternBindNames(e, out);
+    for (const auto& e : p.mapEntries) patternBindNames(e.second, out);
+}
+static bool patternIsCatchAll(const Pattern& p) {
+    if (p.kind == Pattern::PKind::Wildcard || p.kind == Pattern::PKind::Binding) return true;
+    if (p.kind == Pattern::PKind::Or)
+        for (const auto& e : p.elems) if (patternIsCatchAll(e)) return true;
+    return false;
+}
+static bool patternCoversVariant(const Pattern& p, const std::string& tag, size_t arity) {
+    if (p.kind == Pattern::PKind::Or) {
+        for (const auto& e : p.elems) if (patternCoversVariant(e, tag, arity)) return true;
+        return false;
+    }
+    if (p.kind == Pattern::PKind::Literal)
+        return p.literal.kind == Value::Kind::Str && p.literal.s == tag;
+    if (p.kind == Pattern::PKind::EnumData && p.enumTag == tag) {
+        if (p.elems.size() != arity) return false;
+        for (const auto& e : p.elems) if (!patternIsCatchAll(e)) return false;
+        return true;
+    }
+    return false;
+}
+static bool patternCoversBool(const Pattern& p, bool want) {
+    if (p.kind == Pattern::PKind::Or) {
+        for (const auto& e : p.elems) if (patternCoversBool(e, want)) return true;
+        return false;
+    }
+    return p.kind == Pattern::PKind::Literal &&
+           p.literal.kind == Value::Kind::Bool && p.literal.b == want;
+}
+static void patternEnumRefs(const Pattern& p, std::vector<std::string>& out) {
+    if (p.kind == Pattern::PKind::Or) {
+        for (const auto& e : p.elems) patternEnumRefs(e, out);
+        return;
+    }
+    std::string tag;
+    if (p.kind == Pattern::PKind::EnumData) tag = p.enumTag;
+    else if (p.kind == Pattern::PKind::Literal && p.literal.kind == Value::Kind::Str) tag = p.literal.s;
+    else return;
+    size_t dot = tag.find('.');
+    if (dot == std::string::npos) return;
+    std::string name = tag.substr(0, dot);
+    if (std::find(out.begin(), out.end(), name) == out.end()) out.push_back(name);
+}
+static bool patternHasBool(const Pattern& p) {
+    if (p.kind == Pattern::PKind::Or) {
+        for (const auto& e : p.elems) if (patternHasBool(e)) return true;
+        return false;
+    }
+    return p.kind == Pattern::PKind::Literal && p.literal.kind == Value::Kind::Bool;
+}
+static std::string describePattern(const Pattern& p) {
+    switch (p.kind) {
+        case Pattern::PKind::Wildcard: return "_";
+        case Pattern::PKind::Binding: return p.bind;
+        case Pattern::PKind::Literal:
+            return p.literal.kind == Value::Kind::Str &&
+                   p.literal.s.find('.') != std::string::npos
+                       ? p.literal.s : p.literal.toString(true);
+        case Pattern::PKind::EnumData: {
+            std::string out = p.enumTag + "(";
+            for (size_t i = 0; i < p.elems.size(); i++) {
+                if (i) out += ", ";
+                out += describePattern(p.elems[i]);
+            }
+            return out + ")";
+        }
+        case Pattern::PKind::Or: {
+            std::string out;
+            for (size_t i = 0; i < p.elems.size(); i++) {
+                if (i) out += " | ";
+                out += describePattern(p.elems[i]);
+            }
+            return out;
+        }
+        case Pattern::PKind::Range: {
+            auto num = [](double x) {
+                if (x == std::floor(x) && std::abs(x) < 1e15)
+                    return std::to_string((long long)x);
+                return std::to_string(x);
+            };
+            return num(p.rangeLo) + (p.rangeInclusive ? " through " : " to ") + num(p.rangeHi);
+        }
+        case Pattern::PKind::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < p.elems.size(); i++) {
+                if (i) out += ", ";
+                out += describePattern(p.elems[i]);
+            }
+            if (!p.rest.empty()) out += (p.elems.empty() ? "..." : ", ...") + p.rest;
+            return out + "]";
+        }
+        case Pattern::PKind::Map: {
+            std::string out = "%{";
+            for (size_t i = 0; i < p.mapEntries.size(); i++) {
+                if (i) out += ", ";
+                out += p.mapEntries[i].first + ": " + describePattern(p.mapEntries[i].second);
+            }
+            return out + "}";
+        }
+    }
+    return "_";
+}
+// Empty string = exhaustive (or not an enum/bool match we can judge).
+// A guarded arm never counts toward coverage: its guard may fail.
+static std::string matchExhaustivenessError(const std::vector<MatchArm>& arms,
+                                            const EnvPtr& env, const Value* subject,
+                                            bool condStyle) {
+    if (condStyle) return "";
+    for (const auto& arm : arms)
+        if (!arm.guard && patternIsCatchAll(arm.pat)) return "";
+    std::vector<std::string> enums;
+    for (const auto& arm : arms) patternEnumRefs(arm.pat, enums);
+    // Keep only names that really are enums here (a plain string literal
+    // like "a.b" is not an enum pattern), plus the subject's own enum.
+    std::vector<std::string> realEnums;
+    for (const auto& name : enums) {
+        auto ed = env ? env->findEnum(name) : nullptr;
+        if (!ed) continue;
+        // At least one referenced variant must exist in that enum.
+        bool anyVariant = false;
+        for (const auto& arm : arms)
+            for (const auto& vname : ed->variantOrder)
+                if (patternCoversVariant(arm.pat, name + "." + vname, ed->variants[vname].size()))
+                    anyVariant = true;
+        // EnumData refs count even with a narrowed payload pattern.
+        if (!anyVariant) {
+            std::function<void(const Pattern&)> scan = [&](const Pattern& p) {
+                if (p.kind == Pattern::PKind::EnumData &&
+                    p.enumTag.rfind(name + ".", 0) == 0) anyVariant = true;
+                if (p.kind == Pattern::PKind::Or)
+                    for (const auto& e : p.elems) scan(e);
+            };
+            for (const auto& arm : arms) scan(arm.pat);
+        }
+        if (anyVariant) realEnums.push_back(name);
+    }
+    if (subject && env) {
+        std::string tag;
+        if (subject->kind == Value::Kind::Str) tag = subject->s;
+        else if (subject->kind == Value::Kind::Map) {
+            auto tit = subject->map->find("__tag");
+            if (tit != subject->map->end() && tit->second.kind == Value::Kind::Str) tag = tit->second.s;
+        }
+        size_t dot = tag.find('.');
+        if (dot != std::string::npos) {
+            std::string name = tag.substr(0, dot);
+            auto ed = env->findEnum(name);
+            if (ed && ed->variants.count(tag.substr(dot + 1))) {
+                bool real = subject->kind == Value::Kind::Str;
+                if (!real) {
+                    auto tok = subject->map->find("__enum_token");
+                    real = tok != subject->map->end() && tok->second.kind == Value::Kind::Str &&
+                           tok->second.s == ed->token;
+                }
+                if (real && std::find(realEnums.begin(), realEnums.end(), name) == realEnums.end())
+                    realEnums.insert(realEnums.begin(), name);
+            }
+        }
+    }
+    for (const auto& name : realEnums) {
+        auto ed = env->findEnum(name);
+        if (!ed || ed->variantOrder.empty()) continue;
+        std::string missing;
+        for (const auto& vname : ed->variantOrder) {
+            bool covered = false;
+            for (const auto& arm : arms)
+                if (!arm.guard && patternCoversVariant(arm.pat, name + "." + vname,
+                                                       ed->variants[vname].size()))
+                    covered = true;
+            if (!covered) {
+                if (!missing.empty()) missing += ", ";
+                missing += name + "." + vname;
+            }
+        }
+        if (!missing.empty())
+            return "non-exhaustive match on " + name + " — missing " + missing +
+                   "; add an arm for each missing variant or a final _ => ... arm";
+    }
+    bool boolMatch = subject && subject->kind == Value::Kind::Bool;
+    if (!boolMatch) for (const auto& arm : arms) if (patternHasBool(arm.pat)) boolMatch = true;
+    if (boolMatch) {
+        std::string missing;
+        for (bool want : {true, false}) {
+            bool covered = false;
+            for (const auto& arm : arms)
+                if (!arm.guard && patternCoversBool(arm.pat, want)) covered = true;
+            if (!covered) {
+                if (!missing.empty()) missing += ", ";
+                missing += want ? "true" : "false";
+            }
+        }
+        if (!missing.empty())
+            return "non-exhaustive match on bool — missing " + missing +
+                   "; add an arm for the missing value or a final _ => ... arm";
+    }
+    return "";
 }
 
 bool Pattern::match(const Value& v, const EnvPtr& binds) const {
@@ -5369,6 +6135,25 @@ bool Pattern::match(const Value& v, const EnvPtr& binds) const {
         }
         case PKind::Literal:
             return valuesEqual(v, literal);
+        case PKind::Or: {
+            // Each alternative starts from the same bindings: a failed
+            // alternative must not leave half-bound names behind.
+            auto savedVars = binds->vars;
+            auto savedConsts = binds->consts.names;
+            for (const auto& alt : elems) {
+                binds->vars = savedVars;
+                binds->consts.names = savedConsts;
+                if (alt.match(v, binds)) return true;
+            }
+            binds->vars = savedVars;
+            binds->consts.names = savedConsts;
+            return false;
+        }
+        case PKind::Range: {
+            if (!isNumeric(v)) return false;
+            double x = numericToDouble(v);
+            return x >= rangeLo && (rangeInclusive ? x <= rangeHi : x < rangeHi);
+        }
         case PKind::Array: {
             if (v.kind != Value::Kind::Arr) return false;
             const auto& arr = *v.arr;
@@ -5430,6 +6215,23 @@ bool Pattern::match(const Value& v, const EnvPtr& binds) const {
 // to the catch-all arm. Construction already errors on these; patterns
 // now do too.
 static void validatePattern(const Pattern& p, Interpreter& I, const EnvPtr& env) {
+    if (p.kind == Pattern::PKind::Or) {
+        // Every alternative must bind the same names, or the arm body
+        // could read a name that only some alternatives bound.
+        std::vector<std::string> first;
+        if (!p.elems.empty()) patternBindNames(p.elems[0], first);
+        std::sort(first.begin(), first.end());
+        for (size_t i = 1; i < p.elems.size(); i++) {
+            std::vector<std::string> names;
+            patternBindNames(p.elems[i], names);
+            std::sort(names.begin(), names.end());
+            if (names != first)
+                throw RuntimeError(p.line,
+                    "or-pattern alternatives must bind the same names — "
+                    "one side binds different names than the other; "
+                    "bind the same names in every alternative or use _");
+        }
+    }
     if (p.kind == Pattern::PKind::EnumData) {
         size_t dot = p.enumTag.find('.');
         std::string enumName = p.enumTag.substr(0, dot);
@@ -5462,6 +6264,10 @@ Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
     bool tail = I.tailArmed; I.tailArmed = false;
     for (const auto& arm : arms) validatePattern(arm.pat, I, env);
     Value subj = subject->eval(env, I);
+    {
+        std::string missing = matchExhaustivenessError(arms, env, &subj, condStyle);
+        if (!missing.empty()) throw RuntimeError(line, missing);
+    }
     for (const auto& arm : arms) {
         if (arm.pat.kind == Pattern::PKind::EnumData && subj.kind == Value::Kind::Map) {
             std::string base = arm.pat.enumTag.substr(0, arm.pat.enumTag.find('.'));
@@ -5563,12 +6369,39 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
 Value MapExpr::eval(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false;
     auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
-    for (const auto& p : pairs) {
-        Value k = p.first->eval(env, I);
+    // Keys written out explicitly in this literal: writing one twice
+    // is still an error, but a spread may be overridden by a later
+    // entry (and may override an earlier one) — later wins.
+    std::unordered_set<std::string> explicitKeys;
+    for (const auto& e : entries) {
+        if (e.spread) {
+            Value src = e.value->eval(env, I);
+            if (src.kind != Value::Kind::Map || isSetMap(src) ||
+                src.map->count("__enum") || src.map->count("__channel") ||
+                src.map->count("__sqlite"))
+                throw RuntimeError(line, "map spread %{...m} expects a map to copy entries from, got " +
+                    typeName(src) + " — example: cfg := %{...defaults, size: 14};");
+            syncModuleMap(src, I);
+            bool shaped = isShapedMap(src);
+            for (const auto& kv : *src.map) {
+                // A record/enum/module spread copies its visible
+                // fields only: internals and methods never leak in.
+                if (shaped && isInternalKey(kv.first)) continue;
+                if (shaped && (kv.second.kind == Value::Kind::Func ||
+                               kv.second.kind == Value::Kind::Native)) continue;
+                if (src.map->count("__tag") && !kv.first.empty() &&
+                    kv.first.find_first_not_of("0123456789") == std::string::npos)
+                    continue; // enum payload positional slots
+                (*m)[kv.first] = kv.second;
+            }
+            continue;
+        }
+        Value k = e.key->eval(env, I);
         if (k.kind != Value::Kind::Str) throw RuntimeError(line, "map keys must be strings");
-        if (m->count(k.s))
+        if (explicitKeys.count(k.s))
             throw RuntimeError(line, "duplicate key '" + k.s + "' in map literal — keep one of them");
-        (*m)[k.s] = p.second->eval(env, I);
+        explicitKeys.insert(k.s);
+        (*m)[k.s] = e.value->eval(env, I);
     }
     return Value::Map(m);
 }
@@ -5679,6 +6512,8 @@ Value LambdaExpr::eval(const EnvPtr& env, Interpreter& I) {
     fn->name = "<lambda>";
     fn->params = params;
     fn->returnType = returnType;
+    fn->needs = needs;
+    fn->promises = promises;
     fn->body = body;
     fn->closure = env;
     gcRegisterEnvChain(env);
@@ -5697,6 +6532,143 @@ Value TernaryExpr::eval(const EnvPtr& env, Interpreter& I) {
 // ---------------------------------------------------------------------------
 // Statement execution
 // ---------------------------------------------------------------------------
+// Evaluate one contract clause. A clause must answer true or false:
+// anything else (or an error while evaluating) is a broken clause, and
+// the caller of this helper blames whoever wrote the clause — for a
+// `needs` that is false the caller is blamed, for a `needs` that
+// cannot even be evaluated the function that wrote it is.
+static bool evalContractClause(const ContractClause& clause, const EnvPtr& env,
+                               Interpreter& I, std::string& problem) {
+    Value v;
+    // A clause is never in tail position: a call inside it must
+    // actually run, not become the enclosing function's tail call.
+    bool tail = I.tailArmed;
+    I.tailArmed = false;
+    try {
+        v = clause.expr->eval(env, I);
+    } catch (const RuntimeError& e) {
+        I.tailArmed = tail;
+        problem = e.what();
+        return false;
+    } catch (const ErrorSignal& e) {
+        I.tailArmed = tail;
+        problem = "thrown " + e.value.toString(false);
+        return false;
+    } catch (...) {
+        I.tailArmed = tail;
+        throw;
+    }
+    I.tailArmed = tail;
+    if (v.kind != Value::Kind::Bool) {
+        problem = "it answered " + v.toString(true) + " (" + typeName(v) +
+                  "), not true or false";
+        return false;
+    }
+    problem.clear();
+    return v.b;
+}
+
+// Throw orig, naming a defer failure alongside it when there is one:
+// the error already in flight is the root cause and wins, but a defer
+// failure must never vanish silently.
+[[noreturn]] static void rethrowWithDefer(std::exception_ptr orig,
+                                          std::exception_ptr deferError) {
+    if (!deferError) std::rethrow_exception(orig);
+    std::string extra;
+    try { std::rethrow_exception(deferError); }
+    catch (const RuntimeError& de) { extra = de.what(); }
+    catch (const ErrorSignal& de) { extra = de.value.toString(false); }
+    catch (...) { extra = "unknown error"; }
+    try { std::rethrow_exception(orig); }
+    catch (const RuntimeError& e) {
+        throw RuntimeError(e.line, std::string(e.what()) +
+                           " (also, a defer failed: " + extra + ")");
+    } catch (const ErrorSignal& e) {
+        throw ErrorSignal{Value::Str(e.value.toString(false) +
+                           " (also, a defer failed: " + extra + ")"), e.line};
+    }
+}
+
+std::exception_ptr Interpreter::runDefers(size_t mark, bool failed) {
+    std::exception_ptr firstError = nullptr;
+    while (defers.size() > mark) {
+        DeferEntry d = defers.back();
+        defers.pop_back();
+        // defer when done runs only on a clean exit (falling off the
+        // end, -> return, stop/bail, next/skip); defer when failed
+        // runs only when an error or throw leaves the scope. An error
+        // caught inside the scope never reaches here as a failure.
+        if (d.kind == 1 && failed) continue;
+        if (d.kind == 2 && !failed) continue;
+        deferDepth++;
+        // A defer runs while the enclosing return may already be
+        // pending (returning/returnValue set). That pending return
+        // must be invisible inside the defer: a function called from
+        // a defer used to see returning=true, stop after its first
+        // statement, and answer the outer function's return value —
+        // and the outer function then answered nil. Save and restore
+        // around every defer, error or not.
+        bool savedReturning = returning;
+        Value savedReturnValue = returnValue;
+        returning = false;
+        returnValue = Value::Nil();
+        try { d.body->exec(d.env, *this); }
+        catch (...) { if (!firstError) firstError = std::current_exception(); }
+        returning = savedReturning;
+        returnValue = savedReturnValue;
+        deferDepth--;
+    }
+    return firstError;
+}
+
+void Interpreter::checkRecordAlways(const std::shared_ptr<RecordType>& rt,
+                                    const Value& obj, int line) {
+    if (!rt || rt->always.empty()) return;
+    void* self = obj.map.get();
+    for (void* p : invariantChecking)
+        if (p == self)
+            throw RuntimeError(line, "record '" + rt->name +
+                "' always broken: its always check tried to change the same " +
+                rt->name + " while it was being checked — an always clause " +
+                "must only read the record, never change it");
+    // Fields are in scope by their bare names, and the record itself
+    // as `self` (unless a field is literally named self).
+    EnvPtr scope = makeEnv(rt->declEnv);
+    bool hasSelfField = false;
+    for (const auto& f : rt->fields) if (f.first == "self") hasSelfField = true;
+    if (!hasSelfField) scope->defineFast("self", obj);
+    for (const auto& f : rt->fields) {
+        auto it = obj.map->find(f.first);
+        scope->defineFast(f.first, it == obj.map->end() ? Value::Nil() : it->second);
+    }
+    invariantChecking.push_back(self);
+    struct Guard {
+        Interpreter& I;
+        ~Guard() { I.invariantChecking.pop_back(); }
+    } guard{*this};
+    for (size_t i = 0; i < rt->always.size(); i++) {
+        std::string problem;
+        bool ok = evalContractClause(rt->always[i], scope, *this, problem);
+        if (ok) continue;
+        std::string fields;
+        for (const auto& f : rt->fields) {
+            auto it = obj.map->find(f.first);
+            if (!fields.empty()) fields += ", ";
+            fields += f.first + " = " +
+                      (it == obj.map->end() ? std::string("nil")
+                                            : it->second.toString(true));
+        }
+        if (!problem.empty())
+            throw RuntimeError(line, "record '" + rt->name +
+                "' always check could not be evaluated: " + problem +
+                " (" + fields + ") — fix the always clause in record '" +
+                rt->name + "'");
+        throw RuntimeError(line, "record '" + rt->name + "' always broken: " +
+            fields + " — every " + rt->name +
+            " must keep its always clause true");
+    }
+}
+
 Value BlockStmt::exec(const EnvPtr& env, Interpreter& I) {
     // line == -1 means flat block (destructuring) — share parent env
     if (line == -1) {
@@ -5706,62 +6678,26 @@ Value BlockStmt::exec(const EnvPtr& env, Interpreter& I) {
     CachedEnv::Guard envGuard(envCache, env);
     const EnvPtr& child = envGuard.local;
     size_t deferMark = I.defers.size();
-    // Run every defer (LIFO), even if one throws: a failing defer must
-    // never stop the others, and its error must never vanish silently.
-    // Returns the first defer error, if any, for the caller to throw.
-    auto runDefers = [&]() -> std::exception_ptr {
-        std::exception_ptr firstError = nullptr;
-        while (I.defers.size() > deferMark) {
-            auto d = I.defers.back();
-            I.defers.pop_back();
-            I.deferDepth++;
-            try { d.second->exec(d.first, I); }
-            catch (...) { if (!firstError) firstError = std::current_exception(); }
-            I.deferDepth--;
-        }
-        return firstError;
-    };
     try {
         for (const auto& s : stmts) { if (I.debugOn) I.debugHook(s->line, child); s->exec(child, I); if (I.returning) break; }
     } catch (const ReturnSignal&) {
-        // Returning is not an error: a defer error replaces the return.
-        if (auto e = runDefers()) std::rethrow_exception(e);
+        // Returning is not a failure: plain + when-done defers run, and
+        // a defer error replaces the return.
+        if (auto e = I.runDefers(deferMark, false)) std::rethrow_exception(e);
         throw;
     } catch (const BreakSignal&) {
-        if (auto e = runDefers()) std::rethrow_exception(e);
+        if (auto e = I.runDefers(deferMark, false)) std::rethrow_exception(e);
         throw;
     } catch (const ContinueSignal&) {
-        if (auto e = runDefers()) std::rethrow_exception(e);
-        throw;
-    } catch (const RuntimeError& orig) {
-        // An error is already in flight: keep it (it is the root cause),
-        // but do not silently drop a defer failure either — name it.
-        if (auto e = runDefers()) {
-            std::string extra;
-            try { std::rethrow_exception(e); }
-            catch (const RuntimeError& de) { extra = de.what(); }
-            catch (const ErrorSignal& de) { extra = de.value.toString(false); }
-            catch (...) { extra = "unknown error"; }
-            throw RuntimeError(orig.line, std::string(orig.what()) +
-                               " (also, a defer failed: " + extra + ")");
-        }
-        throw;
-    } catch (const ErrorSignal& orig) {
-        if (auto e = runDefers()) {
-            std::string extra;
-            try { std::rethrow_exception(e); }
-            catch (const RuntimeError& de) { extra = de.what(); }
-            catch (const ErrorSignal& de) { extra = de.value.toString(false); }
-            catch (...) { extra = "unknown error"; }
-            throw ErrorSignal{Value::Str(orig.value.toString(false) +
-                               " (also, a defer failed: " + extra + ")"), orig.line};
-        }
+        if (auto e = I.runDefers(deferMark, false)) std::rethrow_exception(e);
         throw;
     } catch (...) {
-        runDefers();
-        throw;
+        // An error is already in flight: plain + when-failed defers
+        // run, the original error wins, a defer failure is named in it.
+        std::exception_ptr orig = std::current_exception();
+        rethrowWithDefer(orig, I.runDefers(deferMark, true));
     }
-    if (auto e = runDefers()) { I.returning = false; std::rethrow_exception(e); }
+    if (auto e = I.runDefers(deferMark, false)) { I.returning = false; std::rethrow_exception(e); }
     return Value::Nil();
 }
 
@@ -5863,8 +6799,9 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
             throw RuntimeError(line, "cannot assign field on type " + typeName(obj));
         }
         auto rit = obj.map->find("__record");
+        std::shared_ptr<RecordType> recordType;
         if (rit != obj.map->end() && rit->second.kind == Value::Kind::Str) {
-            std::shared_ptr<RecordType> rt;
+            std::shared_ptr<RecordType>& rt = recordType;
             auto tokIt = obj.map->find("__record_token");
             if (tokIt != obj.map->end() && tokIt->second.kind == Value::Kind::Str) {
                 auto byTok = I.recordByToken.find(tokIt->second.s);
@@ -5892,6 +6829,23 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
             auto eit = obj.map->find("__enum");
             if (eit != obj.map->end() && eit->second.kind == Value::Kind::Str)
                 throw RuntimeError(line, "enum '" + eit->second.s + "' cannot be changed — its variants are fixed");
+        }
+        if (recordType && !recordType->always.empty()) {
+            // Tentative assignment: if the new value breaks the
+            // record's `always`, put the old value back — a failed
+            // assignment must never leave a broken record behind.
+            auto oldIt = obj.map->find(fe->field);
+            bool hadOld = oldIt != obj.map->end();
+            Value oldValue = hadOld ? oldIt->second : Value::Nil();
+            (*obj.map)[fe->field] = v;
+            try {
+                I.checkRecordAlways(recordType, obj, line);
+            } catch (...) {
+                if (hadOld) (*obj.map)[fe->field] = oldValue;
+                else obj.map->erase(fe->field);
+                throw;
+            }
+            return Value::Nil();
         }
         (*obj.map)[fe->field] = v;
         return Value::Nil();
@@ -6270,6 +7224,8 @@ Value FuncDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     fn->name = name;
     fn->params = params;
     fn->returnType = returnType;
+    fn->needs = needs;
+    fn->promises = promises;
     fn->body = body;
     fn->closure = env;
     gcRegisterEnvChain(env);
@@ -6324,7 +7280,16 @@ Value AssertStmt::exec(const EnvPtr& env, Interpreter& I) {
 }
 
 Value DeferStmt::exec(const EnvPtr& env, Interpreter& I) {
-    I.defers.push_back({env, body});
+    I.defers.push_back({env, body, kind});
+    return Value::Nil();
+}
+
+Value CheckStmt::exec(const EnvPtr& env, Interpreter& I) {
+    // Skipped on a normal run: check blocks are tests, not program.
+    if (!I.runChecks) return Value::Nil();
+    // A check inside a check is just part of the outer check.
+    if (I.checkDepth > 0) return body->exec(env, I);
+    I.pendingChecks.push_back({name, body, env, line});
     return Value::Nil();
 }
 
@@ -6383,8 +7348,12 @@ Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     }
     rt->fields = fields;
     rt->defaults = defaults;
+    rt->always = always;
     rt->declEnv = env;
-    for (auto& fn : methods) rt->methods.push_back({fn->name, fn});
+    for (auto& fn : methods) {
+        if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
+        rt->methods.push_back({fn->name, fn});
+    }
     // Redeclaring a record keeps earlier impl methods (unless the new
     // declaration overrides them) and trait impls — they used to vanish
     // silently. Old instances keep the old shape: `p is P` is false for
@@ -6402,6 +7371,7 @@ Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
         }
         for (auto& kv : I.traitImpls)
             if (kv.second.erase(old->token)) kv.second.insert(rt->token);
+        if (I.plusImpls.erase(old->token)) I.plusImpls.insert(rt->token);
     }
     bool replaced = false;
     for (auto& d : env->recordDecls)
@@ -6428,7 +7398,10 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
                     variants[i].name + "' twice — keep one of them");
     }
     auto info = std::make_shared<EnumDeclInfo>();
-    for (const auto& vd : variants) info->variants[vd.name] = vd.fields;
+    for (const auto& vd : variants) {
+        info->variants[vd.name] = vd.fields;
+        info->variantOrder.push_back(vd.name);
+    }
     std::string enumToken;
     {
         std::random_device rd;
@@ -6481,14 +7454,44 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
 
 Value TraitDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     checkDeclaration(env, name, "trait", line);
-    for (size_t i = 0; i < methods.size(); i++)
+    for (size_t i = 0; i < methods.size(); i++) {
         for (size_t j = i + 1; j < methods.size(); j++)
             if (methods[i].name == methods[j].name)
                 throw RuntimeError(line, "trait '" + name + "' declares method '" +
                     methods[i].name + "' twice — keep one of them");
+        for (size_t a = 0; a < methods[i].params.size(); a++) {
+            if (methods[i].params[a].name == "self")
+                throw RuntimeError(line, "trait '" + name + "' method '" + methods[i].name +
+                    "' cannot name a parameter 'self' — self is implicit");
+            for (size_t b = a + 1; b < methods[i].params.size(); b++)
+                if (methods[i].params[a].name == methods[i].params[b].name)
+                    throw RuntimeError(line, "trait '" + name + "' method '" + methods[i].name +
+                        "' declares parameter '" + methods[i].params[a].name + "' twice");
+        }
+    }
+    // Plus is the one reserved operator trait: exactly plus(other).
+    // Declaring it with any other shape would promise an overload
+    // Vela does not have (there is no ==, -, * overload at all).
+    if (name == "Plus") {
+        bool shapeOk = methods.size() == 1 && methods[0].name == "plus" &&
+                       methods[0].params.size() == 1 &&
+                       methods[0].params[0].name == "other" &&
+                       !methods[0].params[0].variadic &&
+                       !methods[0].params[0].defaultValue;
+        if (!shapeOk)
+            throw RuntimeError(line,
+                "trait Plus is reserved for the + operator and must declare exactly "
+                "plus(other) — example: trait Plus { plus(other) } "
+                "then impl Plus for Point { plus(other) ==> ... }");
+    }
     auto td = std::make_shared<TraitDecl>();
     td->id = I.nextTraitId++;
     td->methods = methods;
+    for (auto& sig : td->methods)
+        if (sig.defaultFn) {
+            sig.defaultFn->closure = env;
+            gcRegisterEnvChain(env);
+        }
     bool replaced = false;
     for (auto& d : env->traitDecls)
         if (d.first == name) { d.second = td; replaced = true; }
@@ -6499,26 +7502,58 @@ Value TraitDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
 }
 
 Value ImplStmt::exec(const EnvPtr& env, Interpreter& I) {
+    static const char* builtins[] = {"num", "bigint", "decimal", "str", "bool",
+        "arr", "array", "map", "set", "range", "fn", "function", "nil", "tensor", "any"};
+    for (const char* b : builtins)
+        if (typeName == b)
+            throw RuntimeError(line, "impl " +
+                (traitName.empty() ? std::string() : traitName + " ") + "for " + typeName +
+                " is not allowed — built-in types cannot gain trait or operator impls; "
+                "+ on numbers and strings is fixed and cannot be redefined. "
+                "Declare a record and impl " +
+                (traitName.empty() ? std::string("methods") : traitName) + " for that record");
     auto rt = env->findRecord(typeName);
     if (!rt) {
         throw RuntimeError(line, "impl for unknown record type '" + typeName + "' — declare the record first");
     }
     std::shared_ptr<TraitDecl> td;
+    bool synthesizedPlus = false;
     if (!traitName.empty()) {
         td = env->findTrait(traitName);
+        if (!td && traitName == "Plus") {
+            // Plus needs no declaration: impl Plus for Point { plus(other) ==> ... }
+            td = std::make_shared<TraitDecl>();
+            td->id = I.nextTraitId++;
+            TraitMethodSig sig;
+            sig.name = "plus";
+            sig.line = line;
+            Param other; other.name = "other";
+            sig.params.push_back(other);
+            td->methods.push_back(sig);
+            synthesizedPlus = true;
+        }
         if (!td) {
             throw RuntimeError(line, "unknown trait '" + traitName + "'");
         }
-        // Every trait method must exist on the record: defined in this
-        // impl, or already on the record (then the impl may omit it).
-        for (const auto& sig : td->methods) {
-            bool found = false;
-            for (const auto& m : methods) if (m->name == sig.name) { found = true; break; }
-            if (!found)
-                for (const auto& m : rt->methods) if (m.first == sig.name) { found = true; break; }
-            if (!found)
+        if (I.traitImpls[td->id].count(rt->token))
+            throw RuntimeError(line, "record '" + typeName + "' already implements trait '" +
+                traitName + "' — one impl per trait per record; add methods to the first impl");
+        // A trait impl may only define the trait's own methods: an
+        // extra name here is almost always a typo for a trait method.
+        for (const auto& m : methods) {
+            bool known = false;
+            for (const auto& sig : td->methods) if (sig.name == m->name) known = true;
+            if (!known) {
+                std::string names;
+                for (const auto& sig : td->methods) {
+                    if (!names.empty()) names += ", ";
+                    names += sig.name;
+                }
                 throw RuntimeError(line, "impl " + traitName + " for " + typeName +
-                    " missing method '" + sig.name + "'");
+                    " defines '" + m->name + "', which trait '" + traitName +
+                    "' does not declare (its methods: " + names +
+                    ") — check the spelling, or use impl " + typeName + " { ... } for extra methods");
+            }
         }
     }
     for (size_t i = 0; i < methods.size(); i++) {
@@ -6536,14 +7571,134 @@ Value ImplStmt::exec(const EnvPtr& env, Interpreter& I) {
                 throw RuntimeError(line, "record '" + typeName + "' already has a method '" +
                     methods[i]->name + "' — an impl cannot silently replace it; rename one of them");
     }
+    // Signature checking: arity, parameter names (named arguments make
+    // them part of the call), variadic/default shape, and annotations.
+    // An impl that omits an annotation inherits the trait's, so calls
+    // are still type-checked; a conflicting annotation is an error.
+    auto sigText = [](const TraitMethodSig& sig) {
+        std::string out = sig.name + "(";
+        for (size_t i = 0; i < sig.params.size(); i++) {
+            if (i) out += ", ";
+            if (sig.params[i].variadic) out += "...";
+            out += sig.params[i].name;
+            if (sig.params[i].type != "any") out += ": " + sig.params[i].type;
+        }
+        out += ")";
+        if (sig.returnType != "any") out += " : " + sig.returnType;
+        return out;
+    };
+    std::function<void(const TraitMethodSig&, const std::shared_ptr<Function>&, bool)> checkSig =
+        [&](const TraitMethodSig& sig, const std::shared_ptr<Function>& fn, bool apply) {
+        size_t given = fn->params.empty() ? 0 : fn->params.size() - 1; // minus self
+        std::string where = "impl " + traitName + " for " + typeName +
+                            " method '" + sig.name + "'";
+        if (given != sig.params.size())
+            throw RuntimeError(line, where + " has the wrong number of parameters: trait declares " +
+                sigText(sig) + " (" + std::to_string(sig.params.size()) +
+                " parameter(s)) but the impl gives " + std::to_string(given) +
+                " — match the trait signature exactly");
+        for (size_t i = 0; i < sig.params.size(); i++) {
+            Param& ip = fn->params[i + 1];
+            const Param& tp = sig.params[i];
+            if (ip.name != tp.name)
+                throw RuntimeError(line, where + " parameter " + std::to_string(i + 1) +
+                    " is named '" + ip.name + "' but the trait calls it '" + tp.name +
+                    "' — parameter names are part of the signature (named arguments)");
+            if (ip.variadic != tp.variadic)
+                throw RuntimeError(line, where + " parameter '" + tp.name +
+                    (tp.variadic ? "' must be variadic (...)" : "' must not be variadic (...)") +
+                    " to match " + sigText(sig));
+            if (ip.type != "any" && tp.type != "any" && ip.type != tp.type)
+                throw RuntimeError(line, where + " parameter '" + tp.name + "' is annotated " +
+                    ip.type + " but the trait declares " + tp.type +
+                    " — annotations must agree with " + sigText(sig));
+            if (ip.defaultValue && !tp.defaultValue)
+                throw RuntimeError(line, where + " parameter '" + tp.name +
+                    "' has a default the trait does not declare — match " + sigText(sig));
+            if (apply) {
+                if (ip.type == "any") ip.type = tp.type;
+                if (!ip.defaultValue && tp.defaultValue) ip.defaultValue = tp.defaultValue;
+            }
+        }
+        std::string implRet = fn->returnType.empty() ? "any" : fn->returnType;
+        if (implRet != "any" && sig.returnType != "any" && implRet != sig.returnType)
+            throw RuntimeError(line, where + " returns " + implRet +
+                " but the trait declares " + sig.returnType +
+                " — annotations must agree with " + sigText(sig));
+        if (apply && implRet == "any") fn->returnType = sig.returnType;
+        if (traitName == "Plus") {
+            // Same-record only: plus(other) takes and returns this record.
+            std::string ptype = fn->params.size() > 1 ? fn->params[1].type : "any";
+            if (apply && ptype == "any") ptype = sig.params[0].type;
+            if (ptype != "any" && ptype != typeName)
+                throw RuntimeError(line, where + " parameter 'other' is annotated " + ptype +
+                    " — Plus is same-record only, so other must be " + typeName + " (or unannotated)");
+            std::string rtype = apply ? fn->returnType : implRet;
+            if (rtype == "any" && sig.returnType != "any") rtype = sig.returnType;
+            if (rtype != "any" && rtype != typeName)
+                throw RuntimeError(line, where + " returns " + rtype +
+                    " — Plus is same-record only, so it must return " + typeName + " (or be unannotated)");
+        }
+    };
+    struct PendingDefault { TraitMethodSig sig; };
+    std::vector<PendingDefault> pendingDefaults;
+    if (td) {
+        // Validate everything before changing the record.
+        for (const auto& sig : td->methods) {
+            std::shared_ptr<Function> found;
+            for (const auto& m : methods) if (m->name == sig.name) found = m;
+            if (!found)
+                for (const auto& m : rt->methods) if (m.first == sig.name) found = m.second;
+            if (found) {
+                checkSig(sig, found, false);
+            } else if (sig.defaultFn) {
+                for (const auto& f : rt->fields)
+                    if (sig.name == f.first)
+                        throw RuntimeError(line, "trait '" + traitName + "' default method '" +
+                            sig.name + "' would replace field '" + f.first + "' of record '" +
+                            typeName + "' — rename one of them");
+                pendingDefaults.push_back({sig});
+            } else {
+                throw RuntimeError(line, "impl " + traitName + " for " + typeName +
+                    " missing method '" + sig.name + "' — trait declares " + sigText(sig) +
+                    "; add it to the impl (or give the trait a default body)");
+            }
+        }
+        for (const auto& sig : td->methods) {
+            std::shared_ptr<Function> found;
+            for (const auto& m : methods) if (m->name == sig.name) found = m;
+            if (!found)
+                for (const auto& m : rt->methods) if (m.first == sig.name) found = m.second;
+            if (found) checkSig(sig, found, true);
+        }
+    }
     for (auto& fn : methods) {
+        if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
         if (fn->params.empty() || fn->params[0].name != "self") {
             Param selfP; selfP.name = "self";
             fn->params.insert(fn->params.begin(), selfP);
         }
         rt->methods.push_back({fn->name, fn});
     }
-    if (td) I.traitImpls[td->id].insert(rt->token);
+    for (auto& pd : pendingDefaults) {
+        auto fn = gcMake<Function>(GcKind::Func, *pd.sig.defaultFn);
+        rt->methods.push_back({pd.sig.name, fn});
+    }
+    if (td) {
+        I.traitImpls[td->id].insert(rt->token);
+        if (traitName == "Plus") I.plusImpls.insert(rt->token);
+        if (synthesizedPlus) {
+            // Register so `x is Plus` and Plus annotations work.
+            bool replaced = false;
+            for (auto& d : env->traitDecls)
+                if (d.first == "Plus") { d.second = td; replaced = true; }
+            if (!replaced) env->traitDecls.push_back({"Plus", td});
+            if (!env->vars.count("Plus")) {
+                env->define("Plus", Value::Str("Plus"), true);
+                env->declKinds["Plus"] = "trait";
+            }
+        }
+    }
     return Value::Nil();
 }
 
@@ -6662,7 +7817,9 @@ Value RecordConstructExpr::eval(const EnvPtr& env, Interpreter& I) {
         gcRegisterEnvChain(env);
         (*m)[meth.first] = Value::Func(fv);
     }
-    return Value::Map(m);
+    Value record = Value::Map(m);
+    I.checkRecordAlways(rt, record, line);
+    return record;
 }
 
 // ---------------------------------------------------------------------------
@@ -6676,6 +7833,29 @@ struct DepthGuard {
 };
 } // namespace
 
+// `promises` blames the function: it returned an answer that broke
+// its own word. `answer` is bound in the snapshot env (parameters as
+// passed, so a body that mutates its parameters cannot move the
+// goalposts), shadowing any parameter literally named answer.
+static void checkPromises(const PendingPromise& pending, const Value& answer,
+                          Interpreter& I) {
+    pending.env->vars["answer"] = answer;
+    for (size_t i = 0; i < pending.clauses.size(); i++) {
+        std::string problem;
+        bool ok = evalContractClause(pending.clauses[i], pending.env, I, problem);
+        if (ok) continue;
+        std::string name = pending.fnName.empty() ? "<lambda>" : pending.fnName;
+        if (!problem.empty())
+            throw RuntimeError(pending.callLine, "contract broken: '" + name +
+                "' promises check could not be evaluated: " + problem +
+                " — fix the promises clause in '" + name + "'");
+        throw RuntimeError(pending.callLine, "contract broken: '" + name +
+            "' broke its promises — it answered " + answer.toString(true) +
+            ", which its promises clause does not allow. The fault is in '" +
+            name + "', not in the caller");
+    }
+}
+
 Value Interpreter::call(const Value& calleeIn, std::vector<Value>& argsIn, int lineIn) {
     // No copies on the common path: only a tail call needs owned
     // callee/args to continue the trampoline.
@@ -6685,17 +7865,83 @@ Value Interpreter::call(const Value& calleeIn, std::vector<Value>& argsIn, int l
     std::vector<Value> ownedArgs;
     int line = lineIn;
     std::vector<std::tuple<std::string,int,EnvPtr>> pendingReturnTypes;
-    while (true) {
-        try {
-            Value result = callOnce(*callee, *args, line);
-            for (auto& rt : pendingReturnTypes) checkType(result, std::get<0>(rt), std::get<1>(rt), std::get<2>(rt), *this, true);
-            return result;
-        } catch (TailCallSignal& t) {
-            for (auto& rt : t.returnTypes) pendingReturnTypes.push_back({rt.first, t.line, rt.second});
-            ownedCallee = std::move(t.callee);
-            ownedArgs = std::move(t.args);
-            callee = &ownedCallee; args = &ownedArgs; line = t.line;
+    std::vector<PendingPromise> pendingPromises;
+    // A tail call may already be pending for a frame OUTSIDE this call:
+    // defers run during that frame's unwind, and a defer calling a
+    // function must neither consume nor clobber the outer stash. Park
+    // it for the duration of this call and put it back on every exit.
+    bool hadPending = tailPending;
+    Value savedCallee;
+    std::vector<Value> savedArgs;
+    int savedLine = 0;
+    std::vector<std::pair<std::string, EnvPtr>> savedReturnTypes;
+    std::vector<PendingPromise> savedPromises;
+    if (hadPending) {
+        savedCallee = std::move(tailCallee);
+        savedArgs = std::move(tailArgs);
+        savedLine = tailLine;
+        savedReturnTypes = std::move(tailReturnTypes);
+        savedPromises = std::move(tailPromises);
+        tailPending = false;
+        tailCallee = Value::Nil();
+        tailArgs.clear();
+        tailReturnTypes.clear();
+        tailPromises.clear();
+    }
+    struct RestorePending {
+        bool had;
+        Value& calleeSlot; std::vector<Value>& argsSlot; int& lineSlot;
+        std::vector<std::pair<std::string, EnvPtr>>& typesSlot;
+        std::vector<PendingPromise>& promisesSlot;
+        Value callee; std::vector<Value> args; int line;
+        std::vector<std::pair<std::string, EnvPtr>> types;
+        std::vector<PendingPromise> promises;
+        ~RestorePending() {
+            if (!had) return;
+            Interpreter::tailPending = true;
+            calleeSlot = std::move(callee);
+            argsSlot = std::move(args);
+            lineSlot = line;
+            typesSlot = std::move(types);
+            promisesSlot = std::move(promises);
         }
+    } restore{hadPending, tailCallee, tailArgs, tailLine,
+              tailReturnTypes, tailPromises,
+              std::move(savedCallee), std::move(savedArgs), savedLine,
+              std::move(savedReturnTypes), std::move(savedPromises)};
+    while (true) {
+        Value result;
+        try {
+            result = callOnce(*callee, *args, line);
+        } catch (...) {
+            // The chain is aborted; no tail call from it may leak into
+            // whatever catches the error.
+            tailPending = false;
+            tailCallee = Value::Nil();
+            tailArgs.clear();
+            tailReturnTypes.clear();
+            tailPromises.clear();
+            throw;
+        }
+        if (!tailPending) {
+            for (auto& rt : pendingReturnTypes) checkType(result, std::get<0>(rt), std::get<1>(rt), std::get<2>(rt), *this, true);
+            for (auto& pp : pendingPromises) checkPromises(pp, result, *this);
+            return result;
+        }
+        // Consume the tail call and loop in constant stack. The
+        // tail-calling frames' return types and promises still bind
+        // the final answer, so they accumulate here.
+        tailPending = false;
+        for (auto& rt : tailReturnTypes)
+            pendingReturnTypes.push_back({rt.first, tailLine, rt.second});
+        for (auto& pp : tailPromises) pendingPromises.push_back(std::move(pp));
+        tailReturnTypes.clear();
+        tailPromises.clear();
+        ownedCallee = std::move(tailCallee);
+        ownedArgs = std::move(tailArgs);
+        tailCallee = Value::Nil();
+        tailArgs.clear();
+        callee = &ownedCallee; args = &ownedArgs; line = tailLine;
     }
 }
 
@@ -6710,6 +7956,8 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
         try {
             return callee.native->fn(args);
         } catch (const RuntimeError& e) {
+        tailPending = false; tailCallee = Value::Nil(); tailArgs.clear();
+        tailReturnTypes.clear(); tailPromises.clear();
             // Builtins do not know the caller's line; attach it here so
             // every error points at the line that caused it.
             if (e.line == 0) throw RuntimeError(line, e.what());
@@ -6799,6 +8047,36 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
         callEnv->defineFast(fn->params[i].name, argVal);
     }
 
+    // `needs` blames the caller: the call itself broke the deal, so
+    // the body never runs. A needs clause that cannot even be
+    // evaluated (or does not answer true/false) is the function's own
+    // broken clause, and is blamed on the function instead.
+    for (size_t i = 0; i < fn->needs.size(); i++) {
+        std::string problem;
+        bool ok = evalContractClause(fn->needs[i], callEnv, *this, problem);
+        if (ok) continue;
+        std::string name = fn->name.empty() ? "<lambda>" : fn->name;
+        if (!problem.empty())
+            throw RuntimeError(line, "contract broken: '" + name +
+                "' needs check could not be evaluated: " + problem +
+                " — fix the needs clause in '" + name + "'");
+        throw RuntimeError(line, "contract broken: caller broke '" + name +
+            "' needs — '" + name +
+            "' may only be called when its needs clause holds. " +
+            "The fault is in the caller, not in '" + name + "'");
+    }
+    // Snapshot the parameters as passed for `promises` (see
+    // checkPromises). Only built when there is a promise to keep.
+    EnvPtr promiseEnv;
+    if (!fn->promises.empty()) {
+        promiseEnv = makeEnv(fn->closure);
+        for (const auto& param : fn->params) {
+            if (param.name == "answer") continue; // answer = the result
+            Value* v = callEnv->lookup(param.name);
+            promiseEnv->defineFast(param.name, v ? *v : Value::Nil());
+        }
+    }
+
     {
         static const std::string lambdaName = "<lambda>";
         FrameInfo fi;
@@ -6824,20 +8102,19 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
         catch (...) { funcFiles.pop_back(); throw; }
         funcFiles.pop_back();
         if (returning) { result = returnValue; returning = false; returnValue = Value::Nil(); }
-    } catch (TailCallSignal& t) {
-        funcDepth--;
-        callStack.pop_back();
-        if (!fn->returnType.empty()) t.returnTypes.push_back({fn->returnType, fn->closure});
-        throw;
     } catch (const ReturnSignal& r) {
         returning = false;
         result = r.value;
     } catch (const BreakSignal&) {
+        tailPending = false; tailCallee = Value::Nil(); tailArgs.clear();
+        tailReturnTypes.clear(); tailPromises.clear();
         returning = false;
         funcDepth--;
         callStack.pop_back();
         throw RuntimeError(line, "'stop'/'bail' only works inside a loop or repeat");
     } catch (const ContinueSignal&) {
+        tailPending = false; tailCallee = Value::Nil(); tailArgs.clear();
+        tailReturnTypes.clear(); tailPromises.clear();
         returning = false;
         funcDepth--;
         callStack.pop_back();
@@ -6862,6 +8139,8 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
                                std::to_string(e.line) + ")");
         throw;
     } catch (const ErrorSignal& e) {
+        tailPending = false; tailCallee = Value::Nil(); tailArgs.clear();
+        tailReturnTypes.clear(); tailPromises.clear();
         if (!errorStackLive) {
             errorStack = callStack;
             for (auto& f : errorStack) if (f.name) f.owned = *f.name;
@@ -6872,6 +8151,8 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
         callStack.pop_back();
         throw;
     } catch (...) {
+        tailPending = false; tailCallee = Value::Nil(); tailArgs.clear();
+        tailReturnTypes.clear(); tailPromises.clear();
         if (!errorStackLive) {
             errorStack = callStack;
             for (auto& f : errorStack) if (f.name) f.owned = *f.name;
@@ -6884,7 +8165,19 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
 
     funcDepth--;
     callStack.pop_back();
+    if (tailPending) {
+        // This frame tail-called: result is a placeholder. Its return
+        // annotation and promises travel with the tail call and are
+        // checked against the trampoline's final answer in call().
+        if (!fn->returnType.empty())
+            tailReturnTypes.push_back({fn->returnType, fn->closure});
+        if (!fn->promises.empty())
+            tailPromises.push_back({fn->name, fn->promises, promiseEnv, line});
+        return Value::Nil();
+    }
     checkType(result, fn->returnType, line, fn->closure, *this, true);
+    if (!fn->promises.empty())
+        checkPromises({fn->name, fn->promises, promiseEnv, line}, result, *this);
     return result;
 }
 
@@ -6946,39 +8239,93 @@ void Interpreter::debugHook(int line, const EnvPtr& env) {
     }
 }
 
+void Interpreter::runPendingChecks(size_t mark) {
+    // Checks run after the whole program, in the order they were
+    // written, each in the scope where it was written — so a check
+    // may sit above the function it checks. One failure never hides
+    // the rest: every check runs and reports.
+    for (size_t i = mark; i < pendingChecks.size(); i++) {
+        PendingCheck check = pendingChecks[i];
+        std::string failure;
+        checkDepth++;
+        try {
+            check.body->exec(check.env, *this);
+            if (returning) {
+                returning = false;
+                failure = "'->' (return) only works inside a function, not in a check block";
+            }
+        } catch (const RuntimeError& e) {
+            failure = std::string(e.what()) + " (line " + std::to_string(e.line) + ")";
+        } catch (const ErrorSignal& e) {
+            failure = "thrown " + e.value.toString(false) +
+                      " (line " + std::to_string(e.line) + ")";
+        } catch (const BreakSignal&) {
+            failure = "'stop'/'bail' only works inside a loop or repeat";
+        } catch (const ContinueSignal&) {
+            failure = "'next'/'skip' only works inside a loop or repeat";
+        } catch (const ReturnSignal&) {
+            failure = "'->' (return) only works inside a function, not in a check block";
+        } catch (...) {
+            checkDepth--;
+            throw;
+        }
+        checkDepth--;
+        returning = false;
+        if (failure.empty()) {
+            checksPassed++;
+            std::cout << "PASS check \"" << check.name << "\"\n";
+        } else {
+            checksFailed++;
+            std::cout << "FAIL check \"" << check.name << "\": " << failure << "\n";
+        }
+    }
+    pendingChecks.resize(mark);
+}
+
 void Interpreter::run(const std::vector<StmtPtr>& program) {
     size_t deferMark = defers.size();
-    auto runTopDefers = [&]() -> std::exception_ptr {
-        std::exception_ptr firstError = nullptr;
-        while (defers.size() > deferMark) {
-            auto d = defers.back();
-            defers.pop_back();
-            deferDepth++;
-            try { d.second->exec(d.first, *this); }
-            catch (...) { if (!firstError) firstError = std::current_exception(); }
-            deferDepth--;
-        }
-        return firstError;
-    };
+    size_t checkMark = pendingChecks.size();
+    int passedBefore = checksPassed;
+    int failedBefore = checksFailed;
     try {
         for (const auto& s : program) {
             debugHook(s->line, global); s->exec(global, *this);
             if (returning) { returning = false; throw ReturnSignal{returnValue}; }
         }
     } catch (...) {
-        // Top-level defer runs even when the program fails.
+        // Top-level defer runs even when the program fails: plain and
+        // when-failed defers run, when-done defers do not. Checks
+        // collected by a failed program do not run.
         std::exception_ptr orig = std::current_exception();
-        runTopDefers();
+        pendingChecks.resize(checkMark);
+        std::exception_ptr deferError = runDefers(deferMark, true);
         try { std::rethrow_exception(orig); }
         catch (const ReturnSignal&) {
-            throw RuntimeError(0, "'->' (return) only works inside a function");
+            rethrowWithDefer(std::make_exception_ptr(RuntimeError(0,
+                "'->' (return) only works inside a function")), deferError);
         } catch (const BreakSignal&) {
-            throw RuntimeError(0, "'stop'/'bail' only works inside a loop or repeat");
+            rethrowWithDefer(std::make_exception_ptr(RuntimeError(0,
+                "'stop'/'bail' only works inside a loop or repeat")), deferError);
         } catch (const ContinueSignal&) {
-            throw RuntimeError(0, "'next'/'skip' only works inside a loop or repeat");
+            rethrowWithDefer(std::make_exception_ptr(RuntimeError(0,
+                "'next'/'skip' only works inside a loop or repeat")), deferError);
+        } catch (...) {
+            rethrowWithDefer(std::current_exception(), deferError);
         }
     }
-    if (auto e = runTopDefers()) std::rethrow_exception(e);
+    // The program finished: run its check blocks (only when checks
+    // are on — otherwise none were collected), then top-level defers.
+    // A failed check is a failed run, so when-failed defers run and
+    // when-done defers do not.
+    if (runChecks) runPendingChecks(checkMark);
+    bool checksOk = checksFailed == failedBefore;
+    std::exception_ptr deferError = runDefers(deferMark, !checksOk);
+    int ran = (checksPassed - passedBefore) + (checksFailed - failedBefore);
+    if (ran > 0)
+        std::cout << "checks: " << (checksPassed - passedBefore) << " passed, "
+                  << (checksFailed - failedBefore) << " failed, "
+                  << ran << " total\n";
+    if (deferError) std::rethrow_exception(deferError);
 }
 
 
@@ -9138,6 +10485,28 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         std::cerr << '\n';
         return Value::Nil();
     });
+
+    // peek(value[, label]) — print to stderr and return the value, so
+    // it can sit inside an expression or a pipe while debugging. The
+    // direct/pipe syntax is a special form (PeekExpr) that also knows
+    // the file, line, and source text; this native is what a saved
+    // reference (f := peek; f(x)) calls. displayName marks it so the
+    // special form can tell the built-in from a user's own peek.
+    {
+        auto nf = std::make_shared<NativeFunction>();
+        nf->displayName = "peek";
+        nf->fn = [](std::vector<Value>& args) -> Value {
+            if (args.empty() || args.size() > 2)
+                throw RuntimeError(0, "peek expects peek(value) or peek(value, \"label\")");
+            if (args.size() == 2 && args[1].kind != Value::Kind::Str)
+                throw RuntimeError(0, "peek label must be text — example: peek(total, \"sum\")");
+            std::cerr << "peek: ";
+            if (args.size() == 2 && !args[1].s.empty()) std::cerr << args[1].s << ": ";
+            std::cerr << args[0].toString(true) << "\n";
+            return args[0];
+        };
+        builtins->define("peek", Value::Native(nf), true);
+    }
 
     def("readline", [](std::vector<Value>& args) -> Value {
         if (!args.empty()) std::cout << args[0].toString(false) << std::flush;
@@ -12445,6 +13814,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
 class Parser {
 public:
     explicit Parser(std::vector<Token> t) : toks(std::move(t)) {}
+    // Static match diagnostics for `vela check`: (line, message).
+    // Collected while parsing; running a program ignores them.
+    std::vector<std::pair<int, std::string>> checkDiagnostics;
 
     std::vector<StmtPtr> parseProgram() {
         std::vector<StmtPtr> prog;
@@ -12461,6 +13833,11 @@ private:
     std::vector<Token> toks;
     size_t pos = 0;
     int desCounter = 0;
+    // Enums declared earlier in this file: name -> (variant, arity) in
+    // declaration order. Lets `vela check` judge exhaustiveness without
+    // running the program. Sequential and scope-naive by design: a
+    // match before its enum declaration is judged at run time instead.
+    std::vector<std::pair<std::string, std::vector<std::pair<std::string, size_t>>>> knownEnums;
     // Recursion guards: deeply nested code (thousands of '(' or blocks)
     // must be a clean parse error, never a stack-overflow crash.
     int exprDepth = 0;
@@ -12500,6 +13877,54 @@ private:
 
     int prevLine() const { return pos > 0 ? toks[pos - 1].line : 1; }
 
+    // Rebuild readable source text for a token range — peek(expr)
+    // prints the expression as written (spacing normalized).
+    std::string tokenText(size_t begin, size_t end) const {
+        std::string out;
+        for (size_t i = begin; i < end && i < toks.size(); i++) {
+            const Token& t = toks[i];
+            std::string text;
+            if (t.type == Tok::String) text = quoteString(t.str);
+            else if (t.type == Tok::Number) text = t.lexeme + (t.big ? "n" : t.dec ? "d" : "");
+            else text = t.lexeme;
+            if (!out.empty()) {
+                const Token& prev = toks[i - 1];
+                bool space = true;
+                if (t.type == Tok::Dot || t.type == Tok::OptDot ||
+                    t.type == Tok::Comma || t.type == Tok::Semi ||
+                    t.type == Tok::RParen || t.type == Tok::RBracket ||
+                    t.type == Tok::Colon)
+                    space = false;
+                if (prev.type == Tok::Dot || prev.type == Tok::OptDot ||
+                    prev.type == Tok::LParen || prev.type == Tok::LBracket ||
+                    prev.type == Tok::MapOpen || prev.type == Tok::SetOpen ||
+                    prev.type == Tok::DotDotDot)
+                    space = false;
+                // Calls and indexing hug their target: f(x), xs[0].
+                if ((t.type == Tok::LParen || t.type == Tok::LBracket) &&
+                    (prev.type == Tok::Ident || prev.type == Tok::RParen ||
+                     prev.type == Tok::RBracket || prev.type == Tok::String))
+                    space = false;
+                // Unary - / ! / ~ hug their operand: peek(-x).
+                if ((prev.type == Tok::Minus || prev.type == Tok::Bang ||
+                     prev.type == Tok::Tilde) && i >= begin + 2) {
+                    Tok before = toks[i - 2].type;
+                    if (before != Tok::Ident && before != Tok::Number &&
+                        before != Tok::String && before != Tok::RParen &&
+                        before != Tok::RBracket)
+                        space = false;
+                }
+                if (i == begin + 1 && (prev.type == Tok::Minus ||
+                                       prev.type == Tok::Bang ||
+                                       prev.type == Tok::Tilde))
+                    space = false;
+                if (space) out += ' ';
+            }
+            out += text;
+        }
+        return out;
+    }
+
     Token expect(Tok t, const std::string& msg) {
         if (!check(t)) throw ParseError(peek().line, msg);
         return advance();
@@ -12508,6 +13933,45 @@ private:
     std::string typeName() {
         Token t = expect(Tok::Ident, "expected type name");
         return t.lexeme;
+    }
+
+    // Contextual keywords: needs / promises / always / check / failed /
+    // done / answer are ordinary identifiers everywhere except the one
+    // place each is expected, so existing programs may use them as
+    // variable, parameter, and field names.
+    bool peekIdent(const char* word, size_t off = 0) const {
+        return peek(off).type == Tok::Ident && peek(off).lexeme == word;
+    }
+
+    // Contract clauses between a function's parameters (and return
+    // type) and its ==>:  withdraw(balance, amount)
+    //     needs amount > 0
+    //     promises answer == balance - amount
+    //     ==> balance - amount;
+    // Clauses may repeat, and one clause may list several conditions
+    // separated by commas: needs amount > 0, amount <= balance
+    void parseContracts(std::vector<ContractClause>& needs,
+                        std::vector<ContractClause>& promises) {
+        while (peekIdent("needs") || peekIdent("promises")) {
+            bool isNeeds = peekIdent("needs");
+            int l = advance().line;
+            while (true) {
+                ContractClause clause;
+                clause.expr = expression();
+                clause.line = l;
+                (isNeeds ? needs : promises).push_back(std::move(clause));
+                if (!check(Tok::Comma)) break;
+                // A comma before the next clause word (or ==>) is just
+                // punctuation; a comma before anything else continues
+                // this clause's list of conditions.
+                if (peekIdent("needs", 1) || peekIdent("promises", 1) ||
+                    peek(1).type == Tok::DefineFunc) {
+                    advance();
+                    break;
+                }
+                advance();
+            }
+        }
     }
 
     std::shared_ptr<BlockStmt> block() {
@@ -12605,16 +14069,40 @@ private:
         }
         if (check(Tok::Defer)) {
             int l = advance().line;
-            // defer accepts a full statement (bind or expression)
+            // defer when done ... / defer when failed ... — `when` here
+            // is part of defer, not a conditional statement.
+            int kind = 0;
+            if (check(Tok::When)) {
+                if (peekIdent("done", 1)) { advance(); advance(); kind = 1; }
+                else if (peekIdent("failed", 1)) { advance(); advance(); kind = 2; }
+                else throw ParseError(peek().line,
+                    "defer when needs 'done' or 'failed' — example: defer when failed print(\"it broke\");");
+            }
+            // defer accepts a block, a binding, or an expression
             StmtPtr body;
-            if (auto bd = tryBind()) {
+            if (check(Tok::LBrace)) {
+                body = block();
+            } else if (auto bd = tryBind()) {
                 body = bd;
             } else {
                 ExprPtr e = expression();
                 expect(Tok::Semi, "expected ';' after defer");
                 body = std::make_shared<ExprStmt>(e, l);
             }
-            return std::make_shared<DeferStmt>(body, l);
+            return std::make_shared<DeferStmt>(body, l, kind);
+        }
+        // check "name" { ... } — only this exact shape is a check
+        // block; check(...) calls and a variable named check are
+        // untouched.
+        if (peekIdent("check") && peek(1).type == Tok::String &&
+            peek(2).type == Tok::LBrace) {
+            int l = advance().line;
+            Token name = advance();
+            if (name.str.empty())
+                throw ParseError(l, "check needs a name — example: check \"withdraw works\" { assert withdraw(10, 3) == 7; }");
+            auto body = block();
+            match(Tok::Semi);
+            return std::make_shared<CheckStmt>(name.str, body, l);
         }
         if (check(Tok::Throw)) {
             int l = advance().line;
@@ -12637,8 +14125,24 @@ private:
             expect(Tok::LBrace, "expected '{' after record name");
             std::vector<std::pair<std::string, std::string>> fields;
             std::vector<std::pair<std::string, ExprPtr>> defaults;
+            std::vector<ContractClause> always;
             std::vector<std::shared_ptr<Function>> methods;
             while (!check(Tok::RBrace) && !check(Tok::Eof)) {
+                // always <condition> — an invariant. A field or method
+                // actually named `always` (always: num, always := 1,
+                // always() ==> ...) still parses as a field/method.
+                if (peekIdent("always") &&
+                    peek(1).type != Tok::Colon && peek(1).type != Tok::Define &&
+                    peek(1).type != Tok::LParen && peek(1).type != Tok::Comma &&
+                    peek(1).type != Tok::RBrace) {
+                    int al = advance().line;
+                    ContractClause clause;
+                    clause.expr = expression();
+                    clause.line = al;
+                    always.push_back(std::move(clause));
+                    match(Tok::Comma);
+                    continue;
+                }
                 Token fname = expect(Tok::Ident, "expected field or method name");
                 if (check(Tok::Colon) || check(Tok::Define)) {
                     std::string ftype = "any";
@@ -12647,8 +14151,9 @@ private:
                     fields.push_back({fname.lexeme, ftype});
                     if (match(Tok::Define))
                         defaults.push_back({fname.lexeme, expression()});
-                    if (!match(Tok::Comma)) break;
-                    continue;
+                    if (match(Tok::Comma)) continue;
+                    if (peekIdent("always")) continue; // always may follow without a comma
+                    break;
                 }
                 // method: name(params) ==> body
                 expect(Tok::LParen, "expected ':' for field or '(' for method");
@@ -12666,6 +14171,10 @@ private:
                     } while (match(Tok::Comma) && !check(Tok::RParen));
                 }
                 expect(Tok::RParen, "expected ')' after method params");
+                std::string retType = "any";
+                if (match(Tok::Colon)) retType = expect(Tok::Ident, "expected return type").lexeme;
+                std::vector<ContractClause> mNeeds, mPromises;
+                parseContracts(mNeeds, mPromises);
                 expect(Tok::DefineFunc, "expected '==>' after method params");
                 std::shared_ptr<BlockStmt> body;
                 if (check(Tok::LBrace)) body = block();
@@ -12678,14 +14187,20 @@ private:
                 auto fn = gcMake<Function>(GcKind::Func);
                 fn->name = fname.lexeme;
                 fn->params = std::move(params);
+                fn->returnType = retType;
+                fn->needs = std::move(mNeeds);
+                fn->promises = std::move(mPromises);
                 fn->body = body;
                 methods.push_back(fn);
-                if (!match(Tok::Comma)) break;
+                if (match(Tok::Comma)) continue;
+                if (peekIdent("always")) continue;
+                break;
             }
             expect(Tok::RBrace, "expected '}' after record body");
             auto stmt = std::make_shared<RecordDeclStmt>(name.lexeme, std::move(fields), l);
             stmt->methods = std::move(methods);
             stmt->defaults = std::move(defaults);
+            stmt->always = std::move(always);
             return stmt;
         }
 
@@ -12696,16 +14211,50 @@ private:
             std::vector<TraitMethodSig> methods;
             while (!check(Tok::RBrace) && !check(Tok::Eof)) {
                 TraitMethodSig sig;
-                sig.name = expect(Tok::Ident, "expected method name in trait").lexeme;
+                Token mname = expect(Tok::Ident, "expected method name in trait");
+                sig.name = mname.lexeme;
+                sig.line = mname.line;
                 expect(Tok::LParen, "expected '(' after trait method name");
                 if (!check(Tok::RParen)) {
                     do {
-                        sig.paramNames.push_back(expect(Tok::Ident, "expected param name").lexeme);
-                        if (match(Tok::Colon)) (void)expect(Tok::Ident, "expected type");
+                        Param prm;
+                        if (match(Tok::DotDotDot)) prm.variadic = true;
+                        prm.name = expect(Tok::Ident, "expected param name").lexeme;
+                        if (match(Tok::Colon)) prm.type = expect(Tok::Ident, "expected type").lexeme;
+                        if (match(Tok::Define)) prm.defaultValue = expression();
+                        sig.params.push_back(std::move(prm));
                     } while (match(Tok::Comma) && !check(Tok::RParen));
                 }
                 expect(Tok::RParen, "expected ')' after trait method params");
                 if (match(Tok::Colon)) sig.returnType = expect(Tok::Ident, "expected return type").lexeme;
+                std::vector<ContractClause> tNeeds, tPromises;
+                parseContracts(tNeeds, tPromises);
+                if ((!tNeeds.empty() || !tPromises.empty()) && !check(Tok::DefineFunc))
+                    throw ParseError(peek().line,
+                        "needs/promises in a trait need a default body (==> ...) — "
+                        "otherwise put the contract on the impl method that does the work");
+                // Default method: `greet() : str ==> "hi " + self.name()`
+                // An impl may omit it and inherits this body.
+                if (match(Tok::DefineFunc)) {
+                    std::shared_ptr<BlockStmt> body;
+                    if (check(Tok::LBrace)) body = block();
+                    else {
+                        ExprPtr e = expression();
+                        std::vector<StmtPtr> ss;
+                        ss.push_back(std::make_shared<ReturnStmt>(e, mname.line));
+                        body = std::make_shared<BlockStmt>(std::move(ss), mname.line);
+                    }
+                    auto fn = gcMake<Function>(GcKind::Func);
+                    fn->name = sig.name;
+                    Param selfP; selfP.name = "self";
+                    fn->params.push_back(selfP);
+                    for (const auto& prm : sig.params) fn->params.push_back(prm);
+                    fn->returnType = sig.returnType;
+                    fn->needs = std::move(tNeeds);
+                    fn->promises = std::move(tPromises);
+                    fn->body = body;
+                    sig.defaultFn = fn;
+                }
                 methods.push_back(std::move(sig));
                 if (!match(Tok::Comma)) break;
             }
@@ -12741,6 +14290,10 @@ private:
                     } while (match(Tok::Comma) && !check(Tok::RParen));
                 }
                 expect(Tok::RParen, "expected ')'");
+                std::string retType = "any";
+                if (match(Tok::Colon)) retType = expect(Tok::Ident, "expected return type").lexeme;
+                std::vector<ContractClause> mNeeds, mPromises;
+                parseContracts(mNeeds, mPromises);
                 expect(Tok::DefineFunc, "expected '==>' after method params");
                 std::shared_ptr<BlockStmt> body;
                 if (check(Tok::LBrace)) body = block();
@@ -12753,6 +14306,9 @@ private:
                 auto fn = gcMake<Function>(GcKind::Func);
                 fn->name = mname.lexeme;
                 fn->params = std::move(params);
+                fn->returnType = retType;
+                fn->needs = std::move(mNeeds);
+                fn->promises = std::move(mPromises);
                 fn->body = body;
                 methods.push_back(fn);
                 if (!match(Tok::Comma)) break;
@@ -12780,6 +14336,14 @@ private:
                 if (!match(Tok::Comma)) break;
             }
             expect(Tok::RBrace, "expected '}' after enum body");
+            {
+                std::vector<std::pair<std::string, size_t>> shape;
+                for (const auto& vd : variants) shape.push_back({vd.name, vd.fields.size()});
+                bool replaced = false;
+                for (auto& ke : knownEnums)
+                    if (ke.first == name.lexeme) { ke.second = shape; replaced = true; }
+                if (!replaced) knownEnums.push_back({name.lexeme, std::move(shape)});
+            }
             return std::make_shared<EnumDeclStmt>(name.lexeme, std::move(variants), l);
         }
         if (check(Tok::Import)) {
@@ -12857,29 +14421,42 @@ private:
             if (!check(Tok::Ident)) { pos = save; return nullptr; }
             rt = advance().lexeme;
         }
-        if (!check(Tok::DefineFunc)) { pos = save; return nullptr; }
+        std::vector<ContractClause> needs, promises;
+        parseContracts(needs, promises);
+        if (!check(Tok::DefineFunc)) {
+            if (!needs.empty() || !promises.empty())
+                throw ParseError(peek().line,
+                    "expected '==>' after needs/promises — example: withdraw(balance, amount) needs amount > 0 promises answer == balance - amount ==> balance - amount;");
+            pos = save; return nullptr;
+        }
         advance();
 
+        std::shared_ptr<BlockStmt> blk;
         if (check(Tok::LBrace)) {
-            auto blk = block();
-            return std::make_shared<FuncDeclStmt>(name.lexeme, std::move(params), std::move(rt), blk, name.line);
+            blk = block();
+        } else {
+            ExprPtr expr = expression();
+            expect(Tok::Semi, "expected ';' after function body");
+            std::vector<StmtPtr> stmts;
+            stmts.push_back(std::make_shared<ReturnStmt>(expr, name.line));
+            blk = std::make_shared<BlockStmt>(std::move(stmts), name.line);
         }
-        ExprPtr expr = expression();
-        expect(Tok::Semi, "expected ';' after function body");
-        std::vector<StmtPtr> stmts;
-        stmts.push_back(std::make_shared<ReturnStmt>(expr, name.line));
-        auto blk = std::make_shared<BlockStmt>(std::move(stmts), name.line);
-        return std::make_shared<FuncDeclStmt>(name.lexeme, std::move(params), std::move(rt), blk, name.line);
+        auto decl = std::make_shared<FuncDeclStmt>(name.lexeme, std::move(params), std::move(rt), blk, name.line);
+        decl->needs = std::move(needs);
+        decl->promises = std::move(promises);
+        return decl;
     }
 
     StmtPtr tryBind() {
         size_t save = pos;
 
         // Array destructuring: [a, b] := arr;  [first, ...rest] := arr;
+        // A slot may carry a default for when the array is short:
+        // [a, b := 0, ...rest] := [1] binds b to 0 and rest to [].
         if (check(Tok::LBracket)) {
             int l = peek().line;
             advance();
-            std::vector<std::string> names;
+            std::vector<std::pair<std::string, ExprPtr>> names;
             std::string restName;
             if (!check(Tok::RBracket)) {
                 do {
@@ -12889,7 +14466,10 @@ private:
                         match(Tok::Comma);
                         break;
                     }
-                    names.push_back(expect(Tok::Ident, "expected name in destructure").lexeme);
+                    std::string nm = expect(Tok::Ident, "expected name in destructure").lexeme;
+                    ExprPtr fallback = nullptr;
+                    if (match(Tok::Define)) fallback = expression();
+                    names.push_back({nm, fallback});
                 } while (match(Tok::Comma) && !check(Tok::RBracket));
             }
             expect(Tok::RBracket, "expected ']'");
@@ -12904,11 +14484,18 @@ private:
             stmts.push_back(std::make_shared<BindStmt>(
                 std::make_shared<VarExpr>(tmp, l), "any", op.lexeme, val, l));
             for (size_t i = 0; i < names.size(); i++) {
-                auto idx = std::make_shared<LiteralExpr>(Value::Num(static_cast<double>(i)), l);
-                auto access = std::make_shared<IndexExpr>(
-                    std::make_shared<VarExpr>(tmp, l), idx, l);
+                ExprPtr access;
+                if (names[i].second) {
+                    access = std::make_shared<DestructureGetExpr>(
+                        std::make_shared<VarExpr>(tmp, l), (long long)i,
+                        names[i].second, l);
+                } else {
+                    auto idx = std::make_shared<LiteralExpr>(Value::Num(static_cast<double>(i)), l);
+                    access = std::make_shared<IndexExpr>(
+                        std::make_shared<VarExpr>(tmp, l), idx, l);
+                }
                 stmts.push_back(std::make_shared<BindStmt>(
-                    std::make_shared<VarExpr>(names[i], l), "any", op.lexeme, access, l));
+                    std::make_shared<VarExpr>(names[i].first, l), "any", op.lexeme, access, l));
             }
             if (!restName.empty()) {
                 auto start = std::make_shared<LiteralExpr>(Value::Num(static_cast<double>(names.size())), l);
@@ -12921,21 +14508,35 @@ private:
         }
 
         // Map destructuring: %{"name": name, "age": age} := person;
+        // A slot may carry a default for an absent key (a present nil
+        // stays nil): %{name: n := "anon"} := user;  %{name := "anon"}
+        // is the shorthand when the variable takes the key's name.
         if (check(Tok::MapOpen)) {
             int l = peek().line;
             advance();
-            std::vector<std::pair<std::string, std::string>> bindings; // key -> var
+            struct MapBind { std::string key; std::string var; ExprPtr fallback; };
+            std::vector<MapBind> bindings;
             if (!check(Tok::RBrace)) {
                 do {
                     std::string key;
+                    bool bareKey = false;
                     if (check(Tok::String)) {
                         key = advance().str;
                     } else if (check(Tok::Ident)) {
                         key = advance().lexeme;
+                        bareKey = true;
                     } else { pos = save; return nullptr; }
-                    expect(Tok::Colon, "expected ':' in map destructure");
-                    std::string var = expect(Tok::Ident, "expected variable name").lexeme;
-                    bindings.push_back({key, var});
+                    std::string var;
+                    if (match(Tok::Colon)) {
+                        var = expect(Tok::Ident, "expected variable name").lexeme;
+                    } else if (bareKey) {
+                        var = key; // shorthand: %{name} / %{name := "anon"}
+                    } else {
+                        expect(Tok::Colon, "expected ':' in map destructure");
+                    }
+                    ExprPtr fallback = nullptr;
+                    if (match(Tok::Define)) fallback = expression();
+                    bindings.push_back({key, var, fallback});
                 } while (match(Tok::Comma) && !check(Tok::RBrace));
             }
             expect(Tok::RBrace, "expected '}' to close the block — every { needs a matching }");
@@ -12948,11 +14549,17 @@ private:
             stmts.push_back(std::make_shared<BindStmt>(
                 std::make_shared<VarExpr>(tmp, l), "any", op.lexeme, val, l));
             for (const auto& b : bindings) {
-                auto keyLit = std::make_shared<LiteralExpr>(Value::Str(b.first), l);
-                auto access = std::make_shared<IndexExpr>(
-                    std::make_shared<VarExpr>(tmp, l), keyLit, l);
+                ExprPtr access;
+                if (b.fallback) {
+                    access = std::make_shared<DestructureGetExpr>(
+                        std::make_shared<VarExpr>(tmp, l), b.key, b.fallback, l);
+                } else {
+                    auto keyLit = std::make_shared<LiteralExpr>(Value::Str(b.key), l);
+                    access = std::make_shared<IndexExpr>(
+                        std::make_shared<VarExpr>(tmp, l), keyLit, l);
+                }
                 stmts.push_back(std::make_shared<BindStmt>(
-                    std::make_shared<VarExpr>(b.second, l), "any", op.lexeme, access, l));
+                    std::make_shared<VarExpr>(b.var, l), "any", op.lexeme, access, l));
             }
             return std::make_shared<BlockStmt>(std::move(stmts), -1);
         }
@@ -13285,13 +14892,30 @@ private:
 
     // Pipe binds tighter than == so:  x |> f == y  =>  (x |> f) == y
     ExprPtr pipeOp() {
+        size_t leftStart = pos;
         ExprPtr e = comparison();
         int chain = 0;
-        while (match(Tok::PipeOp)) {
+        while (check(Tok::PipeOp)) {
+            size_t leftEnd = pos;
+            advance();
             checkChain(chain, peek().line);
             int l = prevLine();
             ExprPtr r = comparison();
-            e = std::make_shared<PipeExpr>(e, r, l);
+            // x |> peek and x |> peek("label") are the debug form:
+            // the piped value is peeked, then flows on unchanged.
+            if (auto ve = dynamic_cast<VarExpr*>(r.get()); ve && ve->name == "peek") {
+                auto pk = std::make_shared<PeekExpr>(
+                    std::vector<CallArg>{}, tokenText(leftStart, leftEnd), l);
+                pk->pipeValue = e;
+                e = pk;
+            } else if (auto pk = dynamic_cast<PeekExpr*>(r.get())) {
+                pk->pipeValue = e;
+                pk->text = tokenText(leftStart, leftEnd);
+                pk->line = l;
+                e = r;
+            } else {
+                e = std::make_shared<PipeExpr>(e, r, l);
+            }
         }
         return e;
     }
@@ -13446,26 +15070,38 @@ private:
             } else if (check(Tok::LParen)) {
                 int l = advance().line;
                 std::vector<CallArg> args;
+                std::vector<std::string> argTexts;
                 if (!check(Tok::RParen)) {
                     do {
                         CallArg arg;
                         if (check(Tok::DotDotDot)) {
                             advance();
                             arg.spread = true;
+                            size_t argStart = pos;
                             arg.expr = expression();
+                            argTexts.push_back("..." + tokenText(argStart, pos));
                         // named: ident := expr
                         } else if (check(Tok::Ident) && pos + 1 < toks.size() && toks[pos + 1].type == Tok::Define) {
                             arg.name = advance().lexeme;
                             advance(); // :=
+                            size_t argStart = pos;
                             arg.expr = expression();
+                            argTexts.push_back(tokenText(argStart, pos));
                         } else {
+                            size_t argStart = pos;
                             arg.expr = expression();
+                            argTexts.push_back(tokenText(argStart, pos));
                         }
                         args.push_back(std::move(arg));
                     } while (match(Tok::Comma));
                 }
                 expect(Tok::RParen, "expected ')' after arguments");
-                e = std::make_shared<CallExpr>(e, std::move(args), l);
+                if (auto ve = dynamic_cast<VarExpr*>(e.get()); ve && ve->name == "peek") {
+                    e = std::make_shared<PeekExpr>(
+                        std::move(args), argTexts.empty() ? "" : argTexts[0], l);
+                } else {
+                    e = std::make_shared<CallExpr>(e, std::move(args), l);
+                }
             } else {
                 break;
             }
@@ -13528,10 +15164,68 @@ private:
                     }
                     if (j >= t.str.size()) throw ParseError(t.line, "unterminated interpolation");
                     if (!current.empty()) {
-                        parts.push_back({true, current, nullptr});
+                        parts.push_back({true, current, nullptr, ""});
                         current.clear();
                     }
                     std::string inner = t.str.substr(i + 2, j - i - 2);
+                    if (inner.find_first_not_of(" \t\r\n") == std::string::npos)
+                        throw ParseError(t.line, "empty interpolation — put a value inside the braces, e.g. \"hi ${name}\"");
+                    // Format spec: ${expr:.2f}. Split at a top-level
+                    // ':' that is not a ternary/slice/map colon —
+                    // bracket depth and pending '?' tell them apart,
+                    // so ${cond ? a : b:.2f} and ${xs[1:2]} both work.
+                    std::string spec;
+                    {
+                        int depth = 0, ternary = 0;
+                        bool inStr2 = false, esc2 = false;
+                        for (size_t k = 0; k < inner.size(); k++) {
+                            char c = inner[k];
+                            if (inStr2) {
+                                if (esc2) esc2 = false;
+                                else if (c == '\\') esc2 = true;
+                                else if (c == '"') inStr2 = false;
+                                continue;
+                            }
+                            if (c == '/' && k + 1 < inner.size() && inner[k + 1] == '/') {
+                                while (k < inner.size() && inner[k] != '\n') k++;
+                                continue;
+                            }
+                            if (c == '/' && k + 1 < inner.size() && inner[k + 1] == '*') {
+                                k += 2;
+                                while (k + 1 < inner.size() &&
+                                       !(inner[k] == '*' && inner[k + 1] == '/')) k++;
+                                k = std::min(k + 1, inner.size());
+                                continue;
+                            }
+                            if (c == '"') { inStr2 = true; continue; }
+                            if (c == '(' || c == '[' || c == '{') { depth++; continue; }
+                            if (c == ')' || c == ']' || c == '}') { depth--; continue; }
+                            if (depth != 0) continue;
+                            if (c == '?') {
+                                // ?? and ?. are not ternary '?'.
+                                if (k + 1 < inner.size() &&
+                                    (inner[k + 1] == '?' || inner[k + 1] == '.')) k++;
+                                else ternary++;
+                                continue;
+                            }
+                            if (c == ':') {
+                                if (k + 1 < inner.size() && inner[k + 1] == '=') { k++; continue; }
+                                if (ternary > 0) { ternary--; continue; }
+                                std::string cand = inner.substr(k + 1);
+                                size_t a = cand.find_first_not_of(" \t\r\n");
+                                size_t b = cand.find_last_not_of(" \t\r\n");
+                                cand = a == std::string::npos ? "" : cand.substr(a, b - a + 1);
+                                std::string specErr;
+                                if (!validFormatSpec(cand, specErr))
+                                    throw ParseError(t.line, "bad format spec ':" + cand +
+                                        "' in interpolation — " + specErr +
+                                        ". Examples: ${total:.2f} ${share:.1%} ${n:,} ${name:<12} ${id:hex}");
+                                spec = cand;
+                                inner = inner.substr(0, k);
+                                break;
+                            }
+                        }
+                    }
                     if (inner.find_first_not_of(" \t\r\n") == std::string::npos)
                         throw ParseError(t.line, "empty interpolation — put a value inside the braces, e.g. \"hi ${name}\"");
                     Lexer innerLex(inner);
@@ -13549,14 +15243,14 @@ private:
                         // not the file: blame the string's own line.
                         throw ParseError(t.line, std::string("bad interpolation: ") + e.what());
                     }
-                    parts.push_back({false, "", expr});
+                    parts.push_back({false, "", expr, spec});
                     i = j + 1;
                 } else {
                     current += t.str[i];
                     i++;
                 }
             }
-            if (!current.empty()) parts.push_back({true, current, nullptr});
+            if (!current.empty()) parts.push_back({true, current, nullptr, ""});
             return std::make_shared<StringInterpExpr>(std::move(parts), t.line);
         }
         if (check(Tok::True)) {
@@ -13689,18 +15383,37 @@ private:
             }
             if (ok && check(Tok::RParen)) {
                 advance();
+                std::string rt = "any";
+                bool hasRt = false;
+                if (check(Tok::Colon) && peek(1).type == Tok::Ident &&
+                    (peek(2).type == Tok::DefineFunc || peekIdent("needs", 2) ||
+                     peekIdent("promises", 2))) {
+                    advance();
+                    rt = advance().lexeme;
+                    hasRt = true;
+                }
+                std::vector<ContractClause> needs, promises;
+                if (check(Tok::DefineFunc) || peekIdent("needs") || peekIdent("promises"))
+                    parseContracts(needs, promises);
                 if (check(Tok::DefineFunc)) {
                     advance();
+                    std::shared_ptr<BlockStmt> blk;
                     if (check(Tok::LBrace)) {
-                        auto blk = block();
-                        return std::make_shared<LambdaExpr>(std::move(ps), blk, "any", l);
+                        blk = block();
+                    } else {
+                        ExprPtr exprBody = expression();
+                        std::vector<StmtPtr> stmts;
+                        stmts.push_back(std::make_shared<ReturnStmt>(exprBody, l));
+                        blk = std::make_shared<BlockStmt>(std::move(stmts), l);
                     }
-                    ExprPtr exprBody = expression();
-                    std::vector<StmtPtr> stmts;
-                    stmts.push_back(std::make_shared<ReturnStmt>(exprBody, l));
-                    auto blk = std::make_shared<BlockStmt>(std::move(stmts), l);
-                    return std::make_shared<LambdaExpr>(std::move(ps), blk, "any", l);
+                    auto lam = std::make_shared<LambdaExpr>(std::move(ps), blk, rt, l);
+                    lam->needs = std::move(needs);
+                    lam->promises = std::move(promises);
+                    return lam;
                 }
+                if (hasRt || !needs.empty() || !promises.empty())
+                    throw ParseError(peek().line,
+                        "expected '==>' after lambda needs/promises — example: (x) needs x > 0 ==> x * 2");
             }
         }
 
@@ -13755,9 +15468,13 @@ private:
     ExprPtr mapLiteral() {
         int l = peek().line;
         expect(Tok::MapOpen, "expected '%{'");
-        std::vector<std::pair<ExprPtr, ExprPtr>> pairs;
+        std::vector<MapExpr::Entry> entries;
         if (!check(Tok::RBrace)) {
-            auto parsePair = [&]() {
+            auto parsePair = [&]() -> MapExpr::Entry {
+                // Spread: %{...defaults, size: 14} copies defaults in,
+                // then later entries win on shared keys.
+                if (match(Tok::DotDotDot))
+                    return MapExpr::Entry{nullptr, expression(), true};
                 ExprPtr key;
                 // Shorthand: bare ident followed by ':' becomes string key,
                 // unless this is a comprehension key like u.id (field access
@@ -13767,8 +15484,8 @@ private:
                     // Shorthand: %{x, y} means %{x: x, y: y}.
                     Token id = advance();
                     key = std::make_shared<LiteralExpr>(Value::Str(id.lexeme), id.line);
-                    return std::pair<ExprPtr, ExprPtr>{key,
-                        std::make_shared<VarExpr>(id.lexeme, id.line)};
+                    return MapExpr::Entry{key,
+                        std::make_shared<VarExpr>(id.lexeme, id.line), false};
                 }
                 if (check(Tok::Ident) && pos + 1 < toks.size() && toks[pos + 1].type == Tok::Colon) {
                     Token id = advance();
@@ -13778,23 +15495,28 @@ private:
                 }
                 expect(Tok::Colon, "expected ':' in map literal");
                 ExprPtr val = expression();
-                return std::pair<ExprPtr, ExprPtr>{key, val};
+                return MapExpr::Entry{key, val, false};
             };
             auto first = parsePair();
-            if (check(Tok::Repeat)) {
+            if (!first.spread && check(Tok::Repeat)) {
                 auto clauses = compClauses();
                 expect(Tok::RBrace, "expected '}' after map comprehension");
-                return std::make_shared<CompExpr>(1, first.first, first.second,
+                return std::make_shared<CompExpr>(1, first.key, first.value,
                                                   std::move(clauses), l);
             }
-            pairs.push_back(first);
+            entries.push_back(first);
             while (match(Tok::Comma) && !check(Tok::RBrace))
-                pairs.push_back(parsePair());
-            for (size_t a = 0; a < pairs.size(); a++) {
-                auto ka = dynamic_cast<LiteralExpr*>(pairs[a].first.get());
+                entries.push_back(parsePair());
+            // Two written-out keys with the same name are an error;
+            // a spread between them does not excuse it, and a spread
+            // key overridden later is not a duplicate.
+            for (size_t a = 0; a < entries.size(); a++) {
+                if (entries[a].spread) continue;
+                auto ka = dynamic_cast<LiteralExpr*>(entries[a].key.get());
                 if (!ka || ka->value.kind != Value::Kind::Str) continue;
-                for (size_t b = a + 1; b < pairs.size(); b++) {
-                    auto kb = dynamic_cast<LiteralExpr*>(pairs[b].first.get());
+                for (size_t b = a + 1; b < entries.size(); b++) {
+                    if (entries[b].spread) continue;
+                    auto kb = dynamic_cast<LiteralExpr*>(entries[b].key.get());
                     if (kb && kb->value.kind == Value::Kind::Str &&
                         kb->value.s == ka->value.s)
                         throw ParseError(l, "duplicate key '" + ka->value.s +
@@ -13803,7 +15525,7 @@ private:
             }
         }
         expect(Tok::RBrace, "expected '}' to close the block — every { needs a matching }");
-        return std::make_shared<MapExpr>(std::move(pairs), l);
+        return std::make_shared<MapExpr>(std::move(entries), l);
     }
 
     ExprPtr matchExpr() {
@@ -13846,31 +15568,198 @@ private:
             if (!match(Tok::Comma)) break;
         }
         expect(Tok::RBrace, "expected '}' after match arms");
-        return std::make_shared<MatchExpr>(subject, std::move(arms), l);
+        analyzeMatchArms(arms, l, condStyle);
+        return std::make_shared<MatchExpr>(subject, std::move(arms), l, condStyle);
     }
 
+    // Static match diagnostics for `vela check`: unreachable arms and,
+    // when the enum/bool shape is known from this file, non-exhaustive
+    // matches naming the missing variants. Conservative: anything we
+    // cannot prove covered is treated as reachable.
+    void analyzeMatchArms(const std::vector<MatchArm>& arms, int matchLine, bool condStyle) {
+        if (!condStyle) {
+            auto env = makeEnv();
+            for (const auto& ke : knownEnums) {
+                auto info = std::make_shared<EnumDeclInfo>();
+                for (const auto& v : ke.second) {
+                    info->variants[v.first] = std::vector<std::string>(v.second, "_");
+                    info->variantOrder.push_back(v.first);
+                }
+                env->enumDecls.push_back({ke.first, info});
+            }
+            std::string missing = matchExhaustivenessError(arms, env, nullptr, false);
+            if (!missing.empty())
+                checkDiagnostics.push_back({matchLine, "error: " + missing});
+        }
+        using Interval = std::pair<double, double>; // inclusive both ends
+        std::vector<Interval> intervals;
+        std::vector<Pattern> earlier; // unguarded arm patterns
+        bool catchAllSeen = false;
+        auto intervalOf = [](const Pattern& p, Interval& out) -> bool {
+            if (p.kind == Pattern::PKind::Range) {
+                out = {p.rangeLo, p.rangeInclusive ? p.rangeHi
+                                                   : std::nextafter(p.rangeHi, -1e300)};
+                return true;
+            }
+            if (p.kind == Pattern::PKind::Literal && isNumeric(p.literal)) {
+                double x = numericToDouble(p.literal);
+                out = {x, x};
+                return true;
+            }
+            return false;
+        };
+        std::function<bool(const Interval&)> intervalCovered = [&](const Interval& want) {
+            auto sorted = intervals;
+            std::sort(sorted.begin(), sorted.end());
+            double reach = want.first;
+            bool started = false;
+            for (const auto& iv : sorted) {
+                if (iv.second < reach) continue;
+                if (iv.first > reach && !(started && iv.first <= reach + 1e-12)) {
+                    if (!started && iv.first <= want.first) { /* fallthrough */ }
+                    else return false;
+                }
+                if (iv.first <= reach || (started && iv.first <= reach + 1e-12)) {
+                    started = true;
+                    reach = std::max(reach, iv.second);
+                    if (reach >= want.second) return true;
+                }
+            }
+            return started && reach >= want.second;
+        };
+        std::function<bool(const Pattern&)> altCovered = [&](const Pattern& alt) -> bool {
+            Interval iv;
+            if (intervalOf(alt, iv) && intervalCovered(iv)) return true;
+            for (const auto& prev : earlier) {
+                if (alt.kind == Pattern::PKind::Literal &&
+                    prev.kind == Pattern::PKind::Literal &&
+                    valuesEqual(alt.literal, prev.literal)) return true;
+                if (alt.kind == Pattern::PKind::Literal &&
+                    alt.literal.kind == Value::Kind::Str &&
+                    patternCoversVariant(prev, alt.literal.s, 0)) return true;
+                if (alt.kind == Pattern::PKind::EnumData &&
+                    patternCoversVariant(prev, alt.enumTag, alt.elems.size())) return true;
+                if ((alt.kind == Pattern::PKind::Array || alt.kind == Pattern::PKind::Map) &&
+                    describePattern(alt) == describePattern(prev)) return true;
+            }
+            return false;
+        };
+        for (const auto& arm : arms) {
+            std::string shown = condStyle && arm.guard ? std::string("condition arm")
+                                                       : describePattern(arm.pat);
+            if (catchAllSeen) {
+                checkDiagnostics.push_back({arm.line,
+                    "warning: unreachable match arm '" + shown +
+                    "' — an earlier _ arm already covers every value; remove this arm"});
+            } else if (!condStyle) {
+                std::vector<Pattern> alts;
+                if (arm.pat.kind == Pattern::PKind::Or) alts = arm.pat.elems;
+                else alts.push_back(arm.pat);
+                size_t coveredCount = 0;
+                for (const auto& alt : alts) if (altCovered(alt)) coveredCount++;
+                if (!alts.empty() && coveredCount == alts.size() &&
+                    !patternIsCatchAll(arm.pat)) {
+                    checkDiagnostics.push_back({arm.line,
+                        "warning: unreachable match arm '" + shown +
+                        "' — earlier arms already cover it; remove this arm"});
+                } else if (coveredCount > 0 && alts.size() > 1) {
+                    for (const auto& alt : alts)
+                        if (altCovered(alt))
+                            checkDiagnostics.push_back({arm.line,
+                                "warning: unreachable alternative '" + describePattern(alt) +
+                                "' in or-pattern '" + shown +
+                                "' — earlier arms already cover it"});
+                }
+            }
+            if (!arm.guard) {
+                if (patternIsCatchAll(arm.pat)) catchAllSeen = true;
+                earlier.push_back(arm.pat);
+                std::vector<Pattern> alts;
+                if (arm.pat.kind == Pattern::PKind::Or) alts = arm.pat.elems;
+                else alts.push_back(arm.pat);
+                for (const auto& alt : alts) {
+                    Interval iv;
+                    if (intervalOf(alt, iv)) intervals.push_back(iv);
+                }
+            }
+        }
+    }
+
+    // Or-patterns: `Status.Ok | Status.Warn => ...`, `1 | 2 | 3 => ...`.
+    // Alternatives may appear wherever a pattern may (nested too).
     Pattern parsePattern() {
+        Pattern first = parsePatternSingle();
+        if (!check(Tok::Pipe)) return first;
+        Pattern p;
+        p.kind = Pattern::PKind::Or;
+        p.line = first.line;
+        p.elems.push_back(std::move(first));
+        while (match(Tok::Pipe)) p.elems.push_back(parsePatternSingle());
+        return p;
+    }
+
+    double patternNumberValue(const Token& t, Value& literalOut) {
+        // Suffixed literals carry num == 0; `match x { 2n => ... }`
+        // must match 2, not 0.
+        if (t.dec) {
+            bool ok = false;
+            DecVal dv = decParse(t.lexeme, ok);
+            if (!ok) throw ParseError(t.line, "decimal literal is too large");
+            literalOut = Value::Dec(dv);
+        } else if (t.big) {
+            bool ok = false;
+            BigInt bv = bigFromString(t.lexeme, ok);
+            if (!ok) throw ParseError(t.line, "bigint literal is too large (over 100000 digits)");
+            literalOut = Value::Big(std::move(bv));
+        } else {
+            literalOut = Value::Num(t.num);
+        }
+        return numericToDouble(literalOut);
+    }
+
+    Pattern parsePatternSingle() {
         DepthGuard guard(exprDepth, 2048, peek().line);
         Pattern p;
         p.line = peek().line;
-        if (check(Tok::Number)) {
-            Token t = advance();
-            p.kind = Pattern::PKind::Literal;
-            // Suffixed literals carry num == 0; `match x { 2n => ... }`
-            // must match 2, not 0.
-            if (t.dec) {
-                bool ok = false;
-                DecVal dv = decParse(t.lexeme, ok);
-                if (!ok) throw ParseError(t.line, "decimal literal is too large");
-                p.literal = Value::Dec(dv);
-            } else if (t.big) {
-                bool ok = false;
-                BigInt bv = bigFromString(t.lexeme, ok);
-                if (!ok) throw ParseError(t.line, "bigint literal is too large (over 100000 digits)");
-                p.literal = Value::Big(std::move(bv));
-            } else {
-                p.literal = Value::Num(t.num);
+        if (check(Tok::Number) ||
+            (check(Tok::Minus) && peek(1).type == Tok::Number)) {
+            bool neg = match(Tok::Minus);
+            Token t = advance(); // number
+            Value lit;
+            double lo = patternNumberValue(t, lit);
+            if (neg) {
+                lo = -lo;
+                if (lit.kind == Value::Kind::Num) lit = Value::Num(-lit.n);
+                else if (lit.kind == Value::Kind::Big) lit = Value::Big(bigNeg(*lit.big));
+                else if (lit.kind == Value::Kind::Dec) lit = Value::Dec(DecVal{bigNeg(*lit.big), lit.decScale});
             }
+            // Range pattern in Vela words: `0 through 89` includes 89,
+            // `0 to 90` stops before 90 — same words as range values.
+            if (check(Tok::Through) || check(Tok::To)) {
+                bool incl = check(Tok::Through);
+                advance();
+                bool hiNeg = match(Tok::Minus);
+                if (!check(Tok::Number))
+                    throw ParseError(peek().line,
+                        "range pattern needs a number after '" +
+                        std::string(incl ? "through" : "to") +
+                        "' — example: 0 through 89 => ...");
+                Token ht = advance();
+                Value hiLit;
+                double hi = patternNumberValue(ht, hiLit);
+                if (hiNeg) hi = -hi;
+                if (lo > hi)
+                    throw ParseError(p.line,
+                        "range pattern starts above where it ends — write the "
+                        "smaller number first, example: 0 through 89");
+                p.kind = Pattern::PKind::Range;
+                p.rangeLo = lo;
+                p.rangeHi = hi;
+                p.rangeInclusive = incl;
+                return p;
+            }
+            p.kind = Pattern::PKind::Literal;
+            p.literal = lit;
             return p;
         }
         if (check(Tok::String)) {
@@ -14077,19 +15966,16 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
             Parser parser(lex.scan());
             auto prog = parser.parseProgram();
             size_t deferMark = defers.size();
+            size_t checkMark = pendingChecks.size();
             try {
                 for (auto& st : prog) st->exec(modEnv, *this);
             } catch (...) {
-                while (defers.size() > deferMark) {
-                    auto d = defers.back(); defers.pop_back();
-                    try { d.second->exec(d.first, *this); } catch (...) {}
-                }
-                throw;
+                // Module top-level defer: plain + when-failed run.
+                std::exception_ptr orig = std::current_exception();
+                pendingChecks.resize(checkMark);
+                rethrowWithDefer(orig, runDefers(deferMark, true));
             }
-            while (defers.size() > deferMark) {
-                auto d = defers.back(); defers.pop_back();
-                d.second->exec(d.first, *this);
-            }
+            if (auto e = runDefers(deferMark, false)) std::rethrow_exception(e);
         } catch (...) {
             dirStack.pop_back(); fileStack.pop_back();
             loadingModules.erase(path);
@@ -14149,25 +16035,20 @@ EnvPtr Interpreter::loadModule(const std::string& path, int line) {
         auto prog = parser.parseProgram();
         {
             size_t deferMark = defers.size();
+            size_t checkMark = pendingChecks.size();
             try {
                 for (auto& s : prog) {
                     s->exec(modEnv, *this);
                     if (returning) { returning = false; throw ReturnSignal{returnValue}; }
                 }
             } catch (...) {
-                while (defers.size() > deferMark) {
-                    auto d = defers.back(); defers.pop_back();
-                    try { d.second->exec(d.first, *this); } catch (...) {}
-                }
-                throw;
+                // Module top-level defer: plain + when-failed run; a
+                // failed module's check blocks are dropped.
+                std::exception_ptr orig = std::current_exception();
+                pendingChecks.resize(checkMark);
+                rethrowWithDefer(orig, runDefers(deferMark, true));
             }
-            std::exception_ptr deferError = nullptr;
-            while (defers.size() > deferMark) {
-                auto d = defers.back(); defers.pop_back();
-                try { d.second->exec(d.first, *this); }
-                catch (...) { if (!deferError) deferError = std::current_exception(); }
-            }
-            if (deferError) std::rethrow_exception(deferError);
+            if (auto e = runDefers(deferMark, false)) std::rethrow_exception(e);
         }
     } catch (const ParseError& e) {
         loadingModules.erase(full);
@@ -14260,6 +16141,12 @@ static std::string hintFor(const std::string& msg) {
         return "Only maps, records and enum values have fields with . — check type(x); lists/strings use [index] and len(x).";
     if (has("slice"))
         return "Slices look like xs[1:3] or xs[::2] on a list or string, with whole-number bounds; step cannot be 0.";
+    if (has("caller broke") && has("needs"))
+        return "The call broke the function's needs clause: check the arguments at this call site against the needs written on the function.";
+    if (has("broke its promises"))
+        return "The function returned an answer its promises clause forbids: fix the function body (or the promises clause if the clause is wrong), not the caller.";
+    if (has("always broken"))
+        return "That value would break the record's always invariant, so it was refused and the old value kept. Keep every field assignment inside what always allows.";
     if (has("assertion failed"))
         return "An assert(...) check was false. Print the values involved just before it to see which side is wrong.";
     if (has("unknown escape") || has("bad \\u escape"))
@@ -14361,7 +16248,7 @@ static void setSource(const std::string& src) {
 }
 
 int runSource(const std::string& src, bool replMode, const std::string& baseDir,
-              const std::string& mainPath) {
+              const std::string& mainPath, const std::string& displayPath) {
     std::string srcClean = src;
     if (srcClean.rfind("#!", 0) == 0) { // shebang line: keep line numbers
         size_t nl = srcClean.find('\n');
@@ -14377,7 +16264,10 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
             g_scriptDir = baseDir;
     }
     Interpreter I;
+    I.mainFile = !displayPath.empty() ? displayPath
+                 : !mainPath.empty() ? mainPath : "<input>";
     I.profiling = g_profile;
+    I.runChecks = g_runChecks;
     if (g_debug) {
         I.debugOn = true;
         I.debugBreaks = g_debugBreaks;
@@ -14416,7 +16306,9 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
                 std::cerr << "  " << r.first << "  " << r.second.first << "  " << r.second.second << "\n";
         }
         g_activeInterp = nullptr;
-        return 0;
+        // A failed check block is a failed run, even though the
+        // program itself finished cleanly.
+        return I.checksFailed > 0 ? 1 : 0;
     } catch (const DebugQuit&) {
         std::cout << "debugger stopped the program\n";
         g_activeInterp = nullptr;
@@ -14462,6 +16354,7 @@ static int runSourceOn(Interpreter& I, const std::string& src) {
 static void repl() {
     std::cout << "Vela REPL. Type .help for commands, 'exit' to leave.\n";
     Interpreter I;
+    I.mainFile = "<repl>";
     I.dirStack.push_back(".");
     std::string pending;
     std::string line;
@@ -14548,7 +16441,7 @@ std::string dirOf(const std::string& path) {
 }
 
 int runSource(const std::string& src, bool replMode, const std::string& baseDir,
-              const std::string& mainPath = "");
+              const std::string& mainPath = "", const std::string& displayPath = "");
 
 // =============================================================================
 
@@ -14781,7 +16674,16 @@ static std::string formatSourceUnchecked(const std::string& src) {
         } else if (((paren > 0 || bracket > 0 || prevContinues) &&
                     !t.empty() && t[0] != '}' && t[0] != ')' && t[0] != ']') ||
                    (!t.empty() && (t[0] == '?' || t[0] == ':' || t[0] == '[') &&
-                    !prevStatementEnd)) {
+                    !prevStatementEnd) ||
+                   // Contract clauses continue a function header:
+                   //   withdraw(balance, amount)
+                   //       needs amount > 0
+                   //       promises answer == balance - amount
+                   //       ==> balance - amount;
+                   t.rfind("==> ", 0) == 0 || t == "==>" ||
+                   ((t.rfind("needs ", 0) == 0 || t.rfind("promises ", 0) == 0) &&
+                    t.find(":=") == std::string::npos &&
+                    t.find("<-") == std::string::npos)) {
             // Continuation line: the author's alignment is kept
             // (spacing inside the line is still normalized). A
             // conservative formatter does not fight hand alignment.
@@ -14818,6 +16720,13 @@ static std::string formatSourceUnchecked(const std::string& src) {
                            codeOnly[codeOnly.size() - n - 1] == ' ';
                 };
                 if (endsWord("or") || endsWord("and")) prevContinues = true;
+                // A needs/promises clause line continues onto the
+                // next clause or the ==> line.
+                if ((codeOnly.rfind("needs ", 0) == 0 ||
+                     codeOnly.rfind("promises ", 0) == 0) &&
+                    codeOnly.find(":=") == std::string::npos &&
+                    codeOnly.find("<-") == std::string::npos)
+                    prevContinues = true;
             }
             prevStatementEnd = !codeOnly.empty() &&
                 (codeOnly.back() == ';' || codeOnly.back() == '{' ||
@@ -15720,6 +17629,7 @@ static int runLsp() {
                     "through", "in", "bail", "skip", "assert", "is",
                     "throw", "try", "catch", "record", "new", "match",
                     "import", "as", "enum", "defer", "by", "until",
+                    "needs", "promises", "always", "check", "answer",
                     "unless", "trait", "impl", "for", "draw", "true",
                     "false", "nil", "and", "or", "not", nullptr};
                 for (int i = 0; keywords[i]; i++)
@@ -16476,29 +18386,55 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (verb == "check") {
-            if (argc < 3) { std::cerr << "error: vela check needs a file: vela check program.vel\n"; return 1; }
-            int bad = 0;
+            bool withChecks = false;
+            std::vector<std::string> checkFiles;
             for (int i = 2; i < argc; i++) {
+                if (std::string(argv[i]) == "--checks") withChecks = true;
+                else checkFiles.push_back(argv[i]);
+            }
+            if (checkFiles.empty()) { std::cerr << "error: vela check needs a file: vela check program.vel [--checks]\n"; return 1; }
+            int bad = 0;
+            for (const std::string& checkFile : checkFiles) {
                 std::string src;
-                if (!readFile(argv[i], src)) {
-                    std::cerr << "error: cannot open " << argv[i] << "\n"; bad++; continue;
+                if (!readFile(checkFile, src)) {
+                    std::cerr << "error: cannot open " << checkFile << "\n"; bad++; continue;
                 }
                 if (src.rfind("#!", 0) == 0) {
                     size_t nl = src.find('\n');
                     src = nl == std::string::npos ? std::string() : "\n" + src.substr(nl + 1);
+                }
+                if (withChecks) {
+                    // check --checks runs the program, then its
+                    // check "name" { } blocks (skipped on a normal
+                    // run). Exit 1 if any check fails.
+                    g_runChecks = true;
+                    int rc = runSource(src, false, dirOf(checkFile), "", checkFile);
+                    g_runChecks = false;
+                    if (rc != 0) bad++;
+                    else std::cout << "ok " << checkFile << "\n";
+                    continue;
                 }
                 setSource(src);
                 try {
                     Lexer lex(src);
                     Parser parser(lex.scan());
                     parser.parseProgram();
-                    std::cout << "ok " << argv[i] << "\n";
+                    // Static match diagnostics: non-exhaustive enum/bool
+                    // matches (naming missing variants) and unreachable
+                    // arms. Either makes check fail; the program is not run.
+                    if (!parser.checkDiagnostics.empty()) {
+                        for (const auto& d : parser.checkDiagnostics)
+                            std::cerr << checkFile << ":" << d.first << ": " << d.second << "\n";
+                        bad++;
+                    } else {
+                        std::cout << "ok " << checkFile << "\n";
+                    }
                 } catch (const ParseError& e) {
-                    std::cerr << argv[i] << ": ";
+                    std::cerr << checkFile << ": ";
                     reportError("parse error", e.line, e.what());
                     bad++;
                 } catch (const std::exception& e) {
-                    std::cerr << argv[i] << ": error: " << e.what() << "\n"; bad++;
+                    std::cerr << checkFile << ": error: " << e.what() << "\n"; bad++;
                 }
             }
             return bad ? 1 : 0;
@@ -16512,16 +18448,39 @@ int main(int argc, char** argv) {
                     bool isTest = (name.size() > 9 && name.substr(name.size() - 9) == "_test.vel") ||
                                   (name.rfind("test_", 0) == 0 && name.size() > 4 &&
                                    name.substr(name.size() - 4) == ".vel");
+                    // A plain .vel file with top-level check blocks
+                    // is a test file too: its checks live beside the
+                    // code. Parsed, not text-searched, so a string or
+                    // comment mentioning check "x" does not count.
+                    if (!isTest && name.size() > 4 &&
+                        name.substr(name.size() - 4) == ".vel") {
+                        std::string src;
+                        if (readFile(dir + "/" + name, src)) {
+                            if (src.rfind("#!", 0) == 0) {
+                                size_t nl = src.find('\n');
+                                src = nl == std::string::npos ? std::string()
+                                                              : "\n" + src.substr(nl + 1);
+                            }
+                            try {
+                                Lexer lex(src);
+                                Parser parser(lex.scan());
+                                for (const auto& st : parser.parseProgram())
+                                    if (dynamic_cast<CheckStmt*>(st.get())) { isTest = true; break; }
+                            } catch (...) {}
+                        }
+                    }
                     if (isTest) files.push_back(dir + "/" + name);
                 }
                 closedir(d);
+            } else if (dir.size() > 4 && dir.substr(dir.size() - 4) == ".vel") {
+                files.push_back(dir); // vela test one_file.vel
             } else {
                 std::cerr << "error: cannot open directory " << dir << "\n"; return 1;
             }
             std::sort(files.begin(), files.end());
             if (files.empty()) {
                 std::cout << "no tests found in " << dir
-                          << " (looking for *_test.vel and test_*.vel)\n";
+                          << " (looking for *_test.vel, test_*.vel, and .vel files with check blocks)\n";
                 return 1;
             }
             std::string self = argc > 0 && argv[0] ? argv[0] : "vela";
@@ -16533,7 +18492,8 @@ int main(int argc, char** argv) {
             for (auto& f : files) {
                 pid_t pid = fork();
                 if (pid == 0) {
-                    execl(self.c_str(), self.c_str(), f.c_str(), (char*)nullptr);
+                    // --checks: check "name" { } blocks run too.
+                    execl(self.c_str(), self.c_str(), "--checks", f.c_str(), (char*)nullptr);
                     _exit(127);
                 }
                 int status = 0; waitpid(pid, &status, 0);
@@ -16545,20 +18505,35 @@ int main(int argc, char** argv) {
                       << files.size() << " total\n";
             return failed ? 1 : 0;
         }
+        if (verb == "--checks") {
+            if (argc < 3) { std::cerr << "error: vela --checks needs a file: vela --checks program.vel\n"; return 1; }
+            g_runChecks = true;
+            if (std::string(argv[2]) == "-e") {
+                if (argc < 4) { std::cerr << "error: vela --checks -e needs code\n"; return 1; }
+                for (int i = 4; i < argc; i++) g_programArgs.push_back(argv[i]);
+                return runSource(argv[3], false, ".", "", "<command line>");
+            }
+            std::string src;
+            if (!readFile(argv[2], src)) {
+                std::cerr << "error: cannot open " << argv[2] << "\n"; return 1;
+            }
+            for (int i = 3; i < argc; i++) g_programArgs.push_back(argv[i]);
+            return runSource(src, false, dirOf(argv[2]), "", argv[2]);
+        }
         if (verb == "--profile" && argc >= 4 && std::string(argv[2]) == "-e") {
             g_profile = true;
             for (int i = 4; i < argc; i++) g_programArgs.push_back(argv[i]);
-            return runSource(argv[3], false, ".");
+            return runSource(argv[3], false, ".", "", "<command line>");
         }
         if (verb == "-e") {
             if (argc < 3) { std::cerr << "error: vela -e needs code: vela -e \"print(1);\"\n"; return 1; }
             for (int i = 3; i < argc; i++) g_programArgs.push_back(argv[i]);
-            return runSource(argv[2], false, ".");
+            return runSource(argv[2], false, ".", "", "<command line>");
         }
         if (verb == "-") {
             for (int i = 2; i < argc; i++) g_programArgs.push_back(argv[i]);
             std::stringstream ss; ss << std::cin.rdbuf();
-            return runSource(ss.str(), false, ".");
+            return runSource(ss.str(), false, ".", "", "<stdin>");
         }
     }
     std::string path;
@@ -16582,8 +18557,9 @@ int main(int argc, char** argv) {
             std::cout << "Vela — interpreted programming language\n"
                       << "  vela                 start the REPL\n"
                       << "  vela <file.vel> [args...]  run a Vela program (args() reads the rest)\n"
-                      << "  vela check <file.vel>      parse only, report errors, do not run\n"
-                      << "  vela test [dir]            run *_test.vel / test_*.vel files in dir\n"
+                      << "  vela check <file.vel>      parse + match diagnostics (exhaustiveness, unreachable arms), do not run\n"
+                      << "  vela check <file.vel> --checks  run the file and its check blocks\n"
+                      << "  vela test [dir|file.vel]   run *_test.vel / test_*.vel / check-block files, checks on\n"
                       << "  vela -e \"code\"             run code from the command line\n"
                       << "  vela -                     run a program read from stdin\n"
                       << "  vela fmt <file.vel> [--check]  format in place (idempotent)\n"
@@ -16638,6 +18614,6 @@ int main(int argc, char** argv) {
         char* rp = realpath(path.c_str(), nullptr);
         if (rp) { mainFull = rp; free(rp); }
     }
-    return runSource(src, false, dir, mainFull);
+    return runSource(src, false, dir, mainFull, path);
 }
 

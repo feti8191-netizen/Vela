@@ -7,7 +7,7 @@ language with its own readable syntax — not a Python clone. Fixed names are
 created with `:=`, changeable names with `<-`, functions are declared with
 `==>`, and conditionals read as `when … { … } else { … }`. It ships as a
 single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 103
-numbered example programs, 69 standard-library modules written in Vela
+numbered example programs, 71 standard-library modules written in Vela
 itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
 training neural nets.
@@ -383,14 +383,14 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 69 modules in `std/`, written in Vela — 685 public functions (table below) |
+| Standard library | 71 modules in `std/`, written in Vela — 700 public functions (table below) |
 | AI | Native tensors + `std/ai.vel` (169 functions): autograd, MLP/CNN (stride/padding/dilation)/embedding/attention/transformer/tiny-GPT/RNN/GRU/LSTM, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, int8 quantized export, schedulers/clipping/metrics |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
-### Standard library — all 69 modules
+### Standard library — all 71 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively. 685 public functions in total;
+import single functions selectively. 700 public functions in total;
 each module file opens with a header that is the detailed contract
 for its functions. The shared rule: **bad input throws a message
 naming the function** — wrong types, negative/fractional counts, and
@@ -407,6 +407,7 @@ stored value. Most functions return new values; the mutating ones
 | `ai` | Build/train neural nets: autograd variables, `mlp`/`linear`/`sequential`, losses, `adam`/`sgd`, `blobs`/`moons`/`circles`, `split_data`, `batches`, `accuracy`, `confusion`, `gradcheck`, `train` |
 | `art` | Drawing helpers: `pick_ink`, `blob`, `ring`, `ngon`, `star`, `checker`, `bar` (`checker` cell must be positive) |
 | `bag` | Multiset counts; typed keys — `1` and `"1"` are different items |
+| `cache` | Bounded LRU cache: `make(capacity)`, `get`/`put`/`get_or` (mutating), evicts least recently used |
 | `cli` | Command-line parsing: `--out=x`, `-o x`, combined flags, `--`, help text |
 | `check` | Test assertions: `assert_true`, `assert_false`, `assert_eq`, `assert_nil`, `assert_near`, `assert_throws`, `assert_contains`, `assert_not_eq` |
 | `chunk` | Split lists into fixed-size pieces (`of`) / sliding windows (`slide`); bad size throws |
@@ -414,6 +415,7 @@ stored value. Most functions return new values; the mutating ones
 | `counter` | Counting maps, including `most_common` |
 | `csv` | CSV parse/stringify with quoted fields; ragged rows throw naming the line |
 | `date` | Calendar dates: ISO parse/format, add days/months, weekday, epoch conversion |
+| `each` | Enumerable helpers: `keep`, `map_by`, `sum_by`, `tally_by`, `take_while`, `flat_map`, `scan` |
 | `encode` | Hex and base64 both ways, HTML escape/unescape, JSON-as-text helpers, with validation |
 | `env` | Environment, platform, argv, working directory |
 | `find` | Search lists: `index_of`, `includes`, `find_first`, `find_first_or` |
@@ -509,7 +511,7 @@ root so `std/...` imports resolve:
 
 ```bash
 ./vela audit-tests/audit_suite.vel            # regression checks in numbered sections
-./vela audit-tests/std_all.vel                # behaviour checks, all 69 std modules
+./vela audit-tests/std_all.vel                # behaviour checks, all 71 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
@@ -709,7 +711,7 @@ verifies real certificates, and editors can use `vela lsp`
 | `ROADMAP.md` | Status and direction |
 | `examples/` | 103 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–107 tools/apps/exact numbers/everyday std/set snapshots, plus a helper module) |
 | `projects/` | Runnable apps: web-demo (website), sail-focus + counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
-| `std/` | 69 standard-library modules written in Vela (685 public functions) |
+| `std/` | 71 standard-library modules written in Vela (700 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |

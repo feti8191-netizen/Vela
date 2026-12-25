@@ -1244,4 +1244,570 @@ check("bigint/bigint division still truncates toward zero",
 check("mixed modulo stays exact",
       10 % 4n == 2n and -10n % 4 == -2n);
 
+
+// =====================================================================
+// Builder B: exhaustive match, or/range patterns, trait defaults,
+// signature checking, and the limited Plus operator trait.
+// =====================================================================
+b_err(f) ==> {
+    try { f(); } catch e { -> str(e); }
+    -> "";
+};
+enum BStatus { Ok, Warn, Error }
+enum BShape { Circle(r), Rect(w, h), Point }
+check("match or-pattern enum alternatives",
+      (match BStatus.Warn { BStatus.Ok | BStatus.Warn => "fine", BStatus.Error => "bad" }) == "fine" and
+      (match BStatus.Error { BStatus.Ok | BStatus.Warn => "fine", BStatus.Error => "bad" }) == "bad");
+check("match or-pattern literals and nested",
+      (match 2 { 1 | 2 | 3 => "small", _ => "big" }) == "small" and
+      (match [2, 9] { [1 | 2, n] => n, _ => 0 }) == 9 and
+      (match "b" { "a" | "b" => "letter", _ => "other" }) == "letter");
+check("match or-pattern binds same names from payload variants",
+      (match BShape.Rect(5, 6) {
+          BShape.Circle(r) | BShape.Rect(r, _) => r,
+          BShape.Point => 0,
+      }) == 5);
+check("match or-pattern failed alternative rolls bindings back",
+      (match [2, 1] { [a, a] | [a, 1] => a, _ => 0 }) == 2);
+check("match or-pattern mismatched binding names throws",
+      find(b_err(() ==> match BShape.Circle(1) {
+          BShape.Circle(r) | BShape.Point => r,
+          _ => 0,
+      }), "same names") >= 0);
+b_grade(score) ==> match score {
+    90 through 100 => "A",
+    80 through 89 => "B",
+    0 to 80 => "C",
+    _ => "not a score",
+};
+check("match range pattern through includes both ends",
+      b_grade(90) == "A" and b_grade(100) == "A" and b_grade(89) == "B" and
+      b_grade(80) == "B" and b_grade(101) == "not a score");
+check("match range pattern to excludes the end",
+      b_grade(79) == "C" and b_grade(0) == "C" and
+      (match 80 { 0 to 80 => "in", _ => "out" }) == "out");
+check("match range pattern negative bounds and exact numbers",
+      (match -4 { -10 through -1 => "neg", _ => "other" }) == "neg" and
+      (match 42n { 0 through 89 => "in", _ => "out" }) == "in" and
+      (match 89.5d { 0 through 89 => "in", 90 through 100 => "high", _ => "gap" }) == "gap" and
+      (match "x" { 0 through 89 => "in", _ => "out" }) == "out");
+check("match range pattern in or-pattern and nested",
+      (match 95 { 0 through 89 | 90 through 100 => "score", _ => "no" }) == "score" and
+      (match [50] { [0 through 89] => "in", _ => "out" }) == "in");
+check("match negative literal pattern",
+      (match -5 { -5 => "minus five", _ => "other" }) == "minus five");
+check("match exhaustive enum needs no catch-all",
+      (match BStatus.Ok { BStatus.Ok => 1, BStatus.Warn => 2, BStatus.Error => 3 }) == 1);
+check("match non-exhaustive enum names missing variants",
+      find(b_err(() ==> match BStatus.Ok { BStatus.Ok => 1 }),
+           "missing BStatus.Warn, BStatus.Error") >= 0);
+check("match non-exhaustive payload enum names missing variant",
+      find(b_err(() ==> match BShape.Circle(1) {
+          BShape.Circle(r) => r, BShape.Rect(w, h) => w,
+      }), "missing BShape.Point") >= 0);
+check("match narrowed or guarded variant does not cover",
+      find(b_err(() ==> match BShape.Circle(1) {
+          BShape.Circle(0) => 0, BShape.Rect(w, h) => w, BShape.Point => 0,
+      }), "missing BShape.Circle") >= 0 and
+      find(b_err(() ==> match BStatus.Ok {
+          BStatus.Ok when true => 1, BStatus.Warn => 2, BStatus.Error => 3,
+      }), "missing BStatus.Ok") >= 0);
+check("match exhaustive bool and missing false named",
+      (match true { true => "yes", false => "no" }) == "yes" and
+      find(b_err(() ==> match true { true => "yes" }), "missing false") >= 0 and
+      find(b_err(() ==> match false { false when true => "no", true => "yes" }),
+           "missing false") >= 0);
+check("match catch-all still covers enum and bool",
+      (match BStatus.Error { BStatus.Ok => 1, _ => 9 }) == 9 and
+      (match false { true => 1, other => 2 }) == 2);
+
+trait BGreeter {
+    name() : str,
+    greet(prefix: str) : str ==> prefix + ", " + self.name() + "!",
+    shout() : str ==> self.greet("HEY"),
+}
+record BDriver { who: str }
+impl BGreeter for BDriver {
+    name() ==> self.who,
+}
+b_ada := new BDriver{who: "Ada"};
+check("trait default method inherited and calls required method",
+      b_ada.greet("Hello") == "Hello, Ada!" and b_ada.shout() == "HEY, Ada!" and
+      b_ada is BGreeter);
+check("trait default annotation inherited by impl",
+      throws(() ==> b_ada.greet(123)));
+trait BNamed {
+    label() : str ==> "unnamed",
+}
+record BTag { id: num }
+impl BNamed for BTag {
+    label() : str ==> "tag " + str(self.id),
+}
+check("trait default method can be overridden",
+      new BTag{id: 7}.label() == "tag 7");
+record BCard { title: str, label() ==> self.title }
+impl BNamed for BCard {}
+check("existing record method satisfies trait and overrides default",
+      new BCard{title: "hi"}.label() == "hi" and new BCard{title: "x"} is BNamed);
+check("impl signature arity checked",
+      find(b_err(() ==> {
+          trait BT1 { f(a, b) }
+          record BR1 { x: num }
+          impl BT1 for BR1 { f(a) ==> a }
+      }), "wrong number of parameters") >= 0);
+check("impl signature parameter name checked",
+      find(b_err(() ==> {
+          trait BT2 { f(amount: num) }
+          record BR2 { x: num }
+          impl BT2 for BR2 { f(total: num) ==> total }
+      }), "named 'total'") >= 0);
+check("impl signature annotation conflict checked",
+      find(b_err(() ==> {
+          trait BT3 { f(amount: num) : str }
+          record BR3 { x: num }
+          impl BT3 for BR3 { f(amount: str) : str ==> amount }
+      }), "annotated str but the trait declares num") >= 0 and
+      find(b_err(() ==> {
+          trait BT4 { f() : str }
+          record BR4 { x: num }
+          impl BT4 for BR4 { f() : num ==> 1 }
+      }), "returns num but the trait declares str") >= 0);
+check("impl missing method names signature, extra method rejected",
+      find(b_err(() ==> {
+          trait BT5 { f(a: num) : str }
+          record BR5 { x: num }
+          impl BT5 for BR5 {}
+      }), "missing method 'f'") >= 0 and
+      find(b_err(() ==> {
+          trait BT6 { f() }
+          record BR6 { x: num }
+          impl BT6 for BR6 { f() ==> 1, g() ==> 2 }
+      }), "does not declare") >= 0);
+check("duplicate trait impl rejected",
+      throws(() ==> {
+          trait BT7 { f() ==> 1 }
+          record BR7 { x: num }
+          impl BT7 for BR7 {}
+          impl BT7 for BR7 {}
+      }));
+
+record BVec { x: num, y: num }
+impl Plus for BVec {
+    plus(other: BVec) : BVec ==> new BVec{x: self.x + other.x, y: self.y + other.y},
+}
+b_route <- new BVec{x: 3, y: 4};
+b_route += new BVec{x: 1, y: 2};
+b_box <- [new BVec{x: 1, y: 1}];
+b_box[0] += new BVec{x: 2, y: 3};
+check("Plus same-record a + b, +=, and index +=",
+      b_route == new BVec{x: 4, y: 6} and b_box[0] == new BVec{x: 3, y: 4} and
+      b_route is Plus and
+      (new BVec{x: 1, y: 1} + new BVec{x: 2, y: 2}) == new BVec{x: 3, y: 3});
+check("Plus rejects other record, number, and string operands",
+      throws(() ==> b_route + new BTag{id: 1}) and
+      throws(() ==> b_route + 1) and
+      throws(() ==> b_route + "!"));
+check("Plus result must be same record",
+      find(b_err(() ==> {
+          record BBad { x: num }
+          impl Plus for BBad { plus(other) ==> other.x }
+          -> new BBad{x: 1} + new BBad{x: 2};
+      }), "must return a BBad") >= 0);
+record BPlain { x: num, plus(other) ==> new BPlain{x: 99} }
+check("plain plus method without impl Plus is not an operator",
+      throws(() ==> new BPlain{x: 1} + new BPlain{x: 2}));
+record BEq { x: num, eq(other) ==> true }
+check("no == overload: equality stays structural",
+      not (new BEq{x: 1} == new BEq{x: 2}) and new BEq{x: 1} == new BEq{x: 1});
+check("no builtin redefinition through Plus or trait impl",
+      find(b_err(() ==> { impl Plus for num { plus(other) ==> other } }),
+           "built-in types cannot") >= 0 and
+      1 + 2 == 3 and "a" + "b" == "ab");
+check("declared Plus trait must keep plus(other) shape",
+      throws(() ==> { trait Plus { plus(other, extra) } }));
+
+
+// =====================================================================
+// Contracts, invariants, conditional defer, check blocks
+// needs blames the caller, promises blames the function (answer is
+// the returned value), record always holds at construction and after
+// every field assignment, defer when done/failed knows how its scope
+// ended, and check "name" { } blocks are skipped on a normal run.
+// The words are contextual: needs/promises/always/check/failed/done/
+// answer stay usable as ordinary names.
+// =====================================================================
+ct_withdraw(balance, amount)
+    needs amount > 0, amount <= balance
+    promises answer == balance - amount
+    ==> balance - amount;
+check("contract withdraw answers", ct_withdraw(100, 30) == 70 and ct_withdraw(50, 50) == 0);
+ct_msg <- "";
+try { ct_withdraw(100, 0); } catch e { ct_msg <- e; }
+check("needs blames the caller", contains(ct_msg, "caller broke") and contains(ct_msg, "ct_withdraw"));
+ct_msg <- "";
+try { ct_withdraw(100, 101); } catch e { ct_msg <- e; }
+check("needs list: second condition also binds", contains(ct_msg, "caller broke"));
+ct_liar(x) needs x > 0 promises answer > x ==> x - 1;
+ct_msg <- "";
+try { ct_liar(5); } catch e { ct_msg <- e; }
+check("promises blames the function, names answer",
+      contains(ct_msg, "broke its promises") and contains(ct_msg, "answered 4") and
+      contains(ct_msg, "not in the caller"));
+ct_body_ran <- false;
+ct_guarded(x) needs x > 0 ==> { ct_body_ran <- true; -> x; };
+check("needs failure never runs the body",
+      throws(() ==> ct_guarded(0)) and not ct_body_ran);
+ct_bad_clause(x) needs x + "nope" > 0 ==> x;
+ct_msg <- "";
+try { ct_bad_clause(1); } catch e { ct_msg <- e; }
+check("unevaluable needs blames the clause writer",
+      contains(ct_msg, "needs check could not be evaluated"));
+ct_not_bool(x) needs x ==> x;
+ct_msg <- "";
+try { ct_not_bool(1); } catch e { ct_msg <- e; }
+check("needs must answer true or false", contains(ct_msg, "not true or false"));
+ct_mutate(x) promises answer == 10 ==> { x <- 99; -> 10; };
+check("promises sees parameters as passed, not mutated", ct_mutate(10) == 10);
+ct_answer_param(answer) promises answer == 7 ==> 7;
+check("answer in promises is the result, shadowing a parameter",
+      ct_answer_param(1) == 7);
+ct_lambda := (x) needs x > 0 promises answer == x * 2 ==> x * 2;
+check("lambda contracts", ct_lambda(3) == 6 and throws(() ==> ct_lambda(0)));
+ct_tail(n) promises answer == 0 ==> {
+    when n == 0 { -> 0; }
+    -> ct_tail(n - 1);
+};
+check("promises survive tail calls", ct_tail(5000) == 0);
+ct_tail_liar(n) promises answer > 0 ==> {
+    when n == 0 { -> 0; }
+    -> ct_tail_liar(n - 1);
+};
+check("broken promises through a tail call still blame the function",
+      throws(() ==> ct_tail_liar(5000)));
+ct_defaulted(x, y := 2) needs y > 0 promises answer == x + y ==> x + y;
+check("contracts see defaulted parameters", ct_defaulted(3) == 5);
+ct_named(balance, amount) needs amount > 0 ==> balance - amount;
+check("contracts with named arguments", ct_named(amount := 3, balance := 10) == 7);
+
+record CtAccount {
+    owner: str,
+    balance: num,
+    always balance >= 0,
+    always len(owner) > 0,
+    spend(amount) needs amount > 0 promises answer == self.balance ==> {
+        self.balance <- self.balance - amount;
+        -> self.balance;
+    },
+}
+ct_acct := new CtAccount{owner: "Ada", balance: 100};
+check("record always holds at construction, method contract works",
+      ct_acct.spend(40) == 60 and ct_acct.balance == 60);
+check("construction breaking always throws",
+      throws(() ==> new CtAccount{owner: "Bo", balance: -1}) and
+      throws(() ==> new CtAccount{owner: "", balance: 1}));
+ct_msg <- "";
+try { ct_acct.balance <- -5; } catch e { ct_msg <- e; }
+check("field assignment breaking always throws and rolls back",
+      contains(ct_msg, "always broken") and ct_acct.balance == 60);
+check("method assignment breaking always rolls back too",
+      throws(() ==> ct_acct.spend(1000)) and ct_acct.balance == 60);
+check("spread construction is invariant-checked",
+      throws(() ==> new CtAccount{...ct_acct, balance: -1}) and
+      (new CtAccount{...ct_acct, balance: 5}).balance == 5);
+record CtRange {
+    lo: num,
+    hi: num,
+    always lo <= hi,
+}
+ct_range := new CtRange{lo: 1, hi: 10};
+check("always may relate two fields",
+      throws(() ==> { ct_range.lo <- 11; }) and ct_range.lo == 1);
+record CtNamed {
+    always: num,
+    check: str,
+}
+ct_named_rec := new CtNamed{always: 3, check: "ok"};
+check("fields named always/check still work",
+      ct_named_rec.always == 3 and ct_named_rec.check == "ok");
+
+ct_log <- [];
+ct_job(fail) ==> {
+    defer when done push(ct_log, "done");
+    defer when failed push(ct_log, "failed");
+    defer push(ct_log, "always");
+    when fail { throw "boom"; }
+    -> "ok";
+};
+ct_job(false);
+check("defer when done on clean exit, LIFO with plain defer",
+      ct_log == ["always", "done"]);
+ct_log <- [];
+try { ct_job(true); } catch { }
+check("defer when failed on throw, when done skipped",
+      ct_log == ["always", "failed"]);
+ct_log <- [];
+ct_loop() ==> {
+    repeat i from 0 to 3 {
+        defer when done push(ct_log, i);
+        when i == 1 { skip; }
+        when i == 2 { stop; }
+    }
+    -> "out";
+};
+ct_loop();
+check("defer when done runs on skip/stop exits too", ct_log == [0, 1, 2]);
+ct_log <- [];
+ct_caught() ==> {
+    defer when failed push(ct_log, "failed");
+    defer when done push(ct_log, "done");
+    try { throw "inner"; } catch { }
+    -> "recovered";
+};
+ct_caught();
+check("error caught inside the scope is a done exit, not failed",
+      ct_log == ["done"]);
+ct_log <- [];
+ct_returner() ==> {
+    defer when done push(ct_log, "done");
+    defer when failed push(ct_log, "failed");
+    -> 1;
+};
+ct_returner();
+check("return is a done exit", ct_log == ["done"]);
+ct_log <- [];
+try {
+    {
+        defer when failed { push(ct_log, "block failed"); }
+        defer when done { push(ct_log, "block done"); }
+        throw "x";
+    }
+} catch { }
+check("defer block body + when failed in a bare block",
+      ct_log == ["block failed"]);
+
+// Contextual words as ordinary names, all in one program.
+needs := 1;
+promises := 2;
+always := 3;
+failed := 4;
+done := 5;
+answer := 6;
+ct_words(needs, promises) ==> needs + promises;
+check("needs/promises/always/failed/done/answer are ordinary names",
+      needs + promises + always + failed + done + answer == 21 and
+      ct_words(10, 20) == 30);
+
+// A check block is skipped on a normal run: this one would fail the
+// whole suite if it ran here. tools_test.sh pins the --checks
+// behaviour on its own fixture.
+check "skipped on a normal run" {
+    assert false, "check blocks must not run normally";
+}
+check("check block skipped normally", true);
+
+
+// =====================================================================
+// Destructuring defaults, map spread, format specs, peek
+// (Builder C, 2026-12-25). A destructuring default fires only when
+// the slot is ABSENT — a present nil is a real value and stays nil,
+// and an unfired default is never evaluated. Map spread copies in
+// order with later entries winning. Format specs keep decimal and
+// bigint exact. peek returns its value unchanged.
+// =====================================================================
+[df_a, df_b := 0, ...df_rest] := [1];
+check("array destructure default + rest on short array",
+      df_a == 1 and df_b == 0 and df_rest == []);
+[df_c, df_d := df_c + 1, df_e := 99] := [5, nil];
+check("present nil stays nil, default may use earlier names",
+      df_c == 5 and df_d == nil and df_e == 99);
+[df_f := 1 / 0] := [7];
+check("unfired array default is not evaluated", df_f == 7);
+[df_g, df_h := "!"] := "x";
+check("string destructure default", df_g == "x" and df_h == "!");
+[df_i, df_j := 7] <- [1];
+df_j <- 8;
+check("mutable destructure defaults stay mutable", df_i == 1 and df_j == 8);
+check("short array without default still throws",
+      throws(() ==> { [df_m, df_n] := [1]; }));
+[df_o, df_p := %{x: 1, y: 2}, df_q := true ? 3 : 4] := [1];
+check("defaults may be map literals and ternaries",
+      df_o == 1 and df_p == %{x: 1, y: 2} and df_q == 3);
+%{name: df_name := "anon", city: df_city := "unknown"} := %{name: nil};
+check("map default fires on absent key, present nil stays",
+      df_name == nil and df_city == "unknown");
+%{name: df_name2 := "anon"} := %{name: "Ada"};
+check("map default does not override a present value", df_name2 == "Ada");
+%{df_shorthand := "anon"} := %{};
+check("map destructure shorthand with default", df_shorthand == "anon");
+%{"weird key": df_wk := 3} := %{};
+check("quoted-key destructure default", df_wk == 3);
+check("map destructure of a non-map throws even with default",
+      throws(() ==> { %{name: df_z := 1} := [1]; }));
+check("array destructure of a map/set throws even with default",
+      throws(() ==> { [df_z2 := 1] := %{}; }) and
+      throws(() ==> { [df_z3 := 1] := #{1}; }));
+record DfUser { name: str, greet() ==> "hi " + self.name }
+df_user := new DfUser{name: "Ada"};
+%{name: df_pn := "anon", missing: df_pm := "none"} := df_user;
+check("record destructure default for absent field",
+      df_pn == "Ada" and df_pm == "none");
+
+df_defaults := %{size: 10, color: "red", nested: [1]};
+df_cfg := %{...df_defaults, size: 14};
+check("map spread: later entry wins, source unchanged",
+      df_cfg.size == 14 and df_cfg.color == "red" and df_defaults.size == 10);
+df_cfg2 := %{size: 1, ...df_defaults, ...%{size: 14}};
+check("map spread: a later spread wins over earlier entries",
+      df_cfg2.size == 14 and df_cfg2.color == "red");
+push(df_cfg.nested, 2);
+check("map spread is a shallow copy", df_defaults.nested == [1, 2]);
+check("record spread copies fields, never internals or methods",
+      %{...df_user} == %{name: "Ada"});
+check("spreading a set/array/text into a map throws",
+      throws(() ==> %{...#{1}}) and throws(() ==> %{...[1]}) and
+      throws(() ==> %{..."ab"}));
+df_key := "a";
+check("duplicate written-out keys still throw beside a spread",
+      throws(() ==> %{(df_key): 1, ...%{}, "a": 2}));
+df_order <- [];
+df_mark(v) ==> { push(df_order, v); -> v; };
+df_m := %{...df_mark(%{a: 1}), b: df_mark(2), ...df_mark(%{a: 3})};
+check("map spread evaluates entries left to right",
+      df_m == %{a: 3, b: 2} and df_order == [%{a: 1}, 2, %{a: 3}]);
+
+df_total := 1234.5d;
+check("format .2f and grouping on exact decimal",
+      "${df_total:,.2f}" == "1,234.50");
+check("format decimal rounding is half-even and exact",
+      "${2.675d:.2f}" == "2.68" and "${2.665d:.2f}" == "2.66" and
+      "${-0.001d:.2f}" == "-0.00");
+check("format bigint fixed/grouping never detours through double",
+      "${12345678901234567890n:.2f}" == "12345678901234567890.00" and
+      "${-1234567n:,}" == "-1,234,567");
+check("format percent on decimal, plain, and bigint",
+      "${0.125d:.1%}" == "12.5%" and "${0.125:.1%}" == "12.5%" and
+      "${1n:.0%}" == "100%");
+check("format alignment counts characters, not bytes",
+      "[${"hé":<4}]" == "[hé  ]" and "[${42:>5}]" == "[   42]" and
+      "[${42:^5}]" == "[ 42  ]" and "[${"x":*<3}]" == "[x**]");
+check("format zero padding goes after the sign",
+      "${-42:06}" == "-00042" and "${42:06}" == "000042");
+check("format hex/HEX/bin/oct, exact for bigint",
+      "${255:hex}" == "ff" and "${255:HEX}" == "FF" and
+      "${5:bin}" == "101" and "${8:oct}" == "10" and
+      "${-255n:hex}" == "-ff" and "${2n ** 64:hex}" == "10000000000000000");
+check("format hex needs a whole number",
+      throws(() ==> "${1.5:hex}") and throws(() ==> "${"x":hex}"));
+check("format fixed needs a number",
+      throws(() ==> "${"x":.2f}"));
+check("format spec after a ternary, slice/map colons untouched",
+      "${true ? "yes" : "no":<5}" == "yes  " and
+      "${[1, 2, 3][1:2]}" == "[2]" and "${%{a: 1}.a}" == "1");
+check("format text precision truncates by character",
+      "${"héllo":.2}" == "hé" and "${3.14159:.2}" == "3.14");
+check("format width combines with grouping and fixed",
+      "[${1234.5:>12,.2f}]" == "[    1,234.50]");
+
+df_cnt <- 0;
+df_bump() ==> { df_cnt <- df_cnt + 1; -> df_cnt; };
+check("peek returns its value and evaluates it once",
+      peek(df_bump()) == 1 and df_cnt == 1);
+df_xs := [1];
+df_ys := peek(df_xs, "df_xs");
+push(df_ys, 2);
+check("peek returns the same value, not a copy", df_xs == [1, 2]);
+check("peek in a pipe, with and without a label",
+      (5 |> peek) == 5 and (5 |> peek("five")) == 5);
+check("peek arity and label type are checked",
+      throws(() ==> peek()) and throws(() ==> peek(1, 2)) and
+      throws(() ==> peek(1, "a", "b")));
+{ peek := (v) ==> v * 3;
+  check("a user's own peek shadows the built-in", peek(4) == 12); }
+df_saved_peek := peek;
+check("a saved peek reference still returns its value",
+      df_saved_peek(9, "saved") == 9);
+
+
+// =====================================================================
+// Defer + tail calls — the pending return must stay invisible
+// A defer runs while the enclosing return is already pending. A
+// function called from that defer used to see the pending return,
+// stop after its first statement, answer the OUTER function's
+// return value, and leave the outer function answering nil. Tail
+// calls are flag-based now (no exception per hop), so these checks
+// also pin: defers still run per tail-call frame in order, a defer
+// may itself tail-recurse, return types/promises still bind the
+// trampoline's final answer, and an error mid-chain leaves no
+// stale tail call behind for the next call to trip over.
+// =====================================================================
+defer_helper() ==> { -> 7; };
+defer_calls_fn() ==> { defer print("defer sees", defer_helper()); -> 1; };
+check("defer: function called from defer answers its own value",
+      defer_calls_fn() == 1);
+defer_seen <- [];
+defer_capture() ==> {
+    defer push(defer_seen, defer_helper());
+    -> 1;
+};
+check("defer: captured helper value is 7, outer answer is 1",
+      defer_capture() == 1 and defer_seen == [7]);
+tail_defer_log <- [];
+tail_with_defer(n) ==> {
+    defer push(tail_defer_log, n);
+    when n == 0 { -> "done"; }
+    -> tail_with_defer(n - 1);
+};
+check("tail call: defer runs per frame, innermost last-registered first out",
+      tail_with_defer(3) == "done" and tail_defer_log == [3, 2, 1, 0]);
+tail_in_defer(n) ==> {
+    when n == 0 { -> 7; }
+    -> tail_in_defer(n - 1);
+};
+defer_tail_seen <- [];
+defer_tail_host() ==> {
+    defer push(defer_tail_seen, tail_in_defer(1000));
+    -> 1;
+};
+check("defer: tail recursion inside a defer completes, outer answer kept",
+      defer_tail_host() == 1 and defer_tail_seen == [7]);
+tail_typed(n: num): str ==> {
+    when n == 0 { -> "ok"; }
+    -> tail_typed(n - 1);
+};
+check("tail call: return type binds the final answer",
+      tail_typed(1000) == "ok");
+tail_typed_bad(n: num): str ==> {
+    when n == 0 { -> 42; }
+    -> tail_typed_bad(n - 1);
+};
+check("tail call: return type mismatch at the end still throws",
+      throws(() ==> tail_typed_bad(1000)));
+tail_promised(n) promises answer == 0 ==> {
+    when n == 0 { -> 0; }
+    -> tail_promised(n - 1);
+};
+check("tail call: promises bind the final answer",
+      tail_promised(1000) == 0);
+tail_boom(n) ==> {
+    when n == 0 { throw "bottom"; }
+    -> tail_boom(n - 1);
+};
+tail_after_error() ==> {
+    try { tail_boom(100); } catch e { }
+    -> defer_helper();
+};
+check("tail call: error mid-chain leaves no stale tail call",
+      tail_after_error() == 7 and tail_typed(5) == "ok");
+tail_defer_maybe_throw(n) ==> {
+    when n == 1 { throw "deferfail"; }
+    -> true;
+};
+tail_defer_throws(n) ==> {
+    defer tail_defer_maybe_throw(n);
+    when n == 0 { -> "done"; }
+    -> tail_defer_throws(n - 1);
+};
+check("tail call: defer error during unwind replaces the answer",
+      throws(() ==> tail_defer_throws(3)));
+
 print("audit suite:", passed, "checks passed");

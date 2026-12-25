@@ -1,0 +1,146 @@
+// std/each — enumerable helpers: walk a list with a function and
+// get a new list (or one answer) back. The everyday companions to
+// std/iter (fold/filter_map/foreach/enumerate_list).
+//
+// Import:
+//   import "std/each.vel" as Each;
+//   Each.keep([1, 2, 3, 4], (x) ==> x % 2 == 0)        // [2, 4]
+//   Each.tally_by(["ant", "ape", "bat"], (w) ==> w[0])  // %{"a": 2, "b": 1}
+//
+// Conventions for this module:
+//   * Nothing here changes the list you pass in; every list answer
+//     is a new list (items themselves are shared, not copied).
+//   * Functions run in list order, once per item visited.
+//     take_while stops calling its function at the first item it
+//     rejects — later items are never visited.
+//   * Bad input throws with a message naming the function; if your
+//     function throws, that error passes through unchanged.
+
+_each_check(name, xs, f) ==> {
+    when not (xs is arr) { throw "each." + name + ": xs must be a list, got " + type(xs); }
+    when not (f is fn) { throw "each." + name + ": f must be a function, got " + type(f); }
+    -> true;
+};
+
+// keep(xs, pred) — new list of the items where pred(item) is truthy,
+// in order. keep([], pred) is [].
+// Throws: xs is not a list; pred is not a function; pred itself throws.
+keep(xs, pred) ==> {
+    _each_check("keep", xs, pred);
+    _each_out <- [];
+    repeat x in xs {
+        when pred(x) { push(_each_out, x); }
+    }
+    -> _each_out;
+};
+
+// map_by(xs, f) — new list of f(item) for every item, in order:
+// map_by([1, 2], (x) ==> x * 10) is [10, 20]. Unlike
+// iter.filter_map, a nil answer is kept as nil.
+// Throws: xs is not a list; f is not a function; f itself throws.
+map_by(xs, f) ==> {
+    _each_check("map_by", xs, f);
+    _each_out <- [];
+    repeat x in xs { push(_each_out, f(x)); }
+    -> _each_out;
+};
+
+// sum_by(xs, f) — f(item) added up over the list: the total price of
+// a basket, the total length of some words. sum_by([], f) is 0.
+// f must answer a number (plain, bigint or decimal all add exactly
+// the way + adds them); anything else throws instead of silently
+// concatenating text the way "a" + "b" would.
+// Throws: xs is not a list; f is not a function; f answers a
+// non-number; f itself throws.
+sum_by(xs, f) ==> {
+    _each_check("sum_by", xs, f);
+    _each_total <- 0;
+    repeat x in xs {
+        _each_value := f(x);
+        when type(_each_value) != "num" and type(_each_value) != "bigint"
+        and type(_each_value) != "decimal" {
+            throw "each.sum_by: f must answer a number, got " +
+                  type(_each_value) + " for item " + str(x);
+        }
+        _each_total <- _each_total + _each_value;
+    }
+    -> _each_total;
+};
+
+// tally_by(xs, f) — count items by the text key f(item) answers:
+// tally_by(["ant", "ape", "bat"], (w) ==> w[0]) is %{"a": 2, "b": 1}.
+// Keys must be text (map keys always are); wrap numbers with str()
+// yourself when that is really what you mean, so 1 and "1" never
+// collide by accident. tally_by([], f) is %{}.
+// Throws: xs is not a list; f is not a function; f answers a
+// non-text key; f itself throws.
+tally_by(xs, f) ==> {
+    _each_check("tally_by", xs, f);
+    _each_counts <- %{};
+    repeat x in xs {
+        _each_key := f(x);
+        when not (_each_key is str) {
+            throw "each.tally_by: f must answer a text key, got " +
+                  type(_each_key) + " for item " + str(x);
+        }
+        when has(_each_counts, _each_key) {
+            _each_counts[_each_key] <- _each_counts[_each_key] + 1;
+        } else {
+            _each_counts[_each_key] <- 1;
+        }
+    }
+    -> _each_counts;
+};
+
+// take_while(xs, pred) — the longest leading run of items where
+// pred(item) is truthy, stopping at the first item it rejects:
+// take_while([2, 4, 5, 6], (x) ==> x % 2 == 0) is [2, 4], and pred
+// is never called on the 6. For "keep going until the data changes
+// shape" reads — a header block, a run of small readings.
+// Throws: xs is not a list; pred is not a function; pred itself throws.
+take_while(xs, pred) ==> {
+    _each_check("take_while", xs, pred);
+    _each_out <- [];
+    repeat x in xs {
+        when not pred(x) { stop; }
+        push(_each_out, x);
+    }
+    -> _each_out;
+};
+
+// flat_map(xs, f) — f(item) must answer a list; the answers are
+// joined into one list, in order: flat_map([1, 2], (x) ==> [x, x])
+// is [1, 1, 2, 2]. One item can become zero, one or many items —
+// splitting lines into words is the classic use.
+// Throws: xs is not a list; f is not a function; f answers a
+// non-list; f itself throws.
+flat_map(xs, f) ==> {
+    _each_check("flat_map", xs, f);
+    _each_out <- [];
+    repeat x in xs {
+        _each_part := f(x);
+        when not (_each_part is arr) {
+            throw "each.flat_map: f must answer a list, got " +
+                  type(_each_part) + " for item " + str(x);
+        }
+        repeat y in _each_part { push(_each_out, y); }
+    }
+    -> _each_out;
+};
+
+// scan(xs, init, f) — like iter.fold, but keeps every step: the
+// answer is the list of accumulators after each item, so
+// scan([1, 2, 3], 0, (total, x) ==> total + x) is [1, 3, 6]
+// (running totals). scan([], init, f) is [] — init itself is not
+// included, so the answer is always as long as xs.
+// Throws: xs is not a list; f is not a function; f itself throws.
+scan(xs, init, f) ==> {
+    _each_check("scan", xs, f);
+    _each_acc <- init;
+    _each_out <- [];
+    repeat x in xs {
+        _each_acc <- f(_each_acc, x);
+        push(_each_out, _each_acc);
+    }
+    -> _each_out;
+};

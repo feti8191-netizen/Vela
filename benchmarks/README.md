@@ -27,6 +27,7 @@ Each benchmark runs 3 times; the best (least noisy) time is reported.
 | `bench_strings.vel` | 50,000 `text +=` appends, then `join` of 20,000 parts |
 | `bench_matmul.vel` | Native tensor matmul 256×256 @ 256×256, 20 times |
 | `bench_train.vel` | Train MLP [2, 32, 2] on 512 blob rows, 100 full-batch Adam epochs (autograd) |
+| `bench_tail.vel` | 100,000 tail calls in constant stack — trampoline cost per hop |
 
 ## Measured
 

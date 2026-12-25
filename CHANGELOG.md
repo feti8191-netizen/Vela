@@ -4,7 +4,43 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## Unreleased — 2026-12-25 language-research round
+
+Ideas researched across Rattle, Gleam, Roc, Mojo, Zig, Carbon, Vale,
+Hylo, Rust, Go, Python, Ruby, JS, C/C++, SQL, Lua, Elixir — rebuilt
+in exact Vela words, nothing borrowed as spelling.
+
+- **Contracts** (Rattle): `needs` / `promises answer ...` with
+  caller/function blame, record `always` invariants with rollback.
+- **`defer when failed/done`** (Zig) + top-level defer runs.
+- **Inline `check "name" { }` blocks** (Zig), run by vela test.
+- **`match` exhaustiveness** naming missing variants, or-patterns,
+  range patterns `0 through 89`, unreachable-arm diagnostics.
+- **Trait default methods**, checked impl signatures, limited
+  `Plus` operator trait for same-record `a + b`.
+- **Destructuring defaults**, map spread, interpolation format
+  specs exact for decimal/bigint, `peek` debugging.
+- **std/each + std/cache** (71 modules, 700 functions).
+- Examples 108-110. Audit 400, std 131/71, make test green.
+
 ## Unreleased — 2026-12-25 deep session
+
+- **Defer + return fixed**: a function called from a `defer` while
+  the enclosing return was pending used to see that pending return,
+  stop after its first statement, answer the outer function's
+  return value, and leave the outer function answering `nil`
+  (`defer print(g()); -> 1;` printed `1` and answered `nil`). The
+  pending return is now saved/restored around every defer.
+- **Tail calls ~23x faster**: the trampoline no longer throws a C++
+  exception per hop (100,000 tail calls: ~2.05 s → ~0.09 s user
+  time, same machine/conditions; `benchmarks/bench_tail.vel`).
+  Semantics unchanged: defers run per frame, return types and
+  `promises` still bind the final answer, errors leave no stale
+  tail call behind.
+- **Two std modules** (71 total, 700 public functions): `each`
+  (enumerable `keep`/`map_by`/`sum_by`/`tally_by`/`take_while`/
+  `flat_map`/`scan`) and `cache` (bounded LRU cache with
+  `get_or`, promotion on hit, least-recently-used eviction).
 
 - **Sets hold snapshots**: a member is copied when it goes in and
   copied again when it comes out (`repeat`, comprehensions, `[...s]`,

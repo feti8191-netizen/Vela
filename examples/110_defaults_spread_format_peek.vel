@@ -1,0 +1,39 @@
+// Destructuring defaults, map spread, format specs, and peek.
+// Run: ./vela examples/110_defaults_spread_format_peek.vel
+//
+// A default in a destructuring slot fires only when the slot is
+// absent. A present nil is a real value and stays nil.
+
+[a, b := 0, ...rest] := [1];
+print(a, b, rest);                    // 1 0 []
+
+user := %{name: nil, role: "member"};
+%{name: n := "anon", city: c := "unknown"} := user;
+print(n, c);                          // nil unknown
+
+// Map spread copies entries in order; later entries win, and the
+// source map never changes.
+defaults := %{size: 10, color: "red", bold: false};
+cfg := %{...defaults, size: 14};
+print(cfg);                           // %{"bold": false, "color": "red", "size": 14}
+print(defaults.size);                 // 10
+
+// Format specs inside interpolation. Exact decimal and bigint
+// values stay exact — no detour through plain numbers.
+total := 1234.5d;
+share := 0.125d;
+visitors := 1234567n;
+print("total ${total:,.2f}");         // total 1,234.50
+print("share ${share:.1%}");          // share 12.5%
+print("visitors ${visitors:,}");      // visitors 1,234,567
+print("[${cfg.color:<12}]");          // [red         ]
+id := 255n;
+print("id ${id:hex}");                // id ff
+
+// peek prints "file:line: expr = value" to stderr and returns the
+// value, so it can sit inside an expression or a pipe while you
+// debug. The two peek lines below go to stderr, not stdout.
+doubled := peek(cfg.size * 2, "cfg size doubled");
+print("doubled", doubled);            // doubled 28
+piped := cfg.size |> peek("cfg size") |> peek;
+print("piped", piped);                // piped 14

@@ -1,0 +1,7 @@
+// Benchmark: tail recursion — 100,000 tail calls in constant stack.
+// Expected output: tail count 100000
+count(n, acc) ==> {
+    when n == 0 { -> acc; }
+    -> count(n - 1, acc + 1);
+};
+print("tail count", count(100000, 0));

@@ -1,0 +1,91 @@
+// Contracts, invariants, conditional defer, and check blocks.
+//
+// needs    = what the CALLER must give (breaking it blames the caller)
+// promises = what the FUNCTION gives back, with `answer` bound to the
+//            returned value (breaking it blames the function)
+// always   = a record invariant, checked at construction and after
+//            every field assignment (a bad assignment is rolled back)
+// check    = a test block beside the code: skipped on a normal run,
+//            run by `vela test` and `vela check --checks`
+//
+// Try:  ./vela examples/109_contracts_checks.vel
+//       ./vela check --checks examples/109_contracts_checks.vel
+//       ./vela test examples/109_contracts_checks.vel
+
+withdraw(balance, amount)
+    needs amount > 0, amount <= balance
+    promises answer == balance - amount
+    ==> balance - amount;
+
+print("withdraw 30 from 100 ->", withdraw(100, 30));
+
+// A caller who breaks `needs` is blamed, and the body never runs.
+try {
+    print(withdraw(100, 0));
+} catch e {
+    print("caught:", e);
+}
+
+record Account {
+    owner: str,
+    balance: num,
+    always balance >= 0,
+    spend(amount)
+        needs amount > 0
+        promises answer == self.balance
+        ==> {
+        self.balance <- self.balance - amount;
+        -> self.balance;
+    },
+}
+
+ada := new Account{owner: "Ada", balance: 100};
+print(ada.owner, "spends 40, balance ->", ada.spend(40));
+
+// The invariant refuses a negative balance and rolls the assignment
+// back, so the account is never left broken.
+try {
+    ada.balance <- -5;
+} catch e {
+    print("caught:", e);
+}
+print("balance is still", ada.balance);
+
+// defer when done / when failed: cleanup that knows how the scope
+// ended. Plain defer always runs. Top-level defer runs too.
+defer print("top-level defer: program over");
+defer when done print("top-level defer when done: clean finish");
+
+job(should_fail) ==> {
+    defer when done print("job done: commit");
+    defer when failed print("job failed: roll back");
+    defer print("job: release the lock either way");
+    when should_fail { throw "disk full"; }
+    -> "saved";
+};
+
+print(job(false));
+try {
+    print(job(true));
+} catch e {
+    print("caught:", e);
+}
+
+// Check blocks: skipped above, run by vela test / check --checks.
+// They may sit anywhere at top level and run after the program.
+check "withdraw keeps its promises" {
+    assert withdraw(100, 30) == 70;
+    assert withdraw(50, 50) == 0;
+}
+
+check "account invariant holds" {
+    acct := new Account{owner: "Bo", balance: 10};
+    assert acct.spend(10) == 0;
+    failed <- false;
+    try {
+        acct.balance <- -1;
+    } catch {
+        failed <- true;
+    }
+    assert failed and acct.balance == 0;
+}

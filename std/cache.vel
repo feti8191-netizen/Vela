@@ -1,0 +1,161 @@
+// std/cache — a bounded least-recently-used (LRU) cache: remember
+// answers like std/memo, but with a size limit. When the cache is
+// full and a new key arrives, the key nobody has touched for the
+// longest time is forgotten to make room.
+//
+// Import:
+//   import "std/cache.vel" as Cache;
+//   pages := Cache.make(100);
+//   Cache.get_or(pages, url, () ==> fetch_page(url));
+//
+// Conventions for this module:
+//   * A cache is a plain map made by make(); put/get/get_or/clear
+//     MUTATE it in place (that is the point of a cache).
+//   * Keys are text. Values may be anything, including nil: a
+//     stored nil still counts as present for has_key and get_or.
+//   * Reading a key (get, get_or, put) makes it the most recently
+//     used, so hot keys survive and cold keys are evicted first.
+//     has_key and size are peeks: they do not change the order.
+//   * Capacity must be a whole number of at least 1. There is no
+//     expiry by time — only eviction by capacity.
+
+// make(capacity) — a fresh empty cache holding at most capacity
+// keys. Each call makes a new cache, so two caches never share state.
+// Throws: capacity is not a whole number of at least 1.
+make(capacity) ==> {
+    when type(capacity) != "num" or capacity < 1 or capacity != floor(capacity) {
+        throw "cache.make: capacity must be a whole number of at least 1, got " +
+              str(capacity);
+    }
+    -> %{"_cache_capacity": capacity, "_cache_order": [], "_cache_values": %{}};
+};
+
+_cache_check(name, c, k) ==> {
+    when not (c is map) or not has(c, "_cache_capacity")
+    or not has(c, "_cache_order") or not has(c, "_cache_values") {
+        throw "cache." + name + ": c must be a cache from cache.make, got " + type(c);
+    }
+    when not (k is str) {
+        throw "cache." + name + ": key must be text, got " + type(k);
+    }
+    -> true;
+};
+
+// Move k to the most-recently-used end of the order list.
+_cache_touch(c, k) ==> {
+    _cache_order <- c["_cache_order"];
+    _cache_at <- index_of(_cache_order, k);
+    when _cache_at >= 0 {
+        _cache_kept <- [];
+        _cache_i <- 0;
+        repeat existing in _cache_order {
+            when _cache_i != _cache_at { push(_cache_kept, existing); }
+            _cache_i <- _cache_i + 1;
+        }
+        c["_cache_order"] <- _cache_kept;
+    }
+    push(c["_cache_order"], k);
+    -> true;
+};
+
+// has_key(c, k) — true when k is stored, even if the stored value
+// is nil. A peek: it does not make k recently used.
+has_key(c, k) ==> {
+    _cache_check("has_key", c, k);
+    -> has(c["_cache_values"], k);
+};
+
+// get(c, k, fallback) — the stored value, or fallback (default nil)
+// when k is not stored. A hit makes k the most recently used; a
+// miss changes nothing. Note get alone cannot tell "stored nil"
+// from "missing"; has_key can.
+get(c, k, fallback := nil) ==> {
+    _cache_check("get", c, k);
+    when has(c["_cache_values"], k) {
+        _cache_touch(c, k);
+        -> c["_cache_values"][k];
+    }
+    -> fallback;
+};
+
+// put(c, k, v) — store v under k, replacing any old value, and make
+// k the most recently used. When storing a NEW key would exceed the
+// capacity, the least recently used key is evicted first. Mutates
+// and returns c, for chaining.
+put(c, k, v) ==> {
+    _cache_check("put", c, k);
+    _cache_values <- c["_cache_values"];
+    when not has(_cache_values, k) {
+        until len(c["_cache_order"]) < c["_cache_capacity"] {
+            _cache_oldest := c["_cache_order"][0];
+            _cache_rest <- [];
+            _cache_i <- 0;
+            repeat existing in c["_cache_order"] {
+                when _cache_i > 0 { push(_cache_rest, existing); }
+                _cache_i <- _cache_i + 1;
+            }
+            c["_cache_order"] <- _cache_rest;
+            // Rebuild without the evicted key: maps have no delete
+            // that keeps the same map, so swap in a filtered copy.
+            _cache_kept <- %{};
+            repeat key in keys(_cache_values) {
+                when key != _cache_oldest { _cache_kept[key] <- _cache_values[key]; }
+            }
+            c["_cache_values"] <- _cache_kept;
+            _cache_values <- _cache_kept;
+        }
+    }
+    _cache_values[k] <- v;
+    _cache_touch(c, k);
+    -> c;
+};
+
+// get_or(c, k, f) — the cached read: when k is stored, return it
+// without calling f (and make k most recently used); otherwise call
+// f() once, store its result under k (evicting if full), and return
+// it. If f throws, nothing is stored, so a later call retries
+// instead of caching a failure.
+// Throws: f is not a function; f itself throws.
+get_or(c, k, f) ==> {
+    _cache_check("get_or", c, k);
+    when not (f is fn) {
+        throw "cache.get_or: f must be a function, got " + type(f);
+    }
+    when has(c["_cache_values"], k) {
+        _cache_touch(c, k);
+        -> c["_cache_values"][k];
+    }
+    _cache_value := f();
+    put(c, k, _cache_value);
+    -> _cache_value;
+};
+
+// size(c) — how many keys are stored right now: size of a fresh
+// cache is 0, and it never exceeds the capacity.
+size(c) ==> {
+    when not (c is map) or not has(c, "_cache_values") {
+        throw "cache.size: c must be a cache from cache.make, got " + type(c);
+    }
+    -> len(keys(c["_cache_values"]));
+};
+
+// keys_lru(c) — the stored keys from least to most recently used:
+// the first key is the next one that would be evicted. A peek: it
+// does not change the order, and the list is a copy.
+keys_lru(c) ==> {
+    when not (c is map) or not has(c, "_cache_order") {
+        throw "cache.keys_lru: c must be a cache from cache.make, got " + type(c);
+    }
+    -> [...c["_cache_order"]];
+};
+
+// clear(c) — forget every key, keeping the capacity. Mutates and
+// returns c.
+clear(c) ==> {
+    when not (c is map) or not has(c, "_cache_values") {
+        throw "cache.clear: c must be a cache from cache.make, got " + type(c);
+    }
+    c["_cache_order"] <- [];
+    c["_cache_values"] <- %{};
+    -> c;
+};

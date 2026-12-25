@@ -149,7 +149,7 @@ These write `.bmp` files into the current directory.
 | [92_ai_tiny_gpt.vel](92_ai_tiny_gpt.vel) | Tiny GPT (attention/transformer) learns and generates text |
 | [93_ai_training_tools.vel](93_ai_training_tools.vel) | Stratified split, loader, scheduler, clipping, metrics, freeze, transform |
 
-## Tools and exact numbers (94–107)
+## Tools and exact numbers (94–110)
 
 | File | Shows |
 |------|-------|
@@ -167,3 +167,6 @@ These write `.bmp` files into the current directory.
 | [105_literals_and_imports.vel](105_literals_and_imports.vel) | Raw strings, hex/binary literals, short std imports |
 | [106_everyday_std.vel](106_everyday_std.vel) | Everyday std: money, duration, validate, geo, template, diff, glob, unicode |
 | [107_set_snapshots.vel](107_set_snapshots.vel) | Sets hold snapshots of members; mixed plain/bigint division never truncates silently |
+| [108_match_traits_plus.vel](108_match_traits_plus.vel) | Exhaustive enum/bool match, or/range patterns, trait default methods, same-record Plus |
+| [109_contracts_checks.vel](109_contracts_checks.vel) | Contracts (`needs`/`promises`/`answer`), record `always` invariants, `defer when done/failed`, `check` blocks |
+| [110_defaults_spread_format_peek.vel](110_defaults_spread_format_peek.vel) | Destructuring defaults (absent fires, present nil stays), map spread with later-wins, interpolation format specs exact for decimal/bigint, `peek` debug prints |
