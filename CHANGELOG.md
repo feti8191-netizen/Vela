@@ -4,9 +4,84 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## v1.7.0 — 2026-12-26
+
+- **borrow callbacks + shapes + int32** (example 127): `fn(*int, *int):
+  int32` callback parameters proven against libc `qsort`; `shape { ... }`
+  structs by value (<=16 bytes) proven against `div`/`ldiv`/`cabs`;
+  `arr<int>`/`arr<int32>`/`arr<num>` copy-in/copy-back parameters;
+  `int32` range-checked everywhere. Callback errors are latched and
+  re-thrown after the C call returns; callbacks live only for the
+  duration of the borrowed call, on the calling thread.
+- **Fixed std/parallel hang** with default workers: the parent could
+  reap a worker before its pipes hit EOF and then wait forever (and
+  `timeout_ms` could not rescue it). Reaped workers are now drained
+  and closed; regression stress runs the default map 20 times.
+- **Program arguments are never hijacked**: once the program file is
+  named, every following argument belongs to the program
+  (`vela prog.vel --help` passes `--help` to `args()`); interpreter
+  flags count only before the file or before `--`.
+- **SQLite type fidelity**: bigint binds as exact int64 (no silent
+  TEXT in untyped columns), bytes bind/read as BLOB, bool as 1/0;
+  bigint past int64, decimal, and NaN/inf parameters are named errors
+  instead of silent TEXT/NULL rounding.
+- **Missing module members error**: `Heap.make` throws naming the
+  module and suggesting `make_heap`; `Heap?.make` still answers nil
+  and plain maps still answer nil for missing keys.
+- **Annotation guards**: `arr<num>`/`map<str, num>`/`set<str>` (and
+  nested forms) now guard later mutation — push, index/field/slice
+  assignment, `set_add`, through aliases and parameters — not only
+  the value present at binding.
+- **VM/no-vm error agreement**: `a := [0]; a <- a + a;` reports the
+  operator error on both engines.
+- **Source hygiene**: invalid UTF-8 anywhere in source (strings and
+  comments included) is a clean named error; absurd nesting reports
+  "nested too deeply" with a truncated source line; regex `\w`/`\W`
+  are Unicode (letters, marks, numbers, connector punctuation).
+  Regex `\d`/`\s` remain ASCII.
+- **`vela check` contract intervals**: relational needs
+  (`amount <= balance`), `in (a through b)` ranges, named-argument
+  and default call sites, linear return forms
+  (`answer == balance - amount`), interprocedural promise intervals,
+  record `always` contradictions — with invalidation after branches,
+  loops, calls, and assignment expressions so sound code stays
+  silent (examples warn only where they deliberately break a clause).
+- **Package coherence** (audit S2): `pkg add <name> <local-path>` now
+  installs into `packages/<name>` like every other form, so
+  `import "<name>"`, `remove`, `update`, `list` and `audit` all see
+  it; registry/git adds record the direct dependency in `vela.toml`;
+  publish writes registry-relative artifact paths (a registry works
+  from any cwd) and never packs `packages/`/the registry itself;
+  `pkg list` lists dependencies instead of dumping `vela.toml`;
+  `pkg audit` verifies the installed tree against `vela.lock`/the
+  published artifact, so tampering under `packages/` fails audit.
+- **`vela check` severities + names** (audit S8): warnings
+  (unreachable arms, contract clauses) exit 0, `--strict` fails them;
+  undefined variables and `:=` redeclaration are errors, with
+  forward references from function bodies and bare imports left
+  alone. The LSP publishes the same diagnostics. Fixed a contract
+  analyzer stack overflow on `a or b` that crashed `vela check` on
+  the project's own std sources; check over std+examples is gated.
+- **Docs counts recounted** (audit S5): 83 modules, 831 public
+  functions, 122 numbered examples, version 1.7.0 everywhere
+  (README/SPEC/TUTORIAL/ROADMAP/examples index; `supervise.run_guarded`
+  and the wav/image/cron/i18n tutorial rows restored), with
+  `audit-tests/docs_check.py` in `make test` recounting from source.
+- **CLI minors** (audit S10): `--tokens -e`, per-subcommand
+  `--help` exit 0, `fmt` normalizes space before `;`,
+  `upper("ß")` is `"SS"`, `1 in 1 through 5` parses without
+  parentheses, REPL `:help`, and the web server refuses header
+  blocks over 64 KiB with 431 (body cap 16 MiB, 10 s deadline).
+- **Source split** (QA-03): see ROADMAP "Source layout" — `src/`
+  modules, move-only, full gate before/after.
+- **VM speed**: discarded assign-op results no longer copy the value
+  (string append `t += ...` / `t <- t + ...` is linear again),
+  numeric assign-op/binary fast paths run in place, and number
+  printing uses `to_chars`.
+
 ## v1.6.0 — 2026-12-26
 
-- New std modules: wav, image, cron, i18n (83 modules, 828 functions,
+- New std modules: wav, image, cron, i18n (83 modules, 831 functions,
   examples 123-126; 121 numbered examples).
 - Supervise.run_guarded: isolated worker with watchdog timeout kill
   and restart-with-backoff for hung workers.

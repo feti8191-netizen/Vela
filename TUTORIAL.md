@@ -23,7 +23,7 @@ make
 ```
 
 The build can take a minute or two and prints little while it works; that
-is normal. `./vela --version` should print `Vela 1.5.0`.
+is normal. `./vela --version` should print `Vela 1.7.0`.
 
 **How to read the examples.** Every `vela` block is a complete program.
 After it, an **Output:** block shows exactly what it prints, so you can
@@ -1665,10 +1665,10 @@ print(Lib.double(21));
 
 Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single paste-and-run block like the others.)
 
-## E2. What ships in `std/` — all 79 modules
+## E2. What ships in `std/` — all 83 modules
 
 Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. There
-are 767 public functions across the 79 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
+are 831 public functions across the 83 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
 list:
 
 | Module | Functions |
@@ -1686,13 +1686,14 @@ list:
 | `std/compress.vel` | compress, decompress, is_compressed |
 | `std/convert.vel` | to_bool, to_int, to_num, to_str |
 | `std/counter.vel` | empty, get_count, inc, most_common, total |
+| `std/cron.vel` | describe, is_valid, matches, next_after, next_n, parse |
 | `std/csv.vel` | parse, parse_rows, read, read_rows, stringify, stringify_rows, write, write_rows |
 | `std/date.vel` | add_days, add_months, day_of_year, days_in_month, diff_days, format, from_epoch, is_leap, iso, now_parts, parse_iso, to_epoch, today, weekday |
 | `std/deque.vel` | clear, empty, from_list, get, is_empty, peek_back, peek_front, pop_back, pop_front, push_back, push_front, rotate, set, size, to_list |
 | `std/diff.vel` | apply, lines, show |
 | `std/duration.vel` | add, compare, days, format, hours, minutes, parse, seconds, sub, times, total_hours, total_minutes, total_seconds, weeks |
 | `std/each.vel` | flat_map, keep, map_by, scan, sum_by, take_while, tally_by |
-| `std/encode.vel` | escape_html, from_base64, from_hex, from_json, to_base64, to_hex, to_json, unescape_html |
+| `std/encode.vel` | base64_to_bytes, escape_html, from_base64, from_hex, from_json, hex_to_bytes, to_base64, to_hex, to_json, unescape_html |
 | `std/env.vel` | argv, get, platform_name, set, working_dir |
 | `std/find.vel` | find_first, find_first_or, includes, index_of |
 | `std/fmt.vel` | bracket, map_line, num_pad, repeat_str |
@@ -1706,6 +1707,8 @@ list:
 | `std/hash.vel` | hmac_sha256, matches, pbkdf2_sha256, random_bytes, sha256, sha256_file, token, uuid |
 | `std/heap.vel` | clear, drain, from_list, is_empty, make_heap, make_max, make_min, peek_h, peek_priority, pop_h, push_h, size, to_list |
 | `std/http.vel` | download, get, get_json, post, post_json, request |
+| `std/i18n.vel` | catalog, direction, format_number, format_percent, has_translation, language_of, list_format, locales, ordinal, plural_category, translate |
+| `std/image.vel` | average_color, blur, brightness, contrast, crop, flip_h, flip_v, from_rows, get, grayscale, histogram, invert, make, parse, read, resize, rotate90, set, threshold, to_bmp, to_pgm, to_ppm, to_rows, write |
 | `std/ini.vel` | get, get_bool, get_num, has_key, has_section, parse, sections, stringify |
 | `std/io.vel` | append, exists, list, read, remove, write |
 | `std/iter.vel` | enumerate_list, filter_map, fold, foreach |
@@ -1736,7 +1739,7 @@ list:
 | `std/store.vel` | all, clear, close, delete, flush, get, has, keys, open, path, put, size |
 | `std/str.vel` | chars_of, contains_str, ends, is_blank, join_with, lower, pad, pad_end, replace_all, starts, strip, upper |
 | `std/stream.vel` | count_from, cycle, drop, each, enumerate, filter, fold, from_list, make, map, take, to_list, zip |
-| `std/supervise.vel` | child, run, watch |
+| `std/supervise.vel` | child, run, run_guarded, watch |
 | `std/table.vel` | col, nrows, where_eq |
 | `std/task.vel` | channel, done, pending, recv, result, run, send, spawn, yield |
 | `std/template.vel` | names, render |
@@ -1750,6 +1753,7 @@ list:
 | `std/url.vel` | build, decode_component, encode_component, parse, query_map, query_text |
 | `std/util.vel` | coalesce, default, identity, repeat_val |
 | `std/validate.vel` | card, email, phone, url |
+| `std/wav.vel` | channel, concat, duration, frames, gain, info, make, mix, mono, normalize, parse, peak, read, reverse, rms, silence, slice, to_bytes, tone, write |
 | `std/web.vel` | body_json, escape, fill, form, json, links, not_found, query, redirect, reply, site, text_of, title |
 | `std/yaml.vel` | parse, stringify |
 
@@ -1851,7 +1855,7 @@ them from the repo root (so `std/...` imports resolve):
 
 ```bash
 ./vela audit-tests/audit_suite.vel            # regression checks in numbered sections
-./vela audit-tests/std_all.vel                # behaviour checks, all 79 std modules
+./vela audit-tests/std_all.vel                # behaviour checks, all 83 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
@@ -2629,7 +2633,12 @@ These are always available without `import`. This is the complete list; the sign
 `print`, `say`, `eprint`, `readline`, `ask`, `exit`, `args`, `platform`, `cwd`, `chdir`, `sleep`, `now`, `getenv`, `setenv`, `run`, `cpu_time`, `mem_usage`, `stack_trace`, `call_depth`, `set_max_depth`
 
 - `ask("prompt")` / `readline("prompt")` → the typed line as a string, or `nil` at end of input (A6).
-- `args()` → list of command-line arguments after the file name (`./vela prog.vel -- hello` gives `["hello"]`).
+- `args()` → list of command-line arguments after the file name. Once
+  the file is named, everything after it is yours — even flags:
+  `./vela prog.vel --help` gives `["--help"]`, it does not print the
+  interpreter's help. Interpreter flags go before the file
+  (`./vela --no-vm prog.vel`), or use `--` before the file
+  (`./vela -- prog.vel --help`).
 - `exit()` ends the program; `sleep(seconds)` pauses; `now()` is the current time in **milliseconds** since the epoch. For seconds, import `std/time.vel` and call `now_sec()` (E2).
 
 ### Types and conversion
@@ -2849,7 +2858,7 @@ Then, in order if you can:
 1. **Bindings** — Re-read Part A until `:=` / `<-` feels natural. Write five lines that only use names and `print`.
 2. **Decisions and loops** — Redo the Part B exercises without looking at the solutions.
 3. **Functions** — Write `double` and `sum_list` from memory, then a closure of your own.
-4. **Examples folder** — Run the numbered files in `examples/` in order (01–65, then art 70–80, AI 81–93, then 94–122; no 66–69, no 112), from the repo root. Each one is a short, runnable demo of a feature from this tutorial.
+4. **Examples folder** — Run the numbered files in `examples/` in order (01–65, then art 70–80, AI 81–93, then 94–127; no 66–69, no 112), from the repo root. Each one is a short, runnable demo of a feature from this tutorial.
 5. **Audit** — Run `examples/45_full_language_audit.vel` to see the language check itself.
 6. **Art** — Change colors and sizes in `examples/70_art_hello.vel` … `80_art_clean_style.vel` and open the BMP files.
 7. **Tests** — Import `std/check.vel` and `assert_eq` your own functions (E2).
@@ -3109,6 +3118,45 @@ scoped.
 
 ---
 
+# Part L2 — Borrowing C that calls you back (v1.7.0)
+
+`borrow` (example 114) calls native libraries through signatures you
+write. Since v1.7.0 a signature can also describe a **callback** — C
+calling your Vela function — and a **shape**, a C struct passed by
+value. The classic pair is libc `qsort` and `div` (example 127):
+
+```vela
+borrow "c" as C {
+    qsort(base: arr<int>, count: int, size: int,
+          compare: fn(*int, *int): int32): void;
+    div(numer: int32, denom: int32): shape { quot: int32, rem: int32 };
+}
+nums <- [5, 2, 9, 1];
+C.qsort(nums, len(nums), 8, (a, b) ==> a - b);
+print(nums);            // [1, 2, 5, 9]
+print(C.div(17, 5));    // %{"quot": 3, "rem": 2}
+```
+
+- `arr<int>` is copied into C and copied back out, so `qsort`'s
+  writes land in your list.
+- `fn(*int, *int): int32` means C passes addresses of ints; your
+  function receives the values and answers a C `int`.
+- `int32` is C `int`, range-checked: `3000000000` is an error, never
+  a silent wrap. `int` stays the 64-bit integer.
+- A `shape` is at most 16 bytes of `num`/`int`/`int32` fields, passed
+  and answered as an ordinary map. Missing or extra fields throw.
+- If your callback throws, the error is kept and re-thrown to you
+  after the C call returns — C frames cannot unwind. A callback only
+  lives during the borrowed call, on the calling thread.
+
+Two smaller v1.7.0 promises worth knowing: a rich annotation guards
+later mutation (`scores: arr<num> := [10]; push(scores, "x");`
+throws), and reading a member a module does not export throws with a
+did-you-mean (`Heap.make` suggests `make_heap`) — write `Heap?.make`
+when you mean "nil if absent". Regex `\w` is Unicode now, and
+`vela check` reasons about contract intervals (relational `needs`,
+named arguments, defaults) without warning on sound code.
+
 # Part M — Related files
 
 | File | Role |
@@ -3118,7 +3166,7 @@ scoped.
 | `explain.md` | Narrative language notes |
 | `SPEC.md` | Working behavior specification |
 | `ROADMAP.md` | What is done vs later |
-| `examples/` | Runnable programs (01–65, art 70–80, AI 81–93, 94–122, plus `utils_mod.vel`) |
-| `std/` | The 46 standard modules (E2) |
+| `examples/` | Runnable programs (01–65, art 70–80, AI 81–93, 94–127, plus `utils_mod.vel`) |
+| `std/` | The 83 standard modules (E2) |
 
 Vela is large; you do not need every builtin on day one. Master **names, control flow, functions, collections, and errors** first — then art and `std/` become tools on top of the same rules.

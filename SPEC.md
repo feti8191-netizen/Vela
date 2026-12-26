@@ -2,10 +2,11 @@
 
 Vela is an **interpreted**, dynamically typed language with its own syntax.
 This document is the topical reference for the language as implemented by
-`vela.cpp` (version `Vela 1.5.0`): lexical structure, values, bindings,
+`vela.cpp` + `src/*.hpp` section modules (version `Vela 1.7.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
-the 192 built-in functions, the 58-module standard library, and known
+the 262 built-in functions (plus the PI/E/TAU/INF constants), the
+83-module standard library (831 public functions), and known
 limits.
 
 Where implementation and this SPEC disagree, that is a bug in one of them.
@@ -22,9 +23,14 @@ exact Vela syntax; a trailing comment shows the printed result where useful.
 ### 1.1 Source text
 
 - Programs are UTF-8 text, evaluated eagerly, top to bottom. There is no
-  compile step and no `vela build`.
+  compile step for running a program (`vela build` packages a standalone
+  app around the interpreter; it does not compile to native code).
+  Invalid UTF-8 anywhere in the source
+  — string literals and comments included — is a syntax error naming
+  the line and byte; write a raw byte value as `bytes"\xff"`, never as
+  the byte itself inside a string.
 - Newlines are not significant (except inside comments and string literals).
-- A UTF-8 byte-order mark at the start of a file is a parse error.
+- A UTF-8 byte-order mark at the start of a file is accepted and skipped.
 
 ### 1.2 Comments
 
@@ -320,9 +326,14 @@ count += 10;   // compound assignment, §4.3
 ### 3.3 Type annotations
 
 `x: num := 5;` and `x: num <- 5;` are checked **once, at binding time
-only**: after `z: num <- 5;`, the later `z <- "s";` is legal (and
-mutating a checked list afterwards, `push(scores, "x")`, is not
-rechecked either). Parameter and return annotations (§6.1) and record
+only**: after `z: num <- 5;`, the later `z <- "s";` is legal. Rich
+collection annotations go further: the guard travels with the
+collection itself, so `scores: arr<num> := [10]; push(scores, "x");`
+throws, as do index, field, and slice assignment and `set_add` with a
+wrong-typed value — through aliases and function parameters too, and
+nested collections (`arr<arr<num>>`) guard their elements. Rebinding a
+name to a wholly new collection is a new binding: annotate it again if
+the promise should continue. Parameter and return annotations (§6.1) and record
 fields (§8.1) are checked at call, return, and construction/assignment
 respectively. A `map` annotation rejects sets and vice versa. An
 unknown annotation name is not rejected up front; it fails as a
@@ -730,8 +741,15 @@ conditions. Each condition must answer `true` or `false`.
   ranges (`x > 5, x < 3`), a return/expression body that cannot
   satisfy `promises` given the `needs` ranges, or a call site whose
   constant/range-known arguments provably break the callee's `needs`.
-  Anything not decidable that way is left to the runtime checks —
-  the static pass never guesses.
+  The reasoning covers relational clauses (`amount <= balance`),
+  `x in (1 through 5)` ranges, named arguments and parameter defaults
+  at call sites, linear return forms (`answer == balance - amount`
+  checked against the returned expression), promise intervals of
+  called functions, and contradictory record `always` clauses.
+  Intervals expire after branches, loops, unknown calls, and
+  assignment expressions that may have changed a name, so sound code
+  stays silent. Anything not decidable that way is left to the runtime
+  checks — the static pass never guesses.
 
 #### Effects: `touches files, net`
 
@@ -1237,6 +1255,12 @@ import { head, tail } from "std/list.vel"; // selective; missing export throws
   importer's locals are not. There is no export keyword; every top-level
   name except `_`-prefixed ones is exported (`_`-names are private to
   their module in namespace, selective, and bare imports alike).
+- Reading a member a module does not export is an error naming the
+  module and member, with a did-you-mean suggestion when a close public
+  name exists (`Heap.make` suggests `make_heap`); `_`-private names
+  error the same way. `Heap?.make` answers `nil` and `has(Heap, "make")`
+  answers `false` for code that probes. Plain maps still answer `nil`
+  for a missing key — only module namespaces are strict.
 - Plain `import "path";` injects exports into the current scope as
   immutable names, silently overwriting existing names (importing std/list
   overwrites a user's `head`). `import "path" as Name;` binds a plain
@@ -1269,12 +1293,25 @@ type; the return type defaults to `void`. At most 8 parameters.
 | `str` | in: NUL-terminated `const char*` copy (a Vela string holding a NUL throws — declare `bytes`); out: `char*` copied up to its NUL |
 | `bytes` | in: `const unsigned char*` to the buffer plus a trailing NUL (pass `len(data)` as an `int` parameter when C needs the length); out: `unsigned char*` copied up to its NUL |
 | `void` | return only; the call answers `nil` |
+| `int32` | C `int` (signed 32-bit), range-checked on the way in and out — a value outside -2147483648..2147483647 throws instead of wrapping |
+| `arr<int>` / `arr<int32>` / `arr<num>` | parameter only: copied into a C array before the call and copied back after, so a C function that writes through the pointer (like `qsort`) updates your list |
+| `shape { quot: int32, rem: int32 }` | a C struct by value, fields `num`/`int`/`int32`, at most 16 bytes; passed as a Vela map, answered as a map. Missing, extra, or wrong-typed fields throw by name |
+| `fn(*int, *int): int32` | a callback: C calls your Vela function during the borrowed call. `*int`/`*int32`/`*num` mean C passes an address and your function receives the value (the `qsort` compare shape); plain `num`/`int`/`int32`/`str`/`bytes` parameters and `num`/`int`/`int32`/`void` returns also work. At most 4 callback parameters |
 
 There is no pointer type in Vela: no address can be named, stored, or
 done arithmetic on, and a returned `str`/`bytes` is a copy — the C side
 keeps ownership and Vela never frees a borrowed pointer (a null return
-throws plainly). No variadic functions, structs by value, callbacks, or
-out-parameters. Arguments are checked against the signature before the
+throws plainly). No variadic functions and no out-parameters beyond the
+`arr<...>` copy-back. A callback lives only for the duration of the
+borrowed call, on the calling thread: if C stores it and calls later,
+or calls from another thread, it answers a default (0) instead of
+running Vela code on a dead frame. If your callback throws, the error
+cannot unwind through C, so it is kept and re-thrown to you once the
+borrowed call returns; later callback invocations in that call answer
+0 without running your code. Shapes over 16 bytes, text/bytes/list/
+nested-shape fields, and text/bytes callback returns are named errors,
+not silent misreads. Mixed integer/`num` two-slot shapes need the
+x86-64 register rules; elsewhere they throw a named platform limit. Arguments are checked against the signature before the
 call (wrong count/type throws naming the signature); named arguments
 work by parameter name. A missing library throws listing every name
 tried; a missing function throws naming it. The library stays loaded
@@ -1386,8 +1423,11 @@ Full signatures are in §13.9.
 ./vela                      REPL
 ./vela file.vel [args...]   run a program; args() returns the args
 ./vela file.vel -- args     args after -- may start with '-'
-./vela check file.vel       parse + match diagnostics + static contract
-                            warnings (§6.6), do not run
+./vela check file.vel       static diagnostics, do not run: undefined
+                            variables, := redeclaration and non-exhaustive
+                            matches are errors (exit 1); unreachable arms
+                            and contract warnings (§6.6) exit 0
+./vela check --strict file.vel  warnings fail too (exit 1)
 ./vela check --checks file.vel  run the file, then its check blocks (§5.4)
 ./vela test [dir|file.vel]  run *_test.vel / test_*.vel files and .vel
                             files with top-level check blocks, checks on
@@ -1395,22 +1435,28 @@ Full signatures are in §13.9.
 ./vela --vm file.vel        bytecode VM on (the default; §12.3)
 ./vela --no-vm file.vel     tree-walk only (VELA_VM=0 does the same)
 ./vela --vm-stats file.vel  print VM compile/fallback counts after running
-./vela --version            (also -V) prints "Vela 1.5.0"
+./vela --version            (also -V) prints "Vela 1.7.0"
 ./vela --help               (also -h)
 ```
 
-Without `--`, a `-x` argument after the file is still passed to `args()`,
-but before the file it is an unknown-option error. Exit codes: 0 on
+Once the program file is named, **every** following argument belongs
+to the program — `vela prog.vel --help --version --no-vm` passes all
+three to `args()`; interpreter flags count only before the file, or
+before a `--` that names the file next (`vela -- prog.vel --help`).
+Before the file, an unknown `-x` option is an error. Exit codes: 0 on
 success, 1 on any parse/runtime/thrown error, unknown option, or missing
-file, or the code given to `exit(n)`. Errors go to stderr. There is no
-build/compile command.
+file, or the code given to `exit(n)`. Errors go to stderr.
+`vela build app.vel --name MyApp` packages a standalone app (the
+interpreter plus the bundled program; not native compilation).
+Every subcommand accepts `--help` (stdout, exit 0), and
+`vela --tokens -e "code"` dumps tokens for a command-line program.
 
 ### 12.2 REPL
 
 `./vela` with no file starts a REPL with a persistent interpreter:
 bindings survive across lines, multi-line input continues while braces are
 unbalanced or a string is open, the trailing `;` is optional, and
-expression results are echoed when non-`nil`. Commands: `.help`, `.vars`
+expression results are echoed when non-`nil`. Commands: `.help` (also `:help`), `.vars`
 (hides natives, constants, and `__` names), `.type <expr>`,
 `.load <file>`, `.clear`, and `exit`/`quit`.
 
@@ -1564,7 +1610,10 @@ All indexes/lengths are in characters (§2.3).
 | `utc_offset_min()` / `is_terminal()` | Local UTC offset minutes; stdout is a terminal |
 
 Regex matches by Unicode code point; positions are character positions. Supported: literals,
-`.`, `^`, `$`, classes, `\d\w\s` (and negations), groups `(...)`,
+`.`, `^`, `$`, classes, `\d\w\s` (and negations), groups `(...)`.
+`\w`/`\W` are Unicode word characters (letters, marks, numbers, and
+connector punctuation, so `café` and `中文abc` are words); `\d` and
+`\s` are ASCII-only.
 `(?:...)`, alternation, `* + ? {m,n}` with lazy forms. Backreferences
 and lookaround are rejected with a clear error — they are what makes
 backtracking engines hang.
@@ -1737,7 +1786,7 @@ beside each group; signatures may change with the wrapper.
 | `archive_zip archive_list archive_read archive_extract gzip_bytes gunzip_bytes` | `std/archive.vel` |
 | `parallel_together` | `std/parallel.vel` |
 
-## 14. Standard library (83 modules, 828 public functions)
+## 14. Standard library (83 modules, 831 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`, or by
@@ -1777,7 +1826,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 828 exported names are exactly the public functions.
+leaked). The 831 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
@@ -1846,7 +1895,7 @@ leaked). The 828 exported names are exactly the public functions.
 | `std/store.vel` | `open get put has delete keys all size flush close clear path` | Embedded key/value document store in one JSON file |
 | `std/task.vel` | `spawn run done result yield channel send recv pending` | Cooperative tasks + bounded channels; one task runs at a time |
 | `std/net.vel` | `lookup listen accept connect send send_line recv recv_line ready close port peer udp_open udp_send udp_recv websocket ws_send ws_send_binary ws_recv serve` | TCP client/server, UDP, DNS lookup, websocket client (`ws://`/`wss://`, certificate verified, fragments joined, pings answered); explicit millisecond timeouts, `nil` for clean close / nobody-there, throws on timeout |
-| `std/supervise.vel` | `child run watch` | Restart failing work with doubling backoff and `max_restarts`; `watch` runs children as tasks, `one_for_one` (default) or `one_for_all` |
+| `std/supervise.vel` | `child run run_guarded watch` | Restart failing work with doubling backoff and `max_restarts`; `watch` runs children as tasks, `one_for_one` (default) or `one_for_all` |
 | `std/money.vel` | `of zero amount currency add sub times compare is_money is_zero round format` | Exact decimal money; mixing currencies throws |
 | `std/duration.vel` | `parse format add sub times compare seconds minutes hours days weeks total_seconds total_minutes total_hours` | Durations like `1h30m` |
 | `std/validate.vel` | `email phone url card` | Shape checks returning `%{ok, reason}` (not proof of existence) |
@@ -1923,7 +1972,17 @@ character and truncate fractional widths, §13.4.)
   archive reader. `vela pkg audit [registry-dir]` re-checks index
   names/versions/duplicates, artifact hashes, zip safety, the
   `vela.toml` inside each zip, and this project's `vela.lock`
-  against `packages/`; any problem exits 1. This local folder is
+  against `packages/`; any problem exits 1. The artifact path in
+  `index.txt` is registry-relative (`artifacts/<name>-<version>.zip`),
+  so a registry works from any working directory. Every add form —
+  local path, registry constraint, git/archive URL — installs into
+  `packages/<name>`, records the direct dependency in `vela.toml`
+  `[dependencies]`, and records the exact source in `vela.lock`
+  (local installs record a hash of the installed tree), so
+  `import "<name>"` (entry point `<name>.vel`, else `main.vel`),
+  `pkg list`, `pkg update`, `pkg remove` and `pkg audit` all see the
+  same package; audit fails if a file under `packages/` was modified
+  after install. This local folder is
   the whole registry protocol — a hosted registry would serve the
   same index and artifacts; none exists yet and none is faked.
 
@@ -1965,7 +2024,7 @@ binary numbers (underscores may separate digits: `0xFF_FF`,
 `std/money.vel` beside the program, in the working directory, or
 beside the executable. Path imports keep working unchanged.
 
-**Everyday std modules** (83 modules, 828 public functions):
+**Everyday std modules** (83 modules, 831 public functions):
 `money` (exact decimal amount + currency; mixing currencies
 throws, plain fractional amounts are refused), `duration`
 (`parse("1h30m")`, arithmetic, `format`), `validate`
@@ -1988,6 +2047,7 @@ the broken behaviour.
 | Limit | Value / behaviour |
 |-------|-------------------|
 | Call depth | 2000 user-function frames by default; `set_max_depth(n)` sets it, clamped to ≥ 8, fractions truncated; natives don't count, callbacks do; exceeding it is a catchable runtime error (§6.5) |
+| Web server (`http_serve`) | Header block ≤ 64 KiB (431 past it), request body ≤ 16 MiB (413), one 10 s deadline per request (408), at most 128 concurrent clients, `Connection: close` on every response; chunked request bodies are refused with 501 |
 | Parser nesting | Extremely deep nesting (thousands of parentheses/brackets/blocks) is a clean parse error ("code is nested too deeply"), never a crash; exact thresholds are implementation detail |
 | Value nesting | Printing and `==`/`!=` are iterative with no depth limit (100000-deep values work; cyclic values print with `[...]` / `%{...}` and compare by shape) |
 | JSON depth | `json_stringify`/`json_parse` reject nesting deeper than 200 (this is also how cycles surface) |

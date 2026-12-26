@@ -1,10 +1,13 @@
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O3 -Wall -Wextra -pedantic -pthread
 TARGET = vela
+# QA-03: the interpreter lives in logical section modules under src/,
+# included by vela.cpp in dependency order (unity build, move-only).
+SOURCES = vela.cpp $(wildcard src/*.hpp)
 
 all: $(TARGET)
 
-$(TARGET): vela.cpp
+$(TARGET): $(SOURCES)
 	$(CXX) $(CXXFLAGS) -o $(TARGET) vela.cpp
 
 # QA-04: one command runs the regression gate from a clean build:
@@ -24,12 +27,14 @@ test: $(TARGET)
 	./vela audit-tests/scenarios_round3.vel
 	./vela audit-tests/scenarios_round4.vel
 	./vela audit-tests/scenarios_bytes_ffi.vel
+	./vela audit-tests/scenarios_round5.vel
 	./vela audit-tests/scenarios_net.vel
 	sh audit-tests/tools_test.sh
 	sh audit-tests/vm_test.sh
+	python3 audit-tests/docs_check.py
 	./vela fmt --check std/*.vel examples/*.vel projects/*/*.vel
 
-asan: vela.cpp
+asan: $(SOURCES)
 	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -pedantic -fsanitize=address,undefined -o vela-asan vela.cpp
 
 clean:
@@ -37,7 +42,7 @@ clean:
 
 # Windows cross-compile (needs mingw-w64; POSIX process/socket shims
 # are the remaining porting work — see ROADMAP item 11).
-windows: vela.cpp
+windows: $(SOURCES)
 	x86_64-w64-mingw32-g++ -std=c++17 -O3 -Wall -Wextra -static -o vela.exe vela.cpp -lws2_32
 
 .PHONY: all test asan clean windows

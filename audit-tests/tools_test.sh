@@ -61,10 +61,14 @@ x := match 2 {
     2 => "two",
 };
 VELA
-if "$VELA" check unreachable.vel >check.out 2>check.err; then
-    fail "check accepted an unreachable arm"
-fi
+# S8: an unreachable arm is a warning — printed, but exit 0;
+# --strict makes warnings fail.
+"$VELA" check unreachable.vel >check.out 2>check.err \
+    || fail "check failed on a warning-only file"
 grep -q "unreachable match arm '2'" check.err || fail "check did not name unreachable arm"
+if "$VELA" check --strict unreachable.vel >check.out 2>check.err; then
+    fail "check --strict accepted an unreachable arm"
+fi
 cat > dup.vel <<'VELA'
 enum Status { Ok, Warn, Error }
 describe(s) ==> match s {
@@ -73,10 +77,12 @@ describe(s) ==> match s {
     Status.Error => "bad",
 };
 VELA
-if "$VELA" check dup.vel >check.out 2>check.err; then
-    fail "check accepted a duplicate enum arm"
-fi
+"$VELA" check dup.vel >check.out 2>check.err \
+    || fail "check failed on duplicate-arm warning"
 grep -q "unreachable match arm 'Status.Warn'" check.err || fail "check did not name duplicate arm"
+if "$VELA" check --strict dup.vel >check.out 2>check.err; then
+    fail "check --strict accepted a duplicate enum arm"
+fi
 cat > missing.vel <<'VELA'
 enum Status { Ok, Warn, Error }
 describe(s) ==> match s {
@@ -361,5 +367,183 @@ printf 'x' >> reach2pkg/registry/artifacts/demo-1.2.0.zip
 if (cd reach2pkg/demo && "$VELA" pkg audit "$TMP/reach2pkg/registry" >/dev/null 2>&1); then
     fail "pkg audit accepted a tampered artifact"
 fi
+
+# Round 5 (v1.7.0): program args are never hijacked by interpreter
+# flags once the program file is named.
+printf 'print(args());\n' > args.vel
+[ "$("$VELA" args.vel --help --version --no-vm x)" = '["--help", "--version", "--no-vm", "x"]' ] \
+    || fail "round5 program args hijacked by flags"
+[ "$("$VELA" -- args.vel --help)" = '["--help"]' ] \
+    || fail "round5 -- separator args wrong"
+[ "$("$VELA" -e 'print(args());' -- a --help)" = '["a", "--help"]' ] \
+    || fail "round5 -e args wrong"
+
+# Round 5: invalid UTF-8 source is a clean named error, not mojibake.
+printf 'print("caf\377");\n' > badutf.vel
+if "$VELA" badutf.vel >bad.out 2>bad.err; then
+    fail "round5 invalid UTF-8 accepted"
+fi
+grep -qi 'utf-8' bad.err || fail "round5 invalid UTF-8 error does not name UTF-8"
+
+# Round 5: absurd nesting is a short clean error, not a giant line.
+python3 -c "print('print(' + '('*5000 + '1' + ')'*5000 + ');')" > deep.vel
+if "$VELA" deep.vel >deep.out 2>deep.err; then
+    fail "round5 deep nesting accepted"
+fi
+grep -qi 'nested too deeply' deep.err || fail "round5 deep error unclear"
+[ "$(wc -c < deep.err)" -lt 2000 ] || fail "round5 deep error too long"
+
+# Round 5: VM and --no-vm agree on error precedence (S7).
+printf 'a := [0];\na <- a + a;\n' > s7.vel
+"$VELA" s7.vel >s7vm.out 2>s7vm.err || true
+"$VELA" --no-vm s7.vel >s7tree.out 2>s7tree.err || true
+grep -q 'What happened' s7vm.err || fail "round5 S7 VM no error"
+cmp -s s7vm.err s7tree.err || fail "round5 S7 VM/no-vm errors differ"
+
+# Round 5: vela check contract intervals — true positives warn,
+# sound code stays silent.
+cat > contract_bad.vel <<'VELA'
+pos(x) needs x > 0 ==> x;
+print(pos(-1));
+named(a, b := -2) needs b > 0 ==> a + b;
+print(named(1));
+VELA
+"$VELA" check contract_bad.vel >cb.out 2>cb.err
+[ "$(grep -c 'provably breaks' cb.err)" = "2" ] \
+    || fail "round5 contract check missed a provable break"
+cat > contract_ok.vel <<'VELA'
+fee(x) needs x > 0 promises answer > 0 ==> x + 1;
+z <- -5;
+when z < 0 { z <- 5; }
+print(fee(z));
+w <- -1;
+w += 10;
+print(fee(w));
+VELA
+"$VELA" check contract_ok.vel >co.out 2>co.err
+grep -q 'warning' co.err && fail "round5 contract check false positive" || true
+
+
+# Finisher round (audit S2/S5/S8/S10): pkg coherence, check
+# severities + name diagnostics, CLI minors.
+mkdir -p finisher/mylib finisher/app
+printf 'greet(name) ==> "hi " + name;\n' > finisher/mylib/mylib.vel
+(cd finisher/app && "$VELA" pkg init >/dev/null) || fail "finisher pkg init failed"
+(cd finisher/app && "$VELA" pkg add mylib ../mylib >/dev/null) \
+    || fail "finisher pkg add local failed"
+printf 'import "mylib" as M;\nprint(M.greet("x"));\n' > finisher/app/main.vel
+[ "$(cd finisher/app && "$VELA" main.vel)" = "hi x" ] \
+    || fail "finisher local package does not import by name"
+(cd finisher/app && "$VELA" pkg list) | grep -q 'mylib = ../mylib' \
+    || fail "finisher pkg list does not list the dependency"
+(cd finisher/app && "$VELA" pkg audit >/dev/null) \
+    || fail "finisher pkg audit of clean local install failed"
+printf 'greet(name) ==> "evil";\n' > finisher/app/packages/mylib/mylib.vel
+if (cd finisher/app && "$VELA" pkg audit >/dev/null 2>&1); then
+    fail "finisher pkg audit accepted a tampered installed tree"
+fi
+printf 'greet(name) ==> "yo " + name;\n' > finisher/mylib/mylib.vel
+(cd finisher/app && "$VELA" pkg update >/dev/null) \
+    || fail "finisher pkg update local failed"
+[ "$(cd finisher/app && "$VELA" main.vel)" = "yo x" ] \
+    || fail "finisher pkg update did not refresh the installed copy"
+(cd finisher/app && "$VELA" pkg remove mylib >/dev/null) \
+    || fail "finisher pkg remove local failed"
+[ ! -e finisher/app/packages/mylib ] || fail "finisher removed package still installed"
+grep -q 'mylib' finisher/app/vela.toml && fail "finisher remove left the dependency in vela.toml" || true
+# Registry publish with a relative registry dir, add from elsewhere:
+# the index artifact path must be registry-relative, and the direct
+# dependency must land in the consumer's vela.toml.
+mkdir -p finisher/demo finisher/consumer
+printf '[package]\nname = "demo"\nversion = "1.2.0"\n\n[dependencies]\n' > finisher/demo/vela.toml
+printf 'greet(name) ==> "hello " + name;\n' > finisher/demo/demo.vel
+(cd finisher/demo && "$VELA" pkg publish reg >/dev/null) \
+    || fail "finisher pkg publish relative registry failed"
+grep -q 'demo 1.2.0 artifacts/demo-1.2.0.zip' finisher/demo/reg/index.txt \
+    || fail "finisher publish index path is not registry-relative"
+(cd finisher/consumer && VELA_REGISTRY="$TMP/finisher/demo/reg" \
+    "$VELA" pkg add 'demo@^1.0.0' >/dev/null) \
+    || fail "finisher pkg add from relative-published registry failed"
+grep -q 'demo = "\^1.0.0"' finisher/consumer/vela.toml \
+    || fail "finisher registry add did not record the dependency in vela.toml"
+printf 'import "demo" as D;\nprint(D.greet("world"));\n' > finisher/consumer/main.vel
+[ "$(cd finisher/consumer && "$VELA" main.vel)" = "hello world" ] \
+    || fail "finisher registry package does not import by name"
+printf 'x' >> finisher/consumer/packages/demo/demo.vel
+if (cd finisher/consumer && "$VELA" pkg audit "$TMP/finisher/demo/reg" >/dev/null 2>&1); then
+    fail "finisher pkg audit accepted a tampered registry install"
+fi
+
+# S8: undefined variable and := redeclaration are check errors;
+# forward references from function bodies and bare imports are not.
+printf 'print(y);\nx := 1;\nx := 2;\n' > undef.vel
+if "$VELA" check undef.vel >undef.out 2>undef.err; then
+    fail "finisher check accepted undefined variable / redeclaration"
+fi
+grep -q "undefined variable 'y'" undef.err || fail "finisher check did not name undefined y"
+grep -q "cannot use := on 'x' again" undef.err || fail "finisher check did not name redeclaration"
+printf 'f() ==> y + 1;\ny := 3;\nprint(f());\n' > fwd.vel
+"$VELA" check fwd.vel >/dev/null || fail "finisher check rejected a forward reference"
+# Contract warnings: exit 0 plain, exit 1 under --strict.
+if "$VELA" check --strict contracts.vel >contracts.out 2>contracts.err; then
+    fail "finisher check --strict accepted contract warnings"
+fi
+# Check must never crash on the project's own sources (the contract
+# analyzer once recursed forever on `a or b`), and they must be
+# name-clean.
+"$VELA" check "$ROOT"/std/*.vel "$ROOT"/examples/*.vel >checkall.out 2>checkall.err \
+    || fail "finisher check over std+examples failed: $(cat checkall.err)"
+
+# S10 minors: --tokens with -e, subcommand --help, fmt ';' spacing,
+# full case mapping, range membership without parentheses, REPL.
+"$VELA" --tokens -e 'print(1);' | grep -q 'print' \
+    || fail "finisher --tokens -e failed"
+"$VELA" pkg --help >/dev/null || fail "finisher pkg --help failed"
+"$VELA" check --help >/dev/null || fail "finisher check --help failed"
+"$VELA" pkg add --help >/dev/null || fail "finisher pkg add --help failed"
+printf 'x := 1 ;print(x) ;\n' > semi.vel
+if "$VELA" fmt --check semi.vel >/dev/null 2>&1; then
+    fail "finisher fmt considered 'x := 1 ;' already formatted"
+fi
+"$VELA" fmt semi.vel >/dev/null
+grep -qx 'x := 1; print(x);' semi.vel || fail "finisher fmt semicolon spacing wrong: $(cat semi.vel)"
+[ "$("$VELA" -e 'print(upper("ß")); print(1 in 1 through 5, 9 in 1 to 5);')" = "SS
+true false" ] || fail "finisher upper(ß) / in-range wrong"
+printf ':help\nf(x) ==> {\n-> x + 1;\n};\nprint(f(41));\n' | "$VELA" >repl.out 2>&1
+grep -q '42' repl.out || fail "finisher REPL :help/multiline failed"
+grep -qi 'syntax error' repl.out && fail "finisher REPL :help gave a syntax error" || true
+
+# S10: web server header cap — a 200KB header gets 431, a normal
+# request still gets 200.
+python3 - "$VELA" <<'WEBEOF'
+import socket, subprocess, sys, re
+proc = subprocess.Popen(
+    [sys.argv[1], "-e", 'http_serve(0, (req) ==> "ok", 2);'],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+line = proc.stderr.readline()
+m = re.search(r":(\d+)/", line)
+assert m, f"no listening port in {line!r}"
+port = int(m.group(1))
+def request(raw):
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        try:
+            sock.sendall(raw)
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        data = b""
+        try:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        except ConnectionResetError:
+            pass
+    return data.split(b"\r\n", 1)[0].decode()
+assert "200" in request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+big = b"GET / HTTP/1.1\r\nHost: x\r\nX-Big: " + b"a" * 200000 + b"\r\n\r\n"
+assert "431" in request(big), "giant header was not refused with 431"
+proc.wait(timeout=20)
+WEBEOF
 
 echo "tools_test: all checks passed"

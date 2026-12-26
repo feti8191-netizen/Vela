@@ -1,6 +1,6 @@
 # Vela roadmap — honest status
 
-Vela is an **interpreted** language: a single-file C++17 bytecode VM
+Vela is an **interpreted** language: a C++17 bytecode VM
 with transparent tree-walking fallback, a REPL, examples, and a
 standard library written in Vela
 itself. The goal is a serious, powerful language — not a toy. This file is
@@ -8,16 +8,16 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 
 ## Status snapshot (2026-12-26)
 
-- Version **1.5.0** (`./vela --version`). "1.x" means the language in the
+- Version **1.7.0** (`./vela --version`). "1.x" means the language in the
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **117/117 numbered examples pass** (01–65 language/std, 70–80 art,
-  81–93 tensors/AI, 94–122 tools/apps/exact numbers/everyday std/set/flows/must
+- **122/122 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–93 tensors/AI, 94–127 tools/apps/exact numbers/everyday std/set/flows/must
   snapshots/contracts/checks/bytes/net/touches/supervise/archive/frame/
   chart/yaml/toml/parallel, plus a helper module; no 66–69, no 112), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **79 standard-library modules** in `std/` — 767 public functions,
+- **83 standard-library modules** in `std/` — 831 public functions,
   each module header documenting its contract (bad input throws a
   named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.
@@ -27,7 +27,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   regression gate is committed in `audit-tests/` with documented run
   commands (README Tests section), or simply `make test`:
   `audit_suite.vel` (regression checks in numbered sections),
-  `std_all.vel` (behaviour checks over all 79 std modules), twelve
+  `std_all.vel` (behaviour checks over all 83 std modules), twelve
   `scenarios_*.vel` suites plus `vm_suite.vel` of whole small programs with exact
   expected outputs, `tools_test.sh` (formatter/build/package CLI
   behaviour in temp folders), and `vela fmt --check` over the
@@ -79,7 +79,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   executable (so `std/` works from any project folder).
 - **Builtins** — collections, strings (UTF-8 aware), math, JSON, regex,
   hex/base64, files, environment, and process execution (`run(...)`).
-- **Standard library** — 79 modules in `std/`, including web, gui,
+- **Standard library** — 83 modules in `std/`, including web, gui,
   term, csv, date,
   hash, url, log, cli, test, stream, fs, regex, net, supervise,
   archive, frame, chart, yaml, toml, parallel, and http
@@ -149,7 +149,7 @@ checkable, and the examples staying green is a condition of every item.
    listed in the README/TUTORIAL; no undocumented module surface.
    (Largely met by the 2026-12-21 std lock-in: scenario suites cover
    every public function in real programs, and README/TUTORIAL/SPEC
-   list all 767. The standing part is keeping new functions to the
+   list all 831. The standing part is keeping new functions to the
    same bar.)
 7. **Import ergonomics.** Done 2026-12-22: resolution is importing
    file's folder → working directory → `VELA_PATH` → beside the `vela`
@@ -205,21 +205,26 @@ checkable, and the examples staying green is a condition of every item.
 | FFI to native libraries | Shipped: `borrow "m" as M { sqrt(x: num): num; }` with explicit num/int(64-bit)/str/bytes/void signatures, at most 8 params; no pointers/variadics/structs/callbacks; C-int functions and Windows pending (SPEC §9.1) |
 | Full formal SPEC for every edge | In progress as a draft (`SPEC.md`); see Near item 5 |
 
-## Source layout — the one-file plan (QA-03, external audit 2026-12-25)
+## Source layout — section modules (QA-03, external audit 2026-12-25)
 
-`vela.cpp` is one large translation unit (~16k lines): lexer, parser,
-interpreter, builtins, tensors/AI natives, HTTP, GUI, package manager,
-formatter, bundler, and language server. That is deliberate for now —
-one `g++` command builds Vela anywhere, and `vela build` copies the
-single executable — but it slows builds and makes review harder.
-**Not split yet.** The planned split, when build time or review pain
-justifies it, is along the existing section banners, in this order,
-each step keeping `make test` green and the single-command build
-working via the Makefile: (1) `lexer`/`parser` + AST headers,
-(2) `interp` + values/env, (3) `builtins/` (core, io/os, http,
-tensor), (4) `tools/` (fmt, build, pkg, lsp, debug). No behaviour
-change is allowed in a split commit; it is a move-only refactor
-verified by the full gate before and after.
+Split done 2026-12-26 (v1.7.0 finisher): the former single
+`vela.cpp` (~30k lines) is partitioned move-only into logical
+section modules under `src/` — `common`, `lexer`, `values`, `ast`,
+`interp`, `tensor`, `eval`, `exec`, `ffi`, `interpreter`, `vm`,
+`art`, `regex`, `sha256`, `archive`, `parallel`, `builtins`,
+`parser`, `modules`, `cli`, `formatter`, `build`, `namecheck`,
+`lsp`, `contracts`, `main` — which `vela.cpp` includes in
+dependency order. Concatenating the modules reproduces the old file
+byte for byte apart from the header comment, and the full gate ran
+green before and after, so the split itself changed no behaviour.
+Honest limit: this is a unity build (one translation unit), not yet
+separate `.cpp` translation units — most helpers have internal
+linkage (`static`, anonymous namespaces) and declarations are
+order-dependent, so a multi-TU split needs a declaration/header
+pass first. That is the remaining QA-03 step, to be done the same
+way: move-only, gate green before and after. One `g++` command
+still builds Vela anywhere, and `vela build` still copies the
+single executable.
 
 ## Honest limits (today)
 

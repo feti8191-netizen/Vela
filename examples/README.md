@@ -1,6 +1,6 @@
 # Vela examples
 
-118 `.vel` files: 117 numbered examples (`01`–`65`, `70`–`122`; there are
+123 `.vel` files: 122 numbered examples (`01`–`65`, `70`–`127`; there are
 no `66`–`69` and no `112`) plus `utils_mod.vel`, the helper module imported by
 `21_modules.vel`.
 
@@ -149,7 +149,7 @@ These write `.bmp` files into the current directory.
 | [92_ai_tiny_gpt.vel](92_ai_tiny_gpt.vel) | Tiny GPT (attention/transformer) learns and generates text |
 | [93_ai_training_tools.vel](93_ai_training_tools.vel) | Stratified split, loader, scheduler, clipping, metrics, freeze, transform |
 
-## Tools and exact numbers (94–122)
+## Tools and exact numbers (94–127)
 
 | File | Shows |
 |------|-------|
@@ -181,3 +181,8 @@ These write `.bmp` files into the current directory.
 | [120_yaml_toml.vel](120_yaml_toml.vel) | YAML/TOML subsets that round-trip |
 | [121_parallel_together.vel](121_parallel_together.vel) | Isolated worker processes, deterministic ordered results |
 | [122_contracts_static.vel](122_contracts_static.vel) | Static contract warnings in `vela check` + runtime guards |
+| [123_wav_audio.vel](123_wav_audio.vel) | WAV audio read/write, tones, mixing |
+| [124_image_files.vel](124_image_files.vel) | Raster images: PPM/PGM/BMP, transforms, histogram |
+| [125_cron_schedules.vel](125_cron_schedules.vel) | Cron schedules: parse, match, next run |
+| [126_i18n_messages.vel](126_i18n_messages.vel) | Locales, plurals, message catalogs |
+| [127_borrow_callbacks_shapes.vel](127_borrow_callbacks_shapes.vel) | FFI callbacks and C shapes by value (`borrow`) |

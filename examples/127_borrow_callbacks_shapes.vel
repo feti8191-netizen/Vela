@@ -1,0 +1,52 @@
+// Borrow with callbacks and shapes — calling C functions that call
+// back into Vela, and C structs passed by value.
+// Run from the repo root: ./vela examples/127_borrow_callbacks_shapes.vel
+//
+// qsort is the classic callback: C sorts, but Vela decides the order.
+// arr<int> is copied into C and copied back out, so the sorted values
+// land in your list. fn(*int, *int): int32 says C passes addresses of
+// ints and your function answers a C int: negative, zero, or positive.
+borrow "c" as C {
+    qsort(base: arr<int>, count: int, size: int,
+          compare: fn(*int, *int): int32): void;
+    div(numer: int32, denom: int32): shape { quot: int32, rem: int32 };
+    ldiv(numer: int, denom: int): shape { quot: int, rem: int };
+    abs(x: int32): int32;
+}
+borrow "m" as M {
+    cabs(z: shape { re: num, im: num }): num;
+}
+
+nums <- [5, 2, 9, 1, 7, 2];
+C.qsort(nums, len(nums), 8, (a, b) ==> a - b);
+print("sorted by Vela's compare:", nums);
+C.qsort(nums, len(nums), 8, (a, b) ==> b - a);
+print("and back down:", nums);
+
+// A shape is a C struct by value: fields travel in registers, and
+// the answer comes back as an ordinary Vela map.
+print("div 17 by 5:", C.div(17, 5));
+print("ldiv, bigger ints:", C.ldiv(10000000000, 3));
+print("cabs of 3+4i:", M.cabs(%{re: 3, im: 4}));
+print("abs is a C int function:", C.abs(-7));
+
+// int32 is checked: a value C int cannot hold is an error, never a
+// silent wrap. Shape fields are checked the same way.
+try {
+    print(C.abs(3000000000));
+} catch e {
+    print(e);
+}
+try {
+    print(M.cabs(%{re: 3}));
+} catch e {
+    print(e);
+}
+
+// If your callback throws, C cannot unwind through it: the error is
+// kept and re-thrown to you once the borrowed call returns.
+try {
+    C.qsort([2, 1], 2, 8, (a, b) ==> { throw "compare says no"; });
+} catch e {
+    print(e);
+}

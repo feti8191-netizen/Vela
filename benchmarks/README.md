@@ -96,3 +96,22 @@ This is a modest first-VM speedup, not an order of magnitude: the
 tree-walker already had slot caching and in-place string append, and
 native helpers (sorting, map/string internals) dominate some of
 these programs. No benchmark regressed in this run.
+
+v1.7.0 finisher measured 2026-12-26, same VM class (best of 3):
+
+```
+bench_fib.vel         0.137 s   fib(25) = 75025
+bench_loop.vel        0.348 s   sum 2000001000000
+bench_maps.vel        0.226 s   keys 500 total 100000 word7 200
+bench_matmul.vel      0.115 s   matmul 256x256 x20 mean 256
+bench_sort.vel        0.044 s   first 0 last 19999 sum 199990000
+bench_strings.vel     0.046 s   len 250000 joined len 99999
+bench_tail.vel        0.075 s   tail count 100000
+bench_train.vel       0.429 s   train mlp 100 epochs accuracy 0.99609375
+```
+
+String append is the big mover since the VM table above
+(0.159 s -> 0.046 s on bench_strings; the append loop itself
+measured ~10.7x faster in the core round after discarded
+assign-op results stopped copying the string). Loop and maps
+also improved; matmul/train are within noise of before.

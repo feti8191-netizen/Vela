@@ -1,0 +1,111 @@
+// Round 5 scenarios (v1.7.0): Unicode regex \w, sqlite type fidelity,
+// missing module members, annotation mutation guards, FFI callbacks
+// and shape-by-value, and the parallel default-worker hang regression.
+import "../std/check.vel" as C;
+import "../std/regex.vel" as Re;
+import "../std/sqlite.vel" as Db;
+import "../std/heap.vel" as Heap;
+import "../std/parallel.vel" as Parallel;
+passed <- 0;
+check(name, cond) ==> { C.assert_true(cond, "FAILED: " + name); passed <- passed + 1; };
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+error_of(f) ==> { try { f(); } catch e { -> str(e); } -> ""; };
+
+// --- regex \w is Unicode, \W its complement ---
+check("regex word unicode latin", Re.matches("^\\w+$", "café"));
+check("regex word unicode cjk", Re.groups("(\\w+)", " 中文abc") == ["中文abc", "中文abc"]);
+check("regex nonword unicode", Re.matches("^\\W+$", " —! "));
+check("regex word class unicode", Re.matches("^[\\w]+$", "naïve2"));
+check("regex word still rejects space", not Re.matches("^\\w+$", "a b"));
+
+// --- sqlite: exact types, never silent TEXT/NULL rounding ---
+db := Db.open(":memory:");
+Db.exec(db, "create table t (x)");
+Db.exec(db, "insert into t values (?)", [9007199254740993n]);
+big := Db.query(db, "select x, typeof(x) as kind from t");
+check("sqlite bigint exact untyped column",
+    big[0].x == 9007199254740993n and big[0].kind == "integer");
+Db.exec(db, "insert into t values (?)", [bytes"\x00\xffA"]);
+blob := Db.query(db, "select x, typeof(x) as kind from t where typeof(x) = 'blob'");
+check("sqlite bytes blob roundtrip",
+    blob[0].x == bytes"\x00\xffA" and blob[0].kind == "blob");
+check("sqlite huge bigint throws", throws(() ==>
+    Db.exec(db, "insert into t values (?)", [99999999999999999999999n])));
+check("sqlite decimal throws", throws(() ==>
+    Db.exec(db, "insert into t values (?)", [12.30d])));
+Db.close(db);
+
+// --- missing module member is an error, ?. stays nil ---
+check("module optional missing is nil", Heap?.nosuch == nil);
+check("module has missing is false", has(Heap, "nosuch") == false);
+check("module missing throws", throws(() ==> Heap.nosuch));
+check("module missing suggests close name",
+    contains(error_of(() ==> Heap.make), "make_heap"));
+check("module private throws", throws(() ==> Heap._h));
+check("plain map missing still nil", %{a: 1}.b == nil);
+
+// --- annotation guards travel with the collection ---
+xs: arr<num> := [1, 2];
+push(xs, 3);
+check("annotated push ok", xs == [1, 2, 3]);
+check("annotated push wrong type throws", throws(() ==> push(xs, "s")));
+alias := xs;
+check("annotated alias index throws", throws(() ==> { alias[0] <- "s"; }));
+check("annotated slice throws", throws(() ==> { xs[0:1] <- ["s"]; }));
+guard_param(v: arr<str>) ==> throws(() ==> push(v, 1));
+check("annotated param guard", guard_param(["a"]));
+m: map<str, num> := %{a: 1};
+m.b <- 2;
+check("annotated map ok", m.b == 2);
+check("annotated map field throws", throws(() ==> { m.c <- "s"; }));
+check("annotated map index throws", throws(() ==> { m["c"] <- "s"; }));
+st: set<str> := #{"a"};
+set_add(st, "b");
+check("annotated set ok", "b" in st);
+check("annotated set throws", throws(() ==> set_add(st, 1)));
+nested: arr<arr<num>> := [[1]];
+check("annotated nested throws", throws(() ==> push(nested[0], "s")));
+check("annotated nested outer throws", throws(() ==> push(nested, ["s"])));
+
+// --- FFI: callbacks and shape-by-value against libc ---
+borrow "c" as LibC {
+    qsort(base: arr<int>, count: int, size: int,
+          compare: fn(*int, *int): int32): void;
+    div(numer: int32, denom: int32): shape { quot: int32, rem: int32 };
+    ldiv(numer: int, denom: int): shape { quot: int, rem: int };
+    abs(x: int32): int32;
+}
+borrow "m" as LibM {
+    cabs(z: shape { re: num, im: num }): num;
+}
+nums <- [5, 2, 9, 1, 7, 2];
+LibC.qsort(nums, len(nums), 8, (a, b) ==> a - b);
+check("ffi qsort ascending copy-back", nums == [1, 2, 2, 5, 7, 9]);
+LibC.qsort(nums, len(nums), 8, (a, b) ==> b - a);
+check("ffi qsort descending", nums == [9, 7, 5, 2, 2, 1]);
+check("ffi div shape return", LibC.div(17, 5) == %{quot: 3, rem: 2});
+check("ffi div negative", LibC.div(-17, 5) == %{quot: -3, rem: -2});
+check("ffi ldiv shape return",
+    LibC.ldiv(10000000000, 3) == %{quot: 3333333333, rem: 1});
+check("ffi int32 abs", LibC.abs(-7) == 7);
+check("ffi shape by value param", LibM.cabs(%{re: 3, im: 4}) == 5);
+check("ffi int32 range throws", throws(() ==> LibC.abs(3000000000)));
+check("ffi shape missing field throws",
+    throws(() ==> LibM.cabs(%{re: 3})));
+check("ffi shape extra field throws",
+    throws(() ==> LibM.cabs(%{re: 3, im: 4, extra: 1})));
+check("ffi callback error preserved", contains(
+    error_of(() ==> LibC.qsort([2, 1], 2, 8,
+        (a, b) ==> { throw "cmp boom"; })), "cmp boom"));
+
+// --- parallel: default workers must finish, every time (S1 hang) ---
+repeat 20 times {
+    got := Parallel.map((x) ==> x * x, [1, 2, 3, 4]);
+    check("parallel default workers finish", got == [1, 4, 9, 16]);
+}
+check("parallel one worker",
+    Parallel.map((x) ==> x + 1, [1, 2], 1) == [2, 3]);
+check("parallel timeout still answers",
+    Parallel.together([[(x) ==> x * 2, 21]], 1, 5000) == [42]);
+
+print("scenarios_round5:", passed, "checks passed");
