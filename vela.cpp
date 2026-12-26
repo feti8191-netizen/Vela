@@ -15,27 +15,47 @@
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <io.h>
+#include <direct.h>
+#include <process.h>
+#else
 #include <unistd.h>
 #include <sys/wait.h>
-#include <cstdio>
-#include <limits.h>
 #include <dirent.h>
-#include <sys/stat.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <termios.h>
 #include <sys/ioctl.h>
+#endif
+#include <cstdio>
+#include <limits.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <cerrno>
 #include <bitset>
 #include <thread>
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include <mutex>
 #include <condition_variable>
 #include <deque>
+#ifndef _WIN32
 #include <sys/socket.h>
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -4304,20 +4324,34 @@ inline bool tryInit() {
     std::vector<Handle> plats(nPlat);
     r.api.getPlatformIDs(nPlat, plats.data(), nullptr);
     const cl_ulong CL_DEVICE_TYPE_GPU = 1ull << 2;
+    const cl_ulong CL_DEVICE_TYPE_CPU = 1ull << 1;
+    // CI/pocl proof path: CPU OpenCL devices only with explicit opt-in,
+    // labelled honestly below, never presented as a GPU.
+    const char* allowCpu = std::getenv("VELA_GPU_ALLOW_CPU");
+    bool cpuOptIn = allowCpu && std::string(allowCpu) == "1";
     Handle dev = nullptr;
-    for (Handle p : plats) {
-        cl_uint nDev = 0;
-        if (r.api.getDeviceIDs(p, CL_DEVICE_TYPE_GPU, 0, nullptr, &nDev) == 0 && nDev > 0) {
-            std::vector<Handle> devs(nDev);
-            r.api.getDeviceIDs(p, CL_DEVICE_TYPE_GPU, nDev, devs.data(), nullptr);
-            dev = devs[0];
-            break;
+    bool devIsCpu = false;
+    for (int pass = 0; pass < 2 && !dev; pass++) {
+        cl_ulong want = pass == 0 ? CL_DEVICE_TYPE_GPU : CL_DEVICE_TYPE_CPU;
+        if (pass == 1 && !cpuOptIn) break;
+        for (Handle p : plats) {
+            cl_uint nDev = 0;
+            if (r.api.getDeviceIDs(p, want, 0, nullptr, &nDev) == 0 && nDev > 0) {
+                std::vector<Handle> devs(nDev);
+                r.api.getDeviceIDs(p, want, nDev, devs.data(), nullptr);
+                dev = devs[0];
+                devIsCpu = pass == 1;
+                break;
+            }
         }
     }
     if (!dev) {
-        r.info.reason = "OpenCL is present but no GPU device was found";
+        r.info.reason = cpuOptIn
+            ? "OpenCL is present but no GPU or CPU device was found"
+            : "OpenCL is present but no GPU device was found (set VELA_GPU_ALLOW_CPU=1 to allow a CPU OpenCL device such as pocl for testing)";
         return false;
     }
+    if (devIsCpu) r.info.backend = "opencl-cpu";
     r.device = dev;
     r.info.name = deviceString(dev, 0x102B);    // CL_DEVICE_NAME
     r.info.vendor = deviceString(dev, 0x102C);  // CL_DEVICE_VENDOR
@@ -4342,7 +4376,7 @@ inline bool tryInit() {
         return false;
     }
     r.info.available = true;
-    r.info.backend = "opencl";
+    if (!devIsCpu) r.info.backend = "opencl";
     r.info.reason = "";
     return true;
 }
@@ -8970,6 +9004,7 @@ Value BorrowStmt::exec(const EnvPtr& env, Interpreter&) {
                 ". Check the spelling against the library's header");
         auto native = std::make_shared<NativeFunction>();
         native->displayName = sig.name;
+        native->nativeName = "borrow"; // touches: native code can touch files+net
         std::vector<std::string> paramNames;
         for (const auto& prm : sig.params) paramNames.push_back(prm.first);
         native->paramNames = paramNames;
@@ -9006,6 +9041,24 @@ Value BorrowStmt::exec(const EnvPtr& env, Interpreter&) {
                     a.d = numericToDouble(v);
                 } else if (type == "int") {
                     long long iv = 0;
+                    // Range-check before the clamping conversion:
+                    // an out-of-int64 bigint must error, not mangle.
+                    bool outOfRange = false;
+                    if (v.kind == Value::Kind::Num &&
+                        std::fabs(v.n) > 9223372036854775807.0)
+                        outOfRange = true;
+                    if (v.kind == Value::Kind::Big) {
+                        std::string digits = v.toString(false);
+                        if (!digits.empty() && digits[0] == '-')
+                            digits = digits.substr(1);
+                        if (digits.size() > 19 ||
+                            (digits.size() == 19 &&
+                             digits > "9223372036854775807"))
+                            outOfRange = true;
+                    }
+                    if (outOfRange)
+                        throw plain("parameter '" + pname + "' is int (C 64-bit integer) but " +
+                                    v.toString(false) + " is outside the int64 range — pass a value from -9223372036854775808 to 9223372036854775807");
                     if (!isNumeric(v) || !numericWholeClamped(v, iv))
                         throw plain("parameter '" + pname + "' is int (C 64-bit integer), got " +
                                     v.toString(false) + " — pass a whole number");
@@ -9224,7 +9277,8 @@ static int nativeTouchesMask(const std::string& name) {
     if (name.rfind("net_", 0) == 0 || name.rfind("ws_", 0) == 0 ||
         name == "http_request" || name == "http_serve")
         return 2; // net
-    if (name == "run" || name == "run_argv" || name == "parallel_together")
+    if (name == "run" || name == "run_argv" || name == "parallel_together" ||
+        name == "borrow")
         return 3; // a command can touch files and the network
     static const char* files[] = {
         "read_file", "write_file", "append_file", "list_dir",
@@ -12771,6 +12825,14 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                             case OP_NE: a = Value::Bool(x != y); continue;
                             default: break;
                         }
+                    }
+                    // String fast path: append in place on the stack
+                    // copy instead of allocating a fresh Value chain.
+                    if (a.kind == Value::Kind::Str &&
+                        b.kind == Value::Kind::Str) {
+                        if (in.a == OP_ADD) { a.s += b.s; break; }
+                        if (in.a == OP_EQ) { a = Value::Bool(a.s == b.s); break; }
+                        if (in.a == OP_NE) { a = Value::Bool(a.s != b.s); break; }
                     }
                     a = vmApplyBinary(I, in.a, chunk->names[in.b],
                                       a, b, in.line);
@@ -17864,7 +17926,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             if (sock >= 0) { close(sock); sock = -1; }
         };
         if (tls) {
-#if defined(_WIN32) || defined(VELA_NO_GPU)
+#if defined(_WIN32)
             close(sock);
             throw RuntimeError(0, "http_request: https:// is not available in this build "
                                   "(no OpenSSL) — use http:// or run_argv([\"curl\", ...])");
@@ -18448,7 +18510,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     };
     static GuiApi guiApi;
     auto guiLoad = [&]() -> bool {
-#if defined(_WIN32) || defined(VELA_NO_GPU)
+#if defined(_WIN32)
         return false;
 #else
         if (guiApi.ok) return true;
@@ -20060,7 +20122,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         };
         static NetTlsApi netTls;
         auto netTlsLoad = []() -> bool {
-#if defined(_WIN32) || defined(VELA_NO_GPU)
+#if defined(_WIN32)
             return false;
 #else
             if (netTls.tried) return netTls.ok;
@@ -20811,7 +20873,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("sqlite_open", [this](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "sqlite_open expects a database file path (or \":memory:\")");
-#if defined(_WIN32) || defined(VELA_NO_GPU)
+#if defined(_WIN32)
         throw RuntimeError(0, "sqlite_open: SQLite is not available in this build");
 #else
         static void* lib = nullptr;
@@ -20838,7 +20900,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() < 2 || args[0].kind != Value::Kind::Map || !args[0].map->count("__sqlite") ||
             args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "sqlite_exec expects a database from sqlite_open, SQL text, and optional parameter array");
-#if defined(_WIN32) || defined(VELA_NO_GPU)
+#if defined(_WIN32)
         throw RuntimeError(0, "sqlite_exec: SQLite is not available in this build");
 #else
         auto dit = sqliteDbs.find((long long)args[0].map->at("__sqlite").n);
@@ -21002,7 +21064,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("sqlite_close", [this](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Map || !args[0].map->count("__sqlite"))
             throw RuntimeError(0, "sqlite_close expects a database from sqlite_open");
-#if defined(_WIN32) || defined(VELA_NO_GPU)
+#if defined(_WIN32)
         return Value::Bool(false);
 #else
         auto dit = sqliteDbs.find((long long)args[0].map->at("__sqlite").n);
@@ -25220,7 +25282,7 @@ static int runLsp() {
             caps.set("hoverProvider", LspJson::boolean(true));
             LspJson serverInfo = LspJson::object();
             serverInfo.set("name", LspJson::str("vela lsp"));
-            serverInfo.set("version", LspJson::str("1.5.0"));
+            serverInfo.set("version", LspJson::str("1.6.0"));
             LspJson result = LspJson::object();
             result.set("capabilities", caps);
             result.set("serverInfo", serverInfo);
@@ -26009,7 +26071,7 @@ checkContracts(const std::vector<StmtPtr>& program) {
 }
 } // namespace vela_contracts
 
-int main(int argc, char** argv) {
+static int velaMain(int argc, char** argv) {
 #if !defined(_WIN32)
     // A client that resets a connection (or a child that closes its
     // stdin) must never kill the interpreter with SIGPIPE; writes to
@@ -27303,7 +27365,7 @@ int main(int argc, char** argv) {
         } else if (a == "--tokens") {
             dumpTokens = true;
         } else if (a == "--version" || a == "-V") {
-            std::cout << "Vela 1.5.0\n";
+            std::cout << "Vela 1.6.0\n";
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::cout << "Vela — interpreted programming language\n"
@@ -27390,3 +27452,32 @@ int main(int argc, char** argv) {
     return runSource(src, false, dir, mainFull, path);
 }
 
+
+// The VM/tree-walk call path uses several KB of native stack per
+// Vela frame; at the 2000 call-depth limit that overflowed the
+// default 8 MB main-thread stack and segfaulted before the depth
+// guard could throw. Run the interpreter on a big-stack thread so
+// the guard, not the OS, decides.
+int main(int argc, char** argv) {
+#if defined(__unix__) || defined(__APPLE__)
+    struct Args { int argc; char** argv; int rc; };
+    Args args{argc, argv, 1};
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0 &&
+        pthread_attr_setstacksize(&attr, 256u << 20) == 0) {
+        pthread_t th;
+        auto run = [](void* p) -> void* {
+            Args* a = static_cast<Args*>(p);
+            a->rc = velaMain(a->argc, a->argv);
+            return nullptr;
+        };
+        if (pthread_create(&th, &attr, run, &args) == 0) {
+            pthread_join(th, nullptr);
+            pthread_attr_destroy(&attr);
+            return args.rc;
+        }
+        pthread_attr_destroy(&attr);
+    }
+#endif
+    return velaMain(argc, argv);
+}

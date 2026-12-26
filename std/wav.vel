@@ -1,0 +1,575 @@
+// std/wav — WAV audio: read/write PCM files and synthesize tones.
+//
+// Import:  import "std/wav.vel" as Wav;
+//     song := Wav.tone(440, 1.0);              // one second of A4
+//     Wav.write("a4.wav", song);
+//     back := Wav.read("a4.wav");
+//     print(Wav.duration(back), Wav.peak(back));
+//
+// A "wav" value is a map: %{rate, channels, samples, bits}.
+// samples is a flat array of numbers in -1.0..1.0, interleaved by
+// channel (left, right, left, right, ... for stereo). rate is
+// samples per second per channel. bits records the depth parse
+// found (or 16 for make/tone); to_bytes/write take their own bits.
+//
+// Reading accepts RIFF/WAVE with a fmt + data chunk in any order
+// among other chunks (LIST, fact, ... are skipped): integer PCM
+// at 8/16/24/32 bits and 32-bit float, including
+// WAVE_FORMAT_EXTENSIBLE wrapping either. Anything else (ADPCM,
+// MP3-in-WAV, truncated chunks, a data chunk that is not a whole
+// number of frames) throws naming what was found — never a
+// silently half-decoded sound.
+//
+// Writing is integer PCM at 8, 16 (default) or 24 bits. Samples
+// outside -1..1 are clamped at write time (gain/mix may push
+// past full scale on purpose; peak/rms tell you by how much).
+// Transforms (gain, normalize, mix, concat, slice, reverse,
+// mono, channel) return NEW wav values; inputs are never changed.
+
+_wav_whole(name, what, value, lo, hi) ==> {
+    when type(value) != "num" or value != floor(value) or
+         value - value != 0 or value < lo or value > hi {
+        throw name + ": " + what + " must be a whole number from " +
+              str(lo) + " to " + str(hi) + ", got " + str(value);
+    }
+    -> value;
+};
+
+_wav_check_samples(name, samples, channels) ==> {
+    when type(samples) != "arr" {
+        throw name + ": samples must be an array of numbers, got " +
+              type(samples);
+    }
+    when len(samples) % channels != 0 {
+        throw name + ": " + str(len(samples)) + " samples is not a " +
+              "whole number of " + str(channels) + "-channel frames";
+    }
+    repeat _s in samples {
+        when type(_s) != "num" or _s - _s != 0 {
+            throw name + ": every sample must be a finite number, got " +
+                  str(_s);
+        }
+    }
+    -> true;
+};
+
+_wav_check(name, w) ==> {
+    when not (w is map) or not has(w, "rate") or not has(w, "channels") or
+         not has(w, "samples") {
+        throw name + ": expected a wav value from make/parse/tone, got " +
+              type(w);
+    }
+    _wav_whole(name, "rate", w.rate, 1, 768000);
+    _wav_whole(name, "channels", w.channels, 1, 64);
+    _wav_check_samples(name, w.samples, w.channels);
+    -> true;
+};
+
+_wav_new(rate, channels, samples, bits) ==> {
+    -> %{rate: rate, channels: channels, samples: samples, bits: bits};
+};
+
+// make(samples, rate := 44100, channels := 1) -> wav value.
+//   Samples may exceed -1..1 (they clamp only when written);
+//   non-finite samples and a sample count that is not a whole
+//   number of frames throw.
+make(samples, rate := 44100, channels := 1) ==> {
+    _wav_whole("wav.make", "rate", rate, 1, 768000);
+    _wav_whole("wav.make", "channels", channels, 1, 64);
+    _wav_check_samples("wav.make", samples, channels);
+    _copy <- [];
+    repeat _s in samples { push(_copy, _s); }
+    -> _wav_new(rate, channels, _copy, 16);
+};
+
+// frames(w) -> number of sample frames (per channel).
+frames(w) ==> {
+    _wav_check("wav.frames", w);
+    -> len(w.samples) / w.channels;
+};
+
+// duration(w) -> seconds.
+duration(w) ==> {
+    _wav_check("wav.duration", w);
+    -> len(w.samples) / w.channels / w.rate;
+};
+
+// info(w) -> %{rate, channels, frames, duration, bits, peak, rms}
+info(w) ==> {
+    _wav_check("wav.info", w);
+    _bits <- 16;
+    when has(w, "bits") { _bits <- w.bits; }
+    -> %{rate: w.rate, channels: w.channels,
+         frames: len(w.samples) / w.channels,
+         duration: len(w.samples) / w.channels / w.rate,
+         bits: _bits, peak: peak(w), rms: rms(w)};
+};
+
+// peak(w) -> largest absolute sample (0 for silence/empty).
+peak(w) ==> {
+    _wav_check("wav.peak", w);
+    _best <- 0;
+    repeat _s in w.samples {
+        when abs(_s) > _best { _best <- abs(_s); }
+    }
+    -> _best;
+};
+
+// rms(w) -> root-mean-square level (0 for silence/empty).
+rms(w) ==> {
+    _wav_check("wav.rms", w);
+    when len(w.samples) == 0 { -> 0; }
+    _sum <- 0;
+    repeat _s in w.samples { _sum <- _sum + _s * _s; }
+    -> sqrt(_sum / len(w.samples));
+};
+
+_wav_push_u16(out, value) ==> {
+    push(out, value % 256);
+    push(out, floor(value / 256) % 256);
+    -> out;
+};
+
+_wav_push_u32(out, value) ==> {
+    _v <- value;
+    _i <- 0;
+    until _i >= 4 {
+        push(out, _v % 256);
+        _v <- floor(_v / 256);
+        _i <- _i + 1;
+    }
+    -> out;
+};
+
+_wav_push_text(out, text) ==> {
+    repeat _c in text { push(out, ord(_c)); }
+    -> out;
+};
+
+// to_bytes(w, bits := 16) -> bytes of a complete WAV file.
+//   bits is 8, 16 or 24 (integer PCM, little-endian).
+to_bytes(w, bits := 16) ==> {
+    _wav_check("wav.to_bytes", w);
+    when bits != 8 and bits != 16 and bits != 24 {
+        throw "wav.to_bytes: bits must be 8, 16 or 24, got " + str(bits);
+    }
+    _bytes_per <- bits / 8;
+    _data_size := len(w.samples) * _bytes_per;
+    _out <- [];
+    _wav_push_text(_out, "RIFF");
+    _wav_push_u32(_out, 36 + _data_size);
+    _wav_push_text(_out, "WAVE");
+    _wav_push_text(_out, "fmt ");
+    _wav_push_u32(_out, 16);
+    _wav_push_u16(_out, 1);                       // integer PCM
+    _wav_push_u16(_out, w.channels);
+    _wav_push_u32(_out, w.rate);
+    _wav_push_u32(_out, w.rate * w.channels * _bytes_per);
+    _wav_push_u16(_out, w.channels * _bytes_per);
+    _wav_push_u16(_out, bits);
+    _wav_push_text(_out, "data");
+    _wav_push_u32(_out, _data_size);
+    _full := pow(2, bits - 1);
+    repeat _s in w.samples {
+        _clamped <- _s;
+        when _clamped > 1 { _clamped <- 1; }
+        when _clamped < -1 { _clamped <- -1; }
+        when bits == 8 {
+            // 8-bit WAV samples are unsigned, centred on 128.
+            _v <- round(_clamped * 127) + 128;
+            when _v > 255 { _v <- 255; }
+            when _v < 0 { _v <- 0; }
+            push(_out, _v);
+        } else {
+            _v <- round(_clamped * (_full - 1));
+            when _v < 0 { _v <- _v + pow(2, bits); }
+            _i <- 0;
+            until _i >= _bytes_per {
+                push(_out, _v % 256);
+                _v <- floor(_v / 256);
+                _i <- _i + 1;
+            }
+        }
+    }
+    -> bytes(_out);
+};
+
+// write(path, w, bits := 16) -> w (for chaining). Parent
+//   directories are never created.
+write(path, w, bits := 16) ==> {
+    when type(path) != "str" or path == "" {
+        throw "wav.write: path must be a non-empty string, got " + str(path);
+    }
+    write_bytes(path, to_bytes(w, bits));
+    -> w;
+};
+
+_wav_u16(data, at) ==> data[at] + data[at + 1] * 256;
+_wav_u32(data, at) ==> data[at] + data[at + 1] * 256 +
+                       data[at + 2] * 65536 + data[at + 3] * 16777216;
+
+_wav_tag(data, at) ==> {
+    _out <- "";
+    _i <- 0;
+    until _i >= 4 { _out <- _out + chr(data[at + _i]); _i <- _i + 1; }
+    -> _out;
+};
+
+_wav_float32(data, at) ==> {
+    _bits <- _wav_u32(data, at);
+    _sign <- 1;
+    when _bits >= 2147483648 { _sign <- -1; _bits <- _bits - 2147483648; }
+    _exp := floor(_bits / 8388608);
+    _mant := _bits % 8388608;
+    when _exp == 255 {
+        throw "wav.parse: a float sample is infinite or NaN, " +
+              "which is not playable audio";
+    }
+    when _exp == 0 {
+        // Subnormal or zero: no implicit leading 1.
+        -> _sign * (_mant / 8388608) * pow(2, -126);
+    }
+    -> _sign * (1 + _mant / 8388608) * pow(2, _exp - 127);
+};
+
+// parse(data) -> wav value from WAV file bytes (see header for
+//   exactly which encodings are accepted).
+parse(data) ==> {
+    when type(data) != "bytes" {
+        throw "wav.parse: expected bytes (from read_bytes), got " +
+              type(data);
+    }
+    when len(data) < 44 or _wav_tag(data, 0) != "RIFF" or
+         _wav_tag(data, 8) != "WAVE" {
+        throw "wav.parse: not a RIFF/WAVE file (missing RIFF/WAVE header)";
+    }
+    _format <- nil;
+    _channels <- nil;
+    _rate <- nil;
+    _bits <- nil;
+    _data_at <- -1;
+    _data_size <- 0;
+    _at <- 12;
+    until _at + 8 > len(data) {
+        _tag := _wav_tag(data, _at);
+        _size := _wav_u32(data, _at + 4);
+        _body := _at + 8;
+        when _body + _size > len(data) {
+            throw "wav.parse: chunk '" + _tag + "' claims " + str(_size) +
+                  " bytes but the file ends early (truncated file?)";
+        }
+        when _tag == "fmt " {
+            when _size < 16 {
+                throw "wav.parse: fmt chunk is " + str(_size) +
+                      " bytes, too small to describe audio";
+            }
+            _format <- _wav_u16(data, _body);
+            _channels <- _wav_u16(data, _body + 2);
+            _rate <- _wav_u32(data, _body + 4);
+            _bits <- _wav_u16(data, _body + 14);
+            when _format == 65534 {
+                // WAVE_FORMAT_EXTENSIBLE: the real format is the
+                // first two bytes of the SubFormat GUID.
+                when _size < 40 {
+                    throw "wav.parse: extensible fmt chunk is too " +
+                          "small to hold its SubFormat GUID";
+                }
+                _format <- _wav_u16(data, _body + 24);
+            }
+        } else when _tag == "data" {
+            _data_at <- _body;
+            _data_size <- _size;
+        }
+        // Chunks are word-aligned: an odd size has one pad byte.
+        _at <- _body + _size + (_size % 2);
+    }
+    when _format == nil {
+        throw "wav.parse: no fmt chunk — the file does not say " +
+              "how its audio is encoded";
+    }
+    when _data_at == -1 {
+        throw "wav.parse: no data chunk — the file holds no audio";
+    }
+    when _channels < 1 or _channels > 64 {
+        throw "wav.parse: channel count " + str(_channels) +
+              " is not believable (expected 1..64)";
+    }
+    when _rate < 1 or _rate > 768000 {
+        throw "wav.parse: sample rate " + str(_rate) +
+              " is not believable (expected 1..768000)";
+    }
+    _is_float <- false;
+    when _format == 3 { _is_float <- true; }
+    else when _format != 1 {
+        throw "wav.parse: audio format " + str(_format) +
+              " is not PCM (1) or float (3) — compressed WAV " +
+              "encodings are not supported";
+    }
+    when _is_float and _bits != 32 {
+        throw "wav.parse: float WAV must be 32-bit, got " +
+              str(_bits) + "-bit";
+    }
+    when not _is_float and _bits != 8 and _bits != 16 and
+         _bits != 24 and _bits != 32 {
+        throw "wav.parse: PCM depth " + str(_bits) +
+              " bits is not supported (use 8, 16, 24 or 32)";
+    }
+    _bytes_per := _bits / 8;
+    _frame_size := _bytes_per * _channels;
+    when _data_size % _frame_size != 0 {
+        throw "wav.parse: data chunk of " + str(_data_size) +
+              " bytes is not a whole number of " + str(_frame_size) +
+              "-byte frames";
+    }
+    _samples <- [];
+    _full := pow(2, _bits - 1);
+    _count := _data_size / _bytes_per;
+    _i <- 0;
+    until _i >= _count {
+        _at_sample := _data_at + _i * _bytes_per;
+        when _is_float {
+            push(_samples, _wav_float32(data, _at_sample));
+        } else when _bits == 8 {
+            push(_samples, (data[_at_sample] - 128) / 128);
+        } else {
+            _v <- 0;
+            _b <- _bytes_per - 1;
+            until _b < 0 {
+                _v <- _v * 256 + data[_at_sample + _b];
+                _b <- _b - 1;
+            }
+            when _v >= _full { _v <- _v - pow(2, _bits); }
+            push(_samples, _v / _full);
+        }
+        _i <- _i + 1;
+    }
+    -> _wav_new(_rate, _channels, _samples, _bits);
+};
+
+// read(path) -> wav value. A missing/unreadable file throws
+//   naming the path (from read_bytes).
+read(path) ==> {
+    when type(path) != "str" or path == "" {
+        throw "wav.read: path must be a non-empty string, got " + str(path);
+    }
+    -> parse(read_bytes(path));
+};
+
+// tone(freq, seconds, rate := 44100, amp := 0.5, wave := "sine")
+//   -> mono wav of one synthesized note. wave is "sine",
+//   "square", "triangle" or "saw". amp is 0..1 (peak level).
+//   The note starts at phase zero; square/saw therefore start
+//   at full level, not silence.
+tone(freq, seconds, rate := 44100, amp := 0.5, wave := "sine") ==> {
+    when type(freq) != "num" or freq - freq != 0 or freq <= 0 {
+        throw "wav.tone: freq must be a positive number of hertz, got " +
+              str(freq);
+    }
+    when type(seconds) != "num" or seconds - seconds != 0 or seconds < 0 {
+        throw "wav.tone: seconds must be a number >= 0, got " +
+              str(seconds);
+    }
+    _wav_whole("wav.tone", "rate", rate, 1, 768000);
+    when type(amp) != "num" or amp - amp != 0 or amp < 0 or amp > 1 {
+        throw "wav.tone: amp must be from 0 to 1, got " + str(amp);
+    }
+    when wave != "sine" and wave != "square" and wave != "triangle" and
+         wave != "saw" {
+        throw "wav.tone: wave must be \"sine\", \"square\", " +
+              "\"triangle\" or \"saw\", got " + str(wave);
+    }
+    _count := round(seconds * rate);
+    _samples <- [];
+    _i <- 0;
+    until _i >= _count {
+        _phase := (_i * freq / rate) % 1;
+        _v <- 0;
+        when wave == "sine" { _v <- sin(2 * PI * _phase); }
+        else when wave == "square" {
+            when _phase < 0.5 { _v <- 1; } else { _v <- -1; }
+        } else when wave == "triangle" {
+            when _phase < 0.5 { _v <- 4 * _phase - 1; }
+            else { _v <- 3 - 4 * _phase; }
+        } else { _v <- 2 * _phase - 1; }
+        push(_samples, _v * amp);
+        _i <- _i + 1;
+    }
+    -> _wav_new(rate, 1, _samples, 16);
+};
+
+// silence(seconds, rate := 44100, channels := 1) -> silent wav.
+silence(seconds, rate := 44100, channels := 1) ==> {
+    when type(seconds) != "num" or seconds - seconds != 0 or seconds < 0 {
+        throw "wav.silence: seconds must be a number >= 0, got " +
+              str(seconds);
+    }
+    _wav_whole("wav.silence", "rate", rate, 1, 768000);
+    _wav_whole("wav.silence", "channels", channels, 1, 64);
+    _samples <- [];
+    _count := round(seconds * rate) * channels;
+    _i <- 0;
+    until _i >= _count { push(_samples, 0); _i <- _i + 1; }
+    -> _wav_new(rate, channels, _samples, 16);
+};
+
+// gain(w, factor) -> new wav with every sample scaled (factor
+//   may be negative, which flips polarity; past-full-scale
+//   results clamp only when written).
+gain(w, factor) ==> {
+    _wav_check("wav.gain", w);
+    when type(factor) != "num" or factor - factor != 0 {
+        throw "wav.gain: factor must be a finite number, got " +
+              str(factor);
+    }
+    _out <- [];
+    repeat _s in w.samples { push(_out, _s * factor); }
+    _bits <- 16;
+    when has(w, "bits") { _bits <- w.bits; }
+    -> _wav_new(w.rate, w.channels, _out, _bits);
+};
+
+// normalize(w, target := 0.99) -> new wav scaled so peak ==
+//   target. Silent/empty input comes back unchanged (there is
+//   nothing to scale up).
+normalize(w, target := 0.99) ==> {
+    _wav_check("wav.normalize", w);
+    when type(target) != "num" or target - target != 0 or
+         target <= 0 or target > 1 {
+        throw "wav.normalize: target must be above 0 and at most 1, got " +
+              str(target);
+    }
+    _peak := peak(w);
+    when _peak == 0 { -> gain(w, 1); }
+    -> gain(w, target / _peak);
+};
+
+// mix(a, b) -> new wav summing a and b sample by sample. Both
+//   must share rate and channels (resampling is not guessed);
+//   the shorter one is padded with silence.
+mix(a, b) ==> {
+    _wav_check("wav.mix", a);
+    _wav_check("wav.mix", b);
+    when a.rate != b.rate or a.channels != b.channels {
+        throw "wav.mix: rate/channels differ (" + str(a.rate) + "Hz/" +
+              str(a.channels) + "ch vs " + str(b.rate) + "Hz/" +
+              str(b.channels) + "ch) — convert one side first";
+    }
+    _n <- len(a.samples);
+    when len(b.samples) > _n { _n <- len(b.samples); }
+    _out <- [];
+    _i <- 0;
+    until _i >= _n {
+        _v <- 0;
+        when _i < len(a.samples) { _v <- _v + a.samples[_i]; }
+        when _i < len(b.samples) { _v <- _v + b.samples[_i]; }
+        push(_out, _v);
+        _i <- _i + 1;
+    }
+    -> _wav_new(a.rate, a.channels, _out, 16);
+};
+
+// concat(wavs) -> new wav joining a non-empty array of wavs
+//   end to end; all must share rate and channels.
+concat(wavs) ==> {
+    when type(wavs) != "arr" or len(wavs) == 0 {
+        throw "wav.concat: expected a non-empty array of wav values, got " +
+              type(wavs);
+    }
+    _first := wavs[0];
+    _wav_check("wav.concat", _first);
+    _out <- [];
+    repeat _w in wavs {
+        _wav_check("wav.concat", _w);
+        when _w.rate != _first.rate or _w.channels != _first.channels {
+            throw "wav.concat: every wav must share rate/channels (" +
+                  str(_first.rate) + "Hz/" + str(_first.channels) +
+                  "ch); found " + str(_w.rate) + "Hz/" +
+                  str(_w.channels) + "ch";
+        }
+        repeat _s in _w.samples { push(_out, _s); }
+    }
+    -> _wav_new(_first.rate, _first.channels, _out, 16);
+};
+
+// slice(w, start_sec, end_sec) -> new wav holding the frames
+//   from start_sec up to (not including) end_sec, rounded to
+//   whole frames. Bounds outside the sound throw rather than
+//   quietly clipping.
+slice(w, start_sec, end_sec) ==> {
+    _wav_check("wav.slice", w);
+    when type(start_sec) != "num" or start_sec - start_sec != 0 or
+         type(end_sec) != "num" or end_sec - end_sec != 0 {
+        throw "wav.slice: start_sec and end_sec must be finite numbers";
+    }
+    _total := len(w.samples) / w.channels;
+    _from := round(start_sec * w.rate);
+    _to := round(end_sec * w.rate);
+    when _from < 0 or _to < _from or _to > _total {
+        throw "wav.slice: " + str(start_sec) + "s.." + str(end_sec) +
+              "s is outside this " + str(_total / w.rate) +
+              "s sound (or reversed)";
+    }
+    _out <- [];
+    _i <- _from * w.channels;
+    until _i >= _to * w.channels {
+        push(_out, w.samples[_i]);
+        _i <- _i + 1;
+    }
+    _bits <- 16;
+    when has(w, "bits") { _bits <- w.bits; }
+    -> _wav_new(w.rate, w.channels, _out, _bits);
+};
+
+// reverse(w) -> new wav playing backwards (frames reversed,
+//   channels within a frame keep their order).
+reverse(w) ==> {
+    _wav_check("wav.reverse", w);
+    _out <- [];
+    _frame <- len(w.samples) / w.channels - 1;
+    until _frame < 0 {
+        _c <- 0;
+        until _c >= w.channels {
+            push(_out, w.samples[_frame * w.channels + _c]);
+            _c <- _c + 1;
+        }
+        _frame <- _frame - 1;
+    }
+    _bits <- 16;
+    when has(w, "bits") { _bits <- w.bits; }
+    -> _wav_new(w.rate, w.channels, _out, _bits);
+};
+
+// mono(w) -> new single-channel wav averaging each frame's
+//   channels. Already-mono input returns an equal copy.
+mono(w) ==> {
+    _wav_check("wav.mono", w);
+    _out <- [];
+    _frame <- 0;
+    _total := len(w.samples) / w.channels;
+    until _frame >= _total {
+        _sum <- 0;
+        _c <- 0;
+        until _c >= w.channels {
+            _sum <- _sum + w.samples[_frame * w.channels + _c];
+            _c <- _c + 1;
+        }
+        push(_out, _sum / w.channels);
+        _frame <- _frame + 1;
+    }
+    -> _wav_new(w.rate, 1, _out, 16);
+};
+
+// channel(w, index) -> new mono wav holding only channel index
+//   (0 = left). An index outside the channel count throws.
+channel(w, index) ==> {
+    _wav_check("wav.channel", w);
+    _wav_whole("wav.channel", "index", index, 0, w.channels - 1);
+    _out <- [];
+    _frame <- 0;
+    _total := len(w.samples) / w.channels;
+    until _frame >= _total {
+        push(_out, w.samples[_frame * w.channels + index]);
+        _frame <- _frame + 1;
+    }
+    -> _wav_new(w.rate, 1, _out, 16);
+};

@@ -1,7 +1,7 @@
 # Vela examples
 
-109 `.vel` files: 108 numbered examples (`01`–`65`, `70`–`110`; there are
-no `66`–`69`) plus `utils_mod.vel`, the helper module imported by
+118 `.vel` files: 117 numbered examples (`01`–`65`, `70`–`122`; there are
+no `66`–`69` and no `112`) plus `utils_mod.vel`, the helper module imported by
 `21_modules.vel`.
 
 ## Running them

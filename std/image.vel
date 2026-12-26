@@ -1,0 +1,743 @@
+// std/image — raster images: PPM/PGM/BMP read/write + transforms.
+//
+// Import:  import "std/image.vel" as Image;
+//     img := Image.make(64, 64, [20, 20, 40]);
+//     Image.set(img, 32, 32, [255, 200, 0]);
+//     Image.write("dot.ppm", img);
+//     gray := Image.grayscale(Image.read("dot.ppm"));
+//
+// An "image" value is a map: %{width, height, pixels}, where
+// pixels is a flat array of red/green/blue numbers 0..255 in
+// row-major order, top row first: pixel (x, y) starts at
+// (y * width + x) * 3. Colours passed in and returned are
+// [r, g, b] arrays of whole numbers 0..255.
+//
+// Formats (chosen by content when reading, by name/extension
+// when writing): PPM (P6 binary and P3 text), PGM (P5/P2,
+// read as gray RGB, written from luminance), and uncompressed
+// BMP at 24 or 32 bits per pixel (read; written as 24-bit).
+// PPM/PGM maxval up to 65535 is scaled to 0..255. Compressed
+// BMPs, paletted BMPs and truncated files throw naming what
+// was found. PNG/JPEG are deliberately not faked here.
+//
+// set mutates its image and returns it (building pixel by
+// pixel would be silly otherwise); every transform —
+// grayscale, invert, flip_h, flip_v, rotate90, crop, resize,
+// brightness, contrast, threshold, blur — returns a NEW image
+// and leaves its input untouched.
+
+_image_whole(name, what, value, lo, hi) ==> {
+    when type(value) != "num" or value != floor(value) or
+         value - value != 0 or value < lo or value > hi {
+        throw name + ": " + what + " must be a whole number from " +
+              str(lo) + " to " + str(hi) + ", got " + str(value);
+    }
+    -> value;
+};
+
+_image_color(name, color) ==> {
+    when type(color) != "arr" or len(color) != 3 {
+        throw name + ": a colour is [r, g, b], got " + str(color);
+    }
+    repeat _c in color {
+        _image_whole(name, "colour channel", _c, 0, 255);
+    }
+    -> [color[0], color[1], color[2]];
+};
+
+_image_check(name, img) ==> {
+    when not (img is map) or not has(img, "width") or
+         not has(img, "height") or not has(img, "pixels") {
+        throw name + ": expected an image from make/parse/read, got " +
+              type(img);
+    }
+    _image_whole(name, "width", img.width, 1, 8192);
+    _image_whole(name, "height", img.height, 1, 8192);
+    when type(img.pixels) != "arr" or
+         len(img.pixels) != img.width * img.height * 3 {
+        throw name + ": pixels must hold width*height*3 numbers (" +
+              str(img.width * img.height * 3) + "), got " +
+              str(len(img.pixels));
+    }
+    repeat _p in img.pixels {
+        when type(_p) != "num" or _p != floor(_p) or _p < 0 or _p > 255 {
+            throw name + ": every pixel channel must be a whole " +
+                  "number 0..255, got " + str(_p);
+        }
+    }
+    -> true;
+};
+
+_image_new(width, height, pixels) ==> {
+    -> %{width: width, height: height, pixels: pixels};
+};
+
+_image_clamp(value) ==> {
+    _v := round(value);
+    when _v < 0 { -> 0; }
+    when _v > 255 { -> 255; }
+    -> _v;
+};
+
+// make(width, height, color := [0, 0, 0]) -> image filled
+//   with one colour. Sides are 1..8192.
+make(width, height, color := [0, 0, 0]) ==> {
+    _image_whole("image.make", "width", width, 1, 8192);
+    _image_whole("image.make", "height", height, 1, 8192);
+    _c := _image_color("image.make", color);
+    _pixels <- [];
+    _i <- 0;
+    until _i >= width * height {
+        push(_pixels, _c[0]); push(_pixels, _c[1]); push(_pixels, _c[2]);
+        _i <- _i + 1;
+    }
+    -> _image_new(width, height, _pixels);
+};
+
+// from_rows(rows) -> image from an array of rows, each row an
+//   array of [r, g, b] colours. Rows must all be the same
+//   non-zero length; ragged rows throw naming the row.
+from_rows(rows) ==> {
+    when type(rows) != "arr" or len(rows) == 0 {
+        throw "image.from_rows: expected a non-empty array of rows, got " +
+              type(rows);
+    }
+    when type(rows[0]) != "arr" or len(rows[0]) == 0 {
+        throw "image.from_rows: row 0 must be a non-empty array of colours";
+    }
+    _width := len(rows[0]);
+    _pixels <- [];
+    _y <- 0;
+    until _y >= len(rows) {
+        when type(rows[_y]) != "arr" or len(rows[_y]) != _width {
+            throw "image.from_rows: row " + str(_y) + " has " +
+                  str(len(rows[_y])) + " pixels, expected " + str(_width) +
+                  " like row 0";
+        }
+        repeat _color in rows[_y] {
+            _c := _image_color("image.from_rows", _color);
+            push(_pixels, _c[0]); push(_pixels, _c[1]); push(_pixels, _c[2]);
+        }
+        _y <- _y + 1;
+    }
+    -> _image_new(_width, len(rows), _pixels);
+};
+
+// to_rows(img) -> array of rows of [r, g, b] (the inverse of
+//   from_rows; fresh arrays, editing them cannot hurt img).
+to_rows(img) ==> {
+    _image_check("image.to_rows", img);
+    _rows <- [];
+    _y <- 0;
+    until _y >= img.height {
+        _row <- [];
+        _x <- 0;
+        until _x >= img.width {
+            _at := (_y * img.width + _x) * 3;
+            push(_row, [img.pixels[_at], img.pixels[_at + 1],
+                        img.pixels[_at + 2]]);
+            _x <- _x + 1;
+        }
+        push(_rows, _row);
+        _y <- _y + 1;
+    }
+    -> _rows;
+};
+
+// get(img, x, y) -> [r, g, b] at (x, y), origin top-left.
+//   Coordinates outside the image throw.
+get(img, x, y) ==> {
+    _image_check("image.get", img);
+    _image_whole("image.get", "x", x, 0, img.width - 1);
+    _image_whole("image.get", "y", y, 0, img.height - 1);
+    _at := (y * img.width + x) * 3;
+    -> [img.pixels[_at], img.pixels[_at + 1], img.pixels[_at + 2]];
+};
+
+// set(img, x, y, color) -> img, mutated in place (documented
+//   exception: pixel-by-pixel building). Coordinates outside
+//   the image throw.
+set(img, x, y, color) ==> {
+    _image_check("image.set", img);
+    _image_whole("image.set", "x", x, 0, img.width - 1);
+    _image_whole("image.set", "y", y, 0, img.height - 1);
+    _c := _image_color("image.set", color);
+    _at := (y * img.width + x) * 3;
+    img.pixels[_at] <- _c[0];
+    img.pixels[_at + 1] <- _c[1];
+    img.pixels[_at + 2] <- _c[2];
+    -> img;
+};
+
+_image_luminance(r, g, b) ==> round(0.299 * r + 0.587 * g + 0.114 * b);
+
+// grayscale(img) -> new image, each pixel its luminance
+//   (Rec. 601 weights) in all three channels.
+grayscale(img) ==> {
+    _image_check("image.grayscale", img);
+    _pixels <- [];
+    _i <- 0;
+    until _i >= len(img.pixels) {
+        _gray := _image_luminance(img.pixels[_i], img.pixels[_i + 1],
+                                  img.pixels[_i + 2]);
+        push(_pixels, _gray); push(_pixels, _gray); push(_pixels, _gray);
+        _i <- _i + 3;
+    }
+    -> _image_new(img.width, img.height, _pixels);
+};
+
+// invert(img) -> new image with every channel 255 - value.
+invert(img) ==> {
+    _image_check("image.invert", img);
+    _pixels <- [];
+    repeat _p in img.pixels { push(_pixels, 255 - _p); }
+    -> _image_new(img.width, img.height, _pixels);
+};
+
+// flip_h(img) / flip_v(img) -> new image mirrored left-right /
+//   top-bottom.
+flip_h(img) ==> {
+    _image_check("image.flip_h", img);
+    _pixels <- [];
+    _y <- 0;
+    until _y >= img.height {
+        _x <- img.width - 1;
+        until _x < 0 {
+            _at := (_y * img.width + _x) * 3;
+            push(_pixels, img.pixels[_at]);
+            push(_pixels, img.pixels[_at + 1]);
+            push(_pixels, img.pixels[_at + 2]);
+            _x <- _x - 1;
+        }
+        _y <- _y + 1;
+    }
+    -> _image_new(img.width, img.height, _pixels);
+};
+
+flip_v(img) ==> {
+    _image_check("image.flip_v", img);
+    _pixels <- [];
+    _y <- img.height - 1;
+    until _y < 0 {
+        _x <- 0;
+        until _x >= img.width {
+            _at := (_y * img.width + _x) * 3;
+            push(_pixels, img.pixels[_at]);
+            push(_pixels, img.pixels[_at + 1]);
+            push(_pixels, img.pixels[_at + 2]);
+            _x <- _x + 1;
+        }
+        _y <- _y - 1;
+    }
+    -> _image_new(img.width, img.height, _pixels);
+};
+
+// rotate90(img) -> new image turned a quarter turn clockwise
+//   (width and height swap).
+rotate90(img) ==> {
+    _image_check("image.rotate90", img);
+    _pixels <- [];
+    _x <- 0;
+    until _x >= img.width {
+        _y <- img.height - 1;
+        until _y < 0 {
+            _at := (_y * img.width + _x) * 3;
+            push(_pixels, img.pixels[_at]);
+            push(_pixels, img.pixels[_at + 1]);
+            push(_pixels, img.pixels[_at + 2]);
+            _y <- _y - 1;
+        }
+        _x <- _x + 1;
+    }
+    -> _image_new(img.height, img.width, _pixels);
+};
+
+// crop(img, x, y, width, height) -> new image holding that
+//   rectangle. Any part outside the image throws (no silent
+//   clipping to a smaller crop than asked for).
+crop(img, x, y, width, height) ==> {
+    _image_check("image.crop", img);
+    _image_whole("image.crop", "x", x, 0, img.width - 1);
+    _image_whole("image.crop", "y", y, 0, img.height - 1);
+    _image_whole("image.crop", "width", width, 1, img.width - x);
+    _image_whole("image.crop", "height", height, 1, img.height - y);
+    _pixels <- [];
+    _row <- 0;
+    until _row >= height {
+        _col <- 0;
+        until _col >= width {
+            _at := ((y + _row) * img.width + x + _col) * 3;
+            push(_pixels, img.pixels[_at]);
+            push(_pixels, img.pixels[_at + 1]);
+            push(_pixels, img.pixels[_at + 2]);
+            _col <- _col + 1;
+        }
+        _row <- _row + 1;
+    }
+    -> _image_new(width, height, _pixels);
+};
+
+// resize(img, width, height) -> new image scaled with
+//   nearest-neighbour sampling (sharp pixels, no smoothing —
+//   right for pixel art, honest about what it does).
+resize(img, width, height) ==> {
+    _image_check("image.resize", img);
+    _image_whole("image.resize", "width", width, 1, 8192);
+    _image_whole("image.resize", "height", height, 1, 8192);
+    _pixels <- [];
+    _y <- 0;
+    until _y >= height {
+        _src_y := floor(_y * img.height / height);
+        _x <- 0;
+        until _x >= width {
+            _src_x := floor(_x * img.width / width);
+            _at := (_src_y * img.width + _src_x) * 3;
+            push(_pixels, img.pixels[_at]);
+            push(_pixels, img.pixels[_at + 1]);
+            push(_pixels, img.pixels[_at + 2]);
+            _x <- _x + 1;
+        }
+        _y <- _y + 1;
+    }
+    -> _image_new(width, height, _pixels);
+};
+
+// brightness(img, delta) -> new image, every channel shifted
+//   by delta (whole number, may be negative) and clamped.
+brightness(img, delta) ==> {
+    _image_check("image.brightness", img);
+    _image_whole("image.brightness", "delta", delta, -255, 255);
+    _pixels <- [];
+    repeat _p in img.pixels { push(_pixels, _image_clamp(_p + delta)); }
+    -> _image_new(img.width, img.height, _pixels);
+};
+
+// contrast(img, factor) -> new image, channels scaled around
+//   mid-gray 128 by factor (1 = unchanged, 0 = flat gray,
+//   above 1 = stronger). Negative factors throw; invert is
+//   the honest name for that.
+contrast(img, factor) ==> {
+    _image_check("image.contrast", img);
+    when type(factor) != "num" or factor - factor != 0 or factor < 0 {
+        throw "image.contrast: factor must be a number >= 0, got " +
+              str(factor);
+    }
+    _pixels <- [];
+    repeat _p in img.pixels {
+        push(_pixels, _image_clamp(128 + (_p - 128) * factor));
+    }
+    -> _image_new(img.width, img.height, _pixels);
+};
+
+// threshold(img, level := 128) -> new black/white image:
+//   luminance >= level becomes white, below becomes black.
+threshold(img, level := 128) ==> {
+    _image_check("image.threshold", img);
+    _image_whole("image.threshold", "level", level, 0, 256);
+    _pixels <- [];
+    _i <- 0;
+    until _i >= len(img.pixels) {
+        _gray := _image_luminance(img.pixels[_i], img.pixels[_i + 1],
+                                  img.pixels[_i + 2]);
+        _v <- 0;
+        when _gray >= level { _v <- 255; }
+        push(_pixels, _v); push(_pixels, _v); push(_pixels, _v);
+        _i <- _i + 3;
+    }
+    -> _image_new(img.width, img.height, _pixels);
+};
+
+// blur(img, radius := 1) -> new image, box blur averaging the
+//   (2*radius+1) square around each pixel; edges average the
+//   part that exists (no wrap, no invented border colour).
+blur(img, radius := 1) ==> {
+    _image_check("image.blur", img);
+    _image_whole("image.blur", "radius", radius, 1, 64);
+    _pixels <- [];
+    _y <- 0;
+    until _y >= img.height {
+        _x <- 0;
+        until _x >= img.width {
+            _sums <- [0, 0, 0];
+            _count <- 0;
+            _dy <- -radius;
+            until _dy > radius {
+                _dx <- -radius;
+                until _dx > radius {
+                    _sx := _x + _dx;
+                    _sy := _y + _dy;
+                    when _sx >= 0 and _sx < img.width and
+                         _sy >= 0 and _sy < img.height {
+                        _at := (_sy * img.width + _sx) * 3;
+                        _sums[0] <- _sums[0] + img.pixels[_at];
+                        _sums[1] <- _sums[1] + img.pixels[_at + 1];
+                        _sums[2] <- _sums[2] + img.pixels[_at + 2];
+                        _count <- _count + 1;
+                    }
+                    _dx <- _dx + 1;
+                }
+                _dy <- _dy + 1;
+            }
+            push(_pixels, _image_clamp(_sums[0] / _count));
+            push(_pixels, _image_clamp(_sums[1] / _count));
+            push(_pixels, _image_clamp(_sums[2] / _count));
+            _x <- _x + 1;
+        }
+        _y <- _y + 1;
+    }
+    -> _image_new(img.width, img.height, _pixels);
+};
+
+// histogram(img) -> [red_counts, green_counts, blue_counts],
+//   each a 256-entry array of pixel counts per channel value.
+histogram(img) ==> {
+    _image_check("image.histogram", img);
+    _counts <- [[], [], []];
+    repeat _channel in _counts {
+        _i <- 0;
+        until _i >= 256 { push(_channel, 0); _i <- _i + 1; }
+    }
+    _i <- 0;
+    until _i >= len(img.pixels) {
+        _counts[0][img.pixels[_i]] <- _counts[0][img.pixels[_i]] + 1;
+        _counts[1][img.pixels[_i + 1]] <- _counts[1][img.pixels[_i + 1]] + 1;
+        _counts[2][img.pixels[_i + 2]] <- _counts[2][img.pixels[_i + 2]] + 1;
+        _i <- _i + 3;
+    }
+    -> _counts;
+};
+
+// average_color(img) -> [r, g, b] mean of every pixel, rounded.
+average_color(img) ==> {
+    _image_check("image.average_color", img);
+    _sums <- [0, 0, 0];
+    _i <- 0;
+    until _i >= len(img.pixels) {
+        _sums[0] <- _sums[0] + img.pixels[_i];
+        _sums[1] <- _sums[1] + img.pixels[_i + 1];
+        _sums[2] <- _sums[2] + img.pixels[_i + 2];
+        _i <- _i + 3;
+    }
+    _n := img.width * img.height;
+    -> [_image_clamp(_sums[0] / _n), _image_clamp(_sums[1] / _n),
+        _image_clamp(_sums[2] / _n)];
+};
+
+// ---- file formats -------------------------------------------------
+
+_image_push_text(out, text) ==> {
+    repeat _c in text { push(out, ord(_c)); }
+    -> out;
+};
+
+// to_ppm(img) -> bytes of a binary PPM (P6, maxval 255).
+to_ppm(img) ==> {
+    _image_check("image.to_ppm", img);
+    _out <- [];
+    _image_push_text(_out, "P6\n" + str(img.width) + " " +
+                     str(img.height) + "\n255\n");
+    repeat _p in img.pixels { push(_out, _p); }
+    -> bytes(_out);
+};
+
+// to_pgm(img) -> bytes of a binary PGM (P5) holding luminance.
+to_pgm(img) ==> {
+    _image_check("image.to_pgm", img);
+    _out <- [];
+    _image_push_text(_out, "P5\n" + str(img.width) + " " +
+                     str(img.height) + "\n255\n");
+    _i <- 0;
+    until _i >= len(img.pixels) {
+        push(_out, _image_luminance(img.pixels[_i], img.pixels[_i + 1],
+                                    img.pixels[_i + 2]));
+        _i <- _i + 3;
+    }
+    -> bytes(_out);
+};
+
+_image_push_u16le(out, value) ==> {
+    push(out, value % 256);
+    push(out, floor(value / 256) % 256);
+    -> out;
+};
+
+_image_push_u32le(out, value) ==> {
+    _v <- value;
+    _i <- 0;
+    until _i >= 4 {
+        push(out, _v % 256);
+        _v <- floor(_v / 256);
+        _i <- _i + 1;
+    }
+    -> out;
+};
+
+// to_bmp(img) -> bytes of a 24-bit uncompressed BMP
+//   (bottom-up rows, BGR order, rows padded to 4 bytes).
+to_bmp(img) ==> {
+    _image_check("image.to_bmp", img);
+    _row_size := floor((img.width * 3 + 3) / 4) * 4;
+    _data_size := _row_size * img.height;
+    _out <- [];
+    _image_push_text(_out, "BM");
+    _image_push_u32le(_out, 54 + _data_size);
+    _image_push_u16le(_out, 0);
+    _image_push_u16le(_out, 0);
+    _image_push_u32le(_out, 54);
+    _image_push_u32le(_out, 40);
+    _image_push_u32le(_out, img.width);
+    _image_push_u32le(_out, img.height);
+    _image_push_u16le(_out, 1);
+    _image_push_u16le(_out, 24);
+    _image_push_u32le(_out, 0);
+    _image_push_u32le(_out, _data_size);
+    _image_push_u32le(_out, 2835);
+    _image_push_u32le(_out, 2835);
+    _image_push_u32le(_out, 0);
+    _image_push_u32le(_out, 0);
+    _y <- img.height - 1;
+    until _y < 0 {
+        _written <- 0;
+        _x <- 0;
+        until _x >= img.width {
+            _at := (_y * img.width + _x) * 3;
+            push(_out, img.pixels[_at + 2]);
+            push(_out, img.pixels[_at + 1]);
+            push(_out, img.pixels[_at]);
+            _written <- _written + 3;
+            _x <- _x + 1;
+        }
+        until _written >= _row_size {
+            push(_out, 0);
+            _written <- _written + 1;
+        }
+        _y <- _y - 1;
+    }
+    -> bytes(_out);
+};
+
+_image_u16le(data, at) ==> data[at] + data[at + 1] * 256;
+_image_u32le(data, at) ==> data[at] + data[at + 1] * 256 +
+                           data[at + 2] * 65536 + data[at + 3] * 16777216;
+_image_i32le(data, at) ==> {
+    _v := _image_u32le(data, at);
+    when _v >= 2147483648 { -> _v - 4294967296; }
+    -> _v;
+};
+
+_image_parse_bmp(data) ==> {
+    when len(data) < 54 {
+        throw "image.parse: BMP file is " + str(len(data)) +
+              " bytes, too small for its header (truncated file?)";
+    }
+    _offset := _image_u32le(data, 10);
+    _header := _image_u32le(data, 14);
+    when _header < 40 {
+        throw "image.parse: BMP header size " + str(_header) +
+              " is the old OS/2 form, which is not supported";
+    }
+    _width := _image_i32le(data, 18);
+    _height_raw := _image_i32le(data, 22);
+    _planes := _image_u16le(data, 26);
+    _bpp := _image_u16le(data, 28);
+    _compression := _image_u32le(data, 30);
+    when _planes != 1 {
+        throw "image.parse: BMP plane count " + str(_planes) +
+              " is not 1 — not a believable BMP";
+    }
+    when _bpp != 24 and _bpp != 32 {
+        throw "image.parse: BMP depth " + str(_bpp) +
+              " bits is not supported (use 24 or 32; paletted " +
+              "images must be converted first)";
+    }
+    when _compression != 0 {
+        throw "image.parse: BMP compression " + str(_compression) +
+              " is not supported (only uncompressed BI_RGB)";
+    }
+    _top_down <- false;
+    _height <- _height_raw;
+    when _height_raw < 0 { _top_down <- true; _height <- -_height_raw; }
+    _image_whole("image.parse", "BMP width", _width, 1, 8192);
+    _image_whole("image.parse", "BMP height", _height, 1, 8192);
+    _bytes_per := _bpp / 8;
+    _row_size := floor((_width * _bytes_per + 3) / 4) * 4;
+    when _offset + _row_size * _height > len(data) {
+        throw "image.parse: BMP pixel data runs past the end of " +
+              "the file (truncated file?)";
+    }
+    _pixels <- [];
+    _y <- 0;
+    until _y >= _height {
+        _src_y <- _y;
+        when not _top_down { _src_y <- _height - 1 - _y; }
+        _x <- 0;
+        until _x >= _width {
+            _at := _offset + _src_y * _row_size + _x * _bytes_per;
+            push(_pixels, data[_at + 2]);
+            push(_pixels, data[_at + 1]);
+            push(_pixels, data[_at]);
+            _x <- _x + 1;
+        }
+        _y <- _y + 1;
+    }
+    -> _image_new(_width, _height, _pixels);
+};
+
+// Read one whitespace-separated header token from a PNM file,
+// skipping whitespace and #-to-end-of-line comments. Returns
+// [token, index just past it]; token is nil at end of data.
+_image_pnm_token(data, at) ==> {
+    _i <- at;
+    _scanning <- true;
+    until not _scanning {
+        when _i >= len(data) { _scanning <- false; }
+        else when data[_i] == 35 {
+            until _i >= len(data) or data[_i] == 10 { _i <- _i + 1; }
+        } else when data[_i] == 32 or data[_i] == 9 or data[_i] == 10 or
+                    data[_i] == 13 {
+            _i <- _i + 1;
+        } else { _scanning <- false; }
+    }
+    when _i >= len(data) { -> [nil, _i]; }
+    _start := _i;
+    until _i >= len(data) or data[_i] == 32 or data[_i] == 9 or
+          data[_i] == 10 or data[_i] == 13 or data[_i] == 35 {
+        _i <- _i + 1;
+    }
+    _token <- "";
+    _j <- _start;
+    until _j >= _i { _token <- _token + chr(data[_j]); _j <- _j + 1; }
+    -> [_token, _i];
+};
+
+_image_pnm_number(name, data, at) ==> {
+    _found := _image_pnm_token(data, at);
+    when _found[0] == nil {
+        throw "image.parse: PNM header ends early — expected " + name;
+    }
+    _value := try_num(_found[0]);
+    when _value == nil or _value != floor(_value) {
+        throw "image.parse: PNM " + name + " '" + _found[0] +
+              "' is not a whole number";
+    }
+    -> [_value, _found[1]];
+};
+
+_image_parse_pnm(data, magic) ==> {
+    _binary := magic == "P6" or magic == "P5";
+    _channels <- 1;
+    when magic == "P6" or magic == "P3" { _channels <- 3; }
+    _w := _image_pnm_number("width", data, 2);
+    _h := _image_pnm_number("height", data, _w[1]);
+    _m := _image_pnm_number("maxval", data, _h[1]);
+    _width := _w[0];
+    _height := _h[0];
+    _maxval := _m[0];
+    _image_whole("image.parse", "PNM width", _width, 1, 8192);
+    _image_whole("image.parse", "PNM height", _height, 1, 8192);
+    _image_whole("image.parse", "PNM maxval", _maxval, 1, 65535);
+    _count := _width * _height * _channels;
+    _values <- [];
+    when _binary {
+        // Exactly one whitespace byte separates header and data.
+        _at <- _m[1];
+        when _at < len(data) and (data[_at] == 32 or data[_at] == 9 or
+             data[_at] == 10 or data[_at] == 13) {
+            _at <- _at + 1;
+            when _at - 1 >= 0 and data[_at - 1] == 13 and
+                 _at < len(data) and data[_at] == 10 {
+                _at <- _at + 1;
+            }
+        }
+        _bytes_per <- 1;
+        when _maxval > 255 { _bytes_per <- 2; }
+        when _at + _count * _bytes_per > len(data) {
+            throw "image.parse: " + magic + " pixel data runs past " +
+                  "the end of the file (truncated file?)";
+        }
+        _i <- 0;
+        until _i >= _count {
+            _v <- data[_at + _i * _bytes_per];
+            when _bytes_per == 2 {
+                _v <- _v * 256 + data[_at + _i * _bytes_per + 1];
+            }
+            when _v > _maxval {
+                throw "image.parse: sample " + str(_v) +
+                      " exceeds the declared maxval " + str(_maxval);
+            }
+            push(_values, round(_v * 255 / _maxval));
+            _i <- _i + 1;
+        }
+    } else {
+        _at2 <- _m[1];
+        _i2 <- 0;
+        until _i2 >= _count {
+            _found := _image_pnm_number("sample " + str(_i2), data, _at2);
+            when _found[0] < 0 or _found[0] > _maxval {
+                throw "image.parse: sample " + str(_found[0]) +
+                      " is outside 0.." + str(_maxval);
+            }
+            push(_values, round(_found[0] * 255 / _maxval));
+            _at2 <- _found[1];
+            _i2 <- _i2 + 1;
+        }
+    }
+    when _channels == 3 {
+        -> _image_new(_width, _height, _values);
+    }
+    _pixels <- [];
+    repeat _gray in _values {
+        push(_pixels, _gray); push(_pixels, _gray); push(_pixels, _gray);
+    }
+    -> _image_new(_width, _height, _pixels);
+};
+
+// parse(data) -> image from file bytes, format sniffed from
+//   the content: PPM (P6/P3), PGM (P5/P2) or BMP.
+parse(data) ==> {
+    when type(data) != "bytes" {
+        throw "image.parse: expected bytes (from read_bytes), got " +
+              type(data);
+    }
+    when len(data) < 2 {
+        throw "image.parse: " + str(len(data)) +
+              " bytes is too small to be an image";
+    }
+    _magic := chr(data[0]) + chr(data[1]);
+    when _magic == "BM" { -> _image_parse_bmp(data); }
+    when _magic == "P6" or _magic == "P3" or _magic == "P5" or
+         _magic == "P2" {
+        -> _image_parse_pnm(data, _magic);
+    }
+    throw "image.parse: unrecognized image format (starts with '" +
+          _magic + "'); supported: PPM, PGM, BMP";
+};
+
+// read(path) -> image; format comes from the file content,
+//   not its name.
+read(path) ==> {
+    when type(path) != "str" or path == "" {
+        throw "image.read: path must be a non-empty string, got " +
+              str(path);
+    }
+    -> parse(read_bytes(path));
+};
+
+// write(path, img) -> img. Format comes from the extension:
+//   .ppm, .pgm or .bmp (any case); anything else throws
+//   instead of writing PPM bytes into a .png name.
+write(path, img) ==> {
+    when type(path) != "str" or path == "" {
+        throw "image.write: path must be a non-empty string, got " +
+              str(path);
+    }
+    _lower := lower(path);
+    when ends_with(_lower, ".ppm") { write_bytes(path, to_ppm(img)); }
+    else when ends_with(_lower, ".pgm") { write_bytes(path, to_pgm(img)); }
+    else when ends_with(_lower, ".bmp") { write_bytes(path, to_bmp(img)); }
+    else {
+        throw "image.write: '" + path + "' must end in .ppm, .pgm " +
+              "or .bmp — the extension chooses the format";
+    }
+    -> img;
+};

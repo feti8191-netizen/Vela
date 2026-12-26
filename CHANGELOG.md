@@ -4,6 +4,22 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## v1.6.0 — 2026-12-26
+
+- New std modules: wav, image, cron, i18n (83 modules, 828 functions,
+  examples 123-126; 121 numbered examples).
+- Supervise.run_guarded: isolated worker with watchdog timeout kill
+  and restart-with-backoff for hung workers.
+- Fixed VM segfault at deep closure call chains: interpreter runs on
+  a 256 MB stack thread so the call-depth guard throws cleanly.
+- Fixed touches bypass: borrow (FFI) now counts as files+net.
+- Fixed FFI int silently mangling out-of-int64 bigint: range error.
+- Windows/GPU code-ready: _WIN32 include guards, VELA_NO_GPU no
+  longer disables TLS/GUI/SQLite, GPU CPU-device opt-in
+  (VELA_GPU_ALLOW_CPU=1, labelled opencl-cpu), Makefile windows target.
+- VM string fast path (append/compare in place).
+- Docs contradictions fixed (counts, hex literals, module tables).
+
 ## v1.5.0 — 2026-12-26
 
 - **`std/archive`** (10 functions): ZIP create/list/read/extract and

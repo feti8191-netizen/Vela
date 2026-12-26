@@ -65,9 +65,11 @@ so `for i in xs { }` is a parse error.
 ### 1.4 Number literals
 
 Decimal integers and floats with optional exponent: `42`, `3.14`, `1e3`,
-`1.5e-2`. Leading zeros are allowed (`007` is 7). There is no hex literal
-(`0x10` is a parse error), no `_` separator, no `.5`, and no trailing-dot
-`5.`. A literal outside double range (`1e999`) is a parse error.
+`1.5e-2`. Leading zeros are allowed (`007` is 7). Hex and binary literals
+are `0xFF` and `0b1010`, and `_` may separate digits in any of these
+(`1_000_000`, `0xFF_FF`); the `n` suffix makes a bigint (`0x10n`).
+There is no `.5` and no trailing-dot `5.`. A literal outside double
+range (`1e999`) is a parse error.
 
 ### 1.5 String literals and interpolation
 
@@ -1735,7 +1737,7 @@ beside each group; signatures may change with the wrapper.
 | `archive_zip archive_list archive_read archive_extract gzip_bytes gunzip_bytes` | `std/archive.vel` |
 | `parallel_together` | `std/parallel.vel` |
 
-## 14. Standard library (79 modules, 767 public functions)
+## 14. Standard library (83 modules, 828 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`, or by
@@ -1775,7 +1777,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 767 exported names are exactly the public functions.
+leaked). The 828 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
@@ -1859,6 +1861,10 @@ leaked). The 767 exported names are exactly the public functions.
 | `std/yaml.vel` | `parse stringify` | YAML subset: nested maps/lists, list-of-maps, flow values, quoted/plain scalars, comments; duplicate keys throw; anchors/tags/block scalars/multi-doc throw naming the line; round-trips |
 | `std/toml.vel` | `parse stringify` | TOML subset: tables, arrays of tables, dotted/quoted keys, strings/ints (0x/0o/0b)/floats/bools/arrays/inline tables, dates kept as text; duplicates/redefined tables throw; multi-line strings throw; round-trips (nil throws) |
 | `std/parallel.vel` | `together map` | Jobs in forked isolated worker processes (1–32 workers, optional per-job timeout); results and captured stdout in input order, lowest-index failure thrown; only plain data crosses back |
+| `std/wav.vel` | `make parse to_bytes read write frames duration info tone silence gain normalize peak rms mix concat slice reverse mono channel` | WAV audio as `%{rate, channels, samples, bits}` (samples -1..1 interleaved); reads integer PCM 8/16/24/32-bit and 32-bit float incl. WAVE_FORMAT_EXTENSIBLE, writes 8/16/24-bit PCM; `tone` synthesizes sine/square/triangle/saw; transforms return new values, compressed/truncated files throw |
+| `std/image.vel` | `make from_rows to_rows get set grayscale invert flip_h flip_v rotate90 crop resize brightness contrast threshold blur histogram average_color to_ppm to_pgm to_bmp parse read write` | Raster images as `%{width, height, pixels}` ([r,g,b] 0..255 row-major); PPM P6/P3, PGM P5/P2 (maxval to 65535 scaled) and uncompressed 24/32-bit BMP read, written by extension; `set` mutates, transforms return new images; paletted/compressed BMP and truncated files throw |
+| `std/cron.vel` | `parse is_valid matches next_after next_n describe` | Cron expressions (5 fields or @daily-style nicknames; lists, ranges, steps, JAN/MON names) in UTC epoch seconds; classic dom/dow either-matches rule; `next_after` searches five years then throws on impossible dates |
+| `std/i18n.vel` | `locales language_of direction plural_category format_number format_percent ordinal list_format catalog has_translation translate` | Locales for 24 languages (regional tags fall back to language, unsupported throws): CLDR plural categories, locale number/percent formats (incl. Arabic-Indic digits, Indian grouping), ordinals, list joining, and message catalogs with plural forms, {name} interpolation and en fallback |
 
 **The exact-width padding rule** (shared by `text.pad_left`/
 `text.pad_right`, `str.pad`/`str.pad_end`, and `fmt.num_pad`): a fill
@@ -1959,7 +1965,7 @@ binary numbers (underscores may separate digits: `0xFF_FF`,
 `std/money.vel` beside the program, in the working directory, or
 beside the executable. Path imports keep working unchanged.
 
-**Everyday std modules** (79 modules, 767 public functions):
+**Everyday std modules** (83 modules, 828 public functions):
 `money` (exact decimal amount + currency; mixing currencies
 throws, plain fractional amounts are refused), `duration`
 (`parse("1h30m")`, arithmetic, `format`), `validate`

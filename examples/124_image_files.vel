@@ -1,0 +1,43 @@
+// Raster images: build a tiny picture pixel by pixel, save it
+// as PPM and BMP, read both back, and transform it. Pixels are
+// [r, g, b] numbers 0..255; transforms return new images.
+// Run from the repo root: ./vela examples/124_image_files.vel
+import "std/image.vel" as Image;
+
+// A 4x2 sunset-ish gradient built from rows of colours.
+img := Image.from_rows([
+    [[20, 20, 60], [90, 40, 90], [200, 90, 60], [255, 180, 80]],
+    [[10, 10, 40], [60, 30, 70], [150, 60, 50], [230, 140, 60]]
+]);
+print("size:", img.width, "x", img.height,
+      "average:", Image.average_color(img));
+print("top-right:", Image.get(img, 3, 0));
+
+// set mutates (pixel building); transforms do not.
+Image.set(img, 0, 0, [255, 255, 255]);
+gray := Image.grayscale(img);
+print("gray top row:", Image.to_rows(gray)[0]);
+print("original kept its colour:", Image.get(img, 3, 0));
+
+// The same picture through three real file formats.
+Image.write("image-example.ppm", img);
+Image.write("image-example.bmp", img);
+Image.write("image-example.pgm", img);
+print("ppm round trip:",
+      Image.parse(Image.to_ppm(img)).pixels == img.pixels);
+print("bmp round trip:",
+      Image.read("image-example.bmp").pixels == img.pixels);
+print("pgm is gray:", Image.get(Image.read("image-example.pgm"), 3, 0));
+remove_file("image-example.ppm");
+remove_file("image-example.bmp");
+remove_file("image-example.pgm");
+
+// Geometry and tone: rotate, crop, scale, threshold, blur.
+turned := Image.rotate90(img);
+print("rotated size:", turned.width, "x", turned.height);
+print("cropped:", Image.to_rows(Image.crop(img, 2, 0, 2, 1)));
+print("scaled 2x keeps sharp pixels:",
+      Image.get(Image.resize(img, 8, 4), 7, 0));
+print("threshold:", Image.to_rows(Image.threshold(img, 100))[0]);
+print("blurred corner:", Image.get(Image.blur(img), 0, 0));
+print("red histogram peaks:", Image.histogram(img)[0][255]);

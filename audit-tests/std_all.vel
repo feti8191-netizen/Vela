@@ -1,5 +1,5 @@
 // =====================================================================
-// Vela std smoke + behaviour suite — all 79 std modules, exercised.
+// Vela std smoke + behaviour suite — all 83 std modules, exercised.
 //
 // WHY THIS FILE EXISTS
 // This file used to only IMPORT each module and print how many names
@@ -952,6 +952,179 @@ check("parallel: lowest-index failure is thrown",
           [() ==> { throw "first"; }, () ==> { throw "second"; }], 2)));
 done("parallel", ParallelModule);
 
-// Every one of the 79 modules must have been exercised above.
-check("std_all: all 79 modules exercised", modules_done == 79);
+// --- wav: synth, PCM round trips at 8/16/24 bits, transforms ---
+import "std/wav.vel" as WavModule;
+wav_tone := WavModule.tone(440, 0.5, 8000, 0.5);
+check("wav: tone frames/duration/peak",
+      WavModule.frames(wav_tone) == 4000
+          and WavModule.duration(wav_tone) == 0.5
+          and WavModule.peak(wav_tone) == 0.5);
+wav_small := WavModule.make([0, 0.5, -0.5, 1], 8000);
+check("wav: 16-bit round trip is exact for these levels",
+      WavModule.parse(WavModule.to_bytes(wav_small)).samples
+          == [0, 0.5, -0.5, 32767 / 32768]);
+check("wav: 8-bit and 24-bit round trips",
+      WavModule.parse(WavModule.to_bytes(wav_small, 8)).samples
+          == [0, 0.5, -0.5, 127 / 128]
+          and WavModule.parse(WavModule.to_bytes(wav_small, 24)).samples
+          == [0, 0.5, -0.5, 8388607 / 8388608]);
+check("wav: 32-bit float files parse",
+      WavModule.parse(bytes_from_hex(
+          "524946463400000057415645666d74201000000003000100401f0000"
+          + "007d0000040020006461746110000000000000000000003f000080"
+          + "be0000803f")).samples == [0, 0.5, -0.25, 1]);
+check("wav: mix pads, concat joins, slice/reverse/mono/channel",
+      WavModule.mix(WavModule.make([1, 2], 8000),
+                    WavModule.make([10], 8000)).samples == [11, 2]
+          and WavModule.frames(WavModule.concat([wav_tone, wav_tone]))
+              == 8000
+          and WavModule.reverse(wav_small).samples == [1, -0.5, 0.5, 0]
+          and WavModule.mono(WavModule.make([1, -1, 0.5, -0.5], 8000, 2))
+              .samples == [0, 0]
+          and WavModule.channel(
+              WavModule.make([1, -1, 0.5, -0.5], 8000, 2), 1).samples
+              == [-1, -0.5]);
+check("wav: normalize reaches target, silence stays silent",
+      WavModule.peak(WavModule.normalize(wav_small, 0.5)) == 0.5
+          and WavModule.peak(WavModule.normalize(
+              WavModule.silence(0.1, 8000))) == 0);
+check("wav: junk bytes, ragged frames and bad bits throw",
+      throws(() ==> WavModule.parse(bytes"not a wav file at all......"))
+          and throws(() ==> WavModule.make([1, 2, 3], 8000, 2))
+          and throws(() ==> WavModule.to_bytes(wav_small, 12))
+          and throws(() ==> WavModule.tone(440, 1, 8000, 0.5, "noise")));
+done("wav", WavModule);
+
+// --- image: PPM/PGM/BMP round trips and transforms ---
+import "std/image.vel" as ImageModule;
+img_small := ImageModule.from_rows(
+    [[[255, 0, 0], [0, 255, 0]], [[0, 0, 255], [255, 255, 255]]]);
+check("image: ppm and bmp round trips keep every pixel",
+      ImageModule.parse(ImageModule.to_ppm(img_small)).pixels
+          == img_small.pixels
+          and ImageModule.parse(ImageModule.to_bmp(img_small)).pixels
+              == img_small.pixels);
+check("image: pgm holds luminance, text P3 with comment parses",
+      ImageModule.get(ImageModule.parse(ImageModule.to_pgm(img_small)),
+                      0, 0) == [76, 76, 76]
+          and ImageModule.to_rows(ImageModule.parse(
+              from_text("P3\n# a comment\n2 1\n255\n255 0 0 0 0 255\n")))
+              == [[[255, 0, 0], [0, 0, 255]]]);
+check("image: flip/rotate/crop/resize geometry",
+      ImageModule.get(ImageModule.flip_h(img_small), 0, 0) == [0, 255, 0]
+          and ImageModule.get(ImageModule.flip_v(img_small), 0, 0)
+              == [0, 0, 255]
+          and ImageModule.get(ImageModule.rotate90(img_small), 1, 0)
+              == [255, 0, 0]
+          and ImageModule.to_rows(ImageModule.crop(img_small, 1, 1, 1, 1))
+              == [[[255, 255, 255]]]
+          and ImageModule.get(ImageModule.resize(img_small, 4, 4), 3, 3)
+              == [255, 255, 255]);
+check("image: grayscale/invert/threshold/average/histogram",
+      ImageModule.get(ImageModule.grayscale(img_small), 1, 0)
+          == [150, 150, 150]
+          and ImageModule.get(ImageModule.invert(img_small), 0, 0)
+              == [0, 255, 255]
+          and ImageModule.get(ImageModule.threshold(img_small, 100), 0, 0)
+              == [0, 0, 0]
+          and ImageModule.average_color(img_small) == [128, 128, 128]
+          and ImageModule.histogram(img_small)[0][255] == 2);
+check("image: ragged rows, out-of-bounds and junk throw",
+      throws(() ==> ImageModule.from_rows(
+          [[[1, 2, 3]], [[1, 2, 3], [4, 5, 6]]]))
+          and throws(() ==> ImageModule.get(img_small, 2, 0))
+          and throws(() ==> ImageModule.crop(img_small, 1, 0, 2, 1))
+          and throws(() ==> ImageModule.parse(bytes"PNG...."))
+          and throws(() ==> ImageModule.write("x.png", img_small)));
+done("image", ImageModule);
+
+// --- cron: fields, names, steps, day rule, next runs ---
+import "std/cron.vel" as CronModule;
+cron_job := CronModule.parse("30 6 * * 1-5");
+check("cron: parse fields and describe",
+      cron_job.minutes == [30] and cron_job.hours == [6]
+          and cron_job.weekdays == [1, 2, 3, 4, 5]
+          and CronModule.describe(cron_job)
+              == "at 06:30 on Monday, Tuesday, Wednesday, "
+                 + "Thursday and Friday");
+check("cron: names and steps",
+      CronModule.parse("*/15 9-17 * * MON-FRI").minutes == [0, 15, 30, 45]
+          and CronModule.parse("0 0 * JAN *").months == [1]
+          and CronModule.parse("2/20 * * * *").minutes == [2, 22, 42]
+          and CronModule.parse("05 06 * * *").hours == [6]);
+check("cron: next weekday run skips the weekend",
+      CronModule.next_after(cron_job, 1798182000) == 1798439400
+          and CronModule.matches(cron_job, 1798439400)
+          and not CronModule.matches(cron_job, 1798182000));
+check("cron: dom/dow either-matches rule and leap day",
+      CronModule.next_n("0 0 1 * 1", 1798182000, 3)
+          == [1798416000, 1798761600, 1799020800]
+          and CronModule.next_after("0 0 29 2 *", 1798182000)
+              == 1835395200);
+check("cron: nicknames, validity and impossible dates",
+      CronModule.describe("@daily") == "at 00:00"
+          and CronModule.is_valid("0 0 29 2 *")
+          and not CronModule.is_valid("61 * * * *")
+          and not CronModule.is_valid("0 0 * * FUNDAY")
+          and throws(() ==> CronModule.next_after("0 0 30 2 *", 0))
+          and throws(() ==> CronModule.parse("* * * *")));
+done("cron", CronModule);
+
+// --- i18n: plural rules, number formats, catalogs ---
+import "std/i18n.vel" as I18nModule;
+check("i18n: CLDR plural categories",
+      I18nModule.plural_category("ar", 0) == "zero"
+          and I18nModule.plural_category("ar", 2) == "two"
+          and I18nModule.plural_category("ar", 3) == "few"
+          and I18nModule.plural_category("ar", 11) == "many"
+          and I18nModule.plural_category("ar", 100) == "other"
+          and I18nModule.plural_category("ru", 21) == "one"
+          and I18nModule.plural_category("ru", 5) == "many"
+          and I18nModule.plural_category("cs", 3) == "few"
+          and I18nModule.plural_category("fr", 0) == "one"
+          and I18nModule.plural_category("ja", 1) == "other"
+          and I18nModule.plural_category("en", 1) == "one");
+check("i18n: number formats per locale",
+      I18nModule.format_number(1234567.89, "en") == "1,234,567.89"
+          and I18nModule.format_number(1234567.89, "de")
+              == "1.234.567,89"
+          and I18nModule.format_number(12345678, "hi") == "1,23,45,678"
+          and I18nModule.format_number(1234.5, "ar") == "١٬٢٣٤٫٥"
+          and I18nModule.format_number(2.5, "en", 2) == "2.50"
+          and I18nModule.format_percent(0.42, "fr") == "42 %");
+check("i18n: ordinals, lists, direction",
+      I18nModule.ordinal(23) == "23rd"
+          and I18nModule.ordinal(11) == "11th"
+          and I18nModule.ordinal(1, "fr") == "1er"
+          and I18nModule.list_format(["a", "b", "c"], "en")
+              == "a, b, and c"
+          and I18nModule.list_format(["a", "b"], "de") == "a und b"
+          and I18nModule.direction("ar") == "rtl");
+i18n_cat := I18nModule.catalog(%{
+    en: %{hello: "Hello, {name}!",
+          files: %{one: "{count} file", other: "{count} files"}},
+    ar: %{files: %{few: "{count} ملفات", other: "{count} ملف"}}
+});
+check("i18n: translate with plurals, fallback and interpolation",
+      I18nModule.translate(i18n_cat, "en", "hello", %{name: "Ada"})
+          == "Hello, Ada!"
+          and I18nModule.translate(i18n_cat, "en", "files", %{}, 1)
+              == "1 file"
+          and I18nModule.translate(i18n_cat, "ar-EG", "files", %{}, 3)
+              == "٣ ملفات"
+          and I18nModule.translate(i18n_cat, "ja", "hello", %{name: "Ada"})
+              == "Hello, Ada!"
+          and I18nModule.translate(i18n_cat, "fr", "goodbye") == "goodbye"
+          and I18nModule.has_translation(i18n_cat, "ar", "files")
+          and not I18nModule.has_translation(i18n_cat, "ar", "hello"));
+check("i18n: bad locale, missing value and bad catalog throw",
+      throws(() ==> I18nModule.format_number(1, "xx"))
+          and throws(() ==> I18nModule.translate(
+              i18n_cat, "en", "hello", %{}))
+          and throws(() ==> I18nModule.catalog(
+              %{en: %{files: %{one: "x"}}})));
+done("i18n", I18nModule);
+
+// Every one of the 83 modules must have been exercised above.
+check("std_all: all 83 modules exercised", modules_done == 83);
 print("std_all:", passed, "checks passed across", modules_done, "modules");

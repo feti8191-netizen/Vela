@@ -1,0 +1,33 @@
+// WAV audio: synthesize a little two-note tune, mix a harmony
+// under it, write it to a real .wav file and read it back.
+// Samples are plain numbers -1..1, so every transform is just
+// arithmetic you can inspect.
+// Run from the repo root: ./vela examples/123_wav_audio.vel
+import "std/wav.vel" as Wav;
+
+// A4 then E5, a quarter second each at a modest sample rate.
+a4 := Wav.tone(440, 0.25, 8000, 0.6);
+e5 := Wav.tone(659.25, 0.25, 8000, 0.6);
+tune := Wav.concat([a4, e5]);
+print("tune:", Wav.frames(tune), "frames,",
+      Wav.duration(tune), "seconds, peak", Wav.peak(tune));
+
+// A quieter octave below, mixed under the whole tune.
+low := Wav.gain(Wav.tone(220, 0.5, 8000, 0.6), 0.4);
+song := Wav.normalize(Wav.mix(tune, low), 0.9);
+print("mixed peak:", Wav.peak(song), "rms:", Wav.rms(song));
+
+// Write 16-bit PCM, read it back, and prove nothing was lost
+// beyond the quantization 16 bits implies.
+Wav.write("wav-example.wav", song);
+back := Wav.read("wav-example.wav");
+print("read back:", Wav.info(back));
+print("same length:", Wav.frames(back) == Wav.frames(song));
+remove_file("wav-example.wav");
+
+// Stereo is interleaved samples; channel/mono pull it apart.
+stereo := Wav.make([1, -1, 0.5, -0.5], 8000, 2);
+print("left:", Wav.channel(stereo, 0).samples,
+      "mono:", Wav.mono(stereo).samples);
+print("first half:", Wav.slice(song, 0, 0.25).samples[0],
+      "reversed starts at:", Wav.reverse(song).samples[0]);

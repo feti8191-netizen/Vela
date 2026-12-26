@@ -1665,18 +1665,20 @@ print(Lib.double(21));
 
 Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single paste-and-run block like the others.)
 
-## E2. What ships in `std/` — all 71 modules
+## E2. What ships in `std/` — all 79 modules
 
 Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. There
-are 703 public functions across the 71 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
+are 767 public functions across the 79 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
 list:
 
 | Module | Functions |
 |--------|-----------|
 | `std/ai.vel` | abs_act, accuracy, adam, add, add_noise, apply_minmax, apply_recipe, apply_standardizer, attention_layer, backward, bag_of_words, batch_norm, batches, best_threshold, binary_cross_entropy, blobs, build_vocab, check_finite, checkpoint_info, circles, class_weights, classification_metrics, clip_act, clip_grad_norm, clip_grads, clone, concat_vars, confusion, constant, conv2d, cosine_schedule, count_params, cross_entropy, cross_validate, data_loader, dataset_from_function, dataset_from_lists, dataset_from_records, decode_ids, describe_data, detach, div, dropout, early_stopper, embedding, embedding_lookup, encode_tokens, eval_mode, exp_act, export_quantized, find_lr, fit_minmax, fit_recipe, fit_standardizer, flatten_layer, flip_images, folds, forward_no_grad, freeze, gather_rows, gelu, gelu_layer, generate_gpt, generate_text, grad, gradcheck, gru_layer, he, huber, is_variable, knn_predict, l2_penalty, layer, layer_norm, leaky_relu, linear, load, load_csv, load_json, load_jsonl, load_optimizer, load_pgm, load_ppm, load_quantized, load_state, load_text, load_weights, log_act, log_loss, log_softmax, lr_scheduler, lstm_layer, mae, matmul, max_pool2d, mean_all, mean_axis, mlp, moons, mse, mul, neg, oversample, pad_sequences, params_of, parse_csv, parse_csv_records, permute, power, predict, predict_model, probabilities, read_table, regression_metrics, relu, relu_layer, report, reshape, resume, rnn_layer, roc_auc, sample, save, save_weights, scaled_dot_product_attention, sequential, sgd, sigmoid, sigmoid_layer, silu, slice_axis, slice_rows, softmax, split_by_group, split_by_time, split_data, split_rows, sqrt_act, state_of, std_axis, stratified_split, sub, sum_all, sum_axis, summary, tanh_act, tanh_layer, text_dataset, tfidf, tiny_gpt, tokenize_words, train, train_batches, train_mode, train_model, trainable_params, transform_csv, transform_records, transformer_block, transpose, unfreeze, value, var_axis, variable, warmup_schedule, where_var, without_grad, xavier, zero_grad |
+| `std/archive.vel` | create, create_bytes, extract, gunzip, gunzip_file, gzip, gzip_file, list, list_bytes, read_entry |
 | `std/art.vel` | bar, blob, checker, ngon, pick_ink, ring, star |
 | `std/bag.vel` | add, count_of, empty, remove, size, to_list |
 | `std/cache.vel` | clear, get, get_or, has_key, keys_lru, make, put, size |
+| `std/chart.vel` | bar, histogram, line, pie, save, scatter |
 | `std/check.vel` | assert_contains, assert_eq, assert_false, assert_near, assert_nil, assert_not_eq, assert_throws, assert_true |
 | `std/chunk.vel` | of, slide |
 | `std/cli.vel` | help_text, parse, require |
@@ -1695,6 +1697,7 @@ list:
 | `std/find.vel` | find_first, find_first_or, includes, index_of |
 | `std/fmt.vel` | bracket, map_line, num_pad, repeat_str |
 | `std/fraction.vel` | abs_f, add, compare, denominator, div, equals, is_integer, is_zero, make, mul, neg, numerator, parse, pow_f, reciprocal, sub, to_float, to_num, to_string |
+| `std/frame.vel` | add_column, column, columns, describe, drop, filter, from_columns, from_rows, group_count, group_sum, head, inner_join, rename, rows, select, shape, sort_by, tail, to_csv |
 | `std/fs.vel` | copy, exists, is_dir, is_file, make_dir, read_lines, remove_tree, rename, stat, walk, write_lines |
 | `std/geo.vel` | bearing, distance_km, geohash, ungeohash |
 | `std/glob.vel` | find, matches |
@@ -1714,7 +1717,9 @@ list:
 | `std/math.vel` | abs_num, clamp, even, in_range, lerp, minmax, odd, round_to, sign |
 | `std/memo.vel` | empty, get, get_or, has_key, set, size |
 | `std/money.vel` | add, amount, compare, currency, format, is_money, is_zero, of, round, sub, times, zero |
+| `std/net.vel` | accept, close, connect, listen, lookup, peer, port, ready, recv, recv_line, send, send_line, serve, udp_open, udp_recv, udp_send, websocket, ws_recv, ws_send, ws_send_binary |
 | `std/pair.vel` | first, of, second, swap |
+| `std/parallel.vel` | map, together |
 | `std/path.vel` | basename, dirname, extension, join2 |
 | `std/queue.vel` | empty, enqueue, front, is_empty, size, take_front |
 | `std/rand.vel` | chance, int_between, pick, shuffle, unit |
@@ -1731,6 +1736,7 @@ list:
 | `std/store.vel` | all, clear, close, delete, flush, get, has, keys, open, path, put, size |
 | `std/str.vel` | chars_of, contains_str, ends, is_blank, join_with, lower, pad, pad_end, replace_all, starts, strip, upper |
 | `std/stream.vel` | count_from, cycle, drop, each, enumerate, filter, fold, from_list, make, map, take, to_list, zip |
+| `std/supervise.vel` | child, run, watch |
 | `std/table.vel` | col, nrows, where_eq |
 | `std/task.vel` | channel, done, pending, recv, result, run, send, spawn, yield |
 | `std/template.vel` | names, render |
@@ -1740,10 +1746,12 @@ list:
 | `std/text.vel` | count_char, lines, pad_left, pad_right, repeat_text, title_case, words |
 | `std/time.vel` | now_sec, sleep_ms, sleep_sec |
 | `std/unicode.vel` | count, graphemes, normalize, reverse, width |
+| `std/toml.vel` | parse, stringify |
 | `std/url.vel` | build, decode_component, encode_component, parse, query_map, query_text |
 | `std/util.vel` | coalesce, default, identity, repeat_val |
 | `std/validate.vel` | card, email, phone, url |
 | `std/web.vel` | body_json, escape, fill, form, json, links, not_found, query, redirect, reply, site, text_of, title |
+| `std/yaml.vel` | parse, stringify |
 
 Names starting with `_` inside a module are private plumbing: they
 are not exported, so `X._helper` does not reach them. They may
@@ -1842,8 +1850,8 @@ The repository ships its regression suites in `audit-tests/`. Run
 them from the repo root (so `std/...` imports resolve):
 
 ```bash
-./vela audit-tests/audit_suite.vel            # 400 checks in numbered sections
-./vela audit-tests/std_all.vel                # 144 behaviour checks, all 71 std modules
+./vela audit-tests/audit_suite.vel            # regression checks in numbered sections
+./vela audit-tests/std_all.vel                # behaviour checks, all 79 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
@@ -2841,7 +2849,7 @@ Then, in order if you can:
 1. **Bindings** — Re-read Part A until `:=` / `<-` feels natural. Write five lines that only use names and `print`.
 2. **Decisions and loops** — Redo the Part B exercises without looking at the solutions.
 3. **Functions** — Write `double` and `sum_list` from memory, then a closure of your own.
-4. **Examples folder** — Run the numbered files in `examples/` in order (01–65, then art 70–80, then AI 81–93), from the repo root. Each one is a short, runnable demo of a feature from this tutorial.
+4. **Examples folder** — Run the numbered files in `examples/` in order (01–65, then art 70–80, AI 81–93, then 94–122; no 66–69, no 112), from the repo root. Each one is a short, runnable demo of a feature from this tutorial.
 5. **Audit** — Run `examples/45_full_language_audit.vel` to see the language check itself.
 6. **Art** — Change colors and sizes in `examples/70_art_hello.vel` … `80_art_clean_style.vel` and open the BMP files.
 7. **Tests** — Import `std/check.vel` and `assert_eq` your own functions (E2).
@@ -3110,7 +3118,7 @@ scoped.
 | `explain.md` | Narrative language notes |
 | `SPEC.md` | Working behavior specification |
 | `ROADMAP.md` | What is done vs later |
-| `examples/` | Runnable programs (01–65, art 70–80, AI 81–93, plus `utils_mod.vel`) |
+| `examples/` | Runnable programs (01–65, art 70–80, AI 81–93, 94–122, plus `utils_mod.vel`) |
 | `std/` | The 46 standard modules (E2) |
 
 Vela is large; you do not need every builtin on day one. Master **names, control flow, functions, collections, and errors** first — then art and `std/` become tools on top of the same rules.

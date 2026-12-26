@@ -1,0 +1,47 @@
+// Locales: one message catalog, correct plural forms and
+// number formats per language — Arabic has six plural
+// categories, Japanese one, English two.
+// Run from the repo root: ./vela examples/126_i18n_messages.vel
+import "std/i18n.vel" as I18n;
+
+cat := I18n.catalog(%{
+    en: %{
+        hello: "Hello, {name}!",
+        files: %{one: "{count} file", other: "{count} files"}
+    },
+    ar: %{
+        hello: "مرحبا، {name}!",
+        files: %{zero: "لا ملفات", one: "ملف واحد", two: "ملفان",
+                 few: "{count} ملفات", many: "{count} ملفًا",
+                 other: "{count} ملف"}
+    },
+    ja: %{
+        files: %{other: "{count} ファイル"}
+    }
+});
+
+print(I18n.translate(cat, "en", "hello", %{name: "Ada"}));
+print(I18n.translate(cat, "ar-EG", "hello", %{name: "Ada"}));
+repeat n in [0, 1, 2, 3, 11, 100] {
+    print(n, I18n.plural_category("ar", n),
+          I18n.translate(cat, "ar", "files", %{}, n));
+}
+print(I18n.translate(cat, "en", "files", %{}, 1),
+      I18n.translate(cat, "ja", "files", %{}, 5));
+// Untranslated keys fall back to English, then to the key.
+print(I18n.translate(cat, "ja", "hello", %{name: "Ada"}),
+      I18n.translate(cat, "fr", "goodbye"));
+
+// Numbers wear each locale's separators and digits.
+print(I18n.format_number(1234567.89, "en"));
+print(I18n.format_number(1234567.89, "de"));
+print(I18n.format_number(1234567.89, "fr"));
+print(I18n.format_number(12345678, "hi"));
+print(I18n.format_number(1234.5, "ar"));
+print(I18n.format_percent(0.42, "en"),
+      I18n.format_percent(0.42, "fr"));
+print(I18n.ordinal(1), I18n.ordinal(2), I18n.ordinal(23),
+      I18n.ordinal(1, "fr"));
+print(I18n.list_format(["apples", "pears", "figs"], "en"));
+print(I18n.list_format(["pommes", "poires", "figues"], "fr"));
+print("direction:", I18n.direction("ar"), I18n.direction("en"));

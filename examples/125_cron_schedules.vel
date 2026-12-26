@@ -1,0 +1,42 @@
+// Cron schedules: parse an expression once, describe it in
+// words, and ask when it fires next (UTC epoch seconds, the
+// same clock std/date uses).
+// Run from the repo root: ./vela examples/125_cron_schedules.vel
+import "std/cron.vel" as Cron;
+import "std/date.vel" as Date;
+
+job := Cron.parse("30 6 * * 1-5");
+print(Cron.describe(job));
+
+// 2026-12-25 was a Friday; the next weekday 06:30 after that
+// morning is Monday 2026-12-28.
+friday := Date.to_epoch(%{year: 2026, month: 12, day: 25,
+                          hour: 7, minute: 0, second: 0});
+next_run := Cron.next_after(job, friday);
+print("next run:", Date.iso(Date.from_epoch(next_run)));
+print("fires then:", Cron.matches(job, next_run),
+      "fires Friday 07:00:", Cron.matches(job, friday));
+
+// Steps, names, lists and nicknames all parse.
+print(Cron.describe("*/15 9-17 * * MON-FRI"));
+print(Cron.describe("@daily"));
+print("every quarter hour from epoch:",
+      Cron.next_n("*/15 * * * *", 0, 4));
+
+// Classic cron day rule: both day fields restricted means
+// EITHER may match — the 1st of the month, and every Monday.
+either := Cron.parse("0 0 1 * 1");
+print(Cron.describe(either));
+print("next three:", [Date.iso(Date.from_epoch(t))
+                       repeat t in Cron.next_n(either, friday, 3)]);
+
+// Leap day exists; February 30 does not, and says so.
+print("leap day:", Date.iso(Date.from_epoch(
+    Cron.next_after("0 0 29 2 *", friday))));
+print("valid checks:", Cron.is_valid("0 0 29 2 *"),
+      Cron.is_valid("61 * * * *"), Cron.is_valid("nonsense"));
+try {
+    Cron.next_after("0 0 30 2 *", friday);
+} catch e {
+    print(e);
+}

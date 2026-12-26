@@ -1,0 +1,382 @@
+// std/cron — cron schedule expressions: parse, match, next run.
+//
+// Import:  import "std/cron.vel" as Cron;
+//     job := Cron.parse("30 6 * * 1-5");       // 06:30 Mon-Fri
+//     print(Cron.describe(job));
+//     next := Cron.next_after(job, 1798000000); // epoch seconds
+//
+// An expression is five fields — minute hour day-of-month
+// month day-of-week — or a nickname: @hourly, @daily,
+// @midnight, @weekly, @monthly, @yearly, @annually. Each field
+// is a comma list of items: "*", a number, a range "a-b", any
+// of those with a step "/n" ("*/15", "1-30/2", "2/5" meaning
+// 2..max step 5). Month and weekday fields also accept
+// three-letter English names (JAN..DEC, SUN..SAT) in any case,
+// including in ranges ("MON-FRI"). Weekday 0 and 7 both mean
+// Sunday. Bad fields throw naming the field and the problem.
+//
+// All times are UTC epoch seconds (convert with an explicit
+// offset yourself, like std/date does). A schedule fires at
+// second 0 of matching minutes. Day matching follows classic
+// cron: when BOTH day-of-month and day-of-week are restricted
+// (neither is "*"), a day matches when EITHER matches; when
+// only one is restricted, that one decides.
+//
+// parse returns a map %{expr, minutes, hours, days, months,
+// weekdays, dom_restricted, dow_restricted} with sorted value
+// arrays (weekdays normalized to 0..6). matches/next_after/
+// next_n/describe accept that map or a raw expression string.
+
+import "date.vel" as _Date;
+
+_cron_month_names() ==> {
+    -> %{jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7,
+         aug: 8, sep: 9, oct: 10, nov: 11, dec: 12};
+};
+
+_cron_weekday_names() ==> {
+    -> %{sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6};
+};
+
+_cron_value(field_name, text, names, lo, hi) ==> {
+    _word := lower(trim(text));
+    when names != nil and has(names, _word) { -> names[_word]; }
+    _value := try_num(_word);
+    _digits_only <- len(_word) > 0;
+    repeat _ch in _word {
+        when _ch < "0" or _ch > "9" { _digits_only <- false; }
+    }
+    when _value == nil or _value != floor(_value) or
+         not _digits_only {
+        _hint <- "";
+        when names != nil {
+            _hint <- " or a name like " +
+                     upper(keys(names)[0]);
+        }
+        throw "cron.parse: " + field_name + " value '" + text +
+              "' is not a whole number" + _hint;
+    }
+    when _value < lo or _value > hi {
+        throw "cron.parse: " + field_name + " value " + str(_value) +
+              " is outside " + str(lo) + ".." + str(hi);
+    }
+    -> _value;
+};
+
+// One field -> [sorted unique values, restricted?]
+_cron_field(field_name, text, lo, hi, names) ==> {
+    _values <- [];
+    _seen <- %{};
+    _restricted <- trim(text) != "*";
+    repeat _item in split(text, ",") {
+        _item_trimmed := trim(_item);
+        when _item_trimmed == "" {
+            throw "cron.parse: " + field_name + " field '" + text +
+                  "' has an empty list item";
+        }
+        _step <- 1;
+        _range_text <- _item_trimmed;
+        _slash := index_of(_item_trimmed, "/");
+        when _slash != -1 {
+            _range_text <- substr(_item_trimmed, 0, _slash);
+            _step_text := substr(_item_trimmed, _slash + 1,
+                                 len(_item_trimmed) - _slash - 1);
+            _step_value := try_num(_step_text);
+            _step_digits <- len(_step_text) > 0;
+            repeat _ch2 in _step_text {
+                when _ch2 < "0" or _ch2 > "9" { _step_digits <- false; }
+            }
+            when _step_value == nil or _step_value != floor(_step_value) or
+                 _step_value < 1 or not _step_digits {
+                throw "cron.parse: " + field_name + " step '" +
+                      _step_text + "' must be a positive whole number";
+            }
+            _step <- _step_value;
+            when _range_text == "" {
+                throw "cron.parse: " + field_name + " item '" +
+                      _item_trimmed + "' has a step but no range";
+            }
+        }
+        _from <- lo;
+        _to <- hi;
+        when _range_text == "*" {
+            // Whole field range, already in _from/_to.
+        } else when contains(_range_text, "-") {
+            _dash := index_of(_range_text, "-");
+            _from <- _cron_value(field_name,
+                                 substr(_range_text, 0, _dash),
+                                 names, lo, hi);
+            _to <- _cron_value(field_name,
+                               substr(_range_text, _dash + 1,
+                                      len(_range_text) - _dash - 1),
+                               names, lo, hi);
+            when _from > _to {
+                throw "cron.parse: " + field_name + " range '" +
+                      _range_text + "' runs backwards";
+            }
+        } else {
+            _from <- _cron_value(field_name, _range_text, names, lo, hi);
+            when _slash == -1 { _to <- _from; }
+            // With a step, "2/5" means 2..max step 5 (classic cron).
+        }
+        _v <- _from;
+        until _v > _to {
+            _normalized <- _v;
+            when field_name == "day-of-week" and _v == 7 {
+                _normalized <- 0;
+            }
+            when not has(_seen, str(_normalized)) {
+                _seen[str(_normalized)] <- true;
+                push(_values, _normalized);
+            }
+            _v <- _v + _step;
+        }
+    }
+    when len(_values) == 0 {
+        throw "cron.parse: " + field_name + " field '" + text +
+              "' matches nothing";
+    }
+    -> [sorted(_values), _restricted];
+};
+
+_cron_nickname(expr) ==> {
+    _word := lower(trim(expr));
+    when _word == "@hourly" { -> "0 * * * *"; }
+    when _word == "@daily" or _word == "@midnight" { -> "0 0 * * *"; }
+    when _word == "@weekly" { -> "0 0 * * 0"; }
+    when _word == "@monthly" { -> "0 0 1 * *"; }
+    when _word == "@yearly" or _word == "@annually" { -> "0 0 1 1 *"; }
+    when starts_with(_word, "@") {
+        throw "cron.parse: unknown nickname '" + expr +
+              "' (use @hourly, @daily, @midnight, @weekly, " +
+              "@monthly, @yearly or @annually)";
+    }
+    -> expr;
+};
+
+// parse(expr) -> schedule map (see header). Throws naming the
+//   offending field on any malformed expression.
+parse(expr) ==> {
+    when type(expr) != "str" or trim(expr) == "" {
+        throw "cron.parse: expected a cron expression string, got " +
+              str(expr);
+    }
+    _expanded := _cron_nickname(expr);
+    _fields <- [];
+    repeat _piece in split(trim(_expanded), " ") {
+        when trim(_piece) != "" { push(_fields, trim(_piece)); }
+    }
+    // Tabs separate fields too: re-split any field holding one.
+    _clean <- [];
+    repeat _field in _fields {
+        repeat _piece2 in split(_field, "\t") {
+            when trim(_piece2) != "" { push(_clean, trim(_piece2)); }
+        }
+    }
+    when len(_clean) != 5 {
+        throw "cron.parse: '" + expr + "' has " + str(len(_clean)) +
+              " fields; a cron expression is 5 (minute hour " +
+              "day-of-month month day-of-week) or a nickname " +
+              "like @daily";
+    }
+    _minutes := _cron_field("minute", _clean[0], 0, 59, nil);
+    _hours := _cron_field("hour", _clean[1], 0, 23, nil);
+    _days := _cron_field("day-of-month", _clean[2], 1, 31, nil);
+    _months := _cron_field("month", _clean[3], 1, 12,
+                           _cron_month_names());
+    _weekdays := _cron_field("day-of-week", _clean[4], 0, 7,
+                             _cron_weekday_names());
+    -> %{expr: trim(expr),
+         minutes: _minutes[0], hours: _hours[0], days: _days[0],
+         months: _months[0], weekdays: _weekdays[0],
+         dom_restricted: _days[1], dow_restricted: _weekdays[1]};
+};
+
+// is_valid(expr) -> bool; never throws.
+is_valid(expr) ==> {
+    try { parse(expr); } catch e { -> false; }
+    -> true;
+};
+
+_cron_schedule(name, schedule) ==> {
+    when type(schedule) == "str" { -> parse(schedule); }
+    when schedule is map and has(schedule, "minutes") and
+         has(schedule, "hours") and has(schedule, "days") and
+         has(schedule, "months") and has(schedule, "weekdays") and
+         has(schedule, "dom_restricted") and
+         has(schedule, "dow_restricted") {
+        -> schedule;
+    }
+    throw name + ": expected a cron expression or a schedule " +
+          "from cron.parse, got " + type(schedule);
+};
+
+_cron_contains(values, wanted) ==> {
+    repeat _v in values { when _v == wanted { -> true; } }
+    -> false;
+};
+
+_cron_day_matches(schedule, parts) ==> {
+    when not _cron_contains(schedule.months, parts.month) {
+        -> false;
+    }
+    _dom <- _cron_contains(schedule.days, parts.day);
+    _dow <- _cron_contains(schedule.weekdays, parts.weekday);
+    when schedule.dom_restricted and schedule.dow_restricted {
+        -> _dom or _dow;
+    }
+    when schedule.dom_restricted { -> _dom; }
+    when schedule.dow_restricted { -> _dow; }
+    -> true;
+};
+
+_cron_epoch(name, epoch) ==> {
+    when type(epoch) != "num" or epoch - epoch != 0 {
+        throw name + ": epoch must be finite seconds since " +
+              "1970-01-01 UTC, got " + str(epoch);
+    }
+    -> epoch;
+};
+
+// matches(schedule, epoch) -> bool: does the schedule fire in
+//   the minute containing epoch (UTC)? Seconds are ignored,
+//   so any moment inside a firing minute matches.
+matches(schedule, epoch) ==> {
+    _sched := _cron_schedule("cron.matches", schedule);
+    _cron_epoch("cron.matches", epoch);
+    _parts := _Date.from_epoch(floor(epoch / 60) * 60);
+    when not _cron_day_matches(_sched, _parts) { -> false; }
+    -> _cron_contains(_sched.hours, _parts.hour) and
+       _cron_contains(_sched.minutes, _parts.minute);
+};
+
+// next_after(schedule, epoch) -> epoch seconds of the first
+//   firing strictly after epoch (UTC, second 0 of its minute).
+//   Searches a little over five years — enough for Feb 29
+//   schedules across a non-leap century year boundary is the
+//   one case beyond that — then throws instead of looping
+//   forever on an impossible date like February 30.
+next_after(schedule, epoch) ==> {
+    _sched := _cron_schedule("cron.next_after", schedule);
+    _cron_epoch("cron.next_after", epoch);
+    _times <- [];
+    repeat _hour in _sched.hours {
+        repeat _minute in _sched.minutes {
+            push(_times, _hour * 3600 + _minute * 60);
+        }
+    }
+    _times <- sorted(_times);
+    _first_day := floor(epoch / 86400) * 86400;
+    _offset <- 0;
+    until _offset > 366 * 5 + 2 {
+        _day_epoch := _first_day + _offset * 86400;
+        _parts := _Date.from_epoch(_day_epoch);
+        when _cron_day_matches(_sched, _parts) {
+            repeat _time in _times {
+                _candidate := _day_epoch + _time;
+                when _candidate > epoch { -> _candidate; }
+            }
+        }
+        _offset <- _offset + 1;
+    }
+    throw "cron.next_after: '" + str(_sched.expr) +
+          "' never fires within five years after " + str(epoch) +
+          " — is the date possible (February 30 never happens)?";
+};
+
+// next_n(schedule, epoch, count) -> array of the next count
+//   firing epochs after epoch, in order.
+next_n(schedule, epoch, count) ==> {
+    _sched := _cron_schedule("cron.next_n", schedule);
+    _cron_epoch("cron.next_n", epoch);
+    when type(count) != "num" or count != floor(count) or
+         count < 1 or count > 10000 {
+        throw "cron.next_n: count must be a whole number from 1 " +
+              "to 10000, got " + str(count);
+    }
+    _out <- [];
+    _at <- epoch;
+    _i <- 0;
+    until _i >= count {
+        _at <- next_after(_sched, _at);
+        push(_out, _at);
+        _i <- _i + 1;
+    }
+    -> _out;
+};
+
+_cron_pad(value) ==> {
+    when value < 10 { -> "0" + str(value); }
+    -> str(value);
+};
+
+_cron_join_words(words) ==> {
+    when len(words) == 1 { -> words[0]; }
+    _head <- [];
+    _i <- 0;
+    until _i >= len(words) - 1 { push(_head, words[_i]); _i <- _i + 1; }
+    -> join(_head, ", ") + " and " + words[len(words) - 1];
+};
+
+// describe(schedule) -> plain-English summary, e.g.
+//   "at 06:30 on Monday, Tuesday, Wednesday, Thursday and
+//   Friday" or "every minute". Common shapes get exact words;
+//   anything else lists its field values honestly.
+describe(schedule) ==> {
+    _sched := _cron_schedule("cron.describe", schedule);
+    _month_names := ["January", "February", "March", "April", "May",
+                     "June", "July", "August", "September", "October",
+                     "November", "December"];
+    _weekday_names := ["Sunday", "Monday", "Tuesday", "Wednesday",
+                       "Thursday", "Friday", "Saturday"];
+    _every_minute := len(_sched.minutes) == 60 and
+                     len(_sched.hours) == 24 and
+                     not _sched.dom_restricted and
+                     not _sched.dow_restricted and
+                     len(_sched.months) == 12;
+    when _every_minute { -> "every minute"; }
+    _when <- "";
+    when len(_sched.minutes) == 1 and len(_sched.hours) == 1 {
+        _when <- "at " + _cron_pad(_sched.hours[0]) + ":" +
+                 _cron_pad(_sched.minutes[0]);
+    } else when len(_sched.minutes) == 1 and len(_sched.hours) == 24 {
+        _when <- "at minute " + str(_sched.minutes[0]) + " of every hour";
+    } else {
+        _minute_words <- [];
+        repeat _m in _sched.minutes { push(_minute_words, str(_m)); }
+        _hour_words <- [];
+        repeat _h in _sched.hours { push(_hour_words, str(_h)); }
+        _when <- "at minute " + _cron_join_words(_minute_words) +
+                 " of hour " + _cron_join_words(_hour_words);
+    }
+    _parts <- [_when];
+    when _sched.dom_restricted and _sched.dow_restricted {
+        _day_words <- [];
+        repeat _d in _sched.days { push(_day_words, str(_d)); }
+        _weekday_words <- [];
+        repeat _w in _sched.weekdays {
+            push(_weekday_words, _weekday_names[_w]);
+        }
+        push(_parts, "on day " + _cron_join_words(_day_words) +
+             " of the month or on " + _cron_join_words(_weekday_words));
+    } else when _sched.dom_restricted {
+        _day_words2 <- [];
+        repeat _d2 in _sched.days { push(_day_words2, str(_d2)); }
+        push(_parts, "on day " + _cron_join_words(_day_words2) +
+             " of the month");
+    } else when _sched.dow_restricted {
+        _weekday_words2 <- [];
+        repeat _w2 in _sched.weekdays {
+            push(_weekday_words2, _weekday_names[_w2]);
+        }
+        push(_parts, "on " + _cron_join_words(_weekday_words2));
+    }
+    when len(_sched.months) < 12 {
+        _month_words <- [];
+        repeat _mo in _sched.months {
+            push(_month_words, _month_names[_mo - 1]);
+        }
+        push(_parts, "in " + _cron_join_words(_month_words));
+    }
+    -> join(_parts, " ");
+};

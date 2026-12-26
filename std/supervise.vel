@@ -227,3 +227,41 @@ watch(children, opts := %{}) ==> {
         when _longest_wait > 0 { sleep(_longest_wait / 1000); }
     }
 };
+
+// run_guarded(fn, opts := %{}) -> fn()'s answer in an isolated worker
+// process with a watchdog: opts.timeout_ms (default 5000) kills a hung
+// worker, and the kill counts as a failure that restarts with backoff
+// like any throw. Only plain data crosses back (see std/parallel).
+run_guarded(fn, opts := %{}) ==> {
+    when type(fn) != "fn" {
+        throw "supervise.run_guarded expects a function, got " + type(fn);
+    }
+    _timeout := has(opts, "timeout_ms") ? opts.timeout_ms : 5000;
+    when type(_timeout) != "num" or _timeout != floor(_timeout) or
+         _timeout < 1 or _timeout > 3600000 {
+        throw "supervise.run_guarded timeout_ms expects a whole number " +
+              "from 1 to 3600000, got " + str(_timeout);
+    }
+    _rest_opts <- %{};
+    repeat _k in keys(opts) {
+        when _k != "timeout_ms" { _rest_opts[_k] <- opts[_k]; }
+    }
+    _cfg := _read_opts("run_guarded", _rest_opts, false);
+    _restarts <- 0;
+    loop {
+        try {
+            _answers := parallel_together([[fn]], 1, _timeout);
+            -> _answers[0];
+        } catch _err {
+            when _restarts >= _cfg.max_restarts {
+                throw "supervise: guarded worker '" + _cfg.name +
+                      "' failed " + str(_restarts + 1) +
+                      " time(s) and gave up (max_restarts " +
+                      str(_cfg.max_restarts) + ") — last error: " +
+                      str(_err);
+            }
+            _restarts <- _restarts + 1;
+            _before_restart(_cfg, _cfg.name, _restarts, str(_err));
+        }
+    }
+};

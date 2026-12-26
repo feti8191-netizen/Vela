@@ -1,0 +1,517 @@
+// std/i18n — locales: plural rules, number formats, messages.
+//
+// Import:  import "std/i18n.vel" as I18n;
+//     cat := I18n.catalog(%{
+//         en: %{files: %{one: "{count} file", other: "{count} files"}},
+//         ar: %{files: %{zero: "لا ملفات", one: "ملف واحد",
+//                        two: "ملفان", few: "{count} ملفات",
+//                        many: "{count} ملفًا", other: "{count} ملف"}}});
+//     print(I18n.translate(cat, "ar-EG", "files", %{}, 3));
+//     print(I18n.format_number(1234567.89, "de"));  // 1.234.567,89
+//
+// Locales are tags like "en", "en-US", "ar_EG" (case and
+// separator are forgiving). A regional tag falls back to its
+// language for every rule here. Supported languages, honestly
+// a subset: ar cs da de en es fi fr hi id it ja ko ms nb nl
+// pl pt ru sv th uk vi zh. Anything else throws naming the
+// locale — a wrong guess at someone's language is worse than
+// an error. Plural categories follow Unicode CLDR rules for
+// those languages (integer counts; a fractional count is
+// "other" everywhere except where CLDR says otherwise below).
+//
+// A catalog is %{locale: %{key: text-or-plural-map}}. A plural
+// map keys CLDR categories (zero one two few many other) to
+// texts; "other" is required as the fallback. translate looks
+// up locale, then its language, then "en", then answers the
+// key itself (gettext's rule: an untranslated message shows
+// its source text, never a blank). {name} placeholders fill
+// from the values map; {count} is filled automatically when a
+// count is given, formatted for the locale. {{ and }} write
+// literal braces. A placeholder with no value throws.
+
+_i18n_languages() ==> {
+    -> ["ar", "cs", "da", "de", "en", "es", "fi", "fr", "hi",
+        "id", "it", "ja", "ko", "ms", "nb", "nl", "pl", "pt",
+        "ru", "sv", "th", "uk", "vi", "zh"];
+};
+
+// locales() -> sorted array of supported language codes.
+locales() ==> {
+    -> _i18n_languages();
+};
+
+// language_of(locale) -> the language part of a tag, lower
+//   case: language_of("ar-EG") is "ar". Throws on a tag that
+//   is not text or names an unsupported language.
+language_of(locale) ==> {
+    when type(locale) != "str" or trim(locale) == "" {
+        throw "i18n.language_of: locale must be a tag like \"en\" " +
+              "or \"ar-EG\", got " + str(locale);
+    }
+    _tag := lower(trim(locale));
+    _cut <- len(_tag);
+    _dash := index_of(_tag, "-");
+    when _dash != -1 and _dash < _cut { _cut <- _dash; }
+    _under := index_of(_tag, "_");
+    when _under != -1 and _under < _cut { _cut <- _under; }
+    _language := substr(_tag, 0, _cut);
+    _known <- false;
+    repeat _code in _i18n_languages() {
+        when _code == _language { _known <- true; }
+    }
+    when not _known {
+        throw "i18n: locale '" + locale + "' is not supported " +
+              "(supported languages: " +
+              join(_i18n_languages(), " ") + ")";
+    }
+    -> _language;
+};
+
+// direction(locale) -> "rtl" for Arabic (the one right-to-left
+//   language supported here), "ltr" otherwise.
+direction(locale) ==> {
+    when language_of(locale) == "ar" { -> "rtl"; }
+    -> "ltr";
+};
+
+// plural_category(locale, count) -> CLDR category text:
+//   "zero", "one", "two", "few", "many" or "other".
+plural_category(locale, count) ==> {
+    _language := language_of(locale);
+    when type(count) != "num" or count - count != 0 {
+        throw "i18n.plural_category: count must be a finite " +
+              "number, got " + str(count);
+    }
+    _n := abs(count);
+    _whole := _n == floor(_n);
+    when _language == "ja" or _language == "ko" or
+         _language == "zh" or _language == "vi" or
+         _language == "th" or _language == "id" or
+         _language == "ms" {
+        -> "other";
+    }
+    when _language == "ar" {
+        when not _whole { -> "other"; }
+        when _n == 0 { -> "zero"; }
+        when _n == 1 { -> "one"; }
+        when _n == 2 { -> "two"; }
+        _mod := _n % 100;
+        when _mod >= 3 and _mod <= 10 { -> "few"; }
+        when _mod >= 11 and _mod <= 99 { -> "many"; }
+        -> "other";
+    }
+    when _language == "ru" or _language == "uk" {
+        when not _whole { -> "other"; }
+        _mod10 := _n % 10;
+        _mod100 := _n % 100;
+        when _mod10 == 1 and _mod100 != 11 { -> "one"; }
+        when _mod10 >= 2 and _mod10 <= 4 and
+             (_mod100 < 12 or _mod100 > 14) { -> "few"; }
+        -> "many";
+    }
+    when _language == "pl" {
+        when not _whole { -> "other"; }
+        when _n == 1 { -> "one"; }
+        _mod10p := _n % 10;
+        _mod100p := _n % 100;
+        when _mod10p >= 2 and _mod10p <= 4 and
+             (_mod100p < 12 or _mod100p > 14) { -> "few"; }
+        -> "many";
+    }
+    when _language == "cs" {
+        when _n == 1 { -> "one"; }
+        when _whole and _n >= 2 and _n <= 4 { -> "few"; }
+        when not _whole { -> "many"; }
+        -> "other";
+    }
+    when _language == "fr" or _language == "pt" {
+        // CLDR: 0 and 1 (and fractions below 2) are "one".
+        when _n >= 0 and _n < 2 { -> "one"; }
+        -> "other";
+    }
+    // en de es it nl da sv fi nb hi: exactly 1 is "one".
+    when _n == 1 { -> "one"; }
+    -> "other";
+};
+
+_i18n_separators(language) ==> {
+    // [group separator, decimal separator]
+    when language == "de" or language == "es" or language == "it" or
+         language == "nl" or language == "pt" or language == "da" {
+        -> [".", ","];
+    }
+    when language == "fr" or language == "ru" or language == "uk" or
+         language == "pl" or language == "cs" or language == "sv" or
+         language == "fi" or language == "nb" {
+        -> [" ", ","];
+    }
+    when language == "ar" {
+        -> ["٬", "٫"];
+    }
+    -> [",", "."];
+};
+
+_i18n_digits(language, text) ==> {
+    when language != "ar" { -> text; }
+    _arabic := ["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"];
+    _out <- "";
+    repeat _c in text {
+        _digit := try_num(_c);
+        when _digit != nil and len(_c) == 1 and _c >= "0" and _c <= "9" {
+            _out <- _out + _arabic[_digit];
+        } else {
+            _out <- _out + _c;
+        }
+    }
+    -> _out;
+};
+
+_i18n_group(digits, separator, language) ==> {
+    when len(digits) <= 3 { -> digits; }
+    _groups <- [];
+    _rest <- digits;
+    when language == "hi" {
+        // Indian grouping: last three, then pairs (lakh/crore).
+        push(_groups, substr(_rest, len(_rest) - 3, 3));
+        _rest <- substr(_rest, 0, len(_rest) - 3);
+        until len(_rest) <= 2 {
+            push(_groups, substr(_rest, len(_rest) - 2, 2));
+            _rest <- substr(_rest, 0, len(_rest) - 2);
+        }
+        when _rest != "" { push(_groups, _rest); }
+    } else {
+        until len(_rest) <= 3 {
+            push(_groups, substr(_rest, len(_rest) - 3, 3));
+            _rest <- substr(_rest, 0, len(_rest) - 3);
+        }
+        when _rest != "" { push(_groups, _rest); }
+    }
+    _ordered <- [];
+    _i <- len(_groups) - 1;
+    until _i < 0 { push(_ordered, _groups[_i]); _i <- _i - 1; }
+    -> join(_ordered, separator);
+};
+
+// format_number(n, locale := "en", decimals := nil) -> text.
+//   Grouping and decimal separators follow the locale; Arabic
+//   uses Arabic-Indic digits, Hindi Indian grouping. decimals
+//   nil keeps the number's own fraction (up to its printed
+//   form); a whole number 0..10 fixes exactly that many
+//   fraction digits, rounding halves away from zero. Very
+//   large/small magnitudes that print in exponent form throw
+//   instead of being grouped into nonsense.
+format_number(n, locale := "en", decimals := nil) ==> {
+    _language := language_of(locale);
+    when type(n) != "num" or n - n != 0 {
+        throw "i18n.format_number: n must be a finite number, got " +
+              str(n);
+    }
+    when decimals != nil and (type(decimals) != "num" or
+         decimals != floor(decimals) or decimals < 0 or decimals > 10) {
+        throw "i18n.format_number: decimals must be nil or a " +
+              "whole number 0..10, got " + str(decimals);
+    }
+    _sign <- "";
+    _value <- n;
+    when _value < 0 { _sign <- "-"; _value <- -_value; }
+    _text <- "";
+    when decimals != nil {
+        _scale := pow(10, decimals);
+        _rounded := floor(_value * _scale + 0.5) / _scale;
+        _whole_part <- floor(_rounded);
+        _fraction <- round((_rounded - _whole_part) * _scale);
+        when _fraction >= _scale {
+            _whole_part <- _whole_part + 1;
+            _fraction <- 0;
+        }
+        _text <- str(_whole_part);
+        when decimals > 0 {
+            _fraction_text <- str(_fraction);
+            until len(_fraction_text) >= decimals {
+                _fraction_text <- "0" + _fraction_text;
+            }
+            _text <- _text + "." + _fraction_text;
+        }
+    } else {
+        _text <- str(_value);
+    }
+    when contains(_text, "e") or contains(_text, "E") or
+         contains(_text, "inf") or contains(_text, "nan") {
+        throw "i18n.format_number: " + str(n) +
+              " prints in exponent form and cannot be grouped " +
+              "honestly; scale it first";
+    }
+    _dot := index_of(_text, ".");
+    _whole_digits <- _text;
+    _fraction_digits <- "";
+    when _dot != -1 {
+        _whole_digits <- substr(_text, 0, _dot);
+        _fraction_digits <- substr(_text, _dot + 1,
+                                   len(_text) - _dot - 1);
+    }
+    _separators := _i18n_separators(_language);
+    _out <- _sign + _i18n_group(_whole_digits, _separators[0], _language);
+    when _fraction_digits != "" {
+        _out <- _out + _separators[1] + _fraction_digits;
+    }
+    -> _i18n_digits(_language, _out);
+};
+
+// format_percent(fraction, locale := "en", decimals := 0)
+//   -> text like "42%" / "42 %"; fraction 0.42 means 42%.
+format_percent(fraction, locale := "en", decimals := 0) ==> {
+    _language := language_of(locale);
+    when type(fraction) != "num" or fraction - fraction != 0 {
+        throw "i18n.format_percent: fraction must be a finite " +
+              "number (0.42 for 42%), got " + str(fraction);
+    }
+    _number := format_number(fraction * 100, locale, decimals);
+    when _language == "fr" or _language == "de" or
+         _language == "es" or _language == "sv" or
+         _language == "fi" or _language == "nb" or
+         _language == "da" or _language == "cs" or
+         _language == "pl" {
+        -> _number + " %";
+    }
+    when _language == "ar" { -> _number + "٪"; }
+    -> _number + "%";
+};
+
+// ordinal(n, locale := "en") -> "1st", "2nd", ... English,
+//   French ("1er", "2e") and German ("1.") forms; other
+//   supported locales answer the plain formatted number,
+//   which is how several of them write ordinals anyway.
+ordinal(n, locale := "en") ==> {
+    _language := language_of(locale);
+    when type(n) != "num" or n != floor(n) or n - n != 0 or n < 0 {
+        throw "i18n.ordinal: n must be a whole number >= 0, got " +
+              str(n);
+    }
+    _number := format_number(n, locale, 0);
+    when _language == "fr" {
+        when n == 1 { -> _number + "er"; }
+        -> _number + "e";
+    }
+    when _language == "de" { -> _number + "."; }
+    when _language != "en" { -> _number; }
+    _mod100 := n % 100;
+    when _mod100 >= 11 and _mod100 <= 13 { -> _number + "th"; }
+    _mod10 := n % 10;
+    when _mod10 == 1 { -> _number + "st"; }
+    when _mod10 == 2 { -> _number + "nd"; }
+    when _mod10 == 3 { -> _number + "rd"; }
+    -> _number + "th";
+};
+
+// list_format(items, locale := "en") -> "a, b, and c" with
+//   the locale's conjunction (and/et/und/y/e/…); Japanese and
+//   Chinese join with 、 and no conjunction. Items must be
+//   text. An empty list is "".
+list_format(items, locale := "en") ==> {
+    _language := language_of(locale);
+    when type(items) != "arr" {
+        throw "i18n.list_format: items must be an array of text, got " +
+              type(items);
+    }
+    repeat _item in items {
+        when type(_item) != "str" {
+            throw "i18n.list_format: every item must be text, got " +
+                  str(_item);
+        }
+    }
+    when len(items) == 0 { -> ""; }
+    when len(items) == 1 { -> items[0]; }
+    when _language == "ja" or _language == "zh" {
+        -> join(items, "、");
+    }
+    _and <- "and";
+    when _language == "fr" { _and <- "et"; }
+    else when _language == "de" or _language == "nl" or
+              _language == "da" or _language == "nb" { _and <- "und"; }
+    else when _language == "es" { _and <- "y"; }
+    else when _language == "pt" or _language == "it" { _and <- "e"; }
+    else when _language == "ru" or _language == "uk" { _and <- "и"; }
+    else when _language == "pl" { _and <- "i"; }
+    else when _language == "cs" { _and <- "a"; }
+    else when _language == "sv" { _and <- "och"; }
+    else when _language == "fi" { _and <- "ja"; }
+    else when _language == "ar" { _and <- "و"; }
+    when _language == "nl" { _and <- "en"; }
+    when _language == "da" { _and <- "og"; }
+    when _language == "nb" { _and <- "og"; }
+    when len(items) == 2 {
+        -> items[0] + " " + _and + " " + items[1];
+    }
+    _head <- [];
+    _i <- 0;
+    until _i >= len(items) - 1 { push(_head, items[_i]); _i <- _i + 1; }
+    // English keeps the Oxford comma; the others here do not.
+    when _language == "en" {
+        -> join(_head, ", ") + ", and " + items[len(items) - 1];
+    }
+    -> join(_head, ", ") + " " + _and + " " + items[len(items) - 1];
+};
+
+// catalog(translations) -> validated catalog value. Shape:
+//   %{locale: %{key: text or %{category: text, other: text}}}.
+//   Locale tags are normalized to their language, so "ar-EG"
+//   and "ar" entries merge (later key wins). Bad shapes throw
+//   naming the locale and key.
+catalog(translations) ==> {
+    when not (translations is map) {
+        throw "i18n.catalog: expected a map of locale -> key -> " +
+              "text, got " + type(translations);
+    }
+    _categories := ["zero", "one", "two", "few", "many", "other"];
+    _out <- %{};
+    repeat _locale in keys(translations) {
+        _language := language_of(_locale);
+        _entries := translations[_locale];
+        when not (_entries is map) {
+            throw "i18n.catalog: locale '" + _locale +
+                  "' must map keys to texts, got " + type(_entries);
+        }
+        when not has(_out, _language) { _out[_language] <- %{}; }
+        repeat _key in keys(_entries) {
+            _entry := _entries[_key];
+            when type(_entry) == "str" {
+                _out[_language][_key] <- _entry;
+            } else when _entry is map {
+                when not has(_entry, "other") {
+                    throw "i18n.catalog: plural entry '" + _key +
+                          "' (" + _locale + ") needs an \"other\" " +
+                          "form as its fallback";
+                }
+                repeat _category in keys(_entry) {
+                    _known <- false;
+                    repeat _allowed in _categories {
+                        when _allowed == _category { _known <- true; }
+                    }
+                    when not _known {
+                        throw "i18n.catalog: '" + _category +
+                              "' is not a plural category (zero one " +
+                              "two few many other) in entry '" +
+                              _key + "' (" + _locale + ")";
+                    }
+                    when type(_entry[_category]) != "str" {
+                        throw "i18n.catalog: plural form '" +
+                              _category + "' of '" + _key + "' (" +
+                              _locale + ") must be text";
+                    }
+                }
+                _copy <- %{};
+                repeat _category2 in keys(_entry) {
+                    _copy[_category2] <- _entry[_category2];
+                }
+                _out[_language][_key] <- _copy;
+            } else {
+                throw "i18n.catalog: entry '" + _key + "' (" +
+                      _locale + ") must be text or a plural map, got " +
+                      type(_entry);
+            }
+        }
+    }
+    -> _out;
+};
+
+_i18n_check_catalog(name, cat) ==> {
+    when not (cat is map) {
+        throw name + ": expected a catalog from i18n.catalog, got " +
+              type(cat);
+    }
+    -> true;
+};
+
+// has_translation(cat, locale, key) -> bool: is key present
+//   for locale or its language (the "en" fallback does not
+//   count — this answers "is it translated?", not "will
+//   translate find something?").
+has_translation(cat, locale, key) ==> {
+    _i18n_check_catalog("i18n.has_translation", cat);
+    _language := language_of(locale);
+    when type(key) != "str" {
+        throw "i18n.has_translation: key must be text, got " + str(key);
+    }
+    -> has(cat, _language) and has(cat[_language], key);
+};
+
+_i18n_fill(name, text, values) ==> {
+    _out <- "";
+    _i <- 0;
+    until _i >= len(text) {
+        _c := substr(text, _i, 1);
+        when _c == "{" and substr(text, _i + 1, 1) == "{" {
+            _out <- _out + "{";
+            _i <- _i + 2;
+        } else when _c == "}" and substr(text, _i + 1, 1) == "}" {
+            _out <- _out + "}";
+            _i <- _i + 2;
+        } else when _c == "{" {
+            _close := index_of(substr(text, _i, len(text) - _i), "}");
+            when _close == -1 {
+                throw name + ": unclosed placeholder in '" + text + "'";
+            }
+            _placeholder := substr(text, _i + 1, _close - 1);
+            when not has(values, _placeholder) {
+                throw name + ": no value for placeholder {" +
+                      _placeholder + "} in '" + text + "'";
+            }
+            _out <- _out + str(values[_placeholder]);
+            _i <- _i + _close + 1;
+        } else {
+            _out <- _out + _c;
+            _i <- _i + 1;
+        }
+    }
+    -> _out;
+};
+
+// translate(cat, locale, key, values := %{}, count := nil)
+//   -> message text. Lookup: locale's language, then "en",
+//   then the key itself. A plural entry needs count (its
+//   category picks the form, "other" when that form is
+//   absent); {count} fills with the locale-formatted count
+//   unless values already provides "count". A plain text
+//   entry ignores count.
+translate(cat, locale, key, values := %{}, count := nil) ==> {
+    _i18n_check_catalog("i18n.translate", cat);
+    _language := language_of(locale);
+    when type(key) != "str" {
+        throw "i18n.translate: key must be text, got " + str(key);
+    }
+    when not (values is map) {
+        throw "i18n.translate: values must be a map, got " +
+              type(values);
+    }
+    when count != nil and (type(count) != "num" or count - count != 0) {
+        throw "i18n.translate: count must be nil or a finite " +
+              "number, got " + str(count);
+    }
+    _entry <- nil;
+    _entry_language <- _language;
+    when has(cat, _language) and has(cat[_language], key) {
+        _entry <- cat[_language][key];
+    } else when has(cat, "en") and has(cat["en"], key) {
+        _entry <- cat["en"][key];
+        _entry_language <- "en";
+    }
+    when _entry == nil { -> key; }
+    _text <- "";
+    when type(_entry) == "str" {
+        _text <- _entry;
+    } else {
+        when count == nil {
+            throw "i18n.translate: '" + key + "' is a plural " +
+                  "message and needs a count to pick its form";
+        }
+        _category := plural_category(_entry_language, count);
+        when has(_entry, _category) { _text <- _entry[_category]; }
+        else { _text <- _entry["other"]; }
+    }
+    _fill_values <- %{};
+    repeat _name in keys(values) { _fill_values[_name] <- values[_name]; }
+    when count != nil and not has(_fill_values, "count") {
+        _fill_values["count"] <- format_number(count, locale);
+    }
+    -> _i18n_fill("i18n.translate", _text, _fill_values);
+};

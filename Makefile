@@ -1,5 +1,5 @@
 CXX ?= g++
-CXXFLAGS ?= -std=c++17 -O3 -Wall -Wextra -pedantic
+CXXFLAGS ?= -std=c++17 -O3 -Wall -Wextra -pedantic -pthread
 TARGET = vela
 
 all: $(TARGET)
@@ -35,4 +35,9 @@ asan: vela.cpp
 clean:
 	rm -f $(TARGET) vela-asan
 
-.PHONY: all test asan clean
+# Windows cross-compile (needs mingw-w64; POSIX process/socket shims
+# are the remaining porting work — see ROADMAP item 11).
+windows: vela.cpp
+	x86_64-w64-mingw32-g++ -std=c++17 -O3 -Wall -Wextra -static -o vela.exe vela.cpp -lws2_32
+
+.PHONY: all test asan clean windows
