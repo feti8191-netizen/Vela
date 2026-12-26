@@ -1,0 +1,23 @@
+// A dataframe and an SVG chart from the same numbers: filter,
+// group, describe, then draw bars (open the .svg in a browser).
+import "std/frame.vel" as Frame;
+import "std/chart.vel" as Chart;
+
+sales := Frame.from_rows([
+    %{day: "Mon", team: "core", amount: 12},
+    %{day: "Tue", team: "core", amount: 30},
+    %{day: "Wed", team: "edge", amount: 7},
+    %{day: "Thu", team: "edge", amount: 21},
+]);
+print("shape:", Frame.shape(sales));
+print("by team:", Frame.rows(Frame.group_sum(sales, "team", "amount")));
+print("amounts:", Frame.describe(sales).amount);
+big := Frame.filter(sales, (r) ==> r.amount >= 20);
+print(Frame.to_csv(big));
+
+svg := Chart.bar(Frame.column(sales, "day"),
+                 Frame.column(sales, "amount"),
+                 %{title: "Sales by day"});
+Chart.save("reach2-sales.svg", svg);
+print("wrote reach2-sales.svg,", len(svg), "characters of SVG");
+remove_file("reach2-sales.svg");

@@ -76,3 +76,23 @@ bench_sort.vel        0.046 s   first 0 last 19999 sum 199990000
 bench_strings.vel     0.173 s   len 250000 joined len 99999
 bench_train.vel       0.536 s   train mlp 100 epochs accuracy 0.99609375
 ```
+
+Bytecode VM measured 2026-12-25, Linux x86-64 shared VM (noisy, so
+ratios on this machine are the signal, not absolute times). Each
+configuration ran 7 times interleaved; best time shown. "Before" is
+the pre-VM `-O3` binary from the same working tree; "tree" is the
+new binary with `VELA_VM=0`. Outputs were identical in all three.
+
+| Benchmark | Before | VM | Tree (`VELA_VM=0`) | VM vs before |
+|---|---:|---:|---:|---:|
+| `bench_fib.vel` | 0.203 s | 0.138 s | 0.206 s | 1.47x |
+| `bench_loop.vel` | 0.609 s | 0.501 s | 0.610 s | 1.22x |
+| `bench_maps.vel` | 0.315 s | 0.268 s | 0.330 s | 1.18x |
+| `bench_strings.vel` | 0.171 s | 0.159 s | 0.171 s | 1.07x |
+| `bench_tail.vel` | 0.104 s | 0.082 s | 0.111 s | 1.26x |
+| `bench_sort.vel` | 0.049 s | 0.046 s | 0.054 s | 1.07x |
+
+This is a modest first-VM speedup, not an order of magnitude: the
+tree-walker already had slot caching and in-place string append, and
+native helpers (sorting, map/string internals) dominate some of
+these programs. No benchmark regressed in this run.

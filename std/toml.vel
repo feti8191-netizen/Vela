@@ -1,0 +1,430 @@
+// std/toml — TOML subset: tables, arrays of tables, typed values.
+//
+// Import:  import "std/toml.vel" as Toml;
+//     cfg := Toml.parse("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+//     print(cfg.package.name);
+//     print(Toml.stringify(cfg));
+//
+// Supported: [table] and [a.b.c] headers, [[array]] of tables,
+// bare/quoted/dotted keys, basic strings ("..." with escapes),
+// literal strings ('...'), integers (underscores allowed, 0x/0o/0b
+// too), floats (including exponent form), booleans, arrays (nested,
+// multi-line, trailing comma), inline tables {k = v}, comments,
+// and date/time values kept as text (this subset does not turn
+// them into date objects). Duplicate keys and redefined tables
+// throw naming the line. Multi-line strings (""" / ''') throw
+// naming the line instead of being misread.
+// stringify writes root values first, then [tables] and [[arrays]]
+// with sorted keys; parse(stringify(v)) == v for maps whose leaves
+// are text/number/bool/lists (nil has no TOML form and throws).
+
+_toml_strip_comment(s) ==> {
+    _toml_i <- 0;
+    _toml_single <- false;
+    _toml_double <- false;
+    until _toml_i >= len(s) {
+        _toml_c := substr(s, _toml_i, 1);
+        when _toml_double and _toml_c == "\\" { _toml_i <- _toml_i + 2; skip; }
+        when _toml_c == "'" and not _toml_double { _toml_single <- not _toml_single; }
+        when _toml_c == "\"" and not _toml_single { _toml_double <- not _toml_double; }
+        when _toml_c == "#" and not _toml_single and not _toml_double {
+            -> trim(substr(s, 0, _toml_i));
+        }
+        _toml_i <- _toml_i + 1;
+    }
+    -> trim(s);
+};
+
+// Split on top-level separators (quotes/brackets respected).
+_toml_split(s, sep, line_no) ==> {
+    _toml_parts <- [];
+    _toml_depth <- 0;
+    _toml_single <- false;
+    _toml_double <- false;
+    _toml_start <- 0;
+    _toml_i <- 0;
+    until _toml_i >= len(s) {
+        _toml_c := substr(s, _toml_i, 1);
+        when _toml_double and _toml_c == "\\" { _toml_i <- _toml_i + 2; skip; }
+        when _toml_c == "'" and not _toml_double { _toml_single <- not _toml_single; }
+        when _toml_c == "\"" and not _toml_single { _toml_double <- not _toml_double; }
+        when not _toml_single and not _toml_double {
+            when _toml_c == "[" or _toml_c == "{" { _toml_depth <- _toml_depth + 1; }
+            when _toml_c == "]" or _toml_c == "}" { _toml_depth <- _toml_depth - 1; }
+            when _toml_c == sep and _toml_depth == 0 {
+                push(_toml_parts, trim(substr(s, _toml_start, _toml_i - _toml_start)));
+                _toml_start <- _toml_i + 1;
+            }
+        }
+        _toml_i <- _toml_i + 1;
+    }
+    when _toml_single or _toml_double {
+        throw "toml.parse: line " + str(line_no) + " has an unbalanced value";
+    }
+    push(_toml_parts, trim(substr(s, _toml_start, len(s) - _toml_start)));
+    -> _toml_parts;
+};
+
+_toml_key(part, line_no) ==> {
+    _toml_k := trim(part);
+    when _toml_k == "" {
+        throw "toml.parse: line " + str(line_no) + " has an empty key";
+    }
+    when starts_with(_toml_k, "\"") {
+        try { -> json_parse(_toml_k); }
+        catch e { throw "toml.parse: line " + str(line_no) + " has a bad quoted key"; }
+    }
+    when starts_with(_toml_k, "'") and ends_with(_toml_k, "'") and len(_toml_k) >= 2 {
+        -> substr(_toml_k, 1, len(_toml_k) - 2);
+    }
+    repeat _toml_c in chars(_toml_k) {
+        when not contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", _toml_c) {
+            throw "toml.parse: line " + str(line_no) + " key '" + _toml_k +
+                  "' must be bare (letters/digits/_/-) or quoted";
+        }
+    }
+    -> _toml_k;
+};
+
+_toml_path(s, line_no) ==> {
+    _toml_out <- [];
+    repeat _toml_part in _toml_split(s, ".", line_no) {
+        push(_toml_out, _toml_key(_toml_part, line_no));
+    }
+    -> _toml_out;
+};
+
+_toml_value(s, line_no) ==> {
+    _toml_s := trim(s);
+    when _toml_s == "" {
+        throw "toml.parse: line " + str(line_no) + " is missing a value after =";
+    }
+    when starts_with(_toml_s, "\"\"\"") or starts_with(_toml_s, "'''") {
+        throw "toml.parse: line " + str(line_no) +
+              " uses a multi-line string, which this subset does not support";
+    }
+    when starts_with(_toml_s, "\"") {
+        try { -> json_parse(_toml_s); }
+        catch e {
+            throw "toml.parse: line " + str(line_no) + " has a bad string value";
+        }
+    }
+    when starts_with(_toml_s, "'") {
+        when len(_toml_s) < 2 or not ends_with(_toml_s, "'") {
+            throw "toml.parse: line " + str(line_no) + " has an unclosed literal string";
+        }
+        -> substr(_toml_s, 1, len(_toml_s) - 2);
+    }
+    when _toml_s == "true" { -> true; }
+    when _toml_s == "false" { -> false; }
+    when starts_with(_toml_s, "[") {
+        when not ends_with(_toml_s, "]") {
+            throw "toml.parse: line " + str(line_no) + " has an unclosed array";
+        }
+        _toml_inner := trim(substr(_toml_s, 1, len(_toml_s) - 2));
+        _toml_out <- [];
+        when _toml_inner != "" {
+            _toml_parts := _toml_split(_toml_inner, ",", line_no);
+            _toml_i <- 0;
+            until _toml_i >= len(_toml_parts) {
+                _toml_part := _toml_parts[_toml_i];
+                when _toml_part == "" {
+                    when _toml_i != len(_toml_parts) - 1 {
+                        throw "toml.parse: line " + str(line_no) + " has an empty array item";
+                    }
+                } else {
+                    push(_toml_out, _toml_value(_toml_part, line_no));
+                }
+                _toml_i <- _toml_i + 1;
+            }
+        }
+        -> _toml_out;
+    }
+    when starts_with(_toml_s, "{") {
+        when not ends_with(_toml_s, "}") {
+            throw "toml.parse: line " + str(line_no) + " has an unclosed inline table";
+        }
+        _toml_inner := trim(substr(_toml_s, 1, len(_toml_s) - 2));
+        _toml_out <- %{};
+        when _toml_inner != "" {
+            repeat _toml_part in _toml_split(_toml_inner, ",", line_no) {
+                _toml_kv := _toml_split(_toml_part, "=", line_no);
+                when len(_toml_kv) != 2 {
+                    throw "toml.parse: line " + str(line_no) +
+                          " inline table entry '" + _toml_part + "' needs key = value";
+                }
+                _toml_set(_toml_out, _toml_path(_toml_kv[0], line_no),
+                          _toml_value(_toml_kv[1], line_no), line_no);
+            }
+        }
+        -> _toml_out;
+    }
+    // Numbers: underscores between digits, 0x/0o/0b integers.
+    _toml_clean := replace(_toml_s, "_", "");
+    when starts_with(_toml_clean, "0x") or starts_with(_toml_clean, "0o") or
+         starts_with(_toml_clean, "0b") {
+        _toml_base <- 16;
+        when starts_with(_toml_clean, "0o") { _toml_base <- 8; }
+        when starts_with(_toml_clean, "0b") { _toml_base <- 2; }
+        _toml_digits := lower(substr(_toml_clean, 2, len(_toml_clean) - 2));
+        when _toml_digits == "" {
+            throw "toml.parse: line " + str(line_no) + " has a bad integer '" + _toml_s + "'";
+        }
+        _toml_n <- 0;
+        repeat _toml_c in chars(_toml_digits) {
+            _toml_d := index_of("0123456789abcdef", _toml_c);
+            when _toml_d == -1 or _toml_d >= _toml_base {
+                throw "toml.parse: line " + str(line_no) + " has a bad integer '" + _toml_s + "'";
+            }
+            _toml_n <- _toml_n * _toml_base + _toml_d;
+        }
+        -> _toml_n;
+    }
+    _toml_num := try_num(_toml_clean);
+    when _toml_num != nil and _toml_clean != "" and
+         not contains(_toml_clean, ":") and not contains(_toml_clean, "-") or
+         (_toml_num != nil and starts_with(_toml_clean, "-") and
+          index_of(substr(_toml_clean, 1, len(_toml_clean) - 1), "-") == -1) {
+        // try_num alone would also accept things TOML does not;
+        // require a plain decimal shape.
+        _toml_ok <- true;
+        repeat _toml_c in chars(_toml_clean) {
+            when not contains("0123456789+-.eE", _toml_c) { _toml_ok <- false; }
+        }
+        when _toml_ok { -> _toml_num; }
+    }
+    when _toml_clean == "inf" or _toml_clean == "+inf" {
+        throw "toml.parse: line " + str(line_no) + " inf has no finite Vela number form here";
+    }
+    // Date/time values are kept as text in this subset.
+    when len(_toml_s) >= 8 and contains("0123456789", substr(_toml_s, 0, 1)) and
+         (contains(_toml_s, "-") or contains(_toml_s, ":")) {
+        -> _toml_s;
+    }
+    throw "toml.parse: line " + str(line_no) + " cannot read value '" + _toml_s +
+          "' (strings need quotes in TOML)";
+};
+
+// Set root[path...] = value, creating intermediate tables; duplicates throw.
+_toml_set(root, path, value, line_no) ==> {
+    _toml_at <- root;
+    _toml_i <- 0;
+    until _toml_i >= len(path) - 1 {
+        _toml_key := path[_toml_i];
+        when not has(_toml_at, _toml_key) { _toml_at[_toml_key] <- %{}; }
+        when _toml_at[_toml_key] is arr and len(_toml_at[_toml_key]) > 0 and
+             _toml_at[_toml_key][len(_toml_at[_toml_key]) - 1] is map {
+            _toml_at <- _toml_at[_toml_key][len(_toml_at[_toml_key]) - 1];
+        } else when _toml_at[_toml_key] is map {
+            _toml_at <- _toml_at[_toml_key];
+        } else {
+            throw "toml.parse: line " + str(line_no) + " '" + _toml_key +
+                  "' is already a value, not a table";
+        }
+        _toml_i <- _toml_i + 1;
+    }
+    _toml_last := path[len(path) - 1];
+    when has(_toml_at, _toml_last) {
+        throw "toml.parse: line " + str(line_no) + " repeats key '" + _toml_last + "'";
+    }
+    _toml_at[_toml_last] <- value;
+    -> true;
+};
+
+// Walk/create the table at path; returns it. Array steps take the
+// last element (for [a.b] after [[a]]).
+_toml_table(root, path, line_no) ==> {
+    _toml_at <- root;
+    repeat _toml_key in path {
+        when not has(_toml_at, _toml_key) { _toml_at[_toml_key] <- %{}; }
+        when _toml_at[_toml_key] is arr and len(_toml_at[_toml_key]) > 0 and
+             _toml_at[_toml_key][len(_toml_at[_toml_key]) - 1] is map {
+            _toml_at <- _toml_at[_toml_key][len(_toml_at[_toml_key]) - 1];
+        } else when _toml_at[_toml_key] is map {
+            _toml_at <- _toml_at[_toml_key];
+        } else {
+            throw "toml.parse: line " + str(line_no) + " '" + _toml_key +
+                  "' is already a value, not a table";
+        }
+    }
+    -> _toml_at;
+};
+
+// parse(text) -> map
+parse(text) ==> {
+    when not (text is str) {
+        throw "toml.parse: text must be a string, got " + type(text);
+    }
+    _toml_root <- %{};
+    _toml_current <- _toml_root;
+    _toml_defined <- %{};  // table paths explicitly headed, to catch redefinition
+    _toml_lines := split(text, "\n");
+    _toml_i <- 0;
+    until _toml_i >= len(_toml_lines) {
+        _toml_no := _toml_i + 1;
+        _toml_line <- _toml_strip_comment(_toml_lines[_toml_i]);
+        _toml_i <- _toml_i + 1;
+        when _toml_line == "" { skip; }
+        when starts_with(_toml_line, "[[") {
+            when not ends_with(_toml_line, "]]") {
+                throw "toml.parse: line " + str(_toml_no) + " has an unclosed [[array]] header";
+            }
+            _toml_path_keys := _toml_path(substr(_toml_line, 2, len(_toml_line) - 4), _toml_no);
+            _toml_parent_path <- [];
+            _toml_j <- 0;
+            until _toml_j >= len(_toml_path_keys) - 1 {
+                push(_toml_parent_path, _toml_path_keys[_toml_j]);
+                _toml_j <- _toml_j + 1;
+            }
+            _toml_parent := _toml_table(_toml_root, _toml_parent_path, _toml_no);
+            _toml_last := _toml_path_keys[len(_toml_path_keys) - 1];
+            when not has(_toml_parent, _toml_last) { _toml_parent[_toml_last] <- []; }
+            when not (_toml_parent[_toml_last] is arr) {
+                throw "toml.parse: line " + str(_toml_no) + " '" + _toml_last +
+                      "' is not an array of tables";
+            }
+            _toml_item <- %{};
+            push(_toml_parent[_toml_last], _toml_item);
+            _toml_current <- _toml_item;
+            skip;
+        }
+        when starts_with(_toml_line, "[") {
+            when not ends_with(_toml_line, "]") {
+                throw "toml.parse: line " + str(_toml_no) + " has an unclosed [table] header";
+            }
+            _toml_path_keys := _toml_path(substr(_toml_line, 1, len(_toml_line) - 2), _toml_no);
+            _toml_joined := join(_toml_path_keys, ".");
+            when has(_toml_defined, _toml_joined) {
+                throw "toml.parse: line " + str(_toml_no) + " redefines table [" + _toml_joined + "]";
+            }
+            _toml_defined[_toml_joined] <- true;
+            _toml_current <- _toml_table(_toml_root, _toml_path_keys, _toml_no);
+            skip;
+        }
+        // key = value; the value may span lines inside [ ].
+        _toml_kv := _toml_split(_toml_line, "=", _toml_no);
+        when len(_toml_kv) < 2 {
+            throw "toml.parse: line " + str(_toml_no) +
+                  " is not key = value, [table], or a comment";
+        }
+        _toml_vtext <- _toml_kv[1];
+        _toml_j <- 2;
+        until _toml_j >= len(_toml_kv) {
+            _toml_vtext <- _toml_vtext + "=" + _toml_kv[_toml_j];
+            _toml_j <- _toml_j + 1;
+        }
+        until not starts_with(trim(_toml_vtext), "[") or
+              ends_with(trim(_toml_vtext), "]") {
+            when _toml_i >= len(_toml_lines) {
+                throw "toml.parse: line " + str(_toml_no) + " has an unclosed array";
+            }
+            _toml_vtext <- _toml_vtext + " " +
+                                _toml_strip_comment(_toml_lines[_toml_i]);
+            _toml_i <- _toml_i + 1;
+        }
+        _toml_set(_toml_current, _toml_path(_toml_kv[0], _toml_no),
+                  _toml_value(_toml_vtext, _toml_no), _toml_no);
+    }
+    -> _toml_root;
+};
+
+_toml_key_text(key) ==> {
+    _toml_bare <- key != "";
+    repeat _toml_c in chars(key) {
+        when not contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", _toml_c) {
+            _toml_bare <- false;
+        }
+    }
+    when _toml_bare { -> key; }
+    -> json_stringify(key);
+};
+
+_toml_value_text(v) ==> {
+    when v == nil {
+        throw "toml.stringify: nil has no TOML form — omit the key instead";
+    }
+    when v is bool { -> str(v); }
+    when v is num {
+        when v != v or v - v != 0 {
+            throw "toml.stringify: non-finite numbers are not written by this subset";
+        }
+        -> str(v);
+    }
+    when v is str { -> json_stringify(v); }
+    when v is arr {
+        _toml_parts <- [];
+        repeat _toml_item in v { push(_toml_parts, _toml_value_text(_toml_item)); }
+        -> "[" + join(_toml_parts, ", ") + "]";
+    }
+    when v is map {
+        _toml_parts <- [];
+        repeat _toml_key in sorted(keys(v)) {
+            push(_toml_parts, _toml_key_text(_toml_key) + " = " + _toml_value_text(v[_toml_key]));
+        }
+        -> "{" + join(_toml_parts, ", ") + "}";
+    }
+    throw "toml.stringify: cannot write a " + type(v) + " as TOML";
+};
+
+_toml_is_table_array(v) ==> {
+    when not (v is arr) or len(v) == 0 { -> false; }
+    repeat _toml_item in v {
+        when not (_toml_item is map) { -> false; }
+    }
+    -> true;
+};
+
+_toml_write_table(lines, path, table) ==> {
+    // Scalar/array values first, then sub-tables, then [[arrays]].
+    repeat _toml_key in sorted(keys(table)) {
+        _toml_v := table[_toml_key];
+        when not (_toml_v is map) and not _toml_is_table_array(_toml_v) {
+            push(lines, _toml_key_text(_toml_key) + " = " + _toml_value_text(_toml_v));
+        }
+    }
+    repeat _toml_key in sorted(keys(table)) {
+        _toml_v := table[_toml_key];
+        when _toml_v is map {
+            _toml_sub_path <- [];
+            repeat _toml_p in path { push(_toml_sub_path, _toml_p); }
+            push(_toml_sub_path, _toml_key);
+            push(lines, "");
+            push(lines, "[" + join([_toml_key_text(_toml_p) repeat _toml_p in _toml_sub_path], ".") + "]");
+            _toml_write_table(lines, _toml_sub_path, _toml_v);
+        }
+    }
+    repeat _toml_key in sorted(keys(table)) {
+        _toml_v := table[_toml_key];
+        when _toml_is_table_array(_toml_v) {
+            _toml_sub_path <- [];
+            repeat _toml_p in path { push(_toml_sub_path, _toml_p); }
+            push(_toml_sub_path, _toml_key);
+            repeat _toml_item in _toml_v {
+                push(lines, "");
+                push(lines, "[[" + join([_toml_key_text(_toml_p) repeat _toml_p in _toml_sub_path], ".") + "]]");
+                _toml_write_table(lines, _toml_sub_path, _toml_item);
+            }
+        }
+    }
+    -> true;
+};
+
+// stringify(value) -> TOML text; value must be a map (a document).
+stringify(value) ==> {
+    when not (value is map) {
+        throw "toml.stringify: a TOML document is a map, got " + type(value);
+    }
+    _toml_lines <- [];
+    _toml_write_table(_toml_lines, [], value);
+    when len(_toml_lines) > 0 and _toml_lines[0] == "" {
+        _toml_rest <- [];
+        _toml_i <- 1;
+        until _toml_i >= len(_toml_lines) {
+            push(_toml_rest, _toml_lines[_toml_i]);
+            _toml_i <- _toml_i + 1;
+        }
+        _toml_lines <- _toml_rest;
+    }
+    when len(_toml_lines) == 0 { -> ""; }
+    -> join(_toml_lines, "\n") + "\n";
+};

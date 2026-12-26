@@ -21,29 +21,36 @@ _hash_need_str(name, x) ==> {
     -> true;
 };
 
-// sha256(text) -> 64-char lowercase hex digest
+_hash_need_text_or_bytes(name, x) ==> {
+    when type(x) != "str" and type(x) != "bytes" {
+        throw name + ": expected a string or bytes, got " + type(x);
+    }
+    -> true;
+};
+
+// sha256(text_or_bytes) -> 64-char lowercase hex digest
 sha256(text) ==> {
-    _hash_need_str("hash.sha256", text);
+    _hash_need_text_or_bytes("hash.sha256", text);
     -> _hash_sha256(text);
 };
 
 // sha256_file(path) -> hex digest of the file's bytes
 sha256_file(path) ==> {
     when type(path) != "str" { throw "hash.sha256_file: path must be text, got " + type(path); }
-    -> _hash_sha256(read_file(path));
+    -> _hash_sha256(read_bytes(path));
 };
 
 // hmac_sha256(key, message) -> hex; keyed hash for signing messages
 hmac_sha256(key, message) ==> {
-    _hash_need_str("hash.hmac_sha256", key);
-    _hash_need_str("hash.hmac_sha256", message);
+    _hash_need_text_or_bytes("hash.hmac_sha256", key);
+    _hash_need_text_or_bytes("hash.hmac_sha256", message);
     -> _hash_hmac(key, message);
 };
 
 // pbkdf2_sha256(password, salt, rounds := 100000) -> hex derived key
 pbkdf2_sha256(password, salt, rounds := 100000) ==> {
-    _hash_need_str("hash.pbkdf2_sha256", password);
-    _hash_need_str("hash.pbkdf2_sha256", salt);
+    _hash_need_text_or_bytes("hash.pbkdf2_sha256", password);
+    _hash_need_text_or_bytes("hash.pbkdf2_sha256", salt);
     when type(rounds) != "num" or rounds < 1 or rounds > 10000000 or rounds != floor(rounds) {
         throw "hash.pbkdf2_sha256: rounds must be a whole number from 1 to 10000000";
     }

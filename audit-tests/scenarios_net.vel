@@ -1,0 +1,445 @@
+// Vela net + effects + supervision scenarios — real loopback
+// conversations, not mocked sockets. Everything talks to 127.0.0.1;
+// the websocket peer is a small Python program written to /tmp and
+// started in the background (python3 is already used by benchmarks).
+//
+// Run from the repo root:  ./vela audit-tests/scenarios_net.vel
+// Success prints:          scenarios_net_ok <N> checks
+
+import "../std/net.vel" as Net;
+import "../std/supervise.vel" as Supervise;
+import "../std/text.vel" as Text;
+
+passed <- 0;
+check(name, cond) ==> {
+    assert cond, "FAILED: " + name;
+    passed <- passed + 1;
+};
+error_of(f) ==> {
+    try { f(); } catch e { -> str(e); }
+    -> "";
+};
+throws(f) ==> error_of(f) != "";
+
+// ------------------------------------------------------------------
+// DNS
+// ------------------------------------------------------------------
+addrs := Net.lookup("localhost");
+check("lookup localhost finds a loopback address",
+      contains(addrs, "127.0.0.1") or contains(addrs, "::1"));
+check("lookup empty name throws", throws(() ==> Net.lookup("")));
+check("lookup bad name throws plainly",
+      contains(error_of(() ==> Net.lookup("bad host!")), "could not look up"));
+
+// ------------------------------------------------------------------
+// TCP: lines, raw chunks, ready, timeouts, clean close
+// ------------------------------------------------------------------
+server := Net.listen(0);
+check("listen(0) picks a real port", Net.port(server) > 0);
+check("accept with nobody there is nil, not an error",
+      Net.accept(server, 30) == nil);
+check("ready(listener) is false with nobody waiting",
+      Net.ready(server, 0) == false);
+client := Net.connect("127.0.0.1", Net.port(server), 2000);
+check("ready(listener) is true once a client waits",
+      Net.ready(server, 1000) == true);
+conn := Net.accept(server, 1000);
+check("accept answers a connection", conn != nil);
+check("peer names the client", Net.peer(conn).host == "127.0.0.1");
+check("peer of a listener is nil", Net.peer(server) == nil);
+Net.send_line(client, "hello sailor");
+Net.send_line(client, "second line");
+check("recv_line reads one line at a time",
+      Net.recv_line(conn, 1000) == "hello sailor" and
+      Net.recv_line(conn, 1000) == "second line");
+Net.send(conn, "raw chunk");
+check("recv reads a raw chunk", Net.recv(client, 65536, 1000) == "raw chunk");
+check("recv timeout throws, silence is not empty text",
+      contains(error_of(() ==> Net.recv(client, 10, 50)), "timed out"));
+check("send_line refuses an embedded newline",
+      throws(() ==> Net.send_line(client, "two\nlines")));
+Net.send(client, "partial line, no newline");
+Net.close(client);
+check("last partial line is answered once",
+      Net.recv_line(conn, 1000) == "partial line, no newline");
+check("then close reads as nil", Net.recv_line(conn, 1000) == nil);
+check("close answers true once, false after",
+      Net.close(conn) == true and Net.close(conn) == false);
+check("using a closed connection throws plainly",
+      contains(error_of(() ==> Net.send(conn, "x")), "already closed"));
+check("forged handle throws plainly",
+      throws(() ==> Net.send(%{__net: 999999}, "x")));
+closed_port := Net.port(server);
+Net.close(server);
+check("connect to a closed port throws plainly",
+      contains(error_of(() ==> Net.connect("127.0.0.1", closed_port, 500)),
+               "could not connect"));
+
+// ------------------------------------------------------------------
+// TCP serve(): a background Python client talks to Net.serve
+// ------------------------------------------------------------------
+probe := Net.listen(0);
+serve_port := Net.port(probe);
+Net.close(probe);
+client_py := "/tmp/vela_net_scenario_client.py";
+reply_path := "/tmp/vela_net_scenario_reply.txt";
+write_file(client_py, join([
+    "import socket, time",
+    "time.sleep(0.3)",
+    "s = socket.create_connection(('127.0.0.1', " + str(serve_port) + "))",
+    "s.sendall(b'ping from python\\n')",
+    "data = s.recv(4096)",
+    "open('" + reply_path + "', 'wb').write(data)",
+    "s.close()",
+], "\n"));
+when file_exists(reply_path) { remove_file(reply_path); }
+run_argv(["sh", "-c", "python3 " + client_py + " >/dev/null 2>&1 &"]);
+served := Net.serve(serve_port, (c) ==> {
+    line := Net.recv_line(c, 5000);
+    Net.send_line(c, "echo: " + line);
+}, %{max_connections: 1});
+check("serve handled one connection", served == 1);
+waited <- 0;
+// Wait for the complete reply, not just file creation: the client
+// creates the file before its write lands, so existence alone races.
+until (file_exists(reply_path) and
+       trim(read_file(reply_path)) == "echo: ping from python") or
+      waited > 50 {
+    sleep(0.1);
+    waited <- waited + 1;
+}
+check("serve client got the echo",
+      file_exists(reply_path) and
+      trim(read_file(reply_path)) == "echo: ping from python");
+remove_file(client_py);
+when file_exists(reply_path) { remove_file(reply_path); }
+check("serve rejects unknown options",
+      throws(() ==> Net.serve(0, (c) ==> nil, %{bogus: 1})));
+
+// ------------------------------------------------------------------
+// UDP: packets both ways, silence is nil, oversized is refused
+// ------------------------------------------------------------------
+udp_a := Net.udp_open(0);
+udp_b := Net.udp_open(0);
+check("udp_open(0) picks real ports",
+      Net.port(udp_a) > 0 and Net.port(udp_b) > 0);
+Net.udp_send(udp_a, "127.0.0.1", Net.port(udp_b), "ping");
+packet := Net.udp_recv(udp_b, 1000);
+check("udp packet arrives with sender",
+      packet != nil and packet.data == "ping" and
+      packet.host == "127.0.0.1" and packet.port == Net.port(udp_a));
+Net.udp_send(udp_b, "127.0.0.1", Net.port(udp_a), "pong");
+back := Net.udp_recv(udp_a, 1000);
+check("udp reply arrives", back != nil and back.data == "pong");
+check("udp silence is nil", Net.udp_recv(udp_a, 50) == nil);
+check("udp oversized packet throws",
+      contains(error_of(() ==> Net.udp_send(
+          udp_a, "127.0.0.1", Net.port(udp_b), Text.repeat_text("x", 70000))),
+          "65507"));
+Net.close(udp_a);
+Net.close(udp_b);
+
+// ------------------------------------------------------------------
+// WebSocket: handshake, ping/pong, text + binary echo, clean close.
+// The peer is Python speaking RFC 6455 by hand on loopback.
+// ------------------------------------------------------------------
+ws_py := "/tmp/vela_net_scenario_ws.py";
+ws_port_path := "/tmp/vela_net_scenario_ws_port.txt";
+write_file(ws_py, join([
+    "import socket, hashlib, base64, struct, sys",
+    "srv = socket.socket()",
+    "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)",
+    "srv.bind(('127.0.0.1', 0))",
+    "srv.listen(1)",
+    "open(sys.argv[1], 'w').write(str(srv.getsockname()[1]))",
+    "conn, _ = srv.accept()",
+    "head = b''",
+    "while b'\\r\\n\\r\\n' not in head:",
+    "    chunk = conn.recv(4096)",
+    "    if not chunk: sys.exit(1)",
+    "    head += chunk",
+    "key = [l.split(b':', 1)[1].strip() for l in head.split(b'\\r\\n')",
+    "       if l.lower().startswith(b'sec-websocket-key:')][0]",
+    "accept = base64.b64encode(hashlib.sha1(",
+    "    key + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())",
+    "conn.sendall(b'HTTP/1.1 101 Switching Protocols\\r\\n'",
+    "             b'Upgrade: websocket\\r\\nConnection: Upgrade\\r\\n'",
+    "             b'Sec-WebSocket-Accept: ' + accept + b'\\r\\n\\r\\n')",
+    "def send_frame(opcode, payload):",
+    "    head = bytes([0x80 | opcode])",
+    "    if len(payload) < 126:",
+    "        head += bytes([len(payload)])",
+    "    elif len(payload) <= 0xFFFF:",
+    "        head += bytes([126]) + struct.pack('>H', len(payload))",
+    "    else:",
+    "        head += bytes([127]) + struct.pack('>Q', len(payload))",
+    "    conn.sendall(head + payload)",
+    "def read_exact(n):",
+    "    data = b''",
+    "    while len(data) < n:",
+    "        chunk = conn.recv(n - len(data))",
+    "        if not chunk: raise EOFError",
+    "        data += chunk",
+    "    return data",
+    "def read_frame():",
+    "    b0, b1 = read_exact(2)",
+    "    opcode = b0 & 0x0F",
+    "    length = b1 & 0x7F",
+    "    if length == 126:",
+    "        length = struct.unpack('>H', read_exact(2))[0]",
+    "    elif length == 127:",
+    "        length = struct.unpack('>Q', read_exact(8))[0]",
+    "    mask = read_exact(4) if b1 & 0x80 else b'\\x00' * 4",
+    "    payload = bytes(c ^ mask[i % 4]",
+    "                    for i, c in enumerate(read_exact(length)))",
+    "    return opcode, payload",
+    "send_frame(9, b'heartbeat')",
+    "saw_pong = False",
+    "while True:",
+    "    op, payload = read_frame()",
+    "    if op == 10:",
+    "        assert payload == b'heartbeat', payload",
+    "        saw_pong = True",
+    "        continue",
+    "    if op == 8:",
+    "        open(sys.argv[1] + '.pong', 'w').write(",
+    "            'pong-ok' if saw_pong else 'no-pong')",
+    "        send_frame(8, payload)",
+    "        break",
+    "    send_frame(op, b'echo:' + payload)",
+    "conn.close()",
+    "srv.close()",
+], "\n"));
+when file_exists(ws_port_path) { remove_file(ws_port_path); }
+when file_exists(ws_port_path + ".pong") {
+    remove_file(ws_port_path + ".pong");
+}
+run_argv(["sh", "-c",
+          "python3 " + ws_py + " " + ws_port_path + " >/dev/null 2>&1 &"]);
+waited <- 0;
+until (file_exists(ws_port_path) and
+       trim(read_file(ws_port_path)) != "") or waited > 50 {
+    sleep(0.1);
+    waited <- waited + 1;
+}
+check("websocket peer started", file_exists(ws_port_path));
+ws_port := num(trim(read_file(ws_port_path)));
+ws := Net.websocket("ws://127.0.0.1:" + str(ws_port) + "/chat", 3000);
+Net.ws_send(ws, "hello websocket");
+msg := Net.ws_recv(ws, 3000);
+check("websocket text echo (ping answered on the way)",
+      msg != nil and msg.kind == "text" and
+      msg.data == "echo:hello websocket");
+Net.ws_send_binary(ws, "binary-payload");
+msg2 := Net.ws_recv(ws, 3000);
+check("websocket binary echo",
+      msg2 != nil and msg2.kind == "binary" and
+      msg2.data == "echo:binary-payload");
+big_text := Text.repeat_text("sail", 40000);
+Net.ws_send(ws, big_text);
+msg3 := Net.ws_recv(ws, 5000);
+check("websocket large frame echo (64-bit length)",
+      msg3 != nil and msg3.data == "echo:" + big_text);
+check("websocket close answers true, then false",
+      Net.close(ws) == true and Net.close(ws) == false);
+waited <- 0;
+// As above, wait for the complete marker rather than file creation.
+until (file_exists(ws_port_path + ".pong") and
+       trim(read_file(ws_port_path + ".pong")) == "pong-ok") or
+      waited > 50 {
+    sleep(0.1);
+    waited <- waited + 1;
+}
+check("websocket ping was answered with pong",
+      file_exists(ws_port_path + ".pong") and
+      trim(read_file(ws_port_path + ".pong")) == "pong-ok");
+when file_exists(ws_port_path + ".pong") {
+    remove_file(ws_port_path + ".pong");
+}
+remove_file(ws_py);
+remove_file(ws_port_path);
+check("websocket bad scheme throws plainly",
+      contains(error_of(() ==> Net.websocket("http://127.0.0.1/")),
+               "ws:// or wss://"));
+
+// ------------------------------------------------------------------
+// Effects: touches declarations, static and runtime
+// ------------------------------------------------------------------
+pure_double(x) touches nothing ==> x * 2;
+check("touches nothing pure function runs", pure_double(21) == 42);
+check("direct violation refused at definition",
+      contains(error_of(() ==> {
+          bad_direct(p) touches nothing ==> read_file(p);
+          -> bad_direct;
+      }), "touches check failed"));
+helper_read(p) ==> read_file(p);
+check("transitive violation through a helper refused",
+      contains(error_of(() ==> {
+          bad_transitive(p) touches net ==> helper_read(p);
+          -> bad_transitive;
+      }), "touches files"));
+check("declared transitive use is fine", (() ==> {
+    good_transitive(p) touches files ==> helper_read(p);
+    -> type(good_transitive) == "fn";
+})());
+check("std wrapper counts: Net.connect is net",
+      contains(error_of(() ==> {
+          bad_net(port) touches nothing ==> Net.connect("127.0.0.1", port);
+          -> bad_net;
+      }), "touches net"));
+check("alias of a builtin counts",
+      contains(error_of(() ==> {
+          bad_alias(p) touches nothing ==> {
+              reader := read_file;
+              -> reader(p);
+          };
+          -> bad_alias;
+      }), "touches files"));
+check("local lambda counts when called",
+      contains(error_of(() ==> {
+          bad_lambda(p) touches nothing ==> {
+              job := (q) ==> read_file(q);
+              -> job(p);
+          };
+          -> bad_lambda;
+      }), "touches files"));
+check("declared lambda runs, undeclared use refused",
+      ((x) touches nothing ==> x + 1)(41) == 42 and
+      throws(() ==> ((p) touches nothing ==> read_file(p))("x")));
+run_job(job) touches nothing ==> job();
+check("dynamic callee refused at runtime",
+      contains(error_of(() ==> run_job(() ==> read_file("/etc/hostname"))),
+               "touches check failed"));
+tail_job(job) touches nothing ==> {
+    -> job();
+};
+check("tail call cannot shed the declaration",
+      contains(error_of(() ==> tail_job(() ==> read_file("/etc/hostname"))),
+               "touches check failed"));
+record NoteBox {
+    path: str,
+    load() touches files ==> read_file(self.path),
+    shout() touches nothing ==> "NOTE",
+}
+box := new NoteBox{path: "/etc/hostname"};
+check("record method declaration runs", box.shout() == "NOTE");
+check("record method violation refused at declaration",
+      throws(() ==> {
+          record BadBox {
+              path: str,
+              load() touches nothing ==> read_file(self.path),
+          }
+          -> BadBox;
+      }));
+trait Loader {
+    load() touches files,
+}
+record FileLoader {
+    path: str,
+}
+impl Loader for FileLoader {
+    load() ==> read_file(self.path),
+}
+write_file("/tmp/vela_net_scenario_note.txt", "a real note");
+loader := new FileLoader{path: "/tmp/vela_net_scenario_note.txt"};
+check("impl inherits trait touches and runs",
+      loader.load() == "a real note");
+remove_file("/tmp/vela_net_scenario_note.txt");
+check("impl touching more than its trait is refused",
+      throws(() ==> {
+          trait Quiet {
+              load() touches nothing,
+          }
+          record LoudLoader {
+              path: str,
+          }
+          impl Quiet for LoudLoader {
+              load() touches files ==> read_file(self.path),
+          }
+          -> LoudLoader;
+      }));
+flow numbers() touches nothing {
+    give 1;
+    give 2;
+}
+check("flow touches declaration runs",
+      [n repeat n in numbers()] == [1, 2]);
+check("flow violation refused at definition",
+      throws(() ==> {
+          flow bad_flow() touches nothing {
+              give read_file("/etc/hostname");
+          }
+          -> bad_flow;
+      }));
+touches := 7;
+check("touches is still an ordinary variable name", touches == 7);
+
+// ------------------------------------------------------------------
+// Supervision: backoff, exhaustion, one_for_one, one_for_all
+// ------------------------------------------------------------------
+tries <- 0;
+waits <- [];
+flaky() ==> {
+    tries <- tries + 1;
+    when tries < 4 { throw "try " + str(tries) + " failed"; }
+    -> "sailed";
+};
+answer := Supervise.run(flaky, %{
+    name: "flaky", max_restarts: 3, backoff_ms: 1, max_backoff_ms: 3,
+    on_restart: (name, restart, err, wait) ==> push(waits, wait),
+});
+check("supervise.run restarts until success", answer == "sailed");
+check("backoff doubles and caps", waits == [1, 2, 3]);
+check("supervise.run exhaustion throws plainly",
+      contains(error_of(() ==> Supervise.run(
+          () ==> { throw "always broken"; },
+          %{name: "broken", max_restarts: 2, backoff_ms: 1})),
+          "worker 'broken' failed 3 time(s)"));
+once_tries <- 0;
+check("max_restarts 0 means one try",
+      throws(() ==> Supervise.run(() ==> {
+          once_tries <- once_tries + 1;
+          throw "no second chance";
+      }, %{max_restarts: 0, backoff_ms: 1})) and once_tries == 1);
+check("supervise rejects unknown options",
+      throws(() ==> Supervise.run(() ==> 1, %{bogus: 1})));
+check("supervise rejects bad strategy",
+      throws(() ==> Supervise.watch(
+          [Supervise.child("a", () ==> 1)], %{strategy: "whatever"})));
+a_tries <- 0;
+b_runs <- 0;
+watch_a() ==> {
+    a_tries <- a_tries + 1;
+    when a_tries < 2 { throw "a fell"; }
+    -> "A";
+};
+watch_b() ==> {
+    b_runs <- b_runs + 1;
+    -> "B";
+};
+results := Supervise.watch([
+    Supervise.child("a", watch_a),
+    Supervise.child("b", watch_b),
+], %{max_restarts: 2, backoff_ms: 1});
+check("watch one_for_one restarts only the failed child",
+      results.a == "A" and results.b == "B" and b_runs == 1);
+a_tries <- 0;
+b_runs <- 0;
+results_all := Supervise.watch([
+    Supervise.child("a", watch_a),
+    Supervise.child("b", watch_b),
+], %{max_restarts: 2, backoff_ms: 1, strategy: "one_for_all"});
+check("watch one_for_all reruns every child",
+      results_all.a == "A" and results_all.b == "B" and b_runs == 2);
+check("watch exhaustion throws naming the child",
+      contains(error_of(() ==> Supervise.watch([
+          Supervise.child("doomed", () ==> { throw "doomed error"; }),
+      ], %{max_restarts: 1, backoff_ms: 1})),
+      "worker 'doomed' failed 2 time(s)"));
+check("watch duplicate child names throw",
+      throws(() ==> Supervise.watch([
+          Supervise.child("same", () ==> 1),
+          Supervise.child("same", () ==> 2),
+      ])));
+
+print("scenarios_net_ok", passed, "checks");

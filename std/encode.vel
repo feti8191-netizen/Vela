@@ -26,11 +26,21 @@
 //            from_hex(to_hex(s)) is s again, for every string s.
 //   throws:  when s is not a string.
 to_hex(s) ==> {
-    when type(s) != "str" {
-        throw "to_hex(s): s must be a string, got " + type(s) +
+    when type(s) != "str" and type(s) != "bytes" {
+        throw "to_hex(s): s must be a string or bytes, got " + type(s) +
               " — convert it first, e.g. to_hex(str(value))";
     }
     -> hex_encode(s);
+};
+
+// hex_to_bytes(s) — hexadecimal text to raw bytes (no UTF-8 rule:
+// hex_to_bytes("ff") is bytes"\xff", where from_hex("ff") throws).
+hex_to_bytes(s) ==> {
+    when type(s) != "str" {
+        throw "hex_to_bytes(s): s must be a string, got " + type(s) +
+              " — pass hexadecimal text such as \"4869\"";
+    }
+    -> bytes_from_hex(s);
 };
 
 // from_hex(s) — hexadecimal text back to the string it encodes.
@@ -177,10 +187,18 @@ from_json(s) ==> {
 // to_base64(s) / from_base64(s) — base64 text, both directions.
 // from_base64 throws naming the bad character position.
 to_base64(s) ==> {
-    when type(s) != "str" {
-        throw "to_base64(s): s must be a string, got " + type(s);
+    when type(s) != "str" and type(s) != "bytes" {
+        throw "to_base64(s): s must be a string or bytes, got " + type(s);
     }
     -> base64_encode(s);
+};
+
+// base64_to_bytes(s) — base64 text to raw bytes.
+base64_to_bytes(s) ==> {
+    when type(s) != "str" {
+        throw "base64_to_bytes(s): s must be a string, got " + type(s);
+    }
+    -> bytes_from_base64(s);
 };
 from_base64(s) ==> {
     when type(s) != "str" {

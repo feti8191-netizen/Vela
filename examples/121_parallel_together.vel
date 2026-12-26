@@ -1,0 +1,16 @@
+// Parallel jobs in isolated worker processes: results come back
+// in input order, and a job mutating shared state changes only
+// its own copy — the parent list below stays untouched.
+import "std/parallel.vel" as Parallel;
+
+shared <- [0];
+work(n) ==> {
+    push(shared, n);
+    print("worker for", n, "sees shared =", shared);
+    -> n * n;
+};
+
+results := Parallel.together([[work, 3], [work, 1], [work, 2]], 2);
+print("results in input order:", results);
+print("parent shared is still:", shared);
+print("map:", Parallel.map((x) ==> x + 100, [1, 2, 3]));

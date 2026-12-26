@@ -6,13 +6,14 @@
 language with its own readable syntax — not a Python clone. Fixed names are
 created with `:=`, changeable names with `<-`, functions are declared with
 `==>`, and conditionals read as `when … { … } else { … }`. It ships as a
-single-file C++17 tree-walking interpreter (`vela.cpp`) with a REPL, 106
+single-file C++17 bytecode VM and tree-walking interpreter (`vela.cpp`)
+with a REPL, 106
 numbered example programs, 71 standard-library modules written in Vela
 itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
 training neural nets.
 
-Version **1.4.0** means the language below is implemented and exercised by
+Version **1.5.0** means the language below is implemented and exercised by
 the examples; it does not mean a frozen spec or a package ecosystem — see
 [Honest limits](#honest-limits) and [ROADMAP.md](ROADMAP.md).
 
@@ -327,7 +328,7 @@ physics simulation loop choosing actions.
 | `./vela file.vel [args...]` | Run a program; `args()` returns the extra arguments as an array of strings |
 | `./vela file.vel -- [args...]` | Same, but arguments may start with `-` (without `--`, `--help` / `--version` / `--tokens` anywhere are taken by Vela itself, not passed to your program) |
 | `./vela --tokens file.vel` | Dump lexer tokens (`line<TAB>lexeme`) — a debugging aid |
-| `./vela --version` (or `-V`) | Print version (`Vela 1.4.0`) |
+| `./vela --version` (or `-V`) | Print version (`Vela 1.5.0`) |
 | `./vela --help` (or `-h`) | Print help |
 
 Exit code is `0` on success and `1` on any error (syntax error, runtime
@@ -384,14 +385,14 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 71 modules in `std/`, written in Vela — 703 public functions (table below) |
+| Standard library | 79 modules in `std/`, written in Vela — 767 public functions (table below) |
 | AI | Native tensors + `std/ai.vel` (169 functions): autograd, MLP/CNN (stride/padding/dilation)/embedding/attention/transformer/tiny-GPT/RNN/GRU/LSTM, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, int8 quantized export, schedulers/clipping/metrics |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
-### Standard library — all 71 modules
+### Standard library — all 79 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively. 703 public functions in total;
+import single functions selectively. 767 public functions in total;
 each module file opens with a header that is the detailed contract
 for its functions. The shared rule: **bad input throws a message
 naming the function** — wrong types, negative/fractional counts, and
@@ -464,6 +465,8 @@ stored value. Most functions return new values; the mutating ones
 | `compress` | Pure-Vela LZ77+Huffman lossless text compression with checksum |
 | `store` | Embedded key/value document store in one JSON file, atomic-ish writes |
 | `task` | Cooperative tasks + bounded channels (no data races by construction) |
+| `net` | TCP client/server, UDP, DNS lookup, websocket client (`ws://`/`wss://` verified) with explicit timeouts |
+| `supervise` | Restart failing work with doubling backoff; watch task children `one_for_one`/`one_for_all` |
 | `sqlite` | Real SQLite via system libsqlite3: open/exec/query/close with ? parameters |
 | `web` | Build websites: pages, JSON answers, static files, templates; `site.serve(port)` |
 | `gui` | Window apps: label/button/entry/checkbox/slider/canvas in Vela words (Tk underneath) |
@@ -476,10 +479,15 @@ stored value. Most functions return new values; the mutating ones
 | `diff` | Line diff, `show`, checked `apply` |
 | `glob` | `*`/`?`/`**` matching and file `find` |
 | `unicode` | Grapheme clusters, terminal width, Latin accent normalize |
+| `archive` | ZIP create/list/read/extract + gzip, traversal-safe |
+| `frame` | Dataframe: filter/sort/group/join/describe/CSV |
+| `chart` | Bar/line/scatter/pie/histogram as SVG text |
+| `yaml` / `toml` | Config subsets that round-trip; duplicates throw |
+| `parallel` | Isolated worker processes, deterministic ordered results |
 
 ## Examples
 
-`examples/` holds 109 `.vel` files: 108 numbered programs plus
+`examples/` holds 118 `.vel` files: 117 numbered programs plus
 `utils_mod.vel`, a helper module used by the module examples. Numbering
 runs 01–65 for language and standard library (there are no 66–69),
 70–80 for visual art, 81–93 for tensors/AI, 94–102 for the
@@ -673,14 +681,17 @@ verifies real certificates, and editors can use `vela lsp`
   GPU, so GPU kernel execution has not been verified on hardware yet;
   asking for `"gpu"` with no GPU driver is a clean error, never a
   silent CPU pretend. CPU training is fully verified.
-- **Interpreted, by design.** `vela build` bundles the interpreter
-  with your program (one file, runs anywhere on the same system); it
-  does not compile Vela to machine code. A bytecode VM is a roadmap
-  milestone, not a feature.
+- **Interpreted, by design.** Programs run on an in-memory stack
+  bytecode VM by default, with transparent per-function fallback to
+  the tree-walker for exotic constructs (`--no-vm` or `VELA_VM=0`
+  selects tree-walking only; SPEC §12.3). `vela build` bundles the
+  interpreter with your program (one file, runs anywhere on the same
+  system); it does not compile Vela to machine code, and there is no
+  persistent bytecode file format.
 - **Cooperative tasks, not parallel threads.** One task runs at a
   time (channels hand control over), so there are no data races — and
   no multi-core speedup yet.
-- **No central package registry or FFI** yet. `vela pkg` fetches
+- **No central package registry** yet; FFI is `borrow` (§9.1 of SPEC) with explicit signatures. `vela pkg` fetches
   from addresses or a local registry index; the debugger covers the
   main file (module internals are not stepped into yet).
 - **Numbers:** plain numbers are doubles; an integer literal past
@@ -712,9 +723,9 @@ verifies real certificates, and editors can use `vela lsp`
 | `explain.md` | Narrative explanation of behavior |
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
-| `examples/` | 108 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–113 tools/apps/exact numbers/everyday std/set snapshots/contracts/flows/must, plus a helper module) |
+| `examples/` | 117 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–122 tools/apps/exact numbers/everyday std/contracts/flows/must/archive/frame/chart/yaml/toml/parallel, plus a helper module) |
 | `projects/` | Runnable apps: web-demo (website), sail-focus + counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
-| `std/` | 71 standard-library modules written in Vela (703 public functions) |
+| `std/` | 71 standard-library modules written in Vela (767 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |

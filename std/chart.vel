@@ -1,0 +1,366 @@
+// std/chart — charts as SVG text (open in any browser, no libraries).
+//
+// Import:  import "std/chart.vel" as Chart;
+//     svg := Chart.bar(["Mon", "Tue", "Wed"], [3, 7, 5],
+//                      %{title: "Signups"});
+//     Chart.save("signups.svg", svg);
+//     print(Chart.line([1, 4, 2, 8]));
+//     print(Chart.pie(["a", "b"], [3, 1]));
+//
+// Contract: every function returns a complete standalone SVG
+// document as text. Labels/titles are XML-escaped, so data cannot
+// break (or inject into) the markup. Values must be finite numbers;
+// bar/line/scatter handle negative values with a zero baseline.
+// Options map (all optional): title (text), width, height (whole
+// numbers 120..4000, defaults 640x400), color (CSS colour text for
+// the main series). Unknown options throw instead of being ignored.
+
+_chart_escape(text) ==> {
+    _chart_s <- str(text);
+    _chart_s <- replace(_chart_s, "&", "&amp;");
+    _chart_s <- replace(_chart_s, "<", "&lt;");
+    _chart_s <- replace(_chart_s, ">", "&gt;");
+    _chart_s <- replace(_chart_s, "\"", "&quot;");
+    -> _chart_s;
+};
+
+_chart_opts(name, opts) ==> {
+    _chart_o <- %{title: "", width: 640, height: 400, color: "#3b6ea5"};
+    when opts == nil { -> _chart_o; }
+    when not (opts is map) {
+        throw name + ": options must be a map like %{title: \"Sales\"}, got " + type(opts);
+    }
+    repeat _chart_key in keys(opts) {
+        when not has(_chart_o, _chart_key) {
+            throw name + ": unknown option '" + _chart_key +
+                  "' (options are title, width, height, color)";
+        }
+        _chart_o[_chart_key] <- opts[_chart_key];
+    }
+    when not (_chart_o.title is str) {
+        throw name + ": title must be text, got " + type(_chart_o.title);
+    }
+    repeat _chart_dim in ["width", "height"] {
+        _chart_v := _chart_o[_chart_dim];
+        when not (_chart_v is num) or _chart_v != floor(_chart_v) or
+             _chart_v < 120 or _chart_v > 4000 {
+            throw name + ": " + _chart_dim + " must be a whole number from 120 to 4000, got " + str(_chart_v);
+        }
+    }
+    when not (_chart_o.color is str) or _chart_o.color == "" or
+         contains(_chart_o.color, "\"") or contains(_chart_o.color, "<") {
+        throw name + ": color must be a CSS colour like \"#3b6ea5\"";
+    }
+    -> _chart_o;
+};
+
+_chart_values(name, values) ==> {
+    when not (values is arr) or len(values) == 0 {
+        throw name + ": values must be a non-empty list of numbers";
+    }
+    repeat _chart_v in values {
+        when not (_chart_v is num) or _chart_v != _chart_v or
+             _chart_v - _chart_v != 0 {
+            throw name + ": every value must be a finite number, got " + str(_chart_v);
+        }
+    }
+    -> true;
+};
+
+_chart_num(v) ==> {
+    // Two decimals, trailing zeros trimmed: stable, readable SVG.
+    _chart_r := round(v * 100) / 100;
+    when _chart_r == floor(_chart_r) { -> str(floor(_chart_r)); }
+    -> str(_chart_r);
+};
+
+_chart_head(o) ==> {
+    _chart_parts <- ["<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" +
+                     str(o.width) + "\" height=\"" + str(o.height) +
+                     "\" viewBox=\"0 0 " + str(o.width) + " " + str(o.height) + "\">"];
+    push(_chart_parts, "<rect width=\"100%\" height=\"100%\" fill=\"white\"/>");
+    when o.title != "" {
+        push(_chart_parts, "<text x=\"" + _chart_num(o.width / 2) +
+             "\" y=\"24\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"16\">" +
+             _chart_escape(o.title) + "</text>");
+    }
+    -> _chart_parts;
+};
+
+// Shared axes for bar/line: returns [parts, plot_left, plot_top,
+// plot_width, plot_height, lo, hi] with 4 gridlines + value labels.
+_chart_axes(o, values, include_zero) ==> {
+    _chart_lo <- values[0];
+    _chart_hi <- values[0];
+    repeat _chart_v in values {
+        when _chart_v < _chart_lo { _chart_lo <- _chart_v; }
+        when _chart_v > _chart_hi { _chart_hi <- _chart_v; }
+    }
+    when include_zero {
+        when _chart_lo > 0 { _chart_lo <- 0; }
+        when _chart_hi < 0 { _chart_hi <- 0; }
+    }
+    when _chart_lo == _chart_hi {
+        _chart_lo <- _chart_lo - 1;
+        _chart_hi <- _chart_hi + 1;
+    }
+    _chart_pad := (_chart_hi - _chart_lo) * 0.05;
+    _chart_lo <- _chart_lo - _chart_pad;
+    _chart_hi <- _chart_hi + _chart_pad;
+    _chart_left := 56;
+    _chart_top <- 40;
+    when o.title == "" { _chart_top <- 16; }
+    _chart_w := o.width - _chart_left - 16;
+    _chart_h := o.height - _chart_top - 36;
+    _chart_parts <- _chart_head(o);
+    _chart_i <- 0;
+    until _chart_i > 4 {
+        _chart_frac := _chart_i / 4;
+        _chart_y := _chart_top + _chart_h * (1 - _chart_frac);
+        _chart_val := _chart_lo + (_chart_hi - _chart_lo) * _chart_frac;
+        push(_chart_parts, "<line x1=\"" + str(_chart_left) + "\" y1=\"" + _chart_num(_chart_y) +
+             "\" x2=\"" + str(_chart_left + _chart_w) + "\" y2=\"" + _chart_num(_chart_y) +
+             "\" stroke=\"#dddddd\"/>");
+        push(_chart_parts, "<text x=\"" + str(_chart_left - 6) + "\" y=\"" + _chart_num(_chart_y + 4) +
+             "\" text-anchor=\"end\" font-family=\"sans-serif\" font-size=\"11\">" +
+             _chart_num(_chart_val) + "</text>");
+        _chart_i <- _chart_i + 1;
+    }
+    -> [_chart_parts, _chart_left, _chart_top, _chart_w, _chart_h, _chart_lo, _chart_hi];
+};
+
+_chart_y(v, top, height, lo, hi) ==> top + height * (1 - (v - lo) / (hi - lo));
+
+// bar(labels, values, opts := nil) -> SVG text
+bar(labels, values, opts := nil) ==> {
+    _chart_o := _chart_opts("chart.bar", opts);
+    _chart_values("chart.bar", values);
+    when not (labels is arr) or len(labels) != len(values) {
+        throw "chart.bar: labels must be a list with one label per value";
+    }
+    _chart_ax := _chart_axes(_chart_o, values, true);
+    _chart_parts := _chart_ax[0];
+    _chart_left := _chart_ax[1];
+    _chart_top := _chart_ax[2];
+    _chart_w := _chart_ax[3];
+    _chart_h := _chart_ax[4];
+    _chart_lo := _chart_ax[5];
+    _chart_hi := _chart_ax[6];
+    _chart_zero := _chart_y(0, _chart_top, _chart_h, _chart_lo, _chart_hi);
+    _chart_slot := _chart_w / len(values);
+    _chart_i <- 0;
+    until _chart_i >= len(values) {
+        _chart_v := values[_chart_i];
+        _chart_yv := _chart_y(_chart_v, _chart_top, _chart_h, _chart_lo, _chart_hi);
+        _chart_x := _chart_left + _chart_slot * _chart_i + _chart_slot * 0.15;
+        _chart_bw := _chart_slot * 0.7;
+        _chart_top_y <- _chart_yv;
+        _chart_bh <- _chart_zero - _chart_yv;
+        when _chart_bh < 0 {
+            _chart_top_y <- _chart_zero;
+            _chart_bh <- _chart_yv - _chart_zero;
+        }
+        push(_chart_parts, "<rect x=\"" + _chart_num(_chart_x) + "\" y=\"" + _chart_num(_chart_top_y) +
+             "\" width=\"" + _chart_num(_chart_bw) + "\" height=\"" + _chart_num(_chart_bh) +
+             "\" fill=\"" + _chart_escape(_chart_o.color) + "\"/>");
+        push(_chart_parts, "<text x=\"" + _chart_num(_chart_x + _chart_bw / 2) + "\" y=\"" +
+             str(_chart_top + _chart_h + 16) +
+             "\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"11\">" +
+             _chart_escape(labels[_chart_i]) + "</text>");
+        _chart_i <- _chart_i + 1;
+    }
+    push(_chart_parts, "<line x1=\"" + str(_chart_left) + "\" y1=\"" + _chart_num(_chart_zero) +
+         "\" x2=\"" + str(_chart_left + _chart_w) + "\" y2=\"" + _chart_num(_chart_zero) +
+         "\" stroke=\"#888888\"/></svg>");
+    -> join(_chart_parts, "\n");
+};
+
+// line(values, opts := nil) -> SVG text; points are evenly spaced.
+// A single value draws one dot.
+line(values, opts := nil) ==> {
+    _chart_o := _chart_opts("chart.line", opts);
+    _chart_values("chart.line", values);
+    _chart_ax := _chart_axes(_chart_o, values, false);
+    _chart_parts := _chart_ax[0];
+    _chart_left := _chart_ax[1];
+    _chart_top := _chart_ax[2];
+    _chart_w := _chart_ax[3];
+    _chart_h := _chart_ax[4];
+    _chart_lo := _chart_ax[5];
+    _chart_hi := _chart_ax[6];
+    _chart_points <- [];
+    _chart_i <- 0;
+    until _chart_i >= len(values) {
+        _chart_x <- _chart_left + _chart_w / 2;
+        when len(values) > 1 {
+            _chart_x <- _chart_left + _chart_w * _chart_i / (len(values) - 1);
+        }
+        _chart_yv := _chart_y(values[_chart_i], _chart_top, _chart_h, _chart_lo, _chart_hi);
+        push(_chart_points, _chart_num(_chart_x) + "," + _chart_num(_chart_yv));
+        push(_chart_parts, "<circle cx=\"" + _chart_num(_chart_x) + "\" cy=\"" + _chart_num(_chart_yv) +
+             "\" r=\"3\" fill=\"" + _chart_escape(_chart_o.color) + "\"/>");
+        _chart_i <- _chart_i + 1;
+    }
+    when len(values) > 1 {
+        push(_chart_parts, "<polyline fill=\"none\" stroke=\"" + _chart_escape(_chart_o.color) +
+             "\" stroke-width=\"2\" points=\"" + join(_chart_points, " ") + "\"/>");
+    }
+    push(_chart_parts, "</svg>");
+    -> join(_chart_parts, "\n");
+};
+
+// scatter(points, opts := nil) -> SVG text; points are [x, y] pairs.
+scatter(points, opts := nil) ==> {
+    _chart_o := _chart_opts("chart.scatter", opts);
+    when not (points is arr) or len(points) == 0 {
+        throw "chart.scatter: points must be a non-empty list of [x, y] pairs";
+    }
+    _chart_xs <- [];
+    _chart_ys <- [];
+    repeat _chart_p in points {
+        when not (_chart_p is arr) or len(_chart_p) != 2 {
+            throw "chart.scatter: every point must be [x, y], got " + str(_chart_p);
+        }
+        push(_chart_xs, _chart_p[0]);
+        push(_chart_ys, _chart_p[1]);
+    }
+    _chart_values("chart.scatter", _chart_xs);
+    _chart_values("chart.scatter", _chart_ys);
+    _chart_ax := _chart_axes(_chart_o, _chart_ys, false);
+    _chart_parts := _chart_ax[0];
+    _chart_left := _chart_ax[1];
+    _chart_top := _chart_ax[2];
+    _chart_w := _chart_ax[3];
+    _chart_h := _chart_ax[4];
+    _chart_lo := _chart_ax[5];
+    _chart_hi := _chart_ax[6];
+    _chart_xlo <- _chart_xs[0];
+    _chart_xhi <- _chart_xs[0];
+    repeat _chart_x in _chart_xs {
+        when _chart_x < _chart_xlo { _chart_xlo <- _chart_x; }
+        when _chart_x > _chart_xhi { _chart_xhi <- _chart_x; }
+    }
+    when _chart_xlo == _chart_xhi {
+        _chart_xlo <- _chart_xlo - 1;
+        _chart_xhi <- _chart_xhi + 1;
+    }
+    _chart_i <- 0;
+    until _chart_i >= len(points) {
+        _chart_px := _chart_left + _chart_w * (_chart_xs[_chart_i] - _chart_xlo) / (_chart_xhi - _chart_xlo);
+        _chart_py := _chart_y(_chart_ys[_chart_i], _chart_top, _chart_h, _chart_lo, _chart_hi);
+        push(_chart_parts, "<circle cx=\"" + _chart_num(_chart_px) + "\" cy=\"" + _chart_num(_chart_py) +
+             "\" r=\"4\" fill=\"" + _chart_escape(_chart_o.color) + "\" fill-opacity=\"0.75\"/>");
+        _chart_i <- _chart_i + 1;
+    }
+    push(_chart_parts, "</svg>");
+    -> join(_chart_parts, "\n");
+};
+
+// pie(labels, values, opts := nil) -> SVG text with a legend.
+// Values must be >= 0 and not all zero.
+pie(labels, values, opts := nil) ==> {
+    _chart_o := _chart_opts("chart.pie", opts);
+    _chart_values("chart.pie", values);
+    when not (labels is arr) or len(labels) != len(values) {
+        throw "chart.pie: labels must be a list with one label per value";
+    }
+    _chart_total <- 0;
+    repeat _chart_v in values {
+        when _chart_v < 0 {
+            throw "chart.pie: values must be >= 0, got " + str(_chart_v);
+        }
+        _chart_total <- _chart_total + _chart_v;
+    }
+    when _chart_total == 0 {
+        throw "chart.pie: at least one value must be above zero";
+    }
+    _chart_palette := ["#3b6ea5", "#c96f4a", "#6a994e", "#bc4749",
+                       "#7f6a93", "#e0a458", "#4a9088", "#8d6e63"];
+    _chart_parts := _chart_head(_chart_o);
+    _chart_cx := _chart_o.width * 0.38;
+    _chart_cy := _chart_o.height * 0.54;
+    _chart_r <- _chart_o.height * 0.36;
+    when _chart_o.width * 0.3 < _chart_r { _chart_r <- _chart_o.width * 0.3; }
+    _chart_angle <- -90;
+    _chart_i <- 0;
+    until _chart_i >= len(values) {
+        _chart_share := values[_chart_i] / _chart_total;
+        _chart_sweep := _chart_share * 360;
+        _chart_colour := _chart_palette[_chart_i % len(_chart_palette)];
+        when _chart_share >= 0.999999 {
+            push(_chart_parts, "<circle cx=\"" + _chart_num(_chart_cx) + "\" cy=\"" + _chart_num(_chart_cy) +
+                 "\" r=\"" + _chart_num(_chart_r) + "\" fill=\"" + _chart_colour + "\"/>");
+        } else when values[_chart_i] > 0 {
+            _chart_a0 := _chart_angle * PI / 180;
+            _chart_a1 := (_chart_angle + _chart_sweep) * PI / 180;
+            _chart_x0 := _chart_cx + _chart_r * cos(_chart_a0);
+            _chart_y0 := _chart_cy + _chart_r * sin(_chart_a0);
+            _chart_x1 := _chart_cx + _chart_r * cos(_chart_a1);
+            _chart_y1 := _chart_cy + _chart_r * sin(_chart_a1);
+            _chart_large <- 0;
+            when _chart_sweep > 180 { _chart_large <- 1; }
+            push(_chart_parts, "<path d=\"M " + _chart_num(_chart_cx) + " " + _chart_num(_chart_cy) +
+                 " L " + _chart_num(_chart_x0) + " " + _chart_num(_chart_y0) +
+                 " A " + _chart_num(_chart_r) + " " + _chart_num(_chart_r) + " 0 " +
+                 str(_chart_large) + " 1 " + _chart_num(_chart_x1) + " " + _chart_num(_chart_y1) +
+                 " Z\" fill=\"" + _chart_colour + "\"/>");
+        }
+        _chart_ly := 64 + _chart_i * 22;
+        push(_chart_parts, "<rect x=\"" + _chart_num(_chart_o.width * 0.72) + "\" y=\"" + str(_chart_ly - 11) +
+             "\" width=\"12\" height=\"12\" fill=\"" + _chart_colour + "\"/>");
+        push(_chart_parts, "<text x=\"" + _chart_num(_chart_o.width * 0.72 + 18) + "\" y=\"" + str(_chart_ly) +
+             "\" font-family=\"sans-serif\" font-size=\"12\">" +
+             _chart_escape(labels[_chart_i]) + " (" + _chart_num(_chart_share * 100) + "%)</text>");
+        _chart_angle <- _chart_angle + _chart_sweep;
+        _chart_i <- _chart_i + 1;
+    }
+    push(_chart_parts, "</svg>");
+    -> join(_chart_parts, "\n");
+};
+
+// histogram(values, bins := 10, opts := nil) -> bar SVG of counts.
+// Bins are equal width over [min, max]; the max value lands in the
+// last bin. All-equal values give one bin.
+histogram(values, bins := 10, opts := nil) ==> {
+    _chart_values("chart.histogram", values);
+    when not (bins is num) or bins != floor(bins) or bins < 1 or bins > 200 {
+        throw "chart.histogram: bins must be a whole number from 1 to 200, got " + str(bins);
+    }
+    _chart_lo <- values[0];
+    _chart_hi <- values[0];
+    repeat _chart_v in values {
+        when _chart_v < _chart_lo { _chart_lo <- _chart_v; }
+        when _chart_v > _chart_hi { _chart_hi <- _chart_v; }
+    }
+    when _chart_lo == _chart_hi {
+        -> bar([_chart_num(_chart_lo)], [len(values)], opts);
+    }
+    _chart_counts <- [];
+    _chart_i <- 0;
+    until _chart_i >= bins { push(_chart_counts, 0); _chart_i <- _chart_i + 1; }
+    _chart_width := (_chart_hi - _chart_lo) / bins;
+    repeat _chart_v in values {
+        _chart_at <- floor((_chart_v - _chart_lo) / _chart_width);
+        when _chart_at >= bins { _chart_at <- bins - 1; }
+        _chart_counts[_chart_at] <- _chart_counts[_chart_at] + 1;
+    }
+    _chart_labels <- [];
+    _chart_i <- 0;
+    until _chart_i >= bins {
+        push(_chart_labels, _chart_num(_chart_lo + _chart_width * _chart_i));
+        _chart_i <- _chart_i + 1;
+    }
+    -> bar(_chart_labels, _chart_counts, opts);
+};
+
+// save(path, svg) -> path. svg must look like an SVG document.
+save(path, svg) ==> {
+    when not (path is str) or path == "" {
+        throw "chart.save: path must be a non-empty string";
+    }
+    when not (svg is str) or not starts_with(svg, "<svg") {
+        throw "chart.save: svg must be SVG text from chart.bar/line/scatter/pie";
+    }
+    write_file(path, svg + "\n");
+    -> path;
+};

@@ -1,0 +1,50 @@
+// Supervision: restart work that fails, with backoff, instead of
+// letting one crash take the whole program down.
+//
+// Try:  ./vela examples/117_supervise_restarts.vel
+import "std/supervise.vel" as Supervise;
+
+// One flaky worker: it fails twice, then succeeds. Supervise.run
+// calls it again after a growing wait (here 10 ms, then 20 ms —
+// real programs would use 100 ms and up).
+tries <- 0;
+flaky() ==> {
+    tries <- tries + 1;
+    when tries < 3 {
+        print("flaky try", tries, "failed");
+        throw "the rope slipped";
+    }
+    -> "sailed on try " + str(tries);
+};
+print(Supervise.run(flaky, %{
+    name: "flaky",
+    max_restarts: 3,
+    backoff_ms: 10,
+    on_restart: (name, restart, err, wait) ==>
+        print("restarting", name, "in", wait, "ms after:", err),
+}));
+
+// A worker that never recovers gives up after max_restarts and
+// says so plainly, with its last error.
+always_broken() ==> { throw "still broken"; };
+try {
+    Supervise.run(always_broken, %{
+        name: "broken", max_restarts: 2, backoff_ms: 1});
+} catch e {
+    print("caught:", e);
+}
+
+// Several workers as tasks: only the failed one restarts
+// (one_for_one). The cook finishes once and keeps the answer.
+sailor_tries <- 0;
+sailor() ==> {
+    sailor_tries <- sailor_tries + 1;
+    when sailor_tries < 2 { throw "sailor fell overboard"; }
+    -> "sailor aboard";
+};
+cook() ==> "soup is ready";
+results := Supervise.watch([
+    Supervise.child("sailor", sailor),
+    Supervise.child("cook", cook),
+], %{max_restarts: 2, backoff_ms: 1});
+print("watch results:", results);

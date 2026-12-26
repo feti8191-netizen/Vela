@@ -1,0 +1,19 @@
+// ZIP archives and gzip: create, list, read one entry, extract
+// safely, and round-trip gzip bytes. Unsafe entries (../, absolute
+// paths, symlinks) are refused before anything is written.
+import "std/archive.vel" as Archive;
+
+Archive.create("reach2-demo.zip", %{
+    "hello.txt": "hello from inside the zip\n",
+    "data/numbers.txt": "1 2 3\n",
+});
+repeat entry in Archive.list("reach2-demo.zip") {
+    print(entry.name, entry.size, "bytes");
+}
+print(Archive.read_entry("reach2-demo.zip", "hello.txt"));
+
+packed := Archive.gzip("hello hello hello");
+print("gzip:", len(packed), "bytes, back to:",
+      Archive.gunzip(packed));
+
+remove_file("reach2-demo.zip");

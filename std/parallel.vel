@@ -1,0 +1,77 @@
+// std/parallel — run jobs in isolated worker processes, together.
+//
+// Import:  import "std/parallel.vel" as Parallel;
+//     square(x) ==> x * x;
+//     print(Parallel.map(square, [1, 2, 3, 4]));      // [1, 4, 9, 16]
+//     print(Parallel.together([[square, 5], [square, 6]], 2));
+//
+// Contract:
+//   * Each job runs in its own forked worker process. A job that
+//     mutates a shared list/map/global changes only its own copy —
+//     the parent and sibling jobs never see it. Workers are capped
+//     (1..32, default 4); extra jobs queue.
+//   * Deterministic: results come back in input order however the
+//     workers finish, captured stdout replays in input order after
+//     all jobs finish, and if several jobs fail the lowest-index
+//     failure is the one thrown.
+//   * Only plain data crosses back: nil, bool, finite number,
+//     bigint, decimal, text, bytes, and lists/maps of those.
+//     Returning a function, flow, tensor, record, set or cyclic
+//     value fails that job with a named error. Arguments are read
+//     from the forked copy, so functions and closures work as jobs.
+//   * timeout_ms (0 = none) kills a worker that runs too long and
+//     fails its job. File/network effects a job performs are real
+//     (isolation is memory, not a sandbox) — jobs that write the
+//     same file still race, so give each job its own outputs.
+
+_parallel_together := parallel_together;
+
+_parallel_check(workers, timeout_ms) ==> {
+    when not (workers is num) or workers != floor(workers) or
+         workers < 1 or workers > 32 {
+        throw "parallel: workers must be a whole number from 1 to 32, got " + str(workers);
+    }
+    when not (timeout_ms is num) or timeout_ms != floor(timeout_ms) or
+         timeout_ms < 0 or timeout_ms > 3600000 {
+        throw "parallel: timeout_ms must be a whole number from 0 (none) to 3600000, got " + str(timeout_ms);
+    }
+    -> true;
+};
+
+// together(jobs, workers := 4, timeout_ms := 0) -> [results in order]
+// Each job is a function (called with no arguments) or a list
+// [function, arg1, arg2, ...].
+together(jobs, workers := 4, timeout_ms := 0) ==> {
+    _parallel_check(workers, timeout_ms);
+    when not (jobs is arr) {
+        throw "parallel.together: jobs must be a list, got " + type(jobs);
+    }
+    _parallel_jobs <- [];
+    repeat _parallel_job in jobs {
+        when _parallel_job is fn {
+            push(_parallel_jobs, [_parallel_job]);
+        } else when _parallel_job is arr and len(_parallel_job) > 0 and
+                    _parallel_job[0] is fn {
+            push(_parallel_jobs, _parallel_job);
+        } else {
+            throw "parallel.together: each job must be a function or [function, args...], got " + str(_parallel_job);
+        }
+    }
+    -> _parallel_together(_parallel_jobs, workers, timeout_ms);
+};
+
+// map(fn, xs, workers := 4, timeout_ms := 0) -> [fn(x) for x in xs]
+// Same isolation and ordering as together(); xs itself is unchanged
+// even if fn mutates the copy it was handed.
+map(fn, xs, workers := 4, timeout_ms := 0) ==> {
+    _parallel_check(workers, timeout_ms);
+    when not (fn is fn) {
+        throw "parallel.map: fn must be a function, got " + type(fn);
+    }
+    when not (xs is arr) {
+        throw "parallel.map: xs must be a list, got " + type(xs);
+    }
+    _parallel_jobs <- [];
+    repeat _parallel_x in xs { push(_parallel_jobs, [fn, _parallel_x]); }
+    -> _parallel_together(_parallel_jobs, workers, timeout_ms);
+};

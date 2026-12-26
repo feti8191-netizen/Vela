@@ -23,7 +23,7 @@ make
 ```
 
 The build can take a minute or two and prints little while it works; that
-is normal. `./vela --version` should print `Vela 1.4.0`.
+is normal. `./vela --version` should print `Vela 1.5.0`.
 
 **How to read the examples.** Every `vela` block is a complete program.
 After it, an **Output:** block shows exactly what it prints, so you can

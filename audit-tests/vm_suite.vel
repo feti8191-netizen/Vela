@@ -1,0 +1,291 @@
+// Bytecode VM suite: core-language behaviour that must be identical
+// on the VM (default) and the tree-walker (VELA_VM=0). Run both ways
+// by audit-tests/vm_test.sh; any divergence fails there.
+
+failures <- 0;
+check(name, got, want) ==> {
+    when got != want {
+        print("FAIL", name, "got", got, "want", want);
+        failures <- failures + 1;
+    }
+};
+
+// Recursion, arithmetic, comparison, logic
+fib(n) ==> {
+    when n < 2 { -> n; }
+    -> fib(n - 1) + fib(n - 2);
+};
+check("fib", fib(15), 610);
+check("arith", 2 + 3 * 4 - 10 / 4, 11.5);
+check("logic", true and false or true, true);
+check("coalesce", nil ?? 7, 7);
+check("ternary", 3 > 2 ? "yes" : "no", "yes");
+check("pow-mod", 2 ** 10 % 100, 24);
+
+// Tail recursion in constant stack, incl. through ternary and ??
+count_down(n, acc) ==> {
+    when n == 0 { -> acc; }
+    -> count_down(n - 1, acc + 1);
+};
+check("tail", count_down(50000, 0), 50000);
+tail_ternary(n) ==> n == 0 ? "done" : tail_ternary(n - 1);
+check("tail-ternary", tail_ternary(30000), "done");
+
+// Closures / upvalues: capture by reference, per-iteration capture
+make_counter() ==> {
+    c <- 0;
+    -> () ==> {
+        c <- c + 1;
+        -> c;
+    };
+};
+ctr := make_counter();
+check("counter1", ctr(), 1);
+check("counter2", ctr(), 2);
+make_adder(n) ==> (x) ==> x + n;
+check("adder", make_adder(5)(10), 15);
+adders <- [];
+repeat i from 0 through 2 {
+    push(adders, () ==> i);
+}
+check("per-iteration capture", adders[0]() + adders[1]() * 10 + adders[2]() * 100, 210);
+
+// Nested function, mutual recursion at top level
+is_even(n) ==> n == 0 ? true : is_odd(n - 1);
+is_odd(n) ==> n == 0 ? false : is_even(n - 1);
+check("mutual", is_even(100), true);
+
+// Loops: until, repeat range, repeat each, skip/bail, unless
+total <- 0;
+i <- 1;
+until i > 100 {
+    total += i;
+    i += 1;
+}
+check("until sum", total, 5050);
+odds <- 0;
+repeat k from 0 through 10 {
+    when k % 2 == 0 { skip; }
+    when k >= 9 { bail; }
+    odds += k;
+}
+check("odds", odds, 16);
+words := ["a", "bb", "ccc"];
+lens <- 0;
+repeat w in words { lens += len(w); }
+check("foreach", lens, 6);
+flag <- false;
+unless flag { flag <- true; }
+check("unless", flag, true);
+
+// Lists, maps, sets, indexing, field access
+xs := [1, 2, 3];
+xs[1] <- 20;
+check("index set", xs[0] + xs[1] + xs[2], 24);
+grid := [[1, 2], [3, 4]];
+grid[1][0] += 10;
+check("nested index assign-op", grid[1][0], 13);
+counts <- %{};
+repeat k in ["x", "y", "x"] {
+    when k in counts { counts[k] += 1; }
+    else { counts[k] <- 1; }
+}
+check("map count", counts["x"] * 10 + counts["y"], 21);
+person := %{name: "Ada", age: 36};
+person.age <- 37;
+check("field", person.name + str(person.age), "Ada37");
+s := #{1, 2, 2, 3};
+check("set len", len(s), 3);
+check("set in", 2 in s, true);
+spread := [0, ...xs, 9];
+check("spread", len(spread) + spread[2], 25);
+merged := %{...person, age: 40};
+check("map spread", merged.age, 40);
+
+// Strings: interp, append in place, concat
+text <- "";
+repeat 1000 times { text += "ab"; }
+check("append len", len(text), 2000);
+greet(who) ==> "hello ${who}!";
+check("interp", greet("world"), "hello world!");
+build() ==> {
+    out <- "";
+    repeat k from 1 through 5 { out <- out + str(k); }
+    -> out;
+};
+check("append bind", build(), "12345");
+
+// Dynamic binding: <- assigns an existing global from inside a function
+global_counter <- 0;
+bump() ==> {
+    global_counter <- global_counter + 1;
+    -> global_counter;
+};
+check("dynamic global 1", bump(), 1);
+check("dynamic global 2", bump(), 2);
+check("dynamic global seen", global_counter, 2);
+local_shadow() ==> {
+    fresh <- 10;
+    fresh <- fresh + 5;
+    -> fresh;
+};
+check("dynamic local", local_shadow(), 15);
+
+// Defaults, named args, variadic, typed params (normal call path, VM body)
+greet2(who, greeting := "Hello") ==> greeting + ", " + who;
+check("default", greet2("Ada"), "Hello, Ada");
+check("named", greet2(who := "Grace", greeting := "Hey"), "Hey, Grace");
+sum_all(...nums) ==> {
+    t <- 0;
+    repeat n in nums { t += n; }
+    -> t;
+};
+check("variadic", sum_all(1, 2, 3, 4), 10);
+square(n: num) : num ==> n * n;
+check("typed", square(9), 81);
+
+// Pipe, higher-order, method-style map call
+double(x) ==> x * 2;
+check("pipe", 21 |> double, 42);
+apply(f, v) ==> f(v);
+check("higher order", apply(double, 8), 16);
+box := %{v: 5, get: (self) ==> self.v};
+check("method", box.get(), 5);
+
+// Try/catch, throw, assert
+safe_div(a, b) ==> {
+    when b == 0 { throw "division by zero"; }
+    -> a / b;
+};
+caught <- "";
+try {
+    print(safe_div(1, 0));
+} catch e {
+    caught <- e;
+}
+check("throw catch", caught, "division by zero");
+caught2 <- "";
+try {
+    x := [1];
+    print(x[5]);
+} catch e {
+    caught2 <- "caught";
+}
+check("runtime catch", caught2, "caught");
+try_in_loop() ==> {
+    out <- [];
+    repeat k from 0 through 4 {
+        try {
+            when k == 2 { throw "two"; }
+            push(out, k);
+        } catch e {
+            push(out, 99);
+        }
+    }
+    -> out;
+};
+check("try in loop", try_in_loop(), [0, 1, 99, 3, 4]);
+break_in_try() ==> {
+    seen <- 0;
+    repeat k from 0 through 10 {
+        try {
+            when k == 3 { bail; }
+            seen <- k;
+        } catch e {
+            seen <- -1;
+        }
+    }
+    -> seen;
+};
+check("break in try", break_in_try(), 2);
+
+// Match / comprehension / slice subtrees inside VM functions
+classify(n) ==> {
+    -> match n {
+        0 => "zero",
+        _ => "other"
+    };
+};
+check("match subtree", classify(0) + classify(5), "zeroother");
+squares() ==> [k * k repeat k in 1 through 5 when k % 2 == 1];
+check("comprehension subtree", squares(), [1, 9, 25]);
+check("slice subtree", [1, 2, 3, 4][1:3], [2, 3]);
+
+// Shadowing and block scope
+shadow() ==> {
+    x := 1;
+    y <- 0;
+    when true {
+        x := 2;
+        y <- x;
+    }
+    -> x * 10 + y;
+};
+check("shadow", shadow(), 12);
+
+// Range value + repeat over string/map
+range_sum() ==> {
+    t <- 0;
+    repeat k in 1 through 4 { t += k; }
+    -> t;
+};
+check("range repeat", range_sum(), 10);
+nchars <- 0;
+repeat c in "hello" { nchars += 1; }
+check("string repeat", nchars, 5);
+pairs <- 0;
+repeat [k, v] in %{a: 1, b: 2} { pairs += v; }
+check("map destructure repeat", pairs, 3);
+
+// Nested recursive function declaration (recursion through its cell)
+outer_fact() ==> {
+    fact(n) ==> n <= 1 ? 1 : n * fact(n - 1);
+    -> fact(6);
+};
+check("nested recursive funcdecl", outer_fact(), 720);
+loop_funcs <- [];
+repeat i from 1 through 3 {
+    helper(n) ==> n <= 0 ? i : helper(n - 1);
+    push(loop_funcs, helper);
+}
+check("funcdecl in loop capture", loop_funcs[0](5) * 100 + loop_funcs[2](5), 103);
+
+// Slice assignment is a tree-walk statement step with VM locals synced
+// back; cover top level, stepped slices, and a function local.
+slice_xs <- [1, 2, 3, 4, 5];
+slice_xs[1:3] <- [20, 30];
+check("slice assign top", slice_xs, [1, 20, 30, 4, 5]);
+stepped_xs <- [0, 1, 2, 3, 4, 5];
+stepped_xs[::2] <- [9, 9, 9];
+check("slice assign stepped", stepped_xs, [9, 1, 9, 3, 9, 5]);
+slice_edit() ==> {
+    local_xs <- [1, 2, 3, 4];
+    n <- 10;
+    local_xs[1:3] <- [n, n + 1];
+    n <- local_xs[1] + local_xs[2];
+    -> [local_xs, n];
+};
+check("slice assign local sync", slice_edit(), [[1, 10, 11, 4], 21]);
+
+// Shared-cell cycle: batch/reset closures share one VM cell holding
+// the map that holds them. The cycle collector must not overcount
+// that one reference and clear a live map (example 93 regression).
+gc_make_loader() ==> {
+    m := %{"n": 0};
+    m["reset"] <- () ==> { m["n"] <- 0; -> m; };
+    m["batch"] <- () ==> { m["n"] <- m.n + 1; -> m.n; };
+    -> m;
+};
+gc_run_loader() ==> {
+    l := gc_make_loader();
+    first := l.batch();
+    gc_collect();
+    -> [first, type(l.batch), l.batch(), l.n];
+};
+check("gc shared cell cycle stays live", gc_run_loader(), [1, "fn", 2, 2]);
+
+when failures > 0 {
+    print("vm_suite:", failures, "failures");
+    throw "vm_suite failed";
+}
+print("vm_suite: all checks passed");

@@ -149,7 +149,7 @@ These write `.bmp` files into the current directory.
 | [92_ai_tiny_gpt.vel](92_ai_tiny_gpt.vel) | Tiny GPT (attention/transformer) learns and generates text |
 | [93_ai_training_tools.vel](93_ai_training_tools.vel) | Stratified split, loader, scheduler, clipping, metrics, freeze, transform |
 
-## Tools and exact numbers (94–113)
+## Tools and exact numbers (94–122)
 
 | File | Shows |
 |------|-------|
@@ -172,3 +172,12 @@ These write `.bmp` files into the current directory.
 | [110_defaults_spread_format_peek.vel](110_defaults_spread_format_peek.vel) | Destructuring defaults (absent fires, present nil stays), map spread with later-wins, interpolation format specs exact for decimal/bigint, `peek` debug prints |
 | [111_flows.vel](111_flows.vel) | Flows: lazy generators (`flow`/`give`), `next()`, pipelines, defer cleanup, single-use errors |
 | [113_must_and_richer_types.vel](113_must_and_richer_types.vel) | `must` Result propagation (unwrap ok, return err at once) and richer annotations: `arr<num>`, `map<str, num>`, `str?`, `num \| str` |
+| [114_bytes_and_borrow.vel](114_bytes_and_borrow.vel) | Bytes: `bytes"hi"`, index/slice/concat, text/hex/base64 conversion, file bytes; `borrow` FFI to libm/libc with explicit signatures |
+| [115_net_tcp_udp_websocket.vel](115_net_tcp_udp_websocket.vel) | Networking: DNS lookup, TCP client/server lines + raw chunks, UDP packets, websocket client shape (`ws://`/`wss://`) |
+| [116_touches_effects.vel](116_touches_effects.vel) | Effects: `touches files, net` / `touches nothing` declarations checked transitively and at runtime |
+| [117_supervise_restarts.vel](117_supervise_restarts.vel) | Supervision: restart failing work with backoff, `one_for_one` task children |
+| [118_archive_gzip.vel](118_archive_gzip.vel) | ZIP create/list/read + gzip, traversal-safe extraction |
+| [119_frame_chart.vel](119_frame_chart.vel) | Dataframe filter/group/describe + SVG bar chart |
+| [120_yaml_toml.vel](120_yaml_toml.vel) | YAML/TOML subsets that round-trip |
+| [121_parallel_together.vel](121_parallel_together.vel) | Isolated worker processes, deterministic ordered results |
+| [122_contracts_static.vel](122_contracts_static.vel) | Static contract warnings in `vela check` + runtime guards |

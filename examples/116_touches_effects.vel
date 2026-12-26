@@ -1,0 +1,70 @@
+// Effects: a function can declare what outside world it touches.
+//
+//     name(params) touches files, net ==> ...
+//     name(params) touches nothing ==> ...
+//
+// The declaration is checked when the function is defined, through
+// helpers and std wrappers it calls (transitively, where that is
+// visible), and again while it runs: a capability the declaration
+// did not name is refused with a plain error, even if it arrives
+// through a function passed in as a parameter. No declaration means
+// unchecked, exactly as before — old code keeps working.
+//
+// Try:  ./vela examples/116_touches_effects.vel
+import "std/net.vel" as Net;
+
+// Pure work says so, and Vela holds it to that.
+double(x) touches nothing ==> x * 2;
+print("double(21) =", double(21));
+
+// File work declares files. The path is a scratch file we clean up.
+scratch := "/tmp/vela_touches_example.txt";
+save_note(path, text) touches files ==> write_file(path, text);
+load_note(path) touches files ==> read_file(path);
+save_note(scratch, "the sea is calm");
+print("note:", load_note(scratch));
+remove_file(scratch);
+
+// Transitive: this one only calls load_note, but load_note touches
+// files, so shout_note must declare files too — try changing it to
+// touches nothing and the definition itself is refused.
+shout_note(path) touches files ==> upper(load_note(path));
+save_note(scratch, "quiet please");
+print("shouted:", shout_note(scratch));
+remove_file(scratch);
+
+// Net work declares net, through the std wrapper.
+ask_localhost(port) touches net ==> {
+    conn := Net.connect("127.0.0.1", port, 1000);
+    Net.send_line(conn, "anyone there?");
+    Net.close(conn);
+    -> "asked";
+};
+server := Net.listen(0);
+print(ask_localhost(Net.port(server)));
+conn := Net.accept(server, 1000);
+print("server heard:", Net.recv_line(conn));
+Net.close(conn);
+Net.close(server);
+
+// Both at once, and combined with needs/promises.
+fetch_and_save(url, path) touches files, net needs url != "" ==> {
+    import "std/http.vel" as Http;
+    page := Http.get(url);
+    write_file(path, page.body);
+    -> page.status;
+};
+print("fetch_and_save is declared for files and net (not run here)");
+
+// The runtime backstop: run_it cannot see inside the function it is
+// handed, so the refusal happens at the call that breaks the word.
+run_it(job) touches nothing ==> job();
+try {
+    print(run_it(() ==> read_file("/etc/hostname")));
+} catch e {
+    print("caught:", e);
+}
+
+// A variable named touches is still just a variable.
+touches := 3;
+print("touches the variable =", touches);

@@ -4,6 +4,26 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## v1.5.0 — 2026-12-26
+
+- **`std/archive`** (10 functions): ZIP create/list/read/extract and
+  gzip, traversal-safe; reads deflate archives from other tools.
+- **`std/frame`** (19), **`std/chart`** (6, SVG), **`std/yaml`** (2),
+  **`std/toml`** (2), **`std/parallel`** (2, isolated forked workers,
+  deterministic ordered results). Std is now 79 modules, 767 public
+  functions; examples 118–122 cover the new surface.
+- **`vela pkg publish|audit`**: deterministic local-registry
+  artifacts with SHA-256 in the index, hash-verified safe install,
+  and audit of index/artifacts/lock. No hosted registry is faked.
+- **Cycle collector shared-cell fix**: closures sharing one VM cell
+  (a data loader's `batch`/`reset`) no longer overcount internal
+  references and clear a live map; example 93 passes on the VM again,
+  regression-pinned in the VM suite.
+- **`vela check` static contract warnings**: constant/range-decidable
+  `needs`/`promises` problems (always-false/true, contradictory
+  ranges, provable call-site and return violations) warn without
+  running the program; runtime enforcement is unchanged.
+
 ## v1.4.0 — 2026-12-25
 
 Language-research round plus std/tools/docs audits. Ideas researched
@@ -16,6 +36,18 @@ and a 1000-program fuzz with no crashes.
 
 - **Contracts** (Rattle): `needs` / `promises answer ...` with
   caller/function blame, record `always` invariants with rollback.
+- **Effects**: `touches files, net` / `touches nothing` declarations
+  on functions, lambdas, methods, trait signatures, and flows —
+  checked transitively at definition where statically visible, with
+  a runtime backstop for dynamic calls. Undeclared means unchecked.
+- **`std/net`**: TCP client/server (`listen`/`accept`/`connect`/
+  `send_line`/`recv_line`/`serve`), UDP packets, DNS `lookup`, and
+  a websocket client (`ws://` and cert-verified `wss://`, fragments
+  joined, pings answered), all with explicit millisecond timeouts.
+- **`std/supervise`**: restart failing work with doubling backoff
+  and `max_restarts`; `watch` runs children as cooperative tasks,
+  restarting only the failed one (`one_for_one`) or all
+  (`one_for_all`).
 - **`defer when failed/done`** (Zig) + top-level defer runs.
 - **Inline `check "name" { }` blocks** (Zig), run by vela test.
 - **`match` exhaustiveness** naming missing variants, or-patterns,
@@ -45,6 +77,16 @@ and a 1000-program fuzz with no crashes.
 
 ### Deep session (same release)
 
+- **Bytecode VM**: a stack-machine VM now runs the core language by
+  default, with slot-indexed locals, calls/tail calls,
+  closures/upvalues, collections, loops, and try/catch compiled
+  natively; exotic constructs fall back transparently per function
+  or run as tree-walk subtrees inside compiled functions
+  (`--no-vm` / `VELA_VM=0` selects pure tree-walking, `--vm-stats`
+  reports compile/fallback counts; SPEC §12.3). Differential VM vs
+  tree-walk tests are in the gate (`audit-tests/vm_test.sh`), and
+  the committed benchmarks measured 1.07x–1.47x faster than the
+  pre-VM binary on the shared Linux VM (`benchmarks/README.md`).
 - **Defer + return fixed**: a function called from a `defer` while
   the enclosing return was pending used to see that pending return,
   stop after its first statement, answer the outer function's

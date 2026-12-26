@@ -1,13 +1,14 @@
 # Vela roadmap — honest status
 
-Vela is an **interpreted** language: a single-file C++17 tree-walking
-interpreter with a REPL, examples, and a standard library written in Vela
+Vela is an **interpreted** language: a single-file C++17 bytecode VM
+with transparent tree-walking fallback, a REPL, examples, and a
+standard library written in Vela
 itself. The goal is a serious, powerful language — not a toy. This file is
 the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 
 ## Status snapshot (2026-12-25)
 
-- Version **1.4.0** (`./vela --version`). "1.x" means the language in the
+- Version **1.5.0** (`./vela --version`). "1.x" means the language in the
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
@@ -162,10 +163,17 @@ checkable, and the examples staying green is a condition of every item.
 
 ### Later (reach)
 
-9. **Bytecode VM.** Tree-walking is the performance ceiling; a bytecode
-   VM is the milestone that lifts it. Acceptance: same language, same
-   examples green, measured speedup on the committed benchmarks. This is
-   still interpretation — it does not reopen native compilation.
+9. **Bytecode VM — first VM shipped 2026-12-25.** A stack-machine VM
+   now runs the core language by default (slot-indexed locals,
+   calls/tail calls, closures/upvalues, collections, loops, try/catch),
+   with transparent per-function fallback to the tree-walker for
+   exotic constructs and tree-walk subtrees inside otherwise compiled
+   functions (SPEC §12.3). Differential tests compare VM and
+   tree-walk output; measured speedups on the committed benchmarks
+   are recorded in `benchmarks/README.md`. Remaining work is widening
+   native coverage (match/comprehensions/defer/flows still fall back
+   or tree-walk as subtrees) and further profiling. This is still
+   interpretation — it does not reopen native compilation.
 10. **Tooling depth.** Formatter, `vela check`, LSP, debugger, and
     profiler shipped 2026-12-23; deepen them (LSP completion/rename,
     module-aware debugging, AST-level formatting). Acceptance: each
@@ -192,7 +200,7 @@ checkable, and the examples staying green is a condition of every item.
 | Debugger / profiler | Profiler + CLI debugger shipped 2026-12-23 (`vela debug --break N`, step/next/locals/stack; main file) |
 | Concurrency — async, channels, threads | Cooperative tasks, channels and timer event loop (`after`/`every`/`run_loop`) shipped 2026-12-23; no preemptive parallel threads yet (shared interpreter state makes them unsafe today) |
 | HTTPS / TLS | Shipped 2026-12-23 (cert-verified HTTPS + downloads with progress/resume/sha256) |
-| FFI to native libraries | Not yet |
+| FFI to native libraries | Shipped: `borrow "m" as M { sqrt(x: num): num; }` with explicit num/int(64-bit)/str/bytes/void signatures, at most 8 params; no pointers/variadics/structs/callbacks; C-int functions and Windows pending (SPEC §9.1) |
 | Full formal SPEC for every edge | In progress as a draft (`SPEC.md`); see Near item 5 |
 
 ## Source layout — the one-file plan (QA-03, external audit 2026-12-25)
@@ -213,11 +221,12 @@ verified by the full gate before and after.
 
 ## Honest limits (today)
 
-- Interpreted tree-walking: `vela build` packages a standalone app but
-  does not compile to native code; performance is bounded accordingly
-  until the bytecode VM lands.
+- Interpreted bytecode VM with tree-walking fallback: `vela build`
+  packages a standalone app but does not compile to native code, and
+  exotic constructs still tree-walk, so performance is bounded
+  accordingly. There is no persistent bytecode file format.
 - Cooperative tasks + timer event loop only; no preemptive parallel threads.
-- No hosted registry or FFI yet. Formatter, profiler, LSP, debugger,
+- No hosted registry yet. FFI shipped as `borrow` (explicit signatures only). Formatter, profiler, LSP, debugger,
   local packages with registry solving, and HTTPS shipped 2026-12-23.
 - Plain numbers are doubles; `123n` bigint and `12.30d` decimal are
   exact. Recursion is

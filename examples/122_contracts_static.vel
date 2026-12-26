@@ -1,0 +1,19 @@
+// Contracts are checked twice: `vela check` warns statically
+// when constant/range reasoning PROVES a problem (a needs clause
+// that is always false, contradictory ranges, a call site that
+// provably breaks needs, a return that cannot keep promises),
+// and the runtime still enforces every clause on real calls.
+// Run ./vela check on this file: it warns about the deliberate
+// withdraw(100, 0) call below without running the program.
+
+withdraw(balance, amount)
+    needs amount > 0, amount <= balance
+    promises answer >= 0
+    ==> balance - amount;
+
+print("left:", withdraw(100, 30));
+try {
+    print(withdraw(100, 0));
+} catch e {
+    print("runtime still guards it:", e);
+}

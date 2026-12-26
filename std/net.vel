@@ -1,0 +1,305 @@
+// std/net — TCP, UDP, DNS, and websocket client, in Vela words.
+//
+// Import:  import "std/net.vel" as Net;
+//
+// DNS:      Net.lookup("localhost")            -> ["127.0.0.1", ...]
+// TCP:      server := Net.listen(0);           // 0 = pick a free port
+//           print(Net.port(server));
+//           client := Net.connect("127.0.0.1", Net.port(server));
+//           conn := Net.accept(server);        // nil if nobody in time
+//           Net.send_line(client, "hello");
+//           print(Net.recv_line(conn));        // "hello"
+//           Net.close(client); Net.close(conn); Net.close(server);
+// UDP:      sock := Net.udp_open(0);
+//           Net.udp_send(sock, "127.0.0.1", 9999, "ping");
+//           packet := Net.udp_recv(sock);      // %{data, host, port} or nil
+// WebSocket: ws := Net.websocket("ws://127.0.0.1:8080/chat");
+//           Net.ws_send(ws, "hello");
+//           msg := Net.ws_recv(ws);            // %{kind: "text", data: ...}
+//           Net.close(ws);                     // wss:// works too,
+//                                              // certificate verified
+//
+// Timeouts are milliseconds everywhere; 0 waits forever. A TCP recv
+// that times out throws (silence is not an empty message), while
+// accept/udp_recv answer nil when nobody showed up in time, and
+// recv/recv_line/ws_recv answer nil when the other side closed.
+// Text is bytes: binary data survives send/recv unchanged.
+// Connections are blocking — one call waits for its own socket. Use
+// Net.ready(conn, ms) to poll before recv when juggling several, and
+// remember a blocked task blocks the others (tasks are cooperative).
+
+_net_lookup := net_lookup;
+_net_listen := net_listen;
+_net_accept := net_accept;
+_net_connect := net_connect;
+_net_send := net_send;
+_net_recv := net_recv;
+_net_ready := net_ready;
+_net_close := net_close;
+_net_port := net_port;
+_net_peer := net_peer;
+_net_udp_open := net_udp_open;
+_net_udp_send := net_udp_send;
+_net_udp_recv := net_udp_recv;
+_ws_connect := ws_connect;
+_ws_send := ws_send;
+_ws_recv := ws_recv;
+_ws_close := ws_close;
+
+_line_buffers <- %{};
+
+_check_text(what, value) ==> {
+    when type(value) != "str" {
+        throw "net." + what + " expects text, got " + type(value);
+    }
+    -> value;
+};
+_check_whole(what, value, lo, hi) ==> {
+    when type(value) != "num" or value != floor(value) or
+         value < lo or value > hi {
+        throw "net." + what + " expects a whole number from " + str(lo) +
+              " to " + str(hi) + ", got " + str(value);
+    }
+    -> value;
+};
+_check_conn(what, conn) ==> {
+    when not (conn is map) or not has(conn, "__net") {
+        throw "net." + what + " expects a connection from Net.connect, " +
+              "Net.listen, Net.udp_open, or Net.websocket";
+    }
+    -> conn;
+};
+
+// lookup(host) -> list of IP address texts, in resolver order.
+lookup(host) ==> {
+    _check_text("lookup host", host);
+    when host == "" { throw "net.lookup expects a host name, got empty text"; }
+    -> _net_lookup(host);
+};
+
+// listen(port := 0, host := "127.0.0.1") -> listener.
+// Port 0 picks a free port; read it back with Net.port(listener).
+// The default host only accepts connections from this machine —
+// pass host: "0.0.0.0" (or "") to accept from the whole network.
+listen(port := 0, host := "127.0.0.1") ==> {
+    _check_whole("listen port", port, 0, 65535);
+    _check_text("listen host", host);
+    -> _net_listen(host, port);
+};
+
+// accept(listener, timeout_ms := 0) -> connection, or nil when
+// nobody connected within timeout_ms (0 waits forever).
+accept(listener, timeout_ms := 0) ==> {
+    _check_conn("accept", listener);
+    _check_whole("accept timeout_ms", timeout_ms, 0, 3600000);
+    -> _net_accept(listener, timeout_ms);
+};
+
+// connect(host, port, timeout_ms := 10000) -> TCP connection.
+connect(host, port, timeout_ms := 10000) ==> {
+    _check_text("connect host", host);
+    when host == "" { throw "net.connect expects a host, got empty text"; }
+    _check_whole("connect port", port, 1, 65535);
+    _check_whole("connect timeout_ms", timeout_ms, 0, 3600000);
+    -> _net_connect(host, port, timeout_ms);
+};
+
+// send(conn, text) -> bytes sent. Sends everything or throws.
+send(conn, text) ==> {
+    _check_conn("send", conn);
+    _check_text("send text", text);
+    -> _net_send(conn, text);
+};
+
+// send_line(conn, text) -> bytes sent, text plus a newline.
+send_line(conn, text) ==> {
+    _check_text("send_line text", text);
+    when contains(text, "\n") {
+        throw "net.send_line text must be one line (no newline inside) — " +
+              "use Net.send for raw text";
+    }
+    -> send(conn, text + "\n");
+};
+
+// recv(conn, max_bytes := 65536, timeout_ms := 10000) -> text chunk,
+// or nil when the other side closed. One recv is one chunk of the
+// stream, not one message — use recv_line for line protocols.
+recv(conn, max_bytes := 65536, timeout_ms := 10000) ==> {
+    _check_conn("recv", conn);
+    _check_whole("recv max_bytes", max_bytes, 1, 16777216);
+    _check_whole("recv timeout_ms", timeout_ms, 0, 3600000);
+    -> _net_recv(conn, max_bytes, timeout_ms);
+};
+
+// recv_line(conn, timeout_ms := 10000) -> one line without its
+// newline, or nil when the other side closed with nothing left.
+// A last partial line (no newline) is answered once, then nil.
+recv_line(conn, timeout_ms := 10000) ==> {
+    _check_conn("recv_line", conn);
+    _check_whole("recv_line timeout_ms", timeout_ms, 0, 3600000);
+    _key := str(conn.__net);
+    _buf <- has(_line_buffers, _key) ? _line_buffers[_key] : "";
+    loop {
+        _at := index_of(_buf, "\n");
+        when _at >= 0 {
+            _line := _buf[0:_at];
+            when ends_with(_line, "\r") { _line <- _line[0:len(_line) - 1]; }
+            _line_buffers[_key] <- _buf[_at + 1:];
+            -> _line;
+        }
+        _chunk := recv(conn, 4096, timeout_ms);
+        when _chunk == nil {
+            _line_buffers[_key] <- "";
+            when _buf == "" { -> nil; }
+            -> _buf;
+        }
+        _buf <- _buf + _chunk;
+        _line_buffers[_key] <- _buf;
+    }
+};
+
+// ready(conn, timeout_ms := 0) -> true when data (or a waiting
+// connection, for a listener) is there to read without blocking.
+// timeout_ms 0 only peeks; it does not wait forever here.
+ready(conn, timeout_ms := 0) ==> {
+    _check_conn("ready", conn);
+    _check_whole("ready timeout_ms", timeout_ms, 0, 3600000);
+    -> _net_ready(conn, timeout_ms);
+};
+
+// close(conn) -> true if it was open, false if already closed.
+// Works for TCP, listeners, UDP sockets, and websockets (a close
+// frame is sent first). Closing twice is safe.
+close(conn) ==> {
+    _check_conn("close", conn);
+    _key := str(conn.__net);
+    when has(_line_buffers, _key) { _line_buffers[_key] <- ""; }
+    when has(conn, "kind") and conn.kind == "websocket" {
+        -> _ws_close(conn);
+    }
+    -> _net_close(conn);
+};
+
+// port(conn) -> the local port this socket is bound to / sent from.
+port(conn) ==> {
+    _check_conn("port", conn);
+    -> _net_port(conn);
+};
+
+// peer(conn) -> %{host, port} of the other side, or nil for a
+// listener or unconnected UDP socket.
+peer(conn) ==> {
+    _check_conn("peer", conn);
+    -> _net_peer(conn);
+};
+
+// udp_open(port := 0, host := "127.0.0.1") -> UDP socket.
+// Port 0 picks a free port; read it back with Net.port(sock).
+udp_open(port := 0, host := "127.0.0.1") ==> {
+    _check_whole("udp_open port", port, 0, 65535);
+    _check_text("udp_open host", host);
+    -> _net_udp_open(host, port);
+};
+
+// udp_send(sock, host, port, text) -> bytes sent. One packet:
+// at most 65507 bytes, and delivery is not promised (that is UDP).
+udp_send(sock, host, port, text) ==> {
+    _check_conn("udp_send", sock);
+    _check_text("udp_send host", host);
+    _check_whole("udp_send port", port, 1, 65535);
+    _check_text("udp_send text", text);
+    -> _net_udp_send(sock, host, port, text);
+};
+
+// udp_recv(sock, timeout_ms := 10000, max_bytes := 65536) ->
+// %{data, host, port}, or nil when no packet arrived in time.
+udp_recv(sock, timeout_ms := 10000, max_bytes := 65536) ==> {
+    _check_conn("udp_recv", sock);
+    _check_whole("udp_recv timeout_ms", timeout_ms, 0, 3600000);
+    _check_whole("udp_recv max_bytes", max_bytes, 1, 65536);
+    -> _net_udp_recv(sock, max_bytes, timeout_ms);
+};
+
+// websocket(url, timeout_ms := 10000) -> websocket connection.
+// ws:// and wss:// (certificate chain and hostname verified;
+// wss needs OpenSSL on the system, like https in std/http).
+websocket(url, timeout_ms := 10000) ==> {
+    _check_text("websocket url", url);
+    _check_whole("websocket timeout_ms", timeout_ms, 0, 3600000);
+    -> _ws_connect(url, timeout_ms);
+};
+
+// ws_send(ws, text) -> bytes sent, as one text message.
+ws_send(ws, text) ==> {
+    _check_conn("ws_send", ws);
+    _check_text("ws_send text", text);
+    -> _ws_send(ws, text, false);
+};
+
+// ws_send_binary(ws, data) -> bytes sent, as one binary message.
+ws_send_binary(ws, data) ==> {
+    _check_conn("ws_send_binary", ws);
+    _check_text("ws_send_binary data", data);
+    -> _ws_send(ws, data, true);
+};
+
+// ws_recv(ws, timeout_ms := 10000) -> %{kind: "text"/"binary", data}
+// for one whole message (fragments are joined, pings answered), or
+// nil when the server closed. A timeout throws.
+ws_recv(ws, timeout_ms := 10000) ==> {
+    _check_conn("ws_recv", ws);
+    _check_whole("ws_recv timeout_ms", timeout_ms, 0, 3600000);
+    -> _ws_recv(ws, timeout_ms);
+};
+
+// serve(port, handler, opts := %{}) — a small TCP server: accept a
+// connection, call handler(conn), close it, repeat. opts:
+//   host:            bind address (default "127.0.0.1")
+//   max_connections: stop after this many (default 0 = serve forever)
+// Answers how many connections were served. A handler error closes
+// everything and is rethrown — wrap risky work in try/catch inside
+// the handler if one bad client must not stop the server. One
+// connection is handled at a time; use listen/accept directly with
+// Net.ready to juggle several.
+serve(port, handler, opts := %{}) ==> {
+    _check_whole("serve port", port, 0, 65535);
+    when type(handler) != "fn" {
+        throw "net.serve expects a handler function, got " + type(handler);
+    }
+    when not (opts is map) {
+        throw "net.serve opts must be a map like %{max_connections: 10}, got " +
+              type(opts);
+    }
+    repeat _k in keys(opts) {
+        when not contains(["host", "max_connections"], _k) {
+            throw "net.serve: unknown option '" + _k +
+                  "' — use host or max_connections";
+        }
+    }
+    _host := has(opts, "host") ? opts.host : "127.0.0.1";
+    _max := has(opts, "max_connections") ? opts.max_connections : 0;
+    _check_text("serve host", _host);
+    _check_whole("serve max_connections", _max, 0, 1000000000);
+    _listener := listen(port, _host);
+    _served <- 0;
+    try {
+        loop {
+            when _max > 0 and _served >= _max { bail; }
+            _conn := accept(_listener, 0);
+            when _conn == nil { skip; }
+            try {
+                handler(_conn);
+            } catch _handler_err {
+                close(_conn);
+                throw _handler_err;
+            }
+            close(_conn);
+            _served <- _served + 1;
+        }
+    } catch _serve_err {
+        close(_listener);
+        throw _serve_err;
+    }
+    close(_listener);
+    -> _served;
+};

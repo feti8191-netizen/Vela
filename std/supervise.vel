@@ -1,0 +1,229 @@
+// std/supervise — restart work that fails, with backoff, instead of
+// letting one crash take the whole program down. (The idea is
+// Elixir's supervisor; the words are Vela's.)
+//
+// Import:  import "std/supervise.vel" as Supervise;
+//
+// One worker:
+//     answer := Supervise.run(flaky_job, %{
+//         name: "flaky", max_restarts: 3, backoff_ms: 100});
+//     // flaky_job() is called; if it throws, it is called again
+//     // after 100 ms, then 200 ms, then 400 ms. A success answers
+//     // its value; failing every time throws naming the worker.
+//
+// Several workers as cooperative tasks:
+//     results := Supervise.watch([
+//         Supervise.child("sailor", sail),
+//         Supervise.child("cook", cook),
+//     ], %{max_restarts: 2, backoff_ms: 50});
+//     // answers %{sailor: ..., cook: ...}. Only a failed child is
+//     // restarted (strategy "one_for_one", the default); with
+//     // strategy "one_for_all" every child runs again when one
+//     // fails, for workers that only make sense together.
+//
+// Options (both run and watch):
+//   name:           worker name for errors (run only, default "worker")
+//   max_restarts:   restarts allowed per worker (default 3;
+//                   0 means try once, never restart)
+//   backoff_ms:     first wait before restarting (default 100);
+//                   each later wait doubles
+//   max_backoff_ms: cap on the wait (default 5000)
+//   on_restart:     fn(name, restart_number, error_text, wait_ms)
+//                   called before each restart wait; if it throws,
+//                   that error wins and supervision stops
+//   strategy:       watch only: "one_for_one" or "one_for_all"
+//
+// Honest limits: max_restarts counts the whole run (there is no
+// "3 restarts within 5 seconds" window), a worker that hangs is not
+// restarted (nothing here can interrupt it — give network work its
+// own timeouts), and watch children are cooperative tasks, so a
+// child blocked forever on a channel blocks the round.
+
+import "task.vel" as _Task;
+
+_check_opts(what, opts, allowed) ==> {
+    when not (opts is map) {
+        throw "supervise." + what + " opts must be a map like " +
+              "%{max_restarts: 3, backoff_ms: 100}, got " + type(opts);
+    }
+    repeat _k in keys(opts) {
+        when not contains(allowed, _k) {
+            throw "supervise." + what + ": unknown option '" + _k +
+                  "' — use " + join(allowed, ", ");
+        }
+    }
+    -> opts;
+};
+_opt_whole(what, opts, key, fallback, lo, hi) ==> {
+    _v := has(opts, key) ? opts[key] : fallback;
+    when type(_v) != "num" or _v != floor(_v) or _v < lo or _v > hi {
+        throw "supervise." + what + " " + key +
+              " expects a whole number from " + str(lo) + " to " +
+              str(hi) + ", got " + str(_v);
+    }
+    -> _v;
+};
+_read_opts(what, opts, with_strategy) ==> {
+    _allowed := ["name", "max_restarts", "backoff_ms",
+                 "max_backoff_ms", "on_restart"];
+    when with_strategy { push(_allowed, "strategy"); }
+    _check_opts(what, opts, _allowed);
+    _name := has(opts, "name") ? opts.name : "worker";
+    when type(_name) != "str" or _name == "" {
+        throw "supervise." + what + " name expects non-empty text";
+    }
+    _on_restart := has(opts, "on_restart") ? opts.on_restart : nil;
+    when _on_restart != nil and type(_on_restart) != "fn" {
+        throw "supervise." + what + " on_restart expects a function " +
+              "fn(name, restart_number, error_text, wait_ms)";
+    }
+    _strategy := has(opts, "strategy") ? opts.strategy : "one_for_one";
+    when _strategy != "one_for_one" and _strategy != "one_for_all" {
+        throw "supervise." + what + " strategy must be \"one_for_one\" " +
+              "or \"one_for_all\", got " + str(_strategy);
+    }
+    -> %{
+        name: _name,
+        max_restarts: _opt_whole(what, opts, "max_restarts", 3, 0, 1000000),
+        backoff_ms: _opt_whole(what, opts, "backoff_ms", 100, 0, 3600000),
+        max_backoff_ms: _opt_whole(what, opts, "max_backoff_ms", 5000, 0, 3600000),
+        on_restart: _on_restart,
+        strategy: _strategy,
+    };
+};
+_wait_ms(cfg, restart_number) ==> {
+    _wait <- cfg.backoff_ms;
+    repeat _i in 1 through restart_number - 1 {
+        _wait <- _wait * 2;
+        when _wait > cfg.max_backoff_ms { _wait <- cfg.max_backoff_ms; }
+    }
+    when _wait > cfg.max_backoff_ms { _wait <- cfg.max_backoff_ms; }
+    -> _wait;
+};
+_before_restart(cfg, name, restart_number, error_text) ==> {
+    _wait := _wait_ms(cfg, restart_number);
+    when cfg.on_restart != nil {
+        cfg.on_restart(name, restart_number, error_text, _wait);
+    }
+    when _wait > 0 { sleep(_wait / 1000); }
+    -> _wait;
+};
+
+// child(name, fn) -> one watch() child spec.
+child(name, fn) ==> {
+    when type(name) != "str" or name == "" {
+        throw "supervise.child expects a non-empty name, got " + str(name);
+    }
+    when type(fn) != "fn" {
+        throw "supervise.child '" + name + "' expects a function, got " +
+              type(fn);
+    }
+    -> %{name: name, run: fn};
+};
+
+// run(fn, opts := %{}) -> fn()'s answer, restarting fn after a
+// throw with doubling backoff, up to max_restarts times. Failing
+// the first try plus every restart throws naming the worker and
+// its last error.
+run(fn, opts := %{}) ==> {
+    when type(fn) != "fn" {
+        throw "supervise.run expects a function, got " + type(fn);
+    }
+    _cfg := _read_opts("run", opts, false);
+    _restarts <- 0;
+    loop {
+        try {
+            -> fn();
+        } catch _err {
+            when _restarts >= _cfg.max_restarts {
+                throw "supervise: worker '" + _cfg.name + "' failed " +
+                      str(_restarts + 1) + " time(s) and gave up " +
+                      "(max_restarts " + str(_cfg.max_restarts) +
+                      ") — last error: " + str(_err);
+            }
+            _restarts <- _restarts + 1;
+            _before_restart(_cfg, _cfg.name, _restarts, str(_err));
+        }
+    }
+};
+
+// watch(children, opts := %{}) -> %{name: answer, ...} running each
+// child as a cooperative task. A failed child is restarted (with
+// backoff) up to max_restarts times; finished children keep their
+// answers under "one_for_one" and run again under "one_for_all".
+// A child that exhausts its restarts makes watch throw naming it
+// and its last error, after the round it failed in completes.
+watch(children, opts := %{}) ==> {
+    when not (children is arr) or len(children) == 0 {
+        throw "supervise.watch expects a non-empty list of " +
+              "Supervise.child(name, fn) specs";
+    }
+    _cfg := _read_opts("watch", opts, true);
+    _names <- [];
+    _fns <- [];
+    repeat _c in children {
+        when not (_c is map) or not has(_c, "name") or not has(_c, "run") {
+            throw "supervise.watch children must come from " +
+                  "Supervise.child(name, fn)";
+        }
+        _spec := child(_c.name, _c.run);
+        when contains(_names, _spec.name) {
+            throw "supervise.watch: two children are both named '" +
+                  _spec.name + "' — give each child its own name";
+        }
+        push(_names, _spec.name);
+        push(_fns, _spec.run);
+    }
+    _count := len(_names);
+    _restarts <- [];
+    _done <- [];
+    repeat _i in 1 through _count {
+        push(_restarts, 0);
+        push(_done, false);
+    }
+    _results <- %{};
+    loop {
+        _ids <- [];
+        _running <- [];
+        repeat _i in 0 through _count - 1 {
+            when _cfg.strategy == "one_for_all" or not _done[_i] {
+                push(_ids, _Task.spawn(_fns[_i]));
+                push(_running, _i);
+            }
+        }
+        _Task.run();
+        _failed <- [];
+        _errors <- %{};
+        repeat _slot in 0 through len(_running) - 1 {
+            _i := _running[_slot];
+            try {
+                _results[_names[_i]] <- _Task.result(_ids[_slot]);
+                _done[_i] <- true;
+            } catch _err {
+                _done[_i] <- false;
+                push(_failed, _i);
+                _errors[_names[_i]] <- str(_err);
+            }
+        }
+        when len(_failed) == 0 { -> _results; }
+        repeat _i in _failed {
+            when _restarts[_i] >= _cfg.max_restarts {
+                throw "supervise: worker '" + _names[_i] + "' failed " +
+                      str(_restarts[_i] + 1) + " time(s) and gave up " +
+                      "(max_restarts " + str(_cfg.max_restarts) +
+                      ") — last error: " + _errors[_names[_i]];
+            }
+        }
+        _longest_wait <- 0;
+        repeat _i in _failed {
+            _restarts[_i] <- _restarts[_i] + 1;
+            _wait := _wait_ms(_cfg, _restarts[_i]);
+            when _wait > _longest_wait { _longest_wait <- _wait; }
+            when _cfg.on_restart != nil {
+                _cfg.on_restart(_names[_i], _restarts[_i],
+                                _errors[_names[_i]], _wait);
+            }
+        }
+        when _longest_wait > 0 { sleep(_longest_wait / 1000); }
+    }
+};

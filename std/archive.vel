@@ -1,0 +1,122 @@
+// std/archive — ZIP archives and gzip, traversal-safe.
+//
+// Import:  import "std/archive.vel" as Archive;
+//     Archive.create("bundle.zip", %{"hello.txt": "hi\n",
+//                                    "data/blob.bin": bytes"\x00\xff"});
+//     print(Archive.list("bundle.zip"));       // [%{name, size, ...}]
+//     print(Archive.read_entry("bundle.zip", "hello.txt"));
+//     Archive.extract("bundle.zip", "out");    // refuses to overwrite
+//     packed := Archive.gzip("hello hello");   // bytes
+//     print(str(Archive.gunzip(packed)));
+//
+// Contract:
+//   * create() writes a standard ZIP (stored entries, fixed 1980
+//     timestamps, names sorted) so the same input makes the same
+//     bytes, and any unzip tool can open it. list/read_entry/
+//     extract also open deflate-compressed ZIPs made by other tools.
+//   * Safety: an archive containing an absolute path, a ".." or "."
+//     component, a backslash/drive-letter name, a duplicate name, or
+//     a symlink/device entry is refused as a whole, before anything
+//     is written. extract() also refuses to write through a symlink
+//     already on disk, decodes every entry before writing any, and
+//     will not overwrite existing files unless overwrite is true.
+//   * Limits: at most 10000 entries and 512 MiB expanded; zip64 and
+//     encrypted entries throw naming the reason instead of guessing.
+//   * gzip()/gunzip() work on bytes (text is taken as UTF-8);
+//     gunzip() verifies the CRC and size and reads multi-member
+//     gzip. Created gzip uses stored deflate blocks: valid and
+//     deterministic, but not smaller — use std/compress for ratio.
+
+_archive_zip := archive_zip;
+_archive_list := archive_list;
+_archive_read := archive_read;
+_archive_extract := archive_extract;
+_gzip_bytes := gzip_bytes;
+_gunzip_bytes := gunzip_bytes;
+
+_archive_need_path(name, path) ==> {
+    when not (path is str) or path == "" {
+        throw name + ": path must be a non-empty string, got " + str(path);
+    }
+    -> true;
+};
+
+// create_bytes(entries) -> bytes of a ZIP archive.
+// entries is a map of "name" -> text/bytes; a name ending in "/"
+// is a directory and must map to "".
+create_bytes(entries) ==> {
+    when not (entries is map) {
+        throw "archive.create_bytes: entries must be a map of name -> text/bytes, got " + type(entries);
+    }
+    -> _archive_zip(entries);
+};
+
+// create(path, entries) -> path. Writes create_bytes(entries).
+create(path, entries) ==> {
+    _archive_need_path("archive.create", path);
+    write_bytes(path, create_bytes(entries));
+    -> path;
+};
+
+// list_bytes(data) -> [%{name, size, compressed_size, method, is_dir}]
+list_bytes(data) ==> {
+    when not (data is bytes) and not (data is str) {
+        throw "archive.list_bytes: data must be zip bytes, got " + type(data);
+    }
+    -> _archive_list(data);
+};
+
+// list(path) -> same as list_bytes(read_bytes(path)).
+list(path) ==> {
+    _archive_need_path("archive.list", path);
+    -> _archive_list(read_bytes(path));
+};
+
+// read_entry(path, name) -> bytes of one entry (throws if absent).
+read_entry(path, name) ==> {
+    _archive_need_path("archive.read_entry", path);
+    when not (name is str) {
+        throw "archive.read_entry: name must be a string, got " + type(name);
+    }
+    -> _archive_read(read_bytes(path), name);
+};
+
+// extract(path, folder, overwrite := false) -> [extracted file names]
+// Creates folder (and subfolders) as needed. See the safety contract
+// at the top: nothing is written if any entry is unsafe or corrupt.
+extract(path, folder, overwrite := false) ==> {
+    _archive_need_path("archive.extract", path);
+    _archive_need_path("archive.extract", folder);
+    when not (overwrite is bool) {
+        throw "archive.extract: overwrite must be true or false, got " + str(overwrite);
+    }
+    -> _archive_extract(read_bytes(path), folder, overwrite);
+};
+
+// gzip(data) -> bytes; gunzip(data) -> bytes (CRC-checked).
+gzip(data) ==> {
+    when not (data is bytes) and not (data is str) {
+        throw "archive.gzip: data must be bytes or text, got " + type(data);
+    }
+    -> _gzip_bytes(data);
+};
+gunzip(data) ==> {
+    when not (data is bytes) and not (data is str) {
+        throw "archive.gunzip: data must be gzip bytes, got " + type(data);
+    }
+    -> _gunzip_bytes(data);
+};
+
+// gzip_file(src, dst) / gunzip_file(src, dst) -> to
+gzip_file(src, dst) ==> {
+    _archive_need_path("archive.gzip_file", src);
+    _archive_need_path("archive.gzip_file", dst);
+    write_bytes(dst, _gzip_bytes(read_bytes(src)));
+    -> dst;
+};
+gunzip_file(src, dst) ==> {
+    _archive_need_path("archive.gunzip_file", src);
+    _archive_need_path("archive.gunzip_file", dst);
+    write_bytes(dst, _gunzip_bytes(read_bytes(src)));
+    -> dst;
+};

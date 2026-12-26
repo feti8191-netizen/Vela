@@ -1,0 +1,113 @@
+// Bytes + borrow (FFI) scenarios: raw byte values end to end, and
+// native library calls through explicit signatures.
+import "../std/check.vel" as C;
+import "../std/hash.vel" as Hash;
+import "../std/encode.vel" as Enc;
+passed <- 0;
+check(name, cond) ==> { C.assert_true(cond, "FAILED: " + name); passed <- passed + 1; };
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+
+// --- construction, type, printing ---
+check("bytes literal", bytes"hi" == bytes([104, 105]));
+check("bytes from text", bytes("hi") == bytes"hi" and from_text("hi") == bytes"hi");
+check("bytes empty", bytes() == bytes"" and len(bytes"") == 0);
+check("bytes type", type(bytes"hi") == "bytes" and bytes"hi" is bytes);
+check("bytes annotation", (bytes"hi" is bytes) and not (bytes"hi" is str));
+check("bytes prints escaped", str(bytes"a\x00\xff") == "bytes\"a\\0\\xff\"");
+check("bytes nested prints", str([bytes"hi"]) == "[bytes\"hi\"]");
+check("bytes truthiness", bytes"a" and not bytes"");
+check("bytes empty check", bytes"" is empty and not (bytes"a" is empty));
+check("bytes ctor range throws", throws(() ==> bytes([256])));
+check("bytes ctor negative throws", throws(() ==> bytes([-1])));
+check("bytes ctor fraction throws", throws(() ==> bytes([1.5])));
+
+// --- len / index / slice / concat / equality / order / in ---
+check("bytes len counts bytes", len(bytes"é") == 2 and len("é") == 1);
+check("bytes index is number", bytes"hi"[0] == 104 and bytes"hi"[-1] == 105);
+check("bytes index bounds throws", throws(() ==> bytes"hi"[2]));
+check("bytes slice", bytes"hello"[1:3] == bytes"el" and bytes"hello"[::-1] == bytes"olleh");
+check("bytes slice clamps", bytes"hi"[0:99] == bytes"hi");
+check("bytes concat", bytes"a" + bytes"b" == bytes"ab");
+check("bytes concat assign", (bytes"a" is bytes));
+check("bytes eq not str", bytes"hi" != "hi" and bytes"hi" == bytes"hi");
+check("bytes order", bytes"a" < bytes"b" and bytes"ab" > bytes"aa");
+check("bytes in value", 104 in bytes"hi" and not (106 in bytes"hi"));
+check("bytes in part", bytes"el" in bytes"hello");
+check("bytes mix str throws", throws(() ==> bytes"a" + "b"));
+check("bytes immutable", throws(() ==> { b <- bytes"hi"; b[0] <- 65; }));
+check("bytes repeat values", [x repeat x in bytes"ab"] == [97, 98]);
+check("bytes spread", [...bytes"ab"] == [97, 98]);
+check("bytes set member", len(#{bytes"a", bytes"a", "a"}) == 2);
+check("bytes sorted", sorted([bytes"b", bytes"a"]) == [bytes"a", bytes"b"]);
+check("bytes reverse", reverse(bytes"abc") == bytes"cba");
+check("bytes contains", contains(bytes"hello", 101) and contains(bytes"hello", bytes"ell"));
+check("bytes index_of", index_of(bytes"hello", bytes"ll") == 2);
+check("bytes match literal", match bytes"hi" { bytes"hi" => true, _ => false });
+check("bytes destructure", match [bytes"ab"] { [x] => x[0] == 97, _ => false });
+
+// --- text / hex / base64 ---
+check("to_text", to_text(bytes"hi") == "hi" and bytes"hi".to_text() == "hi");
+check("to_text invalid throws", throws(() ==> to_text(bytes"\xff")));
+check("to_text overlong throws", throws(() ==> to_text(bytes"\xc0\x80")));
+check("hex roundtrip", bytes_hex(bytes"Hi") == "4869" and bytes_from_hex("4869") == bytes"Hi");
+check("hex method", bytes"Hi".hex() == "4869");
+check("hex invalid byte", bytes_from_hex("ff") == bytes"\xff");
+check("hex odd throws", throws(() ==> bytes_from_hex("486")));
+check("hex bad digit throws", throws(() ==> bytes_from_hex("48zz")));
+check("base64 roundtrip", bytes_base64(bytes"Hi") == "SGk=" and bytes_from_base64("SGk=") == bytes"Hi");
+check("base64 method", bytes"Hi".base64() == "SGk=");
+check("base64 binary roundtrip", bytes_from_base64(bytes_base64(bytes"\x00\xff\xfe")) == bytes"\x00\xff\xfe");
+check("encode module bytes", Enc.to_hex(bytes"Hi") == "4869" and Enc.hex_to_bytes("ff") == bytes"\xff");
+check("encode module base64 bytes", Enc.to_base64(bytes"Hi") == "SGk=" and Enc.base64_to_bytes("SGk=") == bytes"Hi");
+check("hex_encode bytes", hex_encode(bytes"Hi") == "4869" and base64_encode(bytes"Hi") == "SGk=");
+
+// --- hash accepts bytes ---
+check("sha256 bytes", sha256(bytes"hi") == sha256("hi"));
+check("hash module sha256 bytes", Hash.sha256(bytes"hi") == Hash.sha256("hi"));
+check("hmac bytes", hmac_sha256(bytes"key", bytes"msg") == hmac_sha256("key", "msg"));
+check("hash module hmac bytes", Hash.hmac_sha256(bytes"key", "msg") == Hash.hmac_sha256("key", "msg"));
+
+// --- files keep every byte ---
+_tmp_path := "audit-bytes-tmp.bin";
+write_bytes(_tmp_path, bytes"a\x00\xffz");
+check("read_bytes roundtrip", read_bytes(_tmp_path) == bytes"a\x00\xffz");
+write_file(_tmp_path, bytes"\x01\x02");
+check("write_file bytes", read_bytes(_tmp_path) == bytes"\x01\x02");
+run_argv(["rm", "-f", _tmp_path]);
+
+// --- borrow: libm + libc through explicit signatures ---
+borrow "m" as M {
+    sqrt(x: num): num;
+    pow(x: num, y: num): num;
+    hypot(x: num, y: num): num;
+}
+borrow "c" as C2 {
+    strlen(s: str): int;
+    labs(x: int): int;
+}
+check("borrow sqrt", M.sqrt(144) == 12);
+check("borrow pow", M.pow(2, 10) == 1024);
+check("borrow hypot", M.hypot(3, 4) == 5);
+check("borrow strlen", C2.strlen("hello") == 5);
+check("borrow labs int64", C2.labs(-42) == 42);
+check("borrow named arg", M.sqrt(x := 81) == 9);
+check("borrow wrong type throws", throws(() ==> M.sqrt("hi")));
+check("borrow wrong count throws", throws(() ==> M.sqrt(1, 2)));
+check("borrow int fraction throws", throws(() ==> C2.labs(1.5)));
+check("borrow missing lib throws", throws(() ==> {
+    borrow "no_such_library_xyz" as X { f(x: num): num; }
+}));
+check("borrow missing fn throws", throws(() ==> {
+    borrow "m" as X { no_such_fn_xyz(x: num): num; }
+}));
+
+// bytes parameter: the buffer plus a trailing NUL reaches C.
+borrow "c" as C3 {
+    strlen(s: bytes): int;
+    getenv(name: str): str;
+}
+check("borrow bytes param", C3.strlen(bytes"hello") == 5);
+check("borrow str return", type(C3.getenv("PATH")) == "str");
+check("borrow bytes param rejects str", throws(() ==> C3.strlen("hello")));
+
+print("scenarios_bytes_ffi:", passed, "checks passed");

@@ -1,5 +1,5 @@
 // =====================================================================
-// Vela std smoke + behaviour suite — all 71 std modules, exercised.
+// Vela std smoke + behaviour suite — all 79 std modules, exercised.
 //
 // WHY THIS FILE EXISTS
 // This file used to only IMPORT each module and print how many names
@@ -518,7 +518,6 @@ check("ai: metrics and scheduler",
       AiModule.lr_scheduler(ai_opt, 10).step() > 0);
 done("ai", AiModule);
 
-
 // --- grand sweep modules: csv/date/hash/url/log/cli/test/stream/fs/regex/http
 import "std/csv.vel" as CsvModule;
 check("csv: quoted parse + rows",
@@ -577,7 +576,6 @@ check("http: download exists", type(HttpModule.download) == "fn");
 // https itself is exercised against a real endpoint in the round-3
 // verification, not here: this suite must pass offline.
 done("http", HttpModule);
-
 
 // --- keep-working modules -------------------------------------------
 import "std/rng.vel" as RngModule;
@@ -661,7 +659,6 @@ done("term", TermModule);
 import "std/gui.vel" as GuiModule;
 check("gui: window is a function", type(GuiModule.window) == "fn");
 done("gui", GuiModule);
-
 
 import "std/money.vel" as MoneyModule;
 check("money: exact", MoneyModule.format(MoneyModule.add(
@@ -788,6 +785,173 @@ check("ai dataset makers reject empty shapes instead of crashing",
       and throws(() ==> AiModule.moons(1))
       and throws(() ==> AiModule.data_loader(tensor([[1]]), [0], 0)));
 
-// Every one of the 71 modules must have been exercised above.
-check("std_all: all 71 modules exercised", modules_done == 71);
+// --- net: loopback TCP + UDP + DNS ----------------------------------
+import "std/net.vel" as NetModule;
+check("net: lookup localhost finds loopback",
+      contains(NetModule.lookup("localhost"), "127.0.0.1") or
+      contains(NetModule.lookup("localhost"), "::1"));
+net_server := NetModule.listen(0);
+net_client := NetModule.connect("127.0.0.1", NetModule.port(net_server), 2000);
+net_conn := NetModule.accept(net_server, 1000);
+NetModule.send_line(net_client, "std_all ping");
+check("net: TCP line round trip",
+      NetModule.recv_line(net_conn, 1000) == "std_all ping");
+NetModule.close(net_client);
+NetModule.close(net_conn);
+NetModule.close(net_server);
+net_udp_a := NetModule.udp_open(0);
+net_udp_b := NetModule.udp_open(0);
+NetModule.udp_send(net_udp_a, "127.0.0.1", NetModule.port(net_udp_b), "ping");
+net_packet := NetModule.udp_recv(net_udp_b, 1000);
+check("net: UDP packet round trip",
+      net_packet != nil and net_packet.data == "ping");
+NetModule.close(net_udp_a);
+NetModule.close(net_udp_b);
+done("net", NetModule);
+
+// --- supervise: restart with backoff --------------------------------
+import "std/supervise.vel" as SuperviseModule;
+sup_tries <- 0;
+sup_flaky() ==> {
+    sup_tries <- sup_tries + 1;
+    when sup_tries < 3 { throw "not yet"; }
+    -> "sailed";
+};
+check("supervise: run restarts until success",
+      SuperviseModule.run(sup_flaky,
+          %{name: "flaky", max_restarts: 3, backoff_ms: 1}) == "sailed");
+sup_results := SuperviseModule.watch([
+    SuperviseModule.child("a", () ==> "A"),
+    SuperviseModule.child("b", () ==> "B"),
+], %{max_restarts: 1, backoff_ms: 1});
+check("supervise: watch answers every child",
+      sup_results.a == "A" and sup_results.b == "B");
+done("supervise", SuperviseModule);
+
+// --- archive: zip create/list/read/extract + gzip, traversal-safe ---
+import "std/archive.vel" as ArchiveModule;
+arch_zip := ArchiveModule.create_bytes(%{
+    "hello.txt": "hi\n", "data/blob.bin": bytes"\x00\xff"});
+arch_names := [arch_e.name repeat arch_e in ArchiveModule.list_bytes(arch_zip)];
+check("archive: entries listed sorted with sizes",
+      arch_names == ["data/blob.bin", "hello.txt"]
+          and ArchiveModule.list_bytes(arch_zip)[1].size == 3);
+write_bytes("/tmp/reach2-stdall.zip", arch_zip);
+check("archive: read_entry returns exact bytes",
+      ArchiveModule.read_entry("/tmp/reach2-stdall.zip", "hello.txt") == bytes"hi\n");
+arch_out := ArchiveModule.extract("/tmp/reach2-stdall.zip", "/tmp/reach2-stdall-out");
+check("archive: extract writes files and reports names",
+      arch_out == ["data/blob.bin", "hello.txt"]
+          and read_file("/tmp/reach2-stdall-out/hello.txt") == "hi\n");
+check("archive: extract refuses to overwrite by default",
+      throws(() ==> ArchiveModule.extract("/tmp/reach2-stdall.zip", "/tmp/reach2-stdall-out")));
+check("archive: unsafe entry names refused at create",
+      throws(() ==> ArchiveModule.create_bytes(%{"../evil.txt": "x"}))
+          and throws(() ==> ArchiveModule.create_bytes(%{"/abs.txt": "x"})));
+check("archive: gzip round trip with CRC",
+      ArchiveModule.gunzip(ArchiveModule.gzip("hello hello")) == bytes"hello hello"
+          and throws(() ==> ArchiveModule.gunzip(bytes"not gzip")));
+remove_file("/tmp/reach2-stdall.zip");
+remove_file("/tmp/reach2-stdall-out/hello.txt");
+remove_file("/tmp/reach2-stdall-out/data/blob.bin");
+done("archive", ArchiveModule);
+
+// --- frame: dataframe filter/group/describe/join/csv ---
+import "std/frame.vel" as FrameModule;
+frame_people := FrameModule.from_rows([
+    %{name: "Ada", team: "core", age: 36},
+    %{name: "Bo", team: "core", age: 4},
+    %{name: "Cy", team: "edge", age: nil}]);
+check("frame: shape and sorted columns",
+      FrameModule.shape(frame_people) == [3, 3]
+          and FrameModule.columns(frame_people) == ["age", "name", "team"]);
+check("frame: sort_by keeps nils last both ways",
+      FrameModule.column(FrameModule.sort_by(frame_people, "age"), "name")
+          == ["Bo", "Ada", "Cy"]
+          and FrameModule.column(FrameModule.sort_by(frame_people, "age", true), "name")
+          == ["Ada", "Bo", "Cy"]);
+check("frame: group_sum skips nil values",
+      FrameModule.rows(FrameModule.group_sum(frame_people, "team", "age"))
+          == [%{team: "core", sum: 40}, %{team: "edge", sum: 0}]);
+check("frame: describe counts missing and averages present",
+      FrameModule.describe(frame_people).age.mean == 20
+          and FrameModule.describe(frame_people).age.missing == 1);
+check("frame: filter + to_csv",
+      contains(FrameModule.to_csv(
+          FrameModule.filter(frame_people, (r) ==> r.age != nil and r.age >= 18)),
+          "36,Ada,core"));
+check("frame: inner_join matches keys, nil never matches",
+      len(FrameModule.rows(FrameModule.inner_join(
+          frame_people,
+          FrameModule.from_rows([%{team: "core", city: "X"}]),
+          "team"))) == 2);
+check("frame: ragged columns throw",
+      throws(() ==> FrameModule.from_columns(%{a: [1, 2], b: [1]})));
+done("frame", FrameModule);
+
+// --- chart: SVG text, escaped labels, negative bars, pie shares ---
+import "std/chart.vel" as ChartModule;
+check("chart: bar escapes labels and titles",
+      contains(ChartModule.bar(["<Mon>"], [-3], %{title: "A & B"}), "&lt;Mon&gt;")
+          and contains(ChartModule.bar(["<Mon>"], [-3], %{title: "A & B"}), "A &amp; B"));
+check("chart: line/scatter/histogram produce SVG",
+      contains(ChartModule.line([1, 4, 2]), "<polyline")
+          and contains(ChartModule.scatter([[1, 2], [3, 4]]), "<circle")
+          and contains(ChartModule.histogram([1, 1, 2, 9], 4), "<rect"));
+check("chart: pie legend shows shares",
+      contains(ChartModule.pie(["a", "b"], [3, 1]), "75%"));
+check("chart: bad values and options throw",
+      throws(() ==> ChartModule.bar(["a"], ["x"]))
+          and throws(() ==> ChartModule.line([1], %{bogus: 1}))
+          and throws(() ==> ChartModule.pie(["a"], [-1])));
+done("chart", ChartModule);
+
+// --- yaml/toml: subsets that round-trip, duplicates throw ---
+import "std/yaml.vel" as YamlModule;
+import "std/toml.vel" as TomlModule;
+yaml_cfg := YamlModule.parse(
+    "server:\n  host: example.com\n  ports: [80, 443]\nusers:\n  - name: Ada\n  - name: Bo\n");
+check("yaml: nested maps, flow lists, list of maps",
+      yaml_cfg.server.host == "example.com"
+          and yaml_cfg.server.ports == [80, 443]
+          and yaml_cfg.users[1].name == "Bo");
+check("yaml: round trip",
+      YamlModule.parse(YamlModule.stringify(yaml_cfg)) == yaml_cfg);
+check("yaml: duplicate keys and anchors throw",
+      throws(() ==> YamlModule.parse("a: 1\na: 2\n"))
+          and throws(() ==> YamlModule.parse("a: &x 1\n")));
+done("yaml", YamlModule);
+toml_cfg := TomlModule.parse(
+    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[deps]\nlist = [\"a\", \"b\"]\n[[items]]\nname = \"one\"\n");
+check("toml: tables, arrays, array of tables",
+      toml_cfg.package.name == "demo"
+          and toml_cfg.deps.list == ["a", "b"]
+          and toml_cfg.items[0].name == "one");
+check("toml: round trip",
+      TomlModule.parse(TomlModule.stringify(toml_cfg)) == toml_cfg);
+check("toml: duplicate keys and redefined tables throw",
+      throws(() ==> TomlModule.parse("a = 1\na = 2\n"))
+          and throws(() ==> TomlModule.parse("[a]\nx = 1\n[a]\ny = 2\n")));
+done("toml", TomlModule);
+
+// --- parallel: isolated workers, deterministic order ---
+import "std/parallel.vel" as ParallelModule;
+par_shared <- [0];
+par_work(n) ==> {
+    push(par_shared, n);
+    -> n * n;
+};
+check("parallel: results in input order, parent untouched",
+      ParallelModule.together([[par_work, 3], [par_work, 1], [par_work, 2]], 2)
+          == [9, 1, 4]
+          and par_shared == [0]);
+check("parallel: map over values",
+      ParallelModule.map((x) ==> x + 100, [1, 2, 3], 2) == [101, 102, 103]);
+check("parallel: lowest-index failure is thrown",
+      throws(() ==> ParallelModule.together(
+          [() ==> { throw "first"; }, () ==> { throw "second"; }], 2)));
+done("parallel", ParallelModule);
+
+// Every one of the 79 modules must have been exercised above.
+check("std_all: all 79 modules exercised", modules_done == 79);
 print("std_all:", passed, "checks passed across", modules_done, "modules");

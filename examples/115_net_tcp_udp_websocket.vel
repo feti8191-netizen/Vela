@@ -1,0 +1,64 @@
+// Networking with std/net: DNS, a TCP conversation on this machine,
+// a UDP packet, and how a websocket client is used. Everything here
+// talks to 127.0.0.1 (this computer), so it runs with no internet.
+//
+// Try:  ./vela examples/115_net_tcp_udp_websocket.vel
+import "std/net.vel" as Net;
+
+// DNS lookup: a name becomes IP addresses.
+print("localhost is", Net.lookup("localhost"));
+
+// TCP server + client in one program. listen(0) picks a free port;
+// the client connects first (the listener queues it), then accept
+// picks it up — no threads needed for one conversation.
+server := Net.listen(0);
+print("listening on port", Net.port(server));
+client := Net.connect("127.0.0.1", Net.port(server));
+conn := Net.accept(server, 1000);
+print("client came from", Net.peer(conn));
+
+// Lines are the friendly protocol: send_line / recv_line.
+Net.send_line(client, "hello sailor");
+print("server heard:", Net.recv_line(conn));
+Net.send_line(conn, "hello back");
+print("client heard:", Net.recv_line(client));
+
+// Raw chunks when lines are not your protocol. One recv is one
+// chunk of the stream, not one message.
+Net.send(client, "raw bytes, no newline");
+print("server chunk:", Net.recv(conn));
+
+// Closing is explicit, and the other side sees nil, not an error.
+Net.close(client);
+print("after client close, server recv is", Net.recv(conn));
+Net.close(conn);
+Net.close(server);
+
+// UDP: packets, no connection, delivery not promised.
+udp_a := Net.udp_open(0);
+udp_b := Net.udp_open(0);
+Net.udp_send(udp_a, "127.0.0.1", Net.port(udp_b), "ping");
+packet := Net.udp_recv(udp_b, 1000);
+print("udp packet:", packet.data, "from port", packet.port);
+print("udp silence is nil:", Net.udp_recv(udp_b, 50));
+Net.close(udp_a);
+Net.close(udp_b);
+
+// WebSocket client (needs a real websocket server, so this part is
+// shown, not run): ws:// and wss:// both work, wss verifies the
+// certificate like https does. Messages arrive whole; pings are
+// answered for you; nil means the server closed.
+//
+//     ws := Net.websocket("wss://example.com/chat");
+//     Net.ws_send(ws, "hello");
+//     msg := Net.ws_recv(ws);
+//     print(msg.kind, msg.data);
+//     Net.close(ws);
+//
+// A whole TCP server in a few lines, for when one connection at a
+// time is enough (shown, not run — it would serve forever):
+//
+//     Net.serve(8080, (conn) ==> {
+//         line := Net.recv_line(conn);
+//         Net.send_line(conn, "you said: " + line);
+//     });

@@ -1,0 +1,409 @@
+// std/yaml — YAML subset: nested maps, lists, scalars, flow values.
+//
+// Import:  import "std/yaml.vel" as Yaml;
+//     cfg := Yaml.parse("server:\n  host: example.com\n  ports: [80, 443]\n");
+//     print(cfg.server.host, cfg.server.ports);
+//     print(Yaml.stringify(cfg));
+//
+// Supported: indentation maps/lists (2-space style, any consistent
+// deeper indent), "- item" lists including lists of maps, plain /
+// single-quoted / double-quoted scalars, integers and decimals as
+// numbers, true/false, null/~, flow lists [a, b] and flow maps
+// {k: v}, comments (# after a space, or whole-line), and a leading
+// --- document line. Duplicate keys throw naming the line.
+// Not supported (throws naming the line, never guesses): anchors
+// and aliases (&a / *a), tags (!!str), block scalars (| and >),
+// multiple documents, tabs for indentation, complex keys.
+// stringify writes maps with sorted keys and quotes strings that
+// would otherwise read back as another type, so
+// parse(stringify(v)) == v for maps/lists/scalars.
+
+_yaml_trim(s) ==> trim(s);
+
+// Strip a trailing comment: # at start or after a space, outside quotes.
+_yaml_strip_comment(s) ==> {
+    _yaml_i <- 0;
+    _yaml_single <- false;
+    _yaml_double <- false;
+    until _yaml_i >= len(s) {
+        _yaml_c := substr(s, _yaml_i, 1);
+        when _yaml_double and _yaml_c == "\\" { _yaml_i <- _yaml_i + 2; skip; }
+        when _yaml_c == "'" and not _yaml_double { _yaml_single <- not _yaml_single; }
+        when _yaml_c == "\"" and not _yaml_single { _yaml_double <- not _yaml_double; }
+        when _yaml_c == "#" and not _yaml_single and not _yaml_double and
+             (_yaml_i == 0 or substr(s, _yaml_i - 1, 1) == " ") {
+            -> trim(substr(s, 0, _yaml_i));
+        }
+        _yaml_i <- _yaml_i + 1;
+    }
+    -> trim(s);
+};
+
+_yaml_is_number(s) ==> {
+    when s == "" { -> false; }
+    _yaml_i <- 0;
+    when substr(s, 0, 1) == "-" or substr(s, 0, 1) == "+" { _yaml_i <- 1; }
+    _yaml_digits <- 0;
+    _yaml_dots <- 0;
+    _yaml_exp <- false;
+    until _yaml_i >= len(s) {
+        _yaml_c := substr(s, _yaml_i, 1);
+        when contains("0123456789", _yaml_c) { _yaml_digits <- _yaml_digits + 1; }
+        else when _yaml_c == "." and not _yaml_exp { _yaml_dots <- _yaml_dots + 1; }
+        else when (_yaml_c == "e" or _yaml_c == "E") and _yaml_digits > 0 and not _yaml_exp {
+            _yaml_exp <- true;
+            when _yaml_i + 1 < len(s) and
+                 (substr(s, _yaml_i + 1, 1) == "-" or substr(s, _yaml_i + 1, 1) == "+") {
+                _yaml_i <- _yaml_i + 1;
+            }
+        } else { -> false; }
+        _yaml_i <- _yaml_i + 1;
+    }
+    -> _yaml_digits > 0 and _yaml_dots <= 1;
+};
+
+// Split flow text on top-level commas (quotes/brackets respected).
+_yaml_split_flow(s, line_no) ==> {
+    _yaml_parts <- [];
+    _yaml_depth <- 0;
+    _yaml_single <- false;
+    _yaml_double <- false;
+    _yaml_start <- 0;
+    _yaml_i <- 0;
+    until _yaml_i >= len(s) {
+        _yaml_c := substr(s, _yaml_i, 1);
+        when _yaml_double and _yaml_c == "\\" { _yaml_i <- _yaml_i + 2; skip; }
+        when _yaml_c == "'" and not _yaml_double { _yaml_single <- not _yaml_single; }
+        when _yaml_c == "\"" and not _yaml_single { _yaml_double <- not _yaml_double; }
+        when not _yaml_single and not _yaml_double {
+            when _yaml_c == "[" or _yaml_c == "{" { _yaml_depth <- _yaml_depth + 1; }
+            when _yaml_c == "]" or _yaml_c == "}" { _yaml_depth <- _yaml_depth - 1; }
+            when _yaml_c == "," and _yaml_depth == 0 {
+                push(_yaml_parts, trim(substr(s, _yaml_start, _yaml_i - _yaml_start)));
+                _yaml_start <- _yaml_i + 1;
+            }
+        }
+        _yaml_i <- _yaml_i + 1;
+    }
+    when _yaml_depth != 0 or _yaml_single or _yaml_double {
+        throw "yaml.parse: line " + str(line_no) + " has unbalanced flow value";
+    }
+    _yaml_last := trim(substr(s, _yaml_start, len(s) - _yaml_start));
+    when _yaml_last != "" or len(_yaml_parts) > 0 { push(_yaml_parts, _yaml_last); }
+    -> _yaml_parts;
+};
+
+_yaml_scalar(s, line_no) ==> {
+    _yaml_s := trim(s);
+    when _yaml_s == "" or _yaml_s == "null" or _yaml_s == "~" or _yaml_s == "Null" {
+        -> nil;
+    }
+    when _yaml_s == "true" or _yaml_s == "True" { -> true; }
+    when _yaml_s == "false" or _yaml_s == "False" { -> false; }
+    when starts_with(_yaml_s, "&") or starts_with(_yaml_s, "*") or
+         starts_with(_yaml_s, "!") or _yaml_s == "|" or _yaml_s == ">" or
+         starts_with(_yaml_s, "|-") or starts_with(_yaml_s, ">-") {
+        throw "yaml.parse: line " + str(line_no) +
+              " uses anchors/tags/block scalars, which this subset does not support";
+    }
+    when starts_with(_yaml_s, "[") {
+        when not ends_with(_yaml_s, "]") {
+            throw "yaml.parse: line " + str(line_no) + " has an unclosed flow list";
+        }
+        _yaml_inner := trim(substr(_yaml_s, 1, len(_yaml_s) - 2));
+        when _yaml_inner == "" { -> []; }
+        _yaml_out <- [];
+        repeat _yaml_part in _yaml_split_flow(_yaml_inner, line_no) {
+            push(_yaml_out, _yaml_scalar(_yaml_part, line_no));
+        }
+        -> _yaml_out;
+    }
+    when starts_with(_yaml_s, "{") {
+        when not ends_with(_yaml_s, "}") {
+            throw "yaml.parse: line " + str(line_no) + " has an unclosed flow map";
+        }
+        _yaml_inner := trim(substr(_yaml_s, 1, len(_yaml_s) - 2));
+        _yaml_out <- %{};
+        when _yaml_inner != "" {
+            repeat _yaml_part in _yaml_split_flow(_yaml_inner, line_no) {
+                _yaml_kv := _yaml_split_key(_yaml_part, line_no);
+                when _yaml_kv == nil {
+                    throw "yaml.parse: line " + str(line_no) +
+                          " flow map entry '" + _yaml_part + "' has no ':'";
+                }
+                when has(_yaml_out, _yaml_kv[0]) {
+                    throw "yaml.parse: line " + str(line_no) +
+                          " repeats key '" + _yaml_kv[0] + "'";
+                }
+                _yaml_out[_yaml_kv[0]] <- _yaml_scalar(_yaml_kv[1], line_no);
+            }
+        }
+        -> _yaml_out;
+    }
+    when starts_with(_yaml_s, "\"") {
+        try { -> json_parse(_yaml_s); }
+        catch e {
+            throw "yaml.parse: line " + str(line_no) + " has a bad double-quoted string";
+        }
+    }
+    when starts_with(_yaml_s, "'") {
+        when len(_yaml_s) < 2 or not ends_with(_yaml_s, "'") {
+            throw "yaml.parse: line " + str(line_no) + " has an unclosed single-quoted string";
+        }
+        -> replace(substr(_yaml_s, 1, len(_yaml_s) - 2), "''", "'");
+    }
+    when _yaml_is_number(_yaml_s) { -> num(_yaml_s); }
+    -> _yaml_s;
+};
+
+// "key: value" -> [key, value_text] or nil when there is no key colon.
+// The colon must be followed by a space or end-of-line (so a plain
+// scalar like http://x is not mistaken for a key).
+_yaml_split_key(s, line_no) ==> {
+    _yaml_single <- false;
+    _yaml_double <- false;
+    _yaml_depth <- 0;
+    _yaml_i <- 0;
+    until _yaml_i >= len(s) {
+        _yaml_c := substr(s, _yaml_i, 1);
+        when _yaml_double and _yaml_c == "\\" { _yaml_i <- _yaml_i + 2; skip; }
+        when _yaml_c == "'" and not _yaml_double { _yaml_single <- not _yaml_single; }
+        when _yaml_c == "\"" and not _yaml_single { _yaml_double <- not _yaml_double; }
+        when not _yaml_single and not _yaml_double {
+            when _yaml_c == "[" or _yaml_c == "{" { _yaml_depth <- _yaml_depth + 1; }
+            when _yaml_c == "]" or _yaml_c == "}" { _yaml_depth <- _yaml_depth - 1; }
+            when _yaml_c == ":" and _yaml_depth == 0 and
+                 (_yaml_i + 1 >= len(s) or substr(s, _yaml_i + 1, 1) == " ") {
+                _yaml_key <- trim(substr(s, 0, _yaml_i));
+                when _yaml_key == "" {
+                    throw "yaml.parse: line " + str(line_no) + " has an empty key";
+                }
+                when starts_with(_yaml_key, "\"") or starts_with(_yaml_key, "'") {
+                    _yaml_key <- _yaml_scalar(_yaml_key, line_no);
+                    when not (_yaml_key is str) {
+                        throw "yaml.parse: line " + str(line_no) + " key must be text";
+                    }
+                }
+                _yaml_rest <- "";
+                when _yaml_i + 1 < len(s) {
+                    _yaml_rest <- trim(substr(s, _yaml_i + 1, len(s) - _yaml_i - 1));
+                }
+                -> [_yaml_key, _yaml_rest];
+            }
+        }
+        _yaml_i <- _yaml_i + 1;
+    }
+    -> nil;
+};
+
+// Parse a block starting at lines[i] with the given indent.
+// Returns [value, next_index].
+_yaml_block(lines, i, indent) ==> {
+    _yaml_first := lines[i];
+    when starts_with(_yaml_first.text, "- ") or _yaml_first.text == "-" {
+        _yaml_out <- [];
+        _yaml_at <- i;
+        until _yaml_at >= len(lines) or lines[_yaml_at].indent != indent or
+              not (starts_with(lines[_yaml_at].text, "- ") or lines[_yaml_at].text == "-") {
+            _yaml_line := lines[_yaml_at];
+            _yaml_rest <- "";
+            when len(_yaml_line.text) > 2 {
+                _yaml_rest <- trim(substr(_yaml_line.text, 2, len(_yaml_line.text) - 2));
+            }
+            when _yaml_rest == "" {
+                when _yaml_at + 1 < len(lines) and lines[_yaml_at + 1].indent > indent {
+                    _yaml_sub := _yaml_block(lines, _yaml_at + 1, lines[_yaml_at + 1].indent);
+                    push(_yaml_out, _yaml_sub[0]);
+                    _yaml_at <- _yaml_sub[1];
+                } else {
+                    push(_yaml_out, nil);
+                    _yaml_at <- _yaml_at + 1;
+                }
+            } else when _yaml_split_key(_yaml_rest, _yaml_line.no) != nil {
+                // List of maps: rewrite this line at indent+2 and let
+                // the map parser consume it plus its sibling keys.
+                _yaml_saved := lines[_yaml_at];
+                lines[_yaml_at] <- %{indent: indent + 2, text: _yaml_rest, no: _yaml_line.no};
+                _yaml_sub := _yaml_block(lines, _yaml_at, indent + 2);
+                lines[_yaml_at] <- _yaml_saved;
+                push(_yaml_out, _yaml_sub[0]);
+                _yaml_at <- _yaml_sub[1];
+            } else {
+                push(_yaml_out, _yaml_scalar(_yaml_rest, _yaml_line.no));
+                _yaml_at <- _yaml_at + 1;
+                when _yaml_at < len(lines) and lines[_yaml_at].indent > indent {
+                    throw "yaml.parse: line " + str(lines[_yaml_at].no) +
+                          " is indented under a plain list item";
+                }
+            }
+        }
+        -> [_yaml_out, _yaml_at];
+    }
+    when _yaml_split_key(_yaml_first.text, _yaml_first.no) != nil {
+        _yaml_out <- %{};
+        _yaml_at <- i;
+        until _yaml_at >= len(lines) or lines[_yaml_at].indent != indent {
+            _yaml_line := lines[_yaml_at];
+            _yaml_kv := _yaml_split_key(_yaml_line.text, _yaml_line.no);
+            when _yaml_kv == nil {
+                throw "yaml.parse: line " + str(_yaml_line.no) +
+                      " is not a 'key: value' line inside a map";
+            }
+            when has(_yaml_out, _yaml_kv[0]) {
+                throw "yaml.parse: line " + str(_yaml_line.no) +
+                      " repeats key '" + _yaml_kv[0] + "'";
+            }
+            when _yaml_kv[1] != "" {
+                _yaml_out[_yaml_kv[0]] <- _yaml_scalar(_yaml_kv[1], _yaml_line.no);
+                _yaml_at <- _yaml_at + 1;
+            } else when _yaml_at + 1 < len(lines) and lines[_yaml_at + 1].indent > indent {
+                _yaml_sub := _yaml_block(lines, _yaml_at + 1, lines[_yaml_at + 1].indent);
+                _yaml_out[_yaml_kv[0]] <- _yaml_sub[0];
+                _yaml_at <- _yaml_sub[1];
+            } else when _yaml_at + 1 < len(lines) and lines[_yaml_at + 1].indent == indent and
+                      (starts_with(lines[_yaml_at + 1].text, "- ") or lines[_yaml_at + 1].text == "-") {
+                // YAML allows a list at the same indent as its key.
+                _yaml_sub := _yaml_block(lines, _yaml_at + 1, indent);
+                _yaml_out[_yaml_kv[0]] <- _yaml_sub[0];
+                _yaml_at <- _yaml_sub[1];
+            } else {
+                _yaml_out[_yaml_kv[0]] <- nil;
+                _yaml_at <- _yaml_at + 1;
+            }
+        }
+        -> [_yaml_out, _yaml_at];
+    }
+    -> [_yaml_scalar(_yaml_first.text, _yaml_first.no), i + 1];
+};
+
+// parse(text) -> value (map/list/scalar); empty document is nil.
+parse(text) ==> {
+    when not (text is str) {
+        throw "yaml.parse: text must be a string, got " + type(text);
+    }
+    _yaml_lines <- [];
+    _yaml_raw <- split(text, "\n");
+    _yaml_no <- 0;
+    repeat _yaml_line in _yaml_raw {
+        _yaml_no <- _yaml_no + 1;
+        _yaml_s <- _yaml_line;
+        when ends_with(_yaml_s, "\r") { _yaml_s <- substr(_yaml_s, 0, len(_yaml_s) - 1); }
+        _yaml_indent <- 0;
+        until _yaml_indent >= len(_yaml_s) or substr(_yaml_s, _yaml_indent, 1) != " " {
+            _yaml_indent <- _yaml_indent + 1;
+        }
+        when _yaml_indent < len(_yaml_s) and substr(_yaml_s, _yaml_indent, 1) == "\t" {
+            throw "yaml.parse: line " + str(_yaml_no) +
+                  " uses a tab for indentation — use spaces";
+        }
+        _yaml_content := _yaml_strip_comment(substr(_yaml_s, _yaml_indent, len(_yaml_s) - _yaml_indent));
+        when _yaml_content == "" { skip; }
+        when _yaml_content == "---" and len(_yaml_lines) == 0 { skip; }
+        when _yaml_content == "---" or _yaml_content == "..." {
+            throw "yaml.parse: line " + str(_yaml_no) +
+                  " starts another document — this subset reads one document";
+        }
+        push(_yaml_lines, %{indent: _yaml_indent, text: _yaml_content, no: _yaml_no});
+    }
+    when len(_yaml_lines) == 0 { -> nil; }
+    _yaml_result := _yaml_block(_yaml_lines, 0, _yaml_lines[0].indent);
+    when _yaml_result[1] < len(_yaml_lines) {
+        throw "yaml.parse: line " + str(_yaml_lines[_yaml_result[1]].no) +
+              " does not fit the indentation of the lines above it";
+    }
+    -> _yaml_result[0];
+};
+
+_yaml_needs_quote(s) ==> {
+    when s == "" { -> true; }
+    when s != trim(s) { -> true; }
+    when s == "true" or s == "false" or s == "null" or s == "~" or
+         s == "True" or s == "False" or s == "Null" { -> true; }
+    when _yaml_is_number(s) { -> true; }
+    repeat _yaml_c in chars(s) {
+        when contains(":#[]{},&*!|>'\"%@`", _yaml_c) { -> true; }
+    }
+    when starts_with(s, "- ") or s == "-" or starts_with(s, "? ") { -> true; }
+    -> false;
+};
+
+_yaml_scalar_text(v) ==> {
+    when v == nil { -> "null"; }
+    when v is bool { -> str(v); }
+    when v is num {
+        when v != v or v - v != 0 {
+            throw "yaml.stringify: non-finite numbers have no YAML form here";
+        }
+        -> str(v);
+    }
+    when v is str {
+        when _yaml_needs_quote(v) { -> json_stringify(v); }
+        -> v;
+    }
+    throw "yaml.stringify: cannot write a " + type(v) + " as YAML";
+};
+
+_yaml_write(v, indent) ==> {
+    _yaml_pad <- "";
+    _yaml_i <- 0;
+    until _yaml_i >= indent { _yaml_pad <- _yaml_pad + " "; _yaml_i <- _yaml_i + 1; }
+    when v is map {
+        when len(keys(v)) == 0 { -> [_yaml_pad + "{}"]; }
+        _yaml_lines <- [];
+        repeat _yaml_key in sorted(keys(v)) {
+            _yaml_child := v[_yaml_key];
+            _yaml_key_text := _yaml_scalar_text(_yaml_key);
+            when _yaml_child is map and len(keys(_yaml_child)) > 0 {
+                push(_yaml_lines, _yaml_pad + _yaml_key_text + ":");
+                repeat _yaml_line in _yaml_write(_yaml_child, indent + 2) {
+                    push(_yaml_lines, _yaml_line);
+                }
+            } else when _yaml_child is arr and len(_yaml_child) > 0 {
+                push(_yaml_lines, _yaml_pad + _yaml_key_text + ":");
+                repeat _yaml_line in _yaml_write(_yaml_child, indent + 2) {
+                    push(_yaml_lines, _yaml_line);
+                }
+            } else when _yaml_child is map {
+                push(_yaml_lines, _yaml_pad + _yaml_key_text + ": {}");
+            } else when _yaml_child is arr {
+                push(_yaml_lines, _yaml_pad + _yaml_key_text + ": []");
+            } else {
+                push(_yaml_lines, _yaml_pad + _yaml_key_text + ": " + _yaml_scalar_text(_yaml_child));
+            }
+        }
+        -> _yaml_lines;
+    }
+    when v is arr {
+        when len(v) == 0 { -> [_yaml_pad + "[]"]; }
+        _yaml_lines <- [];
+        repeat _yaml_item in v {
+            when _yaml_item is map and len(keys(_yaml_item)) > 0 {
+                _yaml_sub := _yaml_write(_yaml_item, indent + 2);
+                _yaml_first <- true;
+                repeat _yaml_line in _yaml_sub {
+                    when _yaml_first {
+                        push(_yaml_lines, _yaml_pad + "- " +
+                             substr(_yaml_line, indent + 2, len(_yaml_line) - indent - 2));
+                        _yaml_first <- false;
+                    } else { push(_yaml_lines, _yaml_line); }
+                }
+            } else when _yaml_item is arr and len(_yaml_item) > 0 {
+                push(_yaml_lines, _yaml_pad + "-");
+                repeat _yaml_line in _yaml_write(_yaml_item, indent + 2) {
+                    push(_yaml_lines, _yaml_line);
+                }
+            } else when _yaml_item is map {
+                push(_yaml_lines, _yaml_pad + "- {}");
+            } else when _yaml_item is arr {
+                push(_yaml_lines, _yaml_pad + "- []");
+            } else {
+                push(_yaml_lines, _yaml_pad + "- " + _yaml_scalar_text(_yaml_item));
+            }
+        }
+        -> _yaml_lines;
+    }
+    -> [_yaml_pad + _yaml_scalar_text(v)];
+};
+
+// stringify(value) -> YAML text (sorted map keys, trailing newline)
+stringify(value) ==> join(_yaml_write(value, 0), "\n") + "\n";

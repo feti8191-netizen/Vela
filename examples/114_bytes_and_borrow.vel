@@ -1,0 +1,62 @@
+// Bytes and borrow — raw byte values, and calling native libraries.
+// Run from the repo root: ./vela examples/114_bytes_and_borrow.vel
+//
+// Text (str) is for reading: len counts characters, indexing gives a
+// character. Bytes are for data: len counts bytes, indexing gives a
+// number from 0 to 255, and a NUL or 0xFF byte is ordinary data.
+
+data := bytes"hi";
+print(data, type(data), len(data), data[0], data[-1]);
+print(data[0:1], data + bytes"!", data == bytes([104, 105]));
+
+// Text and bytes convert explicitly, never silently. to_text checks
+// the bytes really are UTF-8 and names the bad byte when they are not.
+print(to_text(data), from_text("hi"));
+print(bytes_hex(data), bytes_from_hex("4869"));
+print(bytes_base64(data), bytes_from_base64("aGk="));
+print(data.hex(), data.base64(), data.to_text());
+raw := bytes"a\x00\xff";
+print(raw, len(raw), 0 in raw, 255 in raw);
+try {
+    print(to_text(raw));
+} catch e {
+    print(e);
+}
+
+// Bytes are fixed values like text: build new bytes, never edit in
+// place. Repeating over bytes hands out each byte value.
+print([b repeat b in bytes"abc"], [...bytes"abc"]);
+print(sha256(data) == sha256("hi"));
+
+// Files: read_bytes / write_bytes keep every byte exactly.
+write_bytes("bytes-example.bin", raw);
+back := read_bytes("bytes-example.bin");
+print(back == raw, len(back));
+
+// borrow calls a native shared library through signatures you write.
+// Types are num (C double), int (C 64-bit integer — int64/long/size_t,
+// not 32-bit C int), str (C char*), bytes (C unsigned char*), and
+// void for a function that returns nothing. There is no pointer type
+// in Vela: a signature is the whole contract, so check it against
+// the library header before you borrow.
+borrow "m" as M {
+    sqrt(x: num): num;
+    pow(x: num, y: num): num;
+    hypot(x: num, y: num): num;
+}
+borrow "c" as C {
+    strlen(s: str): int;
+    labs(x: int): int;
+}
+print(M.sqrt(144), M.pow(2, 10), M.hypot(3, 4));
+print(C.strlen("hello"), C.labs(-42));
+
+// A missing library or function is a plain error naming what was
+// tried — never a crash.
+try {
+    borrow "no_such_library_xyz" as X {
+        f(x: num): num;
+    }
+} catch e {
+    print(e);
+}

@@ -306,4 +306,60 @@ p = subprocess.run([sys.argv[1], "lsp"], input=data, capture_output=True, timeou
 assert p.returncode == 0, f"lsp negative position rc={p.returncode}"
 PYEOF
 
+
+# Reach2: static contract warnings (constant/range-decidable only).
+cat > contracts.vel <<'VELA'
+never(x) needs 1 > 2 ==> x;
+contra(x) needs x > 5, x < 3 ==> x;
+clampish(x) needs x < 5 promises answer > 0 ==> x - 10;
+withdraw(balance, amount) needs amount > 0, amount <= balance ==> balance - amount;
+print(withdraw(100, 0));
+VELA
+"$VELA" check contracts.vel >contracts.out 2>contracts.err \
+    || fail "check with contract warnings should still pass"
+grep -q "can never be called" contracts.err || fail "missing always-false needs warning"
+grep -q "contradict each other" contracts.err || fail "missing contradictory needs warning"
+grep -q "cannot satisfy its promises" contracts.err || fail "missing promises warning"
+grep -q "provably breaks its needs" contracts.err || fail "missing call-site needs warning"
+
+# Reach2: archive reads deflate zip/gzip made by other tools.
+python3 - <<'PYEOF'
+import zipfile, gzip
+with zipfile.ZipFile('ext.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+    z.writestr('a/hello.txt', 'hello ' * 100)
+open('ext.gz', 'wb').write(gzip.compress(b'gzip hello ' * 200, mtime=0))
+PYEOF
+cat > extcheck.vel <<'VELA'
+import "std/archive.vel" as Archive;
+assert len(Archive.read_entry("ext.zip", "a/hello.txt")) == 600;
+assert len(Archive.gunzip(read_bytes("ext.gz"))) == 2200;
+print("external archives ok");
+VELA
+[ "$("$VELA" extcheck.vel)" = "external archives ok" ] \
+    || fail "archive cannot read external deflate zip/gzip"
+
+# Reach2: pkg publish -> local registry -> add -> import, plus audit.
+mkdir -p reach2pkg/demo reach2pkg/consumer
+printf '[package]\nname = "demo"\nversion = "1.2.0"\n\n[dependencies]\n' > reach2pkg/demo/vela.toml
+printf 'greet(name) ==> "hello " + name;\n' > reach2pkg/demo/demo.vel
+(cd reach2pkg/demo && "$VELA" pkg publish "$TMP/reach2pkg/registry" >/dev/null) \
+    || fail "pkg publish failed"
+(cd reach2pkg/demo && "$VELA" pkg publish "$TMP/reach2pkg/registry" >/dev/null) \
+    || fail "pkg republish of identical bytes failed"
+(cd reach2pkg/demo && "$VELA" pkg audit "$TMP/reach2pkg/registry" >/dev/null) \
+    || fail "pkg audit of clean registry failed"
+printf 'greet(name) ==> "changed";\n' > reach2pkg/demo/demo.vel
+if (cd reach2pkg/demo && "$VELA" pkg publish "$TMP/reach2pkg/registry" >/dev/null 2>&1); then
+    fail "pkg republish with different bytes succeeded"
+fi
+(cd reach2pkg/consumer && VELA_REGISTRY="$TMP/reach2pkg/registry" "$VELA" pkg add 'demo@^1.0.0' >/dev/null) \
+    || fail "pkg add from local registry failed"
+printf 'import "packages/demo/demo.vel" as Demo;\nprint(Demo.greet("world"));\n' > reach2pkg/consumer/main.vel
+[ "$(cd reach2pkg/consumer && "$VELA" main.vel)" = "hello world" ] \
+    || fail "published package does not import/run"
+printf 'x' >> reach2pkg/registry/artifacts/demo-1.2.0.zip
+if (cd reach2pkg/demo && "$VELA" pkg audit "$TMP/reach2pkg/registry" >/dev/null 2>&1); then
+    fail "pkg audit accepted a tampered artifact"
+fi
+
 echo "tools_test: all checks passed"

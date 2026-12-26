@@ -2,7 +2,7 @@
 
 Vela is an **interpreted**, dynamically typed language with its own syntax.
 This document is the topical reference for the language as implemented by
-`vela.cpp` (version `Vela 1.4.0`): lexical structure, values, bindings,
+`vela.cpp` (version `Vela 1.5.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
 the 192 built-in functions, the 58-module standard library, and known
@@ -53,6 +53,7 @@ defer by until unless draw true false nil
 Not keywords (contextual identifiers, usable as ordinary names): `times`,
 `self`, `empty`, the type names (`num`, `str`, …), the contract/test
 words `needs`, `promises`, `always`, `check`, `failed`, `done`, `answer`,
+the effects words `touches`, `files`, `net`, `nothing` (§6.6),
 the flow words `flow`, `give` (§6.7), and `must` (§6.8) —
 each means something special only in the one place it is expected
 (§5.2, §5.4, §6.6, §8.1), so `needs := 1;`, a parameter named `answer`,
@@ -132,6 +133,7 @@ the trailing `;` may be omitted (§12.2).
 | nil | `nil` | `nil` |
 | number | `num` | `42`, `3.14` |
 | string | `str` | `"text"` |
+| bytes | `bytes` | `bytes"hi"`, `bytes([104, 105])` (§2.3) |
 | bool | `bool` | `true`, `false` |
 | array | `arr` | `[1, 2, 3]`, tuples (§3.4) |
 | map | `map` | `%{name: "Ada"}` |
@@ -183,12 +185,39 @@ bytes: `len("héllo")` is 5 and `"héllo"[1]` is `é`. Invalid UTF-8 bytes
 are treated as single characters. String ordering is bytewise UTF-8 order,
 so `"é" < "z"` is false. Case mapping is limited; see §7.3 and §15.
 
+**Bytes** are the raw-data counterpart of strings: an immutable sequence
+of byte values 0–255, where NUL and `0xFF` are ordinary data. Write them
+as `bytes"hi"` (escapes as in strings, plus `\xNN` for any byte; no
+interpolation), `bytes([104, 105])`, `bytes("hi")`, `bytes()` (empty), or
+`from_text("hi")`. `len` counts bytes, indexing answers a number
+(`bytes"hi"[0]` is 104, negative counts from the end), slices answer
+bytes, `+` concatenates bytes with bytes only, `==`/`!=` compare contents
+(`bytes"hi" != "hi"` — kinds never cross), ordering is lexicographic by
+unsigned byte, and `104 in data` / `bytes"el" in data` test membership.
+`repeat b in data`, spread `[...data]`, and comprehensions hand out byte
+values. Bytes cannot be changed in place (`data[0] <- 65` throws; build
+new bytes). Printing is always the literal form with non-printable bytes
+escaped (`bytes"a\0\xff"`), nested or not, so printing can never emit
+invalid UTF-8 or hide a NUL. Conversion is explicit: `to_text(data)`
+(also `data.to_text()`) checks strict UTF-8 and names the bad byte
+position when it fails; `from_text(text)` is the other direction.
+`bytes_hex`/`bytes_from_hex` and `bytes_base64`/`bytes_from_base64`
+(also `data.hex()` / `data.base64()`, and `hex_encode`/`base64_encode`
+accept bytes) convert without any UTF-8 rule. `read_bytes(path)` /
+`write_bytes(path, data)` keep every byte exactly (`write_file` /
+`append_file` also accept bytes). Hashing accepts bytes wherever it
+accepts text (`sha256`, `hmac_sha256`, `pbkdf2_sha256`, std/hash), and
+HTTP bodies may be bytes: `http_request` accepts a bytes body and
+answers both `body` (text) and `body_bytes` (raw); an `http_serve`
+handler receives `body_bytes` and may answer bytes. Bytes have no JSON
+form — encode with `bytes_base64`/`bytes_hex` first.
+
 ### 2.4 Truthiness
 
 Used by `when`, `unless`, `loop`, `until`, `!`/`not`, `and`/`&&`,
 `or`/`||`, the ternary, `assert`, and `bool(x)`:
 
-- **False:** `nil`, `false`, `0`, `""`, `[]`, `%{}`, and an empty
+- **False:** `nil`, `false`, `0`, `""`, `bytes""`, `[]`, `%{}`, and an empty
   set `#{}`.
 - **True:** everything else — including `nan`, any range, and any
   function.
@@ -204,8 +233,8 @@ Used by `when`, `unless`, `loop`, `until`, `!`/`not`, `and`/`&&`,
   `print == print` is true.
 - Equality never crosses kinds: `1 == true`, `nil == false`, and
   `"" == false` are all false. `nan != nan`.
-- Ordering `< <= > >=` is defined for number–number and string–string
-  only; anything else throws. Comparisons do not chain:
+- Ordering `< <= > >=` is defined for number–number, string–string, and
+  bytes–bytes only; anything else throws. Comparisons do not chain:
   `1 < 2 < 3` parses left-associatively and then throws because `true < 3`
   compares bool with num.
 
@@ -692,6 +721,65 @@ conditions. Each condition must answer `true` or `false`.
   is a broken clause and blames whoever wrote it, with the underlying
   error named. Contract failures are ordinary catchable runtime errors
   reported at the call site.
+- **Static warnings in `vela check`.** Without running the program,
+  `vela check` warns (exit code unchanged) when constant folding or
+  interval/range reasoning *proves* a contract problem: a `needs`
+  clause that is always false or always true, contradictory `needs`
+  ranges (`x > 5, x < 3`), a return/expression body that cannot
+  satisfy `promises` given the `needs` ranges, or a call site whose
+  constant/range-known arguments provably break the callee's `needs`.
+  Anything not decidable that way is left to the runtime checks —
+  the static pass never guesses.
+
+#### Effects: `touches files, net`
+
+A function may declare which outside-world capabilities it uses, in
+the same position as contract clauses:
+
+```vela
+save_note(path, text) touches files ==> write_file(path, text);
+ask(url) touches net ==> Http.get(url);
+both(url, path) touches files, net needs url != "" ==> { ... };
+double(x) touches nothing ==> x * 2;
+```
+
+The only capabilities are **`files`** and **`net`**; `touches nothing`
+promises neither. The clause works on named functions, lambdas,
+record/impl/trait methods, trait signatures, and flows
+(`flow count() touches nothing { give 1; }`), and combines with
+`needs`/`promises` in any order. Unknown capabilities and
+`touches nothing` combined with a capability are parse errors.
+**No declaration means unchecked**, exactly as before this feature —
+declarations are opt-in promises, never required.
+
+A declaration is enforced twice:
+
+- **Statically, when the function is defined.** The body (including
+  parameter defaults and contract clauses) is walked and every name
+  that can be resolved is resolved: capability builtins by their
+  registered native name (so an alias `reader := read_file;` and std
+  wrappers such as `Net.connect` / `Http.get` count), namespace
+  members, local function values, and undeclared helper functions
+  recursively — transitively, where that is statically visible. A
+  body that visibly touches more than declared is refused at the
+  definition, before the function exists, with a plain error naming
+  the capability, the evidence (`read_file at line 4`), and the fix.
+- **At runtime, as a backstop.** Every declared frame around a call
+  must allow the capability a builtin actually uses, so what the
+  static walk cannot see — a function passed in as a parameter, a
+  helper defined later, a record method reached through `self` —
+  still cannot smuggle access into a `touches nothing` caller. The
+  declaration travels with tail calls, like `promises`.
+
+Capability mapping: file builtins (`read_file`, `write_file`,
+`list_dir`, `fs_*`, `sqlite_open`/`sqlite_exec`, `save_art`,
+`chdir`, `cwd`, `script_dir`, …) are `files`; `http_request`,
+`http_serve`, and the `net_*`/`ws_*` natives behind `std/net.vel`
+are `net`; `run`/`run_argv` are both (a command can do anything);
+an `import` inside a body is `files`. Terminal, clock, randomness,
+and environment are deliberately not tracked. A trait signature's
+`touches` caps its impls: an impl may declare less, never more, and
+an impl that declares nothing inherits the trait's promise.
 
 ### 6.7 Flows: lazy generators (`flow` / `give`)
 
@@ -1153,6 +1241,46 @@ import { head, tail } from "std/list.vel"; // selective; missing export throws
   **mutable** map (`L.head <- 5;` works). Importing the same module under
   two names gives two namespace maps that do not compare equal.
 
+### 9.1 `borrow`: calling native libraries (FFI)
+
+```vela
+borrow "m" as M {
+    sqrt(x: num): num;
+    pow(x: num, y: num): num;
+}
+borrow "c" as C {
+    strlen(s: str): int;
+}
+print(M.sqrt(144), M.pow(2, 10), C.strlen("hello"));
+```
+
+`borrow "name" as Name { signatures }` loads a native shared library
+(`"m"` finds `libm.so`/`libm.so.6`/`libm.dylib`; a name containing `/`,
+`.so`, or `.dylib` is used as a path) and binds `Name` to a namespace of
+callable functions, one per signature. Every parameter needs an explicit
+type; the return type defaults to `void`. At most 8 parameters.
+
+| Type | C meaning |
+|------|-----------|
+| `num` | `double` |
+| `int` | signed 64-bit integer (`int64_t` / `long` / `size_t` on 64-bit platforms) — **not** 32-bit C `int`; declaring a C-`int` function as `int` reads the full 64-bit register, so e.g. `strcmp` returning -1 would answer 4294967295. Such functions have no correct signature yet |
+| `str` | in: NUL-terminated `const char*` copy (a Vela string holding a NUL throws — declare `bytes`); out: `char*` copied up to its NUL |
+| `bytes` | in: `const unsigned char*` to the buffer plus a trailing NUL (pass `len(data)` as an `int` parameter when C needs the length); out: `unsigned char*` copied up to its NUL |
+| `void` | return only; the call answers `nil` |
+
+There is no pointer type in Vela: no address can be named, stored, or
+done arithmetic on, and a returned `str`/`bytes` is a copy — the C side
+keeps ownership and Vela never frees a borrowed pointer (a null return
+throws plainly). No variadic functions, structs by value, callbacks, or
+out-parameters. Arguments are checked against the signature before the
+call (wrong count/type throws naming the signature); named arguments
+work by parameter name. A missing library throws listing every name
+tried; a missing function throws naming it. The library stays loaded
+for the life of the process. A wrong signature is still the caller's
+fault, exactly as in C — `borrow` is explicit trust in a native
+library, so only borrow libraries and signatures checked against their
+headers. Not available in a Windows build (no `dlopen` there yet).
+
 ## 10. Errors
 
 ### 10.1 `throw` / `try` / `catch`
@@ -1256,12 +1384,16 @@ Full signatures are in §13.9.
 ./vela                      REPL
 ./vela file.vel [args...]   run a program; args() returns the args
 ./vela file.vel -- args     args after -- may start with '-'
-./vela check file.vel       parse + diagnostics, do not run
+./vela check file.vel       parse + match diagnostics + static contract
+                            warnings (§6.6), do not run
 ./vela check --checks file.vel  run the file, then its check blocks (§5.4)
 ./vela test [dir|file.vel]  run *_test.vel / test_*.vel files and .vel
                             files with top-level check blocks, checks on
 ./vela --tokens file.vel    dump line + lexeme per token
-./vela --version            (also -V) prints "Vela 1.4.0"
+./vela --vm file.vel        bytecode VM on (the default; §12.3)
+./vela --no-vm file.vel     tree-walk only (VELA_VM=0 does the same)
+./vela --vm-stats file.vel  print VM compile/fallback counts after running
+./vela --version            (also -V) prints "Vela 1.5.0"
 ./vela --help               (also -h)
 ```
 
@@ -1279,6 +1411,50 @@ unbalanced or a string is open, the trailing `;` is optional, and
 expression results are echoed when non-`nil`. Commands: `.help`, `.vars`
 (hides natives, constants, and `__` names), `.type <expr>`,
 `.load <file>`, `.clear`, and `exit`/`quit`.
+
+### 12.3 Execution engines: bytecode VM and tree-walker
+
+Programs run on a stack-machine bytecode VM by default. Dispatch is
+transparent and per function, plus the main program's top level: a
+function whose body compiles runs on the VM; a function the compiler
+does not handle falls back to the tree-walking interpreter for that
+whole function, with identical semantics, errors, and output.
+`--vm` selects the VM explicitly, `--no-vm` or `VELA_VM=0` selects
+pure tree-walking, and `--vm-stats` (or `VELA_VM_STATS=1`) prints how
+many functions compiled, compiled with tree-walk subtrees, or fell
+back. The debugger always tree-walks; the REPL tree-walks top-level
+lines but VM-compiles functions defined there; module top levels
+tree-walk while their functions VM-compile.
+
+The VM compiles the core language natively: literals, slot-indexed
+locals, arithmetic/comparison/logic (including `and`/`or`/`??`
+short-circuit), jumps for `when`/`unless`/ternary, calls including
+recursion and tail calls (through ternary and `??` branches too),
+closures with by-reference captured variables (upvalue cells),
+lists/maps/sets and spread, indexing and field access, assignment
+operators, `repeat`/`until` loops with `bail`/`skip`, `try`/`catch`,
+`throw`, `assert`, `must`, pipes, string interpolation, and ranges.
+Exotic sub-expressions — `match`, comprehensions, slices, `is`,
+`peek`, record construction, destructuring defaults, named/spread
+call arguments — compile to a tree-walk step for that subtree with
+the frame's locals materialized and synced back, so surrounding VM
+code keeps its speed. Slice assignment likewise runs as one
+tree-walk statement step with locals synced back. Statements with
+no VM form (`defer`, `give`, `check`, record/enum/trait/impl
+declarations, `import`, `draw`, `borrow`) make the enclosing
+function fall back; as direct statements at the main program's top
+level they run as tree-walk statements in the global scope, while
+an exotic statement nested inside a top-level block makes the whole
+top level fall back. A nested function that references a name its
+enclosing function declares later also falls back, because the
+tree-walker's captured-environment lookup cannot be reproduced with
+slots.
+
+Both engines share the same operator, field, index, type-check, and
+call machinery, and `audit-tests/vm_test.sh` differentially compares
+VM and tree-walk output over an examples subset, generated programs,
+and `audit-tests/vm_suite.vel`. There is no user-visible bytecode
+file format; compilation happens in memory on first call.
 
 ## 13. Built-in functions (199)
 
@@ -1299,7 +1475,7 @@ expectation.
 | `peek(value[, "label"])` | Debug print: writes `file:line: [label: ]expr = value` to stderr and **returns the value unchanged**, so it can sit inside an expression or a pipe (`total \|> peek`, `total \|> peek("sum")`). The value is evaluated once and returned as-is (not a copy); strings print quoted. A user's own `peek` (variable, function, or selective import such as `std/stack`'s) shadows the built-in and is called normally. A saved reference (`f := peek; f(x)`) prints without file/line/expr |
 | `say(...)` | Alias of `print`; no args prints an empty line |
 | `readline([prompt])` / `ask([prompt])` | Read a line from stdin; `nil` at EOF |
-| `len(x)` | Characters (string), elements (array/set/range), entries (map); throws otherwise |
+| `len(x)` | Characters (string), bytes (bytes), elements (array/set/range), entries (map); throws otherwise |
 | `type(x)` | Kind name (§2.1) |
 | `str(x)` | String form (§2.6) |
 | `num(x)` | Convert to number; throws on failure (§10.3) |
@@ -1322,7 +1498,8 @@ expectation.
 | Signature | Behaviour |
 |-----------|-----------|
 | `read_file(path)` | Whole file as a string |
-| `write_file(path, text)` | Write (replace) a file |
+| `read_bytes(path)` / `write_bytes(path, data)` | Whole file as bytes / write bytes exactly (§2.3) |
+| `write_file(path, text_or_bytes)` | Write (replace) a file |
 | `append_file(path, text)` | Append to a file |
 | `list_dir(path)` | Entry names, in unspecified order |
 | `file_exists(path)` | Bool |
@@ -1372,13 +1549,15 @@ All indexes/lengths are in characters (§2.3).
 | `re_find_all(pattern, text)` | All match strings |
 | `re_split(pattern, text)` | Pieces split on matches |
 | `re_replace(pattern, text, replacement)` | `$0`/`$&` whole match, `$1`..`$9` groups, `$$` literal |
-| `base64_encode(s)` / `base64_decode(s)` | Base64 both ways; decode throws naming the bad character |
-| `hex_encode(s)` | Lowercase hex of UTF-8 bytes |
+| `bytes(...)` / `from_text(s)` / `to_text(data)` | Bytes construction and explicit text conversion (§2.3) |
+| `bytes_hex(data)` / `bytes_from_hex(s)` / `bytes_base64(data)` / `bytes_from_base64(s)` | Hex/base64 for raw bytes, no UTF-8 rule |
+| `base64_encode(s_or_bytes)` / `base64_decode(s)` | Base64 both ways; decode throws naming the bad character and answers text (use `bytes_from_base64` for raw bytes) |
+| `hex_encode(s_or_bytes)` | Lowercase hex of the bytes |
 | `chr(n)` / `ord(s)` | Code point <-> one-character string (UTF-8) |
-| `sha256(s)` / `hmac_sha256(key, msg)` / `pbkdf2_sha256(pw, salt, rounds)` | Hex digests; PBKDF2 for password storage |
+| `sha256(s_or_bytes)` / `hmac_sha256(key, msg)` / `pbkdf2_sha256(pw, salt, rounds)` | Hex digests (text or bytes); PBKDF2 for password storage |
 | `random_bytes(n)` / `uuid()` | OS-random hex / version-4 UUID |
 | `run_argv(argv[, input[, timeout_ms]])` | Subprocess without a shell: `%{status, stdout, stderr, timed_out}` |
-| `http_request(method, url[, body[, headers[, timeout_ms]]])` | HTTP/HTTPS client (certificates verified via system OpenSSL): `%{status, headers, body}` |
+| `http_request(method, url[, body[, headers[, timeout_ms]]])` | HTTP/HTTPS client (certificates verified via system OpenSSL): `%{status, headers, body, body_bytes}`; body may be text or bytes |
 | `fs_stat(path)` / `make_dir(path[, parents])` / `rename_file(a, b)` / `copy_file(a, b)` | Filesystem depth; `fs_stat` is `nil` when missing |
 | `utc_offset_min()` / `is_terminal()` | Local UTC offset minutes; stdout is a terminal |
 
@@ -1549,11 +1728,14 @@ beside each group; signatures may change with the wrapper.
 | `sqlite_open sqlite_exec sqlite_close` | `std/sqlite.vel` `open`/`exec`/`query`/`close` |
 | `spawn_task run_tasks task_done task_result yield_task chan_send chan_recv chan_len` | `std/task.vel` |
 | `http_serve` | `std/web.vel` `site.serve` |
+| `net_lookup net_listen net_accept net_connect net_send net_recv net_ready net_close net_port net_peer net_udp_open net_udp_send net_udp_recv ws_connect ws_send ws_recv ws_close` | `std/net.vel` |
 | `profile_start profile_stop` | `--profile` flag |
 | `read_key term_size write_out` | `std/term.vel` |
 | `byte_len canonical_path fs_is_link fs_remove_tree` | `std/fs.vel` / `std/path.vel` helpers |
+| `archive_zip archive_list archive_read archive_extract gzip_bytes gunzip_bytes` | `std/archive.vel` |
+| `parallel_together` | `std/parallel.vel` |
 
-## 14. Standard library (71 modules, 703 public functions)
+## 14. Standard library (79 modules, 767 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`, or by
@@ -1593,7 +1775,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 703 exported names are exactly the public functions.
+leaked). The 767 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
@@ -1619,7 +1801,7 @@ leaked). The 703 exported names are exactly the public functions.
 | `std/chunk.vel` | `of slide` | `of` = consecutive pieces, `slide` = overlapping windows; neither mutates. A size that is not a positive whole number **throws** (it used to quietly give `[]`) |
 | `std/convert.vel` | `to_num to_str to_bool to_int` | `to_num`/`to_int` answer `nil` for no numeric meaning and never throw; `to_num(true)` is `1`, `to_num(false)` is `0`; `to_int` truncates toward zero and answers `nil` for inf/nan. `to_bool` accepts only recognized forms — `"true"/"1"/"yes"/"on"`, `"false"/"0"/"no"/"off"/""` (case/space-insensitive), bools, numbers (0 false, nan throws), `nil` false — and **throws** on anything else (`"maybe"`, `"2"`, `[]`) instead of calling it true |
 | `std/counter.vel` | `empty inc get_count total most_common` | Text-keyed counting map; `inc` mutates (amount may be fractional/negative). `most_common` is `[key, count]`, `nil` when empty, ties broken by sorted key order. Non-number stored values throw |
-| `std/encode.vel` | `to_hex from_hex to_json from_json to_base64 from_base64 escape_html unescape_html` | `from_hex` is the inverse of `to_hex` (UTF-8 bytes, two digits per byte); odd length, non-hex digits, and invalid UTF-8 throw with the position named. `to_json`/`from_json` are the `std/json` format under other names; validation failures throw messages naming the function |
+| `std/encode.vel` | `to_hex from_hex hex_to_bytes to_json from_json to_base64 from_base64 base64_to_bytes escape_html unescape_html` | `from_hex` is the inverse of `to_hex` (UTF-8 bytes, two digits per byte); odd length, non-hex digits, and invalid UTF-8 throw with the position named. `to_json`/`from_json` are the `std/json` format under other names; validation failures throw messages naming the function |
 | `std/env.vel` | `get set platform_name argv working_dir` | `get(name, fallback)` returns the fallback only when unset (set-to-`""` returns `""`); empty names and names containing `=` throw in both `get` and `set`. `set` stores `str(value)` for this process only; there is no unset |
 | `std/find.vel` | `index_of includes find_first find_first_or` | Exact typed equality (`1` does not match `"1"`); `index_of` shadows the built-in inside the module. `find_first` answers `nil` on no match; `find_first_or(xs, pred, fallback)` when `nil` could be a real match |
 | `std/fmt.vel` | `num_pad map_line bracket repeat_str` | `num_pad(-7, 5)` is `"-0007"` — sign-aware zero padding (other fills pad the sign as ordinary text). `repeat_str` throws on negative/fractional counts and builds by doubling. `map_line` rejects non-maps (a set no longer prints its internal markers) |
@@ -1661,6 +1843,8 @@ leaked). The 703 exported names are exactly the public functions.
 | `std/sqlite.vel` | `open exec query close` | Real SQLite via system libsqlite3; `?` parameters bind from an array |
 | `std/store.vel` | `open get put has delete keys all size flush close clear path` | Embedded key/value document store in one JSON file |
 | `std/task.vel` | `spawn run done result yield channel send recv pending` | Cooperative tasks + bounded channels; one task runs at a time |
+| `std/net.vel` | `lookup listen accept connect send send_line recv recv_line ready close port peer udp_open udp_send udp_recv websocket ws_send ws_send_binary ws_recv serve` | TCP client/server, UDP, DNS lookup, websocket client (`ws://`/`wss://`, certificate verified, fragments joined, pings answered); explicit millisecond timeouts, `nil` for clean close / nobody-there, throws on timeout |
+| `std/supervise.vel` | `child run watch` | Restart failing work with doubling backoff and `max_restarts`; `watch` runs children as tasks, `one_for_one` (default) or `one_for_all` |
 | `std/money.vel` | `of zero amount currency add sub times compare is_money is_zero round format` | Exact decimal money; mixing currencies throws |
 | `std/duration.vel` | `parse format add sub times compare seconds minutes hours days weeks total_seconds total_minutes total_hours` | Durations like `1h30m` |
 | `std/validate.vel` | `email phone url card` | Shape checks returning `%{ok, reason}` (not proof of existence) |
@@ -1669,6 +1853,12 @@ leaked). The 703 exported names are exactly the public functions.
 | `std/diff.vel` | `lines show apply` | Line diff with checked apply |
 | `std/glob.vel` | `matches find` | `*`/`?`/`**` pattern matching and file search |
 | `std/unicode.vel` | `graphemes count width normalize reverse` | Grapheme clusters (common cases), terminal width, Latin normalize |
+| `std/archive.vel` | `create create_bytes list list_bytes read_entry extract gzip gunzip gzip_file gunzip_file` | ZIP create/list/read/extract + gzip; traversal-safe (absolute/`..`/backslash/duplicate/link entries refused whole, no write-through-symlink, decode-before-write, no overwrite by default); reads deflate ZIPs/gzip from other tools, writes deterministic stored ZIP/gzip; ≤10000 entries, ≤512 MiB expanded, no zip64/encryption |
+| `std/frame.vel` | `from_rows from_columns columns shape rows column head tail select drop rename filter sort_by add_column describe group_count group_sum inner_join to_csv` | Dataframe as `%{columns, data}`; validated shape, nothing mutates, nil = missing (describe skips, sort nils last, join nil never matches) |
+| `std/chart.vel` | `bar line scatter pie histogram save` | Standalone SVG text; labels/titles XML-escaped, negative values with zero baseline, options title/width/height/color (unknown options throw) |
+| `std/yaml.vel` | `parse stringify` | YAML subset: nested maps/lists, list-of-maps, flow values, quoted/plain scalars, comments; duplicate keys throw; anchors/tags/block scalars/multi-doc throw naming the line; round-trips |
+| `std/toml.vel` | `parse stringify` | TOML subset: tables, arrays of tables, dotted/quoted keys, strings/ints (0x/0o/0b)/floats/bools/arrays/inline tables, dates kept as text; duplicates/redefined tables throw; multi-line strings throw; round-trips (nil throws) |
+| `std/parallel.vel` | `together map` | Jobs in forked isolated worker processes (1–32 workers, optional per-job timeout); results and captured stdout in input order, lowest-index failure thrown; only plain data crosses back |
 
 **The exact-width padding rule** (shared by `text.pad_left`/
 `text.pad_right`, `str.pad`/`str.pad_end`, and `fmt.num_pad`): a fill
@@ -1716,6 +1906,20 @@ character and truncate fractional widths, §13.4.)
   sources are refused, archive downloads are https-only and their
   SHA-256 is recorded in `vela.lock`, and a `./registry` folder in
   the project is never picked up automatically.
+  `vela pkg publish [registry-dir]` packs the project's
+  `.vel`/`.toml`/`.md`/`.txt`/`LICENSE` files (never `packages/`,
+  `.git`, or symlinks) into a deterministic
+  `artifacts/<name>-<version>.zip`, appends
+  `name version artifact deps sha256:...` to `index.txt`, and
+  refuses to replace a published name+version with different bytes
+  (identical republish is a no-op). Installing such an artifact
+  verifies the recorded hash and extracts with the traversal-safe
+  archive reader. `vela pkg audit [registry-dir]` re-checks index
+  names/versions/duplicates, artifact hashes, zip safety, the
+  `vela.toml` inside each zip, and this project's `vela.lock`
+  against `packages/`; any problem exits 1. This local folder is
+  the whole registry protocol — a hosted registry would serve the
+  same index and artifacts; none exists yet and none is faked.
 
 
 ## 14A. Expansion wave 1 (comprehensions, defaults, literals, everyday std)
@@ -1755,7 +1959,7 @@ binary numbers (underscores may separate digits: `0xFF_FF`,
 `std/money.vel` beside the program, in the working directory, or
 beside the executable. Path imports keep working unchanged.
 
-**Everyday std modules** (71 modules, 703 public functions):
+**Everyday std modules** (79 modules, 767 public functions):
 `money` (exact decimal amount + currency; mixing currencies
 throws, plain fractional amounts are refused), `duration`
 (`parse("1h30m")`, arithmetic, `format`), `validate`
@@ -1791,6 +1995,11 @@ the broken behaviour.
 | Memory | No language-level limit; `mem_usage()` reports RSS |
 | Platform | `platform()` is compile-time; `run()` needs a POSIX shell; paths use `/` |
 | Determinism | Map/set iteration and printing order is sorted internal key order; `list_dir` order is unspecified |
+| Bytes | Immutable raw byte sequence (§2.3); no JSON form; index assignment throws |
+| Networking | `std/net.vel` sockets are blocking with explicit millisecond timeouts (0 = wait forever, except `ready` where 0 peeks); one `recv` is one stream chunk, not a message (`recv_line` for line protocols); websocket messages are capped at 16 MB; `wss://` needs system OpenSSL and verifies chain + hostname; a blocked task blocks cooperative siblings, so poll with `ready` when juggling sockets |
+| Effects | `touches` tracks only `files` and `net`; undeclared functions are unchecked; the static check sees what is resolvable at definition time and the runtime backstop refuses the rest when it actually runs (§6.6) |
+| Supervision | `std/supervise.vel` counts restarts over the whole run (no time window) and cannot interrupt a hung worker — give network work its own timeouts |
+| Borrow (FFI) | Explicit signatures only, at most 8 parameters, types `num`/`int`(64-bit)/`str`/`bytes`/`void`; no pointers, variadics, structs, callbacks, or out-parameters; C-`int` (32-bit) functions have no correct signature yet; Windows build has no `borrow` (§9.1) |
 
 Known defects in the current implementation:
 

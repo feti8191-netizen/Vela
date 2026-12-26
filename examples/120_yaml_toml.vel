@@ -1,0 +1,17 @@
+// YAML and TOML subsets: parse config text into maps, change a
+// value, write it back. Both round-trip: parse(stringify(v)) == v.
+import "std/yaml.vel" as Yaml;
+import "std/toml.vel" as Toml;
+
+cfg := Yaml.parse("server:\n  host: example.com\n  ports: [80, 443]\n" +
+                  "users:\n  - name: Ada\n  - name: Bo\n");
+print(cfg.server.host, cfg.server.ports, cfg.users[1].name);
+cfg.server.host <- "example.org";
+print(Yaml.stringify(cfg));
+
+pkg := Toml.parse("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n" +
+                  "[deps]\nlist = [\"a\", \"b\"]\n");
+print(pkg.package.name, pkg.deps.list);
+print(Toml.stringify(pkg));
+print("round trips:", Yaml.parse(Yaml.stringify(cfg)) == cfg,
+      Toml.parse(Toml.stringify(pkg)) == pkg);

@@ -1,0 +1,542 @@
+// std/frame — a small dataframe: named columns of equal length.
+//
+// Import:  import "std/frame.vel" as Frame;
+//     people := Frame.from_rows([
+//         %{name: "Ada", team: "core", age: 36},
+//         %{name: "Bo",  team: "core", age: 4},
+//         %{name: "Cy",  team: "edge", age: 28}]);
+//     print(Frame.shape(people));                 // [3, 3]
+//     adults := Frame.filter(people, r ==> r.age >= 18);
+//     print(Frame.group_sum(people, "team", "age"));
+//     print(Frame.to_csv(adults));
+//
+// Shape: a frame is a plain map %{columns: [...names...],
+// data: %{name: [...values...]}}. Every operation validates that
+// shape (columns unique text, every column the same length) and
+// throws naming the problem instead of guessing. Nothing mutates
+// its input; results are new frames whose column lists are copies
+// (the values inside are shared, as everywhere in Vela).
+// Missing values are nil: describe() skips nils, group keys may be
+// nil, and sort_by puts nils last in both directions.
+
+_frame_check(name, df) ==> {
+    when not (df is map) or not has(df, "columns") or not has(df, "data") {
+        throw name + ": expected a frame from Frame.from_rows/from_columns, got " + type(df);
+    }
+    when not (df.columns is arr) or not (df.data is map) {
+        throw name + ": frame is malformed (columns must be a list, data a map)";
+    }
+    _frame_seen <- %{};
+    _frame_len <- -1;
+    repeat _frame_col in df.columns {
+        when not (_frame_col is str) {
+            throw name + ": column names must be text, got " + str(_frame_col);
+        }
+        when has(_frame_seen, _frame_col) {
+            throw name + ": duplicate column '" + _frame_col + "'";
+        }
+        _frame_seen[_frame_col] <- true;
+        when not has(df.data, _frame_col) or not (df.data[_frame_col] is arr) {
+            throw name + ": column '" + _frame_col + "' has no value list";
+        }
+        when _frame_len == -1 { _frame_len <- len(df.data[_frame_col]); }
+        else when len(df.data[_frame_col]) != _frame_len {
+            throw name + ": column '" + _frame_col + "' has " +
+                  str(len(df.data[_frame_col])) + " values but earlier columns have " +
+                  str(_frame_len);
+        }
+    }
+    -> true;
+};
+
+_frame_make(cols, data) ==> %{columns: cols, data: data};
+
+_frame_copy_list(xs) ==> {
+    _frame_out <- [];
+    repeat _frame_x in xs { push(_frame_out, _frame_x); }
+    -> _frame_out;
+};
+
+_frame_need_col(name, df, col) ==> {
+    when not (col is str) or not has(df.data, col) {
+        throw name + ": no column '" + str(col) + "' (columns are " +
+              join(df.columns, ", ") + ")";
+    }
+    -> true;
+};
+
+_frame_nrows(df) ==> {
+    when len(df.columns) == 0 { -> 0; }
+    -> len(df.data[df.columns[0]]);
+};
+
+// from_rows(rows) -> frame. rows is a list of maps; columns are the
+// sorted union of keys, missing keys become nil.
+from_rows(rows) ==> {
+    when not (rows is arr) {
+        throw "frame.from_rows: rows must be a list of maps, got " + type(rows);
+    }
+    _frame_cols <- [];
+    _frame_seen <- %{};
+    repeat _frame_row in rows {
+        when not (_frame_row is map) {
+            throw "frame.from_rows: every row must be a map, got " + type(_frame_row);
+        }
+        repeat _frame_key in keys(_frame_row) {
+            when not has(_frame_seen, _frame_key) {
+                _frame_seen[_frame_key] <- true;
+                push(_frame_cols, _frame_key);
+            }
+        }
+    }
+    _frame_data <- %{};
+    repeat _frame_col in _frame_cols {
+        _frame_values <- [];
+        repeat _frame_row in rows {
+            when has(_frame_row, _frame_col) { push(_frame_values, _frame_row[_frame_col]); }
+            else { push(_frame_values, nil); }
+        }
+        _frame_data[_frame_col] <- _frame_values;
+    }
+    -> _frame_make(_frame_cols, _frame_data);
+};
+
+// from_columns(data) -> frame from %{name: [values...]}.
+// Column order is sorted by name (maps have no order to keep).
+from_columns(data) ==> {
+    when not (data is map) {
+        throw "frame.from_columns: data must be a map of name -> list, got " + type(data);
+    }
+    _frame_cols := sorted(keys(data));
+    _frame_data <- %{};
+    repeat _frame_col in _frame_cols {
+        when not (data[_frame_col] is arr) {
+            throw "frame.from_columns: column '" + _frame_col + "' must be a list, got " + type(data[_frame_col]);
+        }
+        _frame_data[_frame_col] <- _frame_copy_list(data[_frame_col]);
+    }
+    _frame_df := _frame_make(_frame_cols, _frame_data);
+    _frame_check("frame.from_columns", _frame_df);
+    -> _frame_df;
+};
+
+// columns(df) -> [names]; shape(df) -> [rows, columns]
+columns(df) ==> {
+    _frame_check("frame.columns", df);
+    -> _frame_copy_list(df.columns);
+};
+shape(df) ==> {
+    _frame_check("frame.shape", df);
+    -> [_frame_nrows(df), len(df.columns)];
+};
+
+// rows(df) -> list of row maps (fresh maps, values shared)
+rows(df) ==> {
+    _frame_check("frame.rows", df);
+    _frame_out <- [];
+    _frame_i <- 0;
+    until _frame_i >= _frame_nrows(df) {
+        _frame_row <- %{};
+        repeat _frame_col in df.columns {
+            _frame_row[_frame_col] <- df.data[_frame_col][_frame_i];
+        }
+        push(_frame_out, _frame_row);
+        _frame_i <- _frame_i + 1;
+    }
+    -> _frame_out;
+};
+
+// column(df, name) -> copy of that column's values
+column(df, name) ==> {
+    _frame_check("frame.column", df);
+    _frame_need_col("frame.column", df, name);
+    -> _frame_copy_list(df.data[name]);
+};
+
+_frame_slice(df, start, count) ==> {
+    _frame_data <- %{};
+    repeat _frame_col in df.columns {
+        _frame_values <- [];
+        _frame_i <- start;
+        until _frame_i >= start + count {
+            push(_frame_values, df.data[_frame_col][_frame_i]);
+            _frame_i <- _frame_i + 1;
+        }
+        _frame_data[_frame_col] <- _frame_values;
+    }
+    -> _frame_make(_frame_copy_list(df.columns), _frame_data);
+};
+
+_frame_count(name, n, total) ==> {
+    when not (n is num) or n != floor(n) or n < 0 {
+        throw name + ": count must be a whole number >= 0, got " + str(n);
+    }
+    when n > total { -> total; }
+    -> n;
+};
+
+// head(df, n := 5) / tail(df, n := 5) -> first/last n rows
+head(df, n := 5) ==> {
+    _frame_check("frame.head", df);
+    -> _frame_slice(df, 0, _frame_count("frame.head", n, _frame_nrows(df)));
+};
+tail(df, n := 5) ==> {
+    _frame_check("frame.tail", df);
+    _frame_total := _frame_nrows(df);
+    _frame_take := _frame_count("frame.tail", n, _frame_total);
+    -> _frame_slice(df, _frame_total - _frame_take, _frame_take);
+};
+
+// select(df, cols) -> frame with only cols, in the order given
+select(df, cols) ==> {
+    _frame_check("frame.select", df);
+    when not (cols is arr) {
+        throw "frame.select: cols must be a list of column names";
+    }
+    _frame_data <- %{};
+    repeat _frame_col in cols {
+        _frame_need_col("frame.select", df, _frame_col);
+        when has(_frame_data, _frame_col) {
+            throw "frame.select: column '" + _frame_col + "' selected twice";
+        }
+        _frame_data[_frame_col] <- _frame_copy_list(df.data[_frame_col]);
+    }
+    -> _frame_make(_frame_copy_list(cols), _frame_data);
+};
+
+// drop(df, cols) -> frame without cols
+drop(df, cols) ==> {
+    _frame_check("frame.drop", df);
+    when not (cols is arr) {
+        throw "frame.drop: cols must be a list of column names";
+    }
+    _frame_gone <- %{};
+    repeat _frame_col in cols {
+        _frame_need_col("frame.drop", df, _frame_col);
+        _frame_gone[_frame_col] <- true;
+    }
+    _frame_keep <- [];
+    repeat _frame_col in df.columns {
+        when not has(_frame_gone, _frame_col) { push(_frame_keep, _frame_col); }
+    }
+    -> select(df, _frame_keep);
+};
+
+// rename(df, changes) -> frame with columns renamed per %{old: new}
+rename(df, changes) ==> {
+    _frame_check("frame.rename", df);
+    when not (changes is map) {
+        throw "frame.rename: changes must be a map of old -> new name";
+    }
+    repeat _frame_old in keys(changes) {
+        _frame_need_col("frame.rename", df, _frame_old);
+        when not (changes[_frame_old] is str) or changes[_frame_old] == "" {
+            throw "frame.rename: new name for '" + _frame_old + "' must be non-empty text";
+        }
+    }
+    _frame_cols <- [];
+    _frame_data <- %{};
+    repeat _frame_col in df.columns {
+        _frame_new <- _frame_col;
+        when has(changes, _frame_col) { _frame_new <- changes[_frame_col]; }
+        when has(_frame_data, _frame_new) {
+            throw "frame.rename: two columns would both be named '" + _frame_new + "'";
+        }
+        push(_frame_cols, _frame_new);
+        _frame_data[_frame_new] <- _frame_copy_list(df.data[_frame_col]);
+    }
+    -> _frame_make(_frame_cols, _frame_data);
+};
+
+// filter(df, pred) -> rows where pred(row map) is truthy
+filter(df, pred) ==> {
+    _frame_check("frame.filter", df);
+    when not (pred is fn) {
+        throw "frame.filter: pred must be a function of one row, got " + type(pred);
+    }
+    _frame_kept <- [];
+    repeat _frame_row in rows(df) {
+        when pred(_frame_row) { push(_frame_kept, _frame_row); }
+    }
+    _frame_out <- from_rows(_frame_kept);
+    // Keep the original columns even when no row survives.
+    when len(_frame_kept) == 0 { -> _frame_slice(df, 0, 0); }
+    -> select(_frame_out, df.columns);
+};
+
+// sort_by(df, col, descending := false) -> sorted frame (stable;
+// nils last either way; values must be mutually comparable)
+sort_by(df, col, descending := false) ==> {
+    _frame_check("frame.sort_by", df);
+    _frame_need_col("frame.sort_by", df, col);
+    when not (descending is bool) {
+        throw "frame.sort_by: descending must be true or false";
+    }
+    _frame_keys := df.data[col];
+    _frame_left <- [];
+    _frame_i <- 0;
+    until _frame_i >= _frame_nrows(df) {
+        push(_frame_left, _frame_i);
+        _frame_i <- _frame_i + 1;
+    }
+    // Stable selection: each pass takes the first index holding the
+    // extreme remaining key, so equal keys keep their row order.
+    _frame_idx <- [];
+    until len(_frame_left) == 0 {
+        _frame_best <- 0;
+        _frame_j <- 1;
+        until _frame_j >= len(_frame_left) {
+            _frame_cand := _frame_keys[_frame_left[_frame_j]];
+            _frame_champ := _frame_keys[_frame_left[_frame_best]];
+            _frame_take <- false;
+            when _frame_champ == nil and _frame_cand != nil { _frame_take <- true; }
+            else when _frame_champ != nil and _frame_cand != nil {
+                when descending and _frame_cand > _frame_champ { _frame_take <- true; }
+                when not descending and _frame_cand < _frame_champ { _frame_take <- true; }
+            }
+            when _frame_take { _frame_best <- _frame_j; }
+            _frame_j <- _frame_j + 1;
+        }
+        push(_frame_idx, _frame_left[_frame_best]);
+        _frame_rest <- [];
+        _frame_j <- 0;
+        until _frame_j >= len(_frame_left) {
+            when _frame_j != _frame_best { push(_frame_rest, _frame_left[_frame_j]); }
+            _frame_j <- _frame_j + 1;
+        }
+        _frame_left <- _frame_rest;
+    }
+    _frame_data <- %{};
+    repeat _frame_col in df.columns {
+        _frame_values <- [];
+        repeat _frame_at in _frame_idx {
+            push(_frame_values, df.data[_frame_col][_frame_at]);
+        }
+        _frame_data[_frame_col] <- _frame_values;
+    }
+    -> _frame_make(_frame_copy_list(df.columns), _frame_data);
+};
+
+// add_column(df, name, values_or_fn) -> frame with a new last column.
+// A function is called with each row map; a list must match row count.
+add_column(df, name, values_or_fn) ==> {
+    _frame_check("frame.add_column", df);
+    when not (name is str) or name == "" {
+        throw "frame.add_column: name must be non-empty text";
+    }
+    when has(df.data, name) {
+        throw "frame.add_column: column '" + name + "' already exists";
+    }
+    _frame_values <- [];
+    when values_or_fn is fn {
+        repeat _frame_row in rows(df) { push(_frame_values, values_or_fn(_frame_row)); }
+    } else when values_or_fn is arr {
+        when len(values_or_fn) != _frame_nrows(df) {
+            throw "frame.add_column: got " + str(len(values_or_fn)) +
+                  " values for " + str(_frame_nrows(df)) + " rows";
+        }
+        _frame_values <- _frame_copy_list(values_or_fn);
+    } else {
+        throw "frame.add_column: values must be a list or a function of one row, got " + type(values_or_fn);
+    }
+    _frame_cols <- _frame_copy_list(df.columns);
+    push(_frame_cols, name);
+    _frame_data <- %{};
+    repeat _frame_col in df.columns {
+        _frame_data[_frame_col] <- _frame_copy_list(df.data[_frame_col]);
+    }
+    _frame_data[name] <- _frame_values;
+    -> _frame_make(_frame_cols, _frame_data);
+};
+
+// describe(df) -> %{col: %{count, missing, mean, min, max}} for
+// numeric columns; non-numeric columns get count/missing only.
+// Nils are missing; a non-nil non-number makes the column non-numeric.
+describe(df) ==> {
+    _frame_check("frame.describe", df);
+    _frame_out <- %{};
+    repeat _frame_col in df.columns {
+        _frame_ncount <- 0;
+        _frame_missing <- 0;
+        _frame_sum <- 0;
+        _frame_min <- nil;
+        _frame_max <- nil;
+        _frame_numeric <- true;
+        repeat _frame_v in df.data[_frame_col] {
+            when _frame_v == nil { _frame_missing <- _frame_missing + 1; }
+            else {
+                _frame_ncount <- _frame_ncount + 1;
+                when _frame_v is num and _frame_v == _frame_v {
+                    _frame_sum <- _frame_sum + _frame_v;
+                    when _frame_min == nil or _frame_v < _frame_min { _frame_min <- _frame_v; }
+                    when _frame_max == nil or _frame_v > _frame_max { _frame_max <- _frame_v; }
+                } else { _frame_numeric <- false; }
+            }
+        }
+        _frame_stat <- %{count: _frame_ncount, missing: _frame_missing};
+        when _frame_numeric and _frame_ncount > 0 {
+            _frame_stat["mean"] <- _frame_sum / _frame_ncount;
+            _frame_stat["min"] <- _frame_min;
+            _frame_stat["max"] <- _frame_max;
+        }
+        _frame_out[_frame_col] <- _frame_stat;
+    }
+    -> _frame_out;
+};
+
+_frame_group_key(v) ==> {
+    when v == nil { -> "nil:"; }
+    when v is bool { -> "bool:" + str(v); }
+    when v is num { -> "num:" + str(v); }
+    when v is str { -> "str:" + v; }
+    throw "frame: group keys must be text, number, bool or nil, got " + type(v);
+};
+
+// group_count(df, col) -> frame [col, count], first-seen group order
+group_count(df, col) ==> {
+    _frame_check("frame.group_count", df);
+    _frame_need_col("frame.group_count", df, col);
+    _frame_order <- [];
+    _frame_counts <- %{};
+    _frame_values <- %{};
+    repeat _frame_v in df.data[col] {
+        _frame_k := _frame_group_key(_frame_v);
+        when not has(_frame_counts, _frame_k) {
+            _frame_counts[_frame_k] <- 0;
+            _frame_values[_frame_k] <- _frame_v;
+            push(_frame_order, _frame_k);
+        }
+        _frame_counts[_frame_k] <- _frame_counts[_frame_k] + 1;
+    }
+    _frame_keys <- [];
+    _frame_ns <- [];
+    repeat _frame_k in _frame_order {
+        push(_frame_keys, _frame_values[_frame_k]);
+        push(_frame_ns, _frame_counts[_frame_k]);
+    }
+    _frame_data <- %{};
+    _frame_data[col] <- _frame_keys;
+    _frame_data["count"] <- _frame_ns;
+    -> _frame_make([col, "count"], _frame_data);
+};
+
+// group_sum(df, col, value_col) -> frame [col, sum]; nil values are
+// skipped, non-numeric non-nil values throw.
+group_sum(df, col, value_col) ==> {
+    _frame_check("frame.group_sum", df);
+    _frame_need_col("frame.group_sum", df, col);
+    _frame_need_col("frame.group_sum", df, value_col);
+    _frame_order <- [];
+    _frame_sums <- %{};
+    _frame_values <- %{};
+    _frame_i <- 0;
+    until _frame_i >= _frame_nrows(df) {
+        _frame_k := _frame_group_key(df.data[col][_frame_i]);
+        when not has(_frame_sums, _frame_k) {
+            _frame_sums[_frame_k] <- 0;
+            _frame_values[_frame_k] <- df.data[col][_frame_i];
+            push(_frame_order, _frame_k);
+        }
+        _frame_v := df.data[value_col][_frame_i];
+        when _frame_v != nil {
+            when not (_frame_v is num) {
+                throw "frame.group_sum: '" + value_col + "' must be numeric, got " + str(_frame_v);
+            }
+            _frame_sums[_frame_k] <- _frame_sums[_frame_k] + _frame_v;
+        }
+        _frame_i <- _frame_i + 1;
+    }
+    _frame_keys <- [];
+    _frame_ns <- [];
+    repeat _frame_k in _frame_order {
+        push(_frame_keys, _frame_values[_frame_k]);
+        push(_frame_ns, _frame_sums[_frame_k]);
+    }
+    _frame_data <- %{};
+    _frame_data[col] <- _frame_keys;
+    _frame_data["sum"] <- _frame_ns;
+    -> _frame_make([col, "sum"], _frame_data);
+};
+
+// inner_join(left, right, col) -> rows whose col matches on both
+// sides. Right columns (except the key) must not clash with left
+// names; nil keys never match.
+inner_join(left, right, col) ==> {
+    _frame_check("frame.inner_join", left);
+    _frame_check("frame.inner_join", right);
+    _frame_need_col("frame.inner_join", left, col);
+    _frame_need_col("frame.inner_join", right, col);
+    repeat _frame_col in right.columns {
+        when _frame_col != col and has(left.data, _frame_col) {
+            throw "frame.inner_join: column '" + _frame_col +
+                  "' exists on both sides — rename one first";
+        }
+    }
+    _frame_index <- %{};
+    _frame_i <- 0;
+    until _frame_i >= _frame_nrows(right) {
+        _frame_v := right.data[col][_frame_i];
+        when _frame_v != nil {
+            _frame_k := _frame_group_key(_frame_v);
+            when not has(_frame_index, _frame_k) { _frame_index[_frame_k] <- []; }
+            push(_frame_index[_frame_k], _frame_i);
+        }
+        _frame_i <- _frame_i + 1;
+    }
+    _frame_out_rows <- [];
+    repeat _frame_row in rows(left) {
+        when _frame_row[col] != nil {
+            _frame_k := _frame_group_key(_frame_row[col]);
+            when has(_frame_index, _frame_k) {
+                repeat _frame_at in _frame_index[_frame_k] {
+                    _frame_merged <- %{};
+                    repeat _frame_col in left.columns {
+                        _frame_merged[_frame_col] <- _frame_row[_frame_col];
+                    }
+                    repeat _frame_col in right.columns {
+                        when _frame_col != col {
+                            _frame_merged[_frame_col] <- right.data[_frame_col][_frame_at];
+                        }
+                    }
+                    push(_frame_out_rows, _frame_merged);
+                }
+            }
+        }
+    }
+    _frame_cols <- _frame_copy_list(left.columns);
+    repeat _frame_col in right.columns {
+        when _frame_col != col { push(_frame_cols, _frame_col); }
+    }
+    when len(_frame_out_rows) == 0 {
+        _frame_data <- %{};
+        repeat _frame_col in _frame_cols { _frame_data[_frame_col] <- []; }
+        -> _frame_make(_frame_cols, _frame_data);
+    }
+    -> select(from_rows(_frame_out_rows), _frame_cols);
+};
+
+// to_csv(df) -> CSV text with a header row; nil is empty, fields
+// containing commas/quotes/newlines are quoted ("" escapes a quote).
+to_csv(df) ==> {
+    _frame_check("frame.to_csv", df);
+    _frame_quote(v) ==> {
+        when v == nil { -> ""; }
+        _frame_s := str(v);
+        when contains(_frame_s, ",") or contains(_frame_s, "\"") or
+             contains(_frame_s, "\n") {
+            -> "\"" + replace(_frame_s, "\"", "\"\"") + "\"";
+        }
+        -> _frame_s;
+    };
+    _frame_lines <- [join([_frame_quote(_frame_c) repeat _frame_c in df.columns], ",")];
+    _frame_i <- 0;
+    until _frame_i >= _frame_nrows(df) {
+        _frame_parts <- [];
+        repeat _frame_col in df.columns {
+            push(_frame_parts, _frame_quote(df.data[_frame_col][_frame_i]));
+        }
+        push(_frame_lines, join(_frame_parts, ","));
+        _frame_i <- _frame_i + 1;
+    }
+    -> join(_frame_lines, "\n") + "\n";
+};

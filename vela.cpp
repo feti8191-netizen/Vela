@@ -34,6 +34,8 @@
 #include <deque>
 #include <sys/socket.h>
 #include <netdb.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -54,7 +56,7 @@
 #include <unordered_set>
 #include <vector>
 #include <utility>
-#if !defined(_WIN32) && !defined(VELA_NO_GPU)
+#ifndef _WIN32
 #include <dlfcn.h>
 #endif
 #include <vector>
@@ -147,6 +149,7 @@ struct Token {
     double num = 0.0;
     bool big = false; // 123n arbitrary-precision literal
     bool dec = false; // 12.30d exact decimal literal
+    bool bytes = false; // bytes"..." raw-byte literal
     std::string str;
     int line = 1;
 };
@@ -171,6 +174,7 @@ public:
 
             if (std::isdigit(static_cast<unsigned char>(c))) { out.push_back(number()); continue; }
             if (c == 'r' && src.compare(pos, 4, "raw\"") == 0) { out.push_back(rawString()); continue; }
+            if (c == 'b' && src.compare(pos, 6, "bytes\"") == 0) { out.push_back(bytesString()); continue; }
             if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') { out.push_back(identifier()); continue; }
             if (c == '"') { out.push_back(string()); continue; }
 
@@ -334,6 +338,59 @@ private:
         t.lexeme = t.str; t.line = l;
         pos++; // closing quote
         return t;
+    }
+
+    Token bytesString() {
+        // bytes"hi\x00\xff" — raw bytes, no interpolation. Escapes are
+        // the string escapes plus \xNN for any byte value; other
+        // characters contribute their UTF-8 bytes.
+        int l = line;
+        pos += 6; // bytes"
+        std::string out;
+        while (pos < src.size()) {
+            char c = src[pos++];
+            if (c == '"') {
+                Token t; t.type = Tok::String; t.bytes = true;
+                t.str = out; t.lexeme = out; t.line = l;
+                return t;
+            }
+            if (c == '\\') {
+                if (pos >= src.size()) break;
+                char e = src[pos++];
+                switch (e) {
+                    case 'n':  out += '\n'; break;
+                    case 't':  out += '\t'; break;
+                    case 'r':  out += '\r'; break;
+                    case 'b':  out += '\b'; break;
+                    case 'f':  out += '\f'; break;
+                    case '\\': out += '\\'; break;
+                    case '"':  out += '"';  break;
+                    case '0':  out += '\0'; break;
+                    case 'x': {
+                        auto hex1 = [&]() -> int {
+                            if (pos >= src.size()) return -1;
+                            char h = src[pos++];
+                            if (h >= '0' && h <= '9') return h - '0';
+                            if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+                            if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+                            return -1;
+                        };
+                        int hi = hex1(), lo = hex1();
+                        if (hi < 0 || lo < 0)
+                            throw ParseError(l, "bad \\x escape in bytes literal — write \\x followed by 2 hex digits, e.g. bytes\"\\xff\"");
+                        out += static_cast<char>(hi * 16 + lo);
+                        break;
+                    }
+                    default:
+                        throw ParseError(l, std::string("unknown escape '\\") + e +
+                            "' in bytes literal — valid escapes are \\n \\t \\r \\b \\f \\\\ \\\" \\0 and \\xNN");
+                }
+            } else {
+                if (c == '\n') line++;
+                out += c;
+            }
+        }
+        throw ParseError(l, "unterminated bytes literal — example: bytes\"hi\"");
     }
 
     Token number() {
@@ -1055,7 +1112,7 @@ static DecVal decDiv(const DecVal& a, const DecVal& b, bool& ok) {
 }
 
 struct Value {
-    enum class Kind { Nil, Num, Str, Bool, Arr, Map, Range, Func, Native, Tensor, Big, Dec, Flow };
+    enum class Kind { Nil, Num, Str, Bytes, Bool, Arr, Map, Range, Func, Native, Tensor, Big, Dec, Flow };
 
     Kind kind = Kind::Nil;
     double n = 0.0;
@@ -1144,6 +1201,7 @@ public:
     static Value Nil();
     static Value Num(double v);
     static Value Str(std::string v);
+    static Value Bytes(std::string v); // raw bytes in s, may hold NULs
     static Value Bool(bool v);
     static Value Arr(std::shared_ptr<std::vector<Value>> v);
     static Value Map(std::shared_ptr<std::map<std::string, Value>> v);
@@ -1162,6 +1220,7 @@ public:
 Value Value::Nil() { return Value(); }
 Value Value::Num(double v) { Value x; x.kind = Kind::Num; x.n = v; return x; }
 Value Value::Str(std::string v) { Value x; x.kind = Kind::Str; x.s = std::move(v); return x; }
+Value Value::Bytes(std::string v) { Value x; x.kind = Kind::Bytes; x.s = std::move(v); return x; }
 Value Value::Bool(bool v) { Value x; x.kind = Kind::Bool; x.b = v; return x; }
 Value Value::Arr(std::shared_ptr<std::vector<Value>> v) {
     Value x; x.kind = Kind::Arr; new (&x.arr) auto(std::move(v)); return x;
@@ -1223,6 +1282,11 @@ static std::string tensorToString(const TensorData& t);
 
 struct NativeFunction {
     std::function<Value(std::vector<Value>&)> fn;
+    // Registered builtin name ("read_file", "net_connect", ...), set
+    // by Interpreter's def(). The touches checker maps it to a
+    // capability even when the builtin is reached through an alias
+    // variable or a std wrapper, never by guessing from the call site.
+    std::string nativeName;
     // When set (enum variant constructors), named arguments bind by
     // these names instead of being silently treated as positional.
     std::vector<std::string> paramNames;
@@ -1292,6 +1356,10 @@ struct TraitMethodSig {
     // Default body (`greet() ==> "hi"` in the trait): an impl that omits
     // the method inherits this function (params include implicit self).
     std::shared_ptr<Function> defaultFn;
+    // `touches files, net` on a trait method caps what an impl may
+    // touch; an impl that declares nothing inherits this declaration.
+    bool touchesDeclared = false;
+    int touchesMask = 0; // 1 = files, 2 = net
     int line = 1;
 };
 
@@ -1845,6 +1913,8 @@ struct LambdaExpr : Expr {
     std::string returnType;
     std::vector<ContractClause> needs;
     std::vector<ContractClause> promises;
+    bool touchesDeclared = false;
+    int touchesMask = 0; // 1 = files, 2 = net
     LambdaExpr(std::vector<Param> p,
                std::shared_ptr<BlockStmt> b, std::string rt, int l)
         : params(std::move(p)), body(std::move(b)), returnType(std::move(rt)) { line = l; }
@@ -1947,6 +2017,8 @@ struct FuncDeclStmt : Stmt {
     std::string returnType;
     std::vector<ContractClause> needs;
     std::vector<ContractClause> promises;
+    bool touchesDeclared = false;
+    int touchesMask = 0; // 1 = files, 2 = net
     std::shared_ptr<BlockStmt> body;
     FuncDeclStmt(std::string n, std::vector<Param> p,
                  std::string rt, std::shared_ptr<BlockStmt> b, int l)
@@ -2073,6 +2145,27 @@ struct ImportStmt : Stmt {
     Value exec(const EnvPtr& env, Interpreter& I) override;
 };
 
+// borrow "m" as M { sqrt(x: num): num; } — FFI: call functions in a
+// native shared library through explicit signatures only. Types are
+// num (C double), int (C int64/long/size_t), str (NUL-terminated
+// char*), bytes (unsigned char* buffer) and void (return only).
+// There is no pointer type in Vela: no address can be named, stored,
+// or done arithmetic on — a signature is the whole contract.
+struct FfiSig {
+    std::string name;
+    std::vector<std::pair<std::string, std::string>> params; // name, type
+    std::string returnType = "void";
+    int line = 1;
+};
+struct BorrowStmt : Stmt {
+    std::string library;
+    std::string asName;
+    std::vector<FfiSig> sigs;
+    BorrowStmt(std::string lib, std::string as, std::vector<FfiSig> s, int l)
+        : library(std::move(lib)), asName(std::move(as)), sigs(std::move(s)) { line = l; }
+    Value exec(const EnvPtr& env, Interpreter& I) override;
+};
+
 struct RecordConstructExpr : Expr {
     std::string typeName;
     std::string qualifier; // namespace for new T.Point{...}, empty if plain
@@ -2086,6 +2179,16 @@ struct RecordConstructExpr : Expr {
 // ---------------------------------------------------------------------------
 // Function object
 // ---------------------------------------------------------------------------
+// A captured variable cell for the bytecode VM: closures share the
+// cell, so a write through one name is seen through the other,
+// exactly like a shared Env entry in the tree-walker. `active` is
+// false for a dynamic (<- with no local yet) binding that turned out
+// to assign an outer/global name instead of creating a local.
+struct VmCell {
+    Value v;
+    bool active = true;
+};
+
 struct Function {
     std::string name;
     std::string sourceFile; // module file it was declared in, if any
@@ -2099,11 +2202,26 @@ struct Function {
     // function and may use `answer` for the value it returns.
     std::vector<ContractClause> needs;
     std::vector<ContractClause> promises;
+    // Effects: `touches files, net` / `touches nothing` written
+    // between the parameters and ==>. Undeclared = unchecked (old
+    // code keeps working); declared = the body is checked
+    // transitively where that is statically visible, and a runtime
+    // backstop refuses a capability the declaration did not name.
+    bool touchesDeclared = false;
+    int touchesMask = 0; // 1 = files, 2 = net
+    int touchesLine = 1;
     // A flow function: calling it answers a lazy flow value instead of
     // running the body; the body runs one `give` at a time as the
     // consumer pulls. returnType (when written) checks every given
     // value; promises are rejected at parse time (no single answer).
     bool isFlow = false;
+    // Bytecode VM cache: 0 = not tried, 1 = compiled (vmChunk),
+    // 2 = not compilable, always tree-walk. vmUpvalues are the
+    // captured cells for a VM-created closure (empty otherwise).
+    int vmState = 0;
+    bool vmSimple = false; // fast-call eligible shape (see vmFnSimple)
+    std::shared_ptr<void> vmChunk;
+    std::vector<std::shared_ptr<VmCell>> vmUpvalues;
 };
 
 // ---------------------------------------------------------------------------
@@ -2204,9 +2322,23 @@ static void gcRegisterEnvChain(const EnvPtr& env) {
     }
 }
 
+// Shared intermediate holders (a VmCell shared by several closures,
+// a RecordType shared by several envs) hold ONE reference to their
+// value no matter how many registered objects point at the holder.
+// Counting an edge per holder-pointer would overcount internal
+// references and mask a real external root — the collector then
+// cleared a live data-loader map whose batch/reset closures shared
+// one cell. seenHolders dedupes those edges across the whole scan.
 static void gcEdgesOf(const GcEntry& e, void* self,
-                      std::vector<void*>& out) {
+                      std::vector<void*>& out, std::vector<void*>& counted,
+                      std::unordered_set<void*>& seenHolders) {
     auto pushValue = [&](const Value& v) {
+        if (v.kind == Value::Kind::Arr && v.arr) { out.push_back(v.arr.get()); counted.push_back(v.arr.get()); }
+        else if (v.kind == Value::Kind::Map && v.map) { out.push_back(v.map.get()); counted.push_back(v.map.get()); }
+        else if (v.kind == Value::Kind::Func && v.func) { out.push_back(v.func.get()); counted.push_back(v.func.get()); }
+    };
+    // Reachability edge without a counted reference (shared holder).
+    auto reachValue = [&](const Value& v) {
         if (v.kind == Value::Kind::Arr && v.arr) out.push_back(v.arr.get());
         else if (v.kind == Value::Kind::Map && v.map) out.push_back(v.map.get());
         else if (v.kind == Value::Kind::Func && v.func) out.push_back(v.func.get());
@@ -2214,18 +2346,28 @@ static void gcEdgesOf(const GcEntry& e, void* self,
     switch (e.kind) {
         case GcKind::Env: {
             Env* env = static_cast<Env*>(self);
-            if (env->parent) out.push_back(env->parent.get());
+            if (env->parent) { out.push_back(env->parent.get()); counted.push_back(env->parent.get()); }
             for (auto& kv : env->vars.entries) pushValue(kv.second);
             for (auto& al : env->aliases)
-                if (al.second.first) out.push_back(al.second.first.get());
-            for (auto& d : env->recordDecls)
+                if (al.second.first) { out.push_back(al.second.first.get()); counted.push_back(al.second.first.get()); }
+            for (auto& d : env->recordDecls) {
+                bool first = seenHolders.insert(d.second.get()).second;
                 for (auto& m : d.second->methods)
-                    if (m.second) out.push_back(m.second.get());
+                    if (m.second) {
+                        out.push_back(m.second.get());
+                        if (first) counted.push_back(m.second.get());
+                    }
+            }
             break;
         }
         case GcKind::Func: {
             Function* fn = static_cast<Function*>(self);
-            if (fn->closure) out.push_back(fn->closure.get());
+            if (fn->closure) { out.push_back(fn->closure.get()); counted.push_back(fn->closure.get()); }
+            for (auto& cell : fn->vmUpvalues)
+                if (cell) {
+                    if (seenHolders.insert(cell.get()).second) pushValue(cell->v);
+                    else reachValue(cell->v);
+                }
             break;
         }
         case GcKind::Arr: {
@@ -2254,6 +2396,7 @@ static long long gcCollect() {
         long internal = 0;
         bool reachable = false;
         std::vector<void*> edges;
+        std::vector<void*> counted;
     };
     std::vector<Live> live;
     live.reserve(reg.size());
@@ -2261,7 +2404,7 @@ static long long gcCollect() {
     pruned.reserve(reg.size());
     for (auto& e : reg) {
         if (auto p = e.weak.lock()) {
-            live.push_back({p, e.kind, 0, false, {}});
+            live.push_back({p, e.kind, 0, false, {}, {}});
             pruned.push_back(e);
         }
     }
@@ -2269,10 +2412,11 @@ static long long gcCollect() {
     std::unordered_map<void*, size_t> index;
     index.reserve(live.size() * 2);
     for (size_t i = 0; i < live.size(); i++) index[live[i].keep.get()] = i;
+    std::unordered_set<void*> seenHolders;
     for (size_t i = 0; i < live.size(); i++) {
         GcEntry e{live[i].keep, live[i].kind};
-        gcEdgesOf(e, live[i].keep.get(), live[i].edges);
-        for (void* t : live[i].edges) {
+        gcEdgesOf(e, live[i].keep.get(), live[i].edges, live[i].counted, seenHolders);
+        for (void* t : live[i].counted) {
             auto it = index.find(t);
             if (it != index.end()) live[it->second].internal++;
         }
@@ -2311,9 +2455,13 @@ static long long gcCollect() {
                 env->parent.reset();
                 break;
             }
-            case GcKind::Func:
-                static_cast<Function*>(self)->closure.reset();
+            case GcKind::Func: {
+                Function* fn = static_cast<Function*>(self);
+                fn->closure.reset();
+                fn->vmUpvalues.clear();
+                fn->vmChunk.reset();
                 break;
+            }
             case GcKind::Arr:
                 static_cast<std::vector<Value>*>(self)->clear();
                 break;
@@ -2464,12 +2612,41 @@ struct Interpreter {
         // may still be unwinding through interpreter state.
         for (auto& t : tasks) if (t->th.joinable()) t->th.join();
     }
-    ~Interpreter() { shutdownFlows(); shutdownTasks(); }
+    ~Interpreter() { shutdownFlows(); shutdownTasks(); closeNetStates(); }
     struct ChannelState { std::deque<Value> q; size_t cap = 0; };
     std::unordered_map<long long, std::shared_ptr<ChannelState>> channels;
     long long nextChannelId = 1;
     std::unordered_map<long long, void*> sqliteDbs;
     long long nextSqliteId = 1;
+    // Sockets behind std/net.vel: handle maps carry only an id, the
+    // real fd (and TLS session for wss://) lives here so a forged
+    // map cannot invent a socket. Closed on interpreter shutdown.
+    struct NetState {
+        int fd = -1;
+        int kind = 0; // 0 tcp connection, 1 tcp listener, 2 udp, 3 websocket
+        void* ssl = nullptr; void* sslCtx = nullptr;
+        int (*sslShutdownFn)(void*) = nullptr;
+        void (*sslFreeFn)(void*) = nullptr;
+        void (*ctxFreeFn)(void*) = nullptr;
+        std::string buffer; // websocket bytes read past a frame boundary
+        std::string host; int port = 0; // bound / peer address, for display
+        bool closed = false;
+    };
+    std::unordered_map<long long, std::shared_ptr<NetState>> netStates;
+    long long nextNetId = 1;
+    void closeNetStates();
+    // Declared-effects frames now running on this thread. A native
+    // capability call must be allowed by EVERY declared frame around
+    // it, so an undeclared helper cannot smuggle files/net access
+    // into a `touches nothing` caller. Thread-local like callStack:
+    // tasks and flows each carry their own.
+    struct TouchesFrame { std::string name; int mask = 0; int line = 1; };
+    inline static thread_local std::vector<TouchesFrame> touchesStack;
+    inline static thread_local std::vector<TouchesFrame> tailTouches;
+    // Static half of the touches check, run when a declared function
+    // is defined (see definition near checkPromises).
+    void checkTouchesDeclaration(const std::shared_ptr<Function>& fn,
+                                 const std::string& selfName);
     std::vector<std::string> fileStack; // module files being loaded
     std::string mainFile = "<input>"; // display name for peek() in the main program
     // GUI (Tk via dlopen): one window per process, Vela callbacks by name.
@@ -2478,6 +2655,9 @@ struct Interpreter {
     long long guiCallbackSeq = 0;
 
     // Debugger (vela debug): breakpoints/step/next/locals/stack.
+    bool vmOn = true; // bytecode VM dispatch (VELA_VM=0 / --no-vm turns it off)
+    long long vmFnCompiled = 0, vmFnTree = 0, vmFnFallback = 0;
+    long long vmTopCompiled = 0, vmTopFallback = 0;
     bool debugOn = false;
     std::unordered_set<int> debugBreaks;
     int debugStep = 0; // 0 run, 1 step into, 2 step over
@@ -2543,6 +2723,14 @@ struct Interpreter {
     EnvPtr loadModule(const std::string& path, int line);
 };
 
+// Bytecode VM entry points (defined after Interpreter::run).
+static bool vmCompileFunction(Interpreter& I, const std::shared_ptr<Function>& fn);
+static Value vmCallFast(Interpreter& I, const std::shared_ptr<Function>& fn,
+                        std::vector<Value>& args, int line);
+static Value vmRunBody(Interpreter& I, const std::shared_ptr<Function>& fn,
+                       const std::vector<Value>& paramValues);
+static bool vmRunTopLevel(Interpreter& I, const std::vector<StmtPtr>& program);
+
 // One live flow instance. The body thread and the pulling thread hand
 // control back and forth through `resume`; `state` is only touched
 // under `m`, except read-only printing of a suspended/finished flow.
@@ -2582,6 +2770,8 @@ static std::string g_scriptDir = ".";  // folder of the main program
 static bool g_profile = false;
 static bool g_runChecks = false; // vela test / check --checks / --checks
 static bool g_debug = false;
+static int g_vmMode = -1; // -1 unset (env/default), 0 off, 1 on
+static bool g_vmStats = false;
 static std::unordered_set<int> g_debugBreaks;
 struct DebugQuit {};
 
@@ -2713,6 +2903,137 @@ static std::string quoteString(const std::string& s) {
     }
     r += "\"";
     return r;
+}
+
+// bytes printing: bytes"hi\x00\xff" — printable ASCII as itself,
+// the usual escapes, everything else as \xNN, so printing bytes can
+// never emit invalid UTF-8 or hide a NUL.
+static std::string quoteBytes(const std::string& s) {
+    std::string r = "bytes\"";
+    static const char* H = "0123456789abcdef";
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  r += "\\\""; break;
+            case '\\': r += "\\\\"; break;
+            case '\n': r += "\\n"; break;
+            case '\t': r += "\\t"; break;
+            case '\r': r += "\\r"; break;
+            case 0:    r += "\\0"; break;
+            default:
+                if (c >= 0x20 && c < 0x7f) r += static_cast<char>(c);
+                else { r += "\\x"; r += H[c >> 4]; r += H[c & 0xF]; }
+        }
+    }
+    return r + "\"";
+}
+// Strict UTF-8 check for to_text: overlong forms, surrogates, and
+// code points past U+10FFFF are rejected, with the bad byte named.
+static bool validUtf8(const std::string& s, size_t& badAt) {
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) { i++; continue; }
+        size_t len; uint32_t cp, minCp;
+        if ((c & 0xE0) == 0xC0)      { len = 2; cp = c & 0x1F; minCp = 0x80; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; minCp = 0x800; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; minCp = 0x10000; }
+        else { badAt = i; return false; }
+        if (i + len > s.size()) { badAt = i; return false; }
+        for (size_t k = 1; k < len; k++) {
+            unsigned char d = static_cast<unsigned char>(s[i + k]);
+            if ((d & 0xC0) != 0x80) { badAt = i; return false; }
+            cp = (cp << 6) | (d & 0x3F);
+        }
+        if (cp < minCp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            badAt = i; return false;
+        }
+        i += len;
+    }
+    return true;
+}
+static std::string bytesToHex(const std::string& in) {
+    static const char* H = "0123456789abcdef";
+    std::string out;
+    out.reserve(in.size() * 2);
+    for (unsigned char c : in) { out += H[c >> 4]; out += H[c & 0xF]; }
+    return out;
+}
+static std::string bytesToBase64(const std::string& in) {
+    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    unsigned val = 0; int valb = -6;
+    for (unsigned char c : in) {
+        val = (val << 8) + c; valb += 8;
+        while (valb >= 0) { out.push_back(T[(val >> valb) & 0x3F]); valb -= 6; }
+    }
+    if (valb > -6) out.push_back(T[((val << 8) >> (valb + 8)) & 0x3F]);
+    while (out.size() % 4) out.push_back('=');
+    return out;
+}
+// Shared decoders for the bytes builtins. `what` names the caller in
+// errors ("bytes_from_hex"). Throw RuntimeError with plain wording.
+static std::string hexToBytesRaw(const std::string& in, const char* what) {
+    std::string digits;
+    for (size_t i = 0; i < in.size(); i++) {
+        char c = in[i];
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+        digits += c;
+    }
+    if (digits.size() % 2)
+        throw RuntimeError(0, std::string(what) + ": hex text must have an even number of digits, got " +
+                                  std::to_string(digits.size()) + " — each byte is two digits, e.g. \"4869\"");
+    auto val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    for (size_t i = 0; i < digits.size(); i += 2) {
+        int hi = val(digits[i]), lo = val(digits[i + 1]);
+        if (hi < 0 || lo < 0) {
+            size_t at = hi < 0 ? i : i + 1;
+            throw RuntimeError(0, std::string(what) + ": \"" + digits[at] +
+                                      "\" at position " + std::to_string(at) +
+                                      " is not a hex digit (0-9, a-f)");
+        }
+        out += static_cast<char>(hi * 16 + lo);
+    }
+    return out;
+}
+static std::string base64ToBytesRaw(const std::string& in, const char* what) {
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::string clean;
+    for (size_t i = 0; i < in.size(); i++) {
+        char c = in[i];
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+        if (c == '=') {
+            for (size_t j = i; j < in.size(); j++)
+                if (in[j] != '=' && in[j] != ' ' && in[j] != '\n' && in[j] != '\r' && in[j] != '\t')
+                    throw RuntimeError(0, std::string(what) + ": data after = padding at position " + std::to_string(j));
+            break;
+        }
+        if (val(c) < 0)
+            throw RuntimeError(0, std::string(what) + ": invalid character '" + c +
+                                      "' at position " + std::to_string(i));
+        clean += c;
+    }
+    if (clean.size() % 4 == 1)
+        throw RuntimeError(0, std::string(what) + ": length cannot be 1 mod 4 — the text is truncated");
+    std::string out;
+    unsigned acc = 0; int accBits = 0;
+    for (char c : clean) {
+        acc = ((acc << 6) | (unsigned)val(c)) & 0xFFFFFFu; accBits += 6;
+        if (accBits >= 8) { accBits -= 8; out += static_cast<char>((acc >> accBits) & 0xFF); }
+    }
+    return out;
 }
 
 // UTF-8 code-point helpers: Vela strings are UTF-8 text (SPEC section 1),
@@ -2849,6 +3170,7 @@ static std::string valueToString(const Value& root, bool nested) {
             case Value::Kind::Num:  out = numToString(v.n); return true;
             case Value::Kind::Bool: out = v.b ? "true" : "false"; return true;
             case Value::Kind::Str:  out = nestedFlag ? quoteString(v.s) : v.s; return true;
+            case Value::Kind::Bytes: out = quoteBytes(v.s); return true;
             case Value::Kind::Range: {
                 // Print the real bounds and step: (0 to 10 by 2) used to
                 // print "<range 0 to 10>", hiding the step, and fractional
@@ -2998,6 +3320,7 @@ std::string Value::toString(bool nested) const {
         case Kind::Dec:  return decToString(decOf(*this));
         case Kind::Bool: return b ? "true" : "false";
         case Kind::Str:  return nested ? quoteString(s) : s;
+        case Kind::Bytes: return quoteBytes(s);
         default:         return valueToString(*this, nested);
     }
 }
@@ -3040,6 +3363,7 @@ static bool valuesEqual(const Value& a0, const Value& b0) {
             case Value::Kind::Nil:  break;
             case Value::Kind::Num:  if (a.n != b.n) return false; break;
             case Value::Kind::Str:  if (a.s != b.s) return false; break;
+            case Value::Kind::Bytes: if (a.s != b.s) return false; break;
             case Value::Kind::Bool: if (a.b != b.b) return false; break;
             case Value::Kind::Arr: {
                 if (a.arr == b.arr) break;
@@ -3113,6 +3437,7 @@ static bool truthy(const Value& v) {
         case Value::Kind::Bool: return v.b;
         case Value::Kind::Num:  return v.n != 0.0;
         case Value::Kind::Str:  return !v.s.empty();
+        case Value::Kind::Bytes: return !v.s.empty();
         case Value::Kind::Arr:  return !v.arr->empty();
         case Value::Kind::Map:
             // A set's map always holds its __set marker, so an empty
@@ -3132,6 +3457,7 @@ static std::string typeName(const Value& v) {
         case Value::Kind::Nil:  return "nil";
         case Value::Kind::Num:  return "num";
         case Value::Kind::Str:  return "str";
+        case Value::Kind::Bytes: return "bytes";
         case Value::Kind::Bool: return "bool";
         case Value::Kind::Arr:  return "arr";
         case Value::Kind::Map:
@@ -3188,6 +3514,14 @@ static std::string setKey(const Value& v, int depth = 0) {
             // Alphabetical order (like the old printed keys), with the
             // separator bytes escaped so nested encodings stay exact.
             std::string out = "str\x1f";
+            for (char c : v.s) {
+                out += c;
+                if (c == '\x1e' || c == '\x1f') out += c;
+            }
+            return out + "\x1e";
+        }
+        case Value::Kind::Bytes: {
+            std::string out = "bytes\x1f";
             for (char c : v.s) {
                 out += c;
                 if (c == '\x1e' || c == '\x1f') out += c;
@@ -3305,6 +3639,7 @@ static bool matchesSimpleType(const Value& v, const std::string& type,
     bool ok = false;
     if      (type == "num")  ok = v.kind == Value::Kind::Num;
     else if (type == "str")  ok = v.kind == Value::Kind::Str;
+    else if (type == "bytes") ok = v.kind == Value::Kind::Bytes;
     else if (type == "bool") ok = v.kind == Value::Kind::Bool;
     else if (type == "arr" || type == "array")  ok = v.kind == Value::Kind::Arr;
     else if (type == "map")  ok = v.kind == Value::Kind::Map && !isSetMap(v);
@@ -4609,6 +4944,31 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
         if (op == "==") return Value::Bool(x == y);
         if (op == "!=") return Value::Bool(x != y);
     }
+    if (a.kind == Value::Kind::Bytes || b.kind == Value::Kind::Bytes) {
+        bool both = a.kind == Value::Kind::Bytes && b.kind == Value::Kind::Bytes;
+        if (op == "==") return Value::Bool(both && a.s == b.s);
+        if (op == "!=") return Value::Bool(!(both && a.s == b.s));
+        if (op == "in") {
+            if (both) return Value::Bool(b.s.find(a.s) != std::string::npos);
+            if (b.kind == Value::Kind::Bytes && isNumeric(a)) {
+                long long want = 0;
+                if (!numericWholeClamped(a, want) || want < 0 || want > 255)
+                    throw TypeMismatchError(line, "'in' on bytes expects a byte value from 0 to 255 on the left — example: 104 in bytes\"hi\"");
+                return Value::Bool(b.s.find(static_cast<char>(want)) != std::string::npos);
+            }
+            throw TypeMismatchError(line, "'in' on bytes expects a byte value or bytes on the left — examples: 104 in data, bytes\"hi\" in data");
+        }
+        if (!both)
+            throw TypeMismatchError(line, "operator '" + op + "' cannot mix bytes with " +
+                typeName(a.kind == Value::Kind::Bytes ? b : a) +
+                " — convert first: to_text(data) for text, from_text(text) for bytes");
+        if (op == "+") return Value::Bytes(a.s + b.s);
+        if (op == "<")  return Value::Bool(a.s <  b.s);
+        if (op == "<=") return Value::Bool(a.s <= b.s);
+        if (op == ">")  return Value::Bool(a.s >  b.s);
+        if (op == ">=") return Value::Bool(a.s >= b.s);
+        throw TypeMismatchError(line, "operator '" + op + "' does not work on bytes — bytes support +, ==, !=, <, <=, >, >= and in");
+    }
     if (op == "@") return tensorMatmul(a, b, line);
     if ((a.kind == Value::Kind::Tensor || b.kind == Value::Kind::Tensor) &&
         (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**") &&
@@ -4916,6 +5276,14 @@ static Value indexGet(const Value& obj, const Value& idx, int line) {
         if (i < 0 || i >= n) throw RuntimeError(line, "string index out of bounds");
         return Value::Str(chars[static_cast<size_t>(i)]);
     }
+    if (obj.kind == Value::Kind::Bytes) {
+        long long i = indexValue(idx, line, "bytes");
+        long long n = static_cast<long long>(obj.s.size());
+        if (i < 0) i += n;
+        if (i < 0 || i >= n)
+            throw RuntimeError(line, "bytes index out of bounds (valid indices are 0 .. length-1, or negative from the end)");
+        return Value::Num(static_cast<unsigned char>(obj.s[static_cast<size_t>(i)]));
+    }
     if (obj.kind == Value::Kind::Map) {
         if (isSetMap(obj))
             throw RuntimeError(line, "a set cannot be indexed or destructured by position — "
@@ -4977,6 +5345,8 @@ static void indexSet(Value& obj, const Value& idx, const Value& val, int line) {
         (*obj.arr)[static_cast<size_t>(i)] = val;
         return;
     }
+    if (obj.kind == Value::Kind::Bytes)
+        throw RuntimeError(line, "bytes cannot be changed in place — make new bytes instead, e.g. data[0:1] + bytes([65]) + data[2:]");
     if (obj.kind == Value::Kind::Map) {
         if (idx.kind != Value::Kind::Str) throw RuntimeError(line, "map key must be a string");
         // Index assignment must not bypass record field/type checks or
@@ -5181,8 +5551,7 @@ Value BinaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     return applyBinaryCode(opCode, op, l, r, line);
 }
 
-Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
-    Value v = operand->eval(env, I);
+static Value applyUnary(const std::string& op, const Value& v, int line) {
     if (op == "-") {
         if (v.kind == Value::Kind::Big) return Value::Big(bigNeg(*v.big));
         if (v.kind == Value::Kind::Dec) return Value::Dec(DecVal{bigNeg(*v.big), v.decScale});
@@ -5201,6 +5570,10 @@ Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
         return Value::Num(static_cast<double>(~toBitwiseInt(v.n, line, "~")));
     }
     throw RuntimeError(line, "unknown unary operator '" + op + "'");
+}
+
+Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
+    return applyUnary(op, operand->eval(env, I), line);
 }
 
 Value MustExpr::eval(const EnvPtr& env, Interpreter& I) {
@@ -5540,9 +5913,7 @@ static bool moduleMember(const Value& obj, const std::string& name,
     return true;
 }
 
-Value IndexExpr::eval(const EnvPtr& env, Interpreter& I) {
-    Value obj = object->eval(env, I);
-    Value idx = index->eval(env, I);
+static Value indexGetModule(Interpreter& I, Value obj, const Value& idx, int line) {
     if (idx.kind == Value::Kind::Str) {
         Value member;
         if (moduleMember(obj, idx.s, I, member)) return member;
@@ -5551,8 +5922,16 @@ Value IndexExpr::eval(const EnvPtr& env, Interpreter& I) {
     return indexGet(obj, idx, line);
 }
 
-Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value IndexExpr::eval(const EnvPtr& env, Interpreter& I) {
     Value obj = object->eval(env, I);
+    Value idx = index->eval(env, I);
+    return indexGetModule(I, obj, idx, line);
+}
+
+// Field read shared by the tree-walker and the bytecode VM, so both
+// engines give identical answers and identical errors.
+static Value fieldGet(Interpreter& I, Value obj, const std::string& field,
+                      bool optional, int line) {
     {
         Value member;
         if (moduleMember(obj, field, I, member)) return member;
@@ -5654,6 +6033,31 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
         throw RuntimeError(line, "a flow has no field '" + field +
             "' — use repeat x in flow, flow.next(), flow.close(), or flow.done");
     }
+    if (obj.kind == Value::Kind::Bytes) {
+        if (field == "len" || field == "size")
+            return Value::Num(static_cast<double>(obj.s.size()));
+        if (field == "to_text" || field == "hex" || field == "base64") {
+            auto native = std::make_shared<NativeFunction>();
+            native->displayName = field;
+            std::string raw = obj.s;
+            int l = line;
+            native->fn = [raw, field = field, l](std::vector<Value>& args) -> Value {
+                if (!args.empty())
+                    throw RuntimeError(l, "bytes." + field + "() takes no arguments");
+                if (field == "hex") return Value::Str(bytesToHex(raw));
+                if (field == "base64") return Value::Str(bytesToBase64(raw));
+                size_t badAt = 0;
+                if (!validUtf8(raw, badAt))
+                    throw RuntimeError(l, "to_text: these bytes are not valid UTF-8 text (bad byte at position " +
+                                              std::to_string(badAt) + ") — keep them as bytes, or use hex()/base64() to show them");
+                return Value::Str(raw);
+            };
+            return Value::Native(native);
+        }
+        if (optional) return Value::Nil();
+        throw RuntimeError(line, "bytes has no field '" + field +
+            "' — use len(data), data[i], data[a:b], data.to_text(), data.hex(), or data.base64()");
+    }
     if (obj.kind == Value::Kind::Tensor) {
         const TensorData& t = *obj.tensor;
         if (field == "shape") {
@@ -5670,6 +6074,10 @@ Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
     }
     if (optional) return Value::Nil();
     throw TypeMismatchError(line, "cannot access field on type " + typeName(obj));
+}
+
+Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
+    return fieldGet(I, object->eval(env, I), field, optional, line);
 }
 
 Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
@@ -5741,6 +6149,29 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
         }
         return Value::Str(out);
     }
+    if (obj.kind == Value::Kind::Bytes) {
+        long long n = static_cast<long long>(obj.s.size());
+        long long s, e;
+        if (stepVal > 0) {
+            s = resolve(start, 0, n);
+            e = resolve(end, n, n);
+            if (s < 0) s = 0;
+            if (e > n) e = n;
+        } else {
+            s = resolve(start, n - 1, n);
+            e = resolve(end, -1, n);
+            if (s >= n) s = n - 1;
+        }
+        std::string out;
+        if (stepVal > 0) {
+            for (long long i = s; i < e; i += stepVal)
+                if (i >= 0 && i < n) out += obj.s[static_cast<size_t>(i)];
+        } else {
+            for (long long i = s; i > e; i += stepVal)
+                if (i >= 0 && i < n) out += obj.s[static_cast<size_t>(i)];
+        }
+        return Value::Bytes(out);
+    }
     if (obj.kind == Value::Kind::Tensor) {
         const TensorData& t = *obj.tensor;
         if (t.shape.empty())
@@ -5769,7 +6200,7 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
         oshape[0] = rows;
         return makeTensor(oshape, std::move(out), t.device);
     }
-    throw RuntimeError(line, "slice expects array, string, or tensor");
+    throw RuntimeError(line, "slice expects array, string, bytes, or tensor");
 }
 
 Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
@@ -5780,6 +6211,7 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
         bool emp = false;
         if (v.kind == Value::Kind::Nil) emp = true;
         else if (v.kind == Value::Kind::Str) emp = v.s.empty();
+        else if (v.kind == Value::Kind::Bytes) emp = v.s.empty();
         else if (v.kind == Value::Kind::Arr) emp = v.arr->empty();
         else if (v.kind == Value::Kind::Tensor) emp = v.tensor->data.empty();
         else if (v.kind == Value::Kind::Map) {
@@ -5971,7 +6403,7 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
     // returns true even if its type was declared in another module.
     static const char* builtins[] = {"num", "str", "bool", "arr", "array", "map",
                                      "set", "range", "fn", "function", "nil", "any", "tensor",
-                                     "bigint", "decimal", "flow"};
+                                     "bigint", "decimal", "flow", "bytes"};
     bool known = false;
     for (const char* b : builtins) if (this->typeName == b) known = true;
     if (!known && env->findRecord(this->typeName)) known = true;
@@ -5983,7 +6415,7 @@ Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
     }
     if (!known)
         throw RuntimeError(line, "unknown type '" + this->typeName + "' in 'is' check — built-in types are " +
-                                     "num, bigint, decimal, str, bool, arr, map, set, range, fn, nil, tensor, flow (or a record/enum you declared); " +
+                                     "num, bigint, decimal, str, bytes, bool, arr, map, set, range, fn, nil, tensor, flow (or a record/enum you declared); " +
                                      "check the spelling");
     return Value::Bool(false);
 }
@@ -6276,6 +6708,11 @@ Value DestructureGetExpr::eval(const EnvPtr& env, Interpreter& I) {
     if (obj.kind == Value::Kind::Str) {
         auto chars = utf8Chars(obj.s);
         if (index < (long long)chars.size()) return Value::Str(chars[(size_t)index]);
+        return fallback->eval(env, I);
+    }
+    if (obj.kind == Value::Kind::Bytes) {
+        if (index < (long long)obj.s.size())
+            return Value::Num(static_cast<unsigned char>(obj.s[(size_t)index]));
         return fallback->eval(env, I);
     }
     if (obj.kind == Value::Kind::Tensor) {
@@ -6802,6 +7239,8 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
         if (e.spread) {
             if (val.kind == Value::Kind::Arr) {
                 for (const auto& x : *val.arr) v->push_back(x);
+            } else if (val.kind == Value::Kind::Bytes) {
+                for (unsigned char c : val.s) v->push_back(Value::Num(c));
             } else if (val.kind == Value::Kind::Range) {
                 // [...(0 to 10 by 2)] must step by 2 like repeat does;
                 // it used to ignore the step and yield every number.
@@ -6855,7 +7294,7 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
                     }
                 }
             } else {
-                throw RuntimeError(line, "spread expects array, set, range, tensor or flow");
+                throw RuntimeError(line, "spread expects array, bytes, set, range, tensor or flow");
             }
         } else {
             v->push_back(val);
@@ -6951,6 +7390,10 @@ static std::vector<Value> iterableSnapshot(const Value& it, int line, Interprete
         for (const auto& c : utf8Chars(it.s)) out.push_back(Value::Str(c));
         return out;
     }
+    if (it.kind == Value::Kind::Bytes) {
+        for (unsigned char c : it.s) out.push_back(Value::Num(c));
+        return out;
+    }
     if (it.kind == Value::Kind::Map && isSetMap(it)) {
         for (const auto& kv : *it.map)
             if (!(kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_'))
@@ -7028,9 +7471,13 @@ Value LambdaExpr::eval(const EnvPtr& env, Interpreter& I) {
     fn->returnType = returnType;
     fn->needs = needs;
     fn->promises = promises;
+    fn->touchesDeclared = touchesDeclared;
+    fn->touchesMask = touchesMask;
+    fn->touchesLine = line;
     fn->body = body;
     fn->closure = env;
     gcRegisterEnvChain(env);
+    I.checkTouchesDeclaration(fn, "");
     return Value::Func(fn);
 }
 
@@ -7261,6 +7708,66 @@ Value ExprStmt::exec(const EnvPtr& env, Interpreter& I) {
     return expr->eval(env, I);
 }
 
+// Field write shared by the tree-walker and the bytecode VM
+// (record field/type checks, always-invariant rollback, shaped
+// value protection), so both engines behave identically.
+static void fieldSet(Interpreter& I, Value obj, const std::string& field,
+                     const Value& v, int line, const EnvPtr& env) {
+if (obj.kind != Value::Kind::Map) {
+    throw RuntimeError(line, "cannot assign field on type " + typeName(obj));
+}
+auto rit = obj.map->find("__record");
+std::shared_ptr<RecordType> recordType;
+if (rit != obj.map->end() && rit->second.kind == Value::Kind::Str) {
+    std::shared_ptr<RecordType>& rt = recordType;
+    auto tokIt = obj.map->find("__record_token");
+    if (tokIt != obj.map->end() && tokIt->second.kind == Value::Kind::Str) {
+        auto byTok = I.recordByToken.find(tokIt->second.s);
+        if (byTok != I.recordByToken.end()) rt = byTok->second;
+    }
+    if (rt) {
+        bool declared = false;
+        for (const auto& df : rt->fields) {
+            if (df.first == field) { declared = true; checkType(v, df.second, line, env, I); }
+        }
+        if (!declared)
+            throw RuntimeError(line, "record '" + rit->second.s + "' has no field '" + field + "'");
+    } else if (!obj.map->count(field)) {
+        throw RuntimeError(line, "record '" + rit->second.s + "' has no field '" + field + "'");
+    }
+} else {
+    // Sets and enum values have a fixed shape; adding a field
+    // would corrupt their internals (a set would gain a member
+    // that is not a member, an enum payload would desync).
+    auto tit = obj.map->find("__tag");
+    if (tit != obj.map->end() && tit->second.kind == Value::Kind::Str)
+        throw RuntimeError(line, "enum value '" + tit->second.s + "' cannot be changed — make a new one instead");
+    if (isSetMap(obj))
+        throw RuntimeError(line, "a set has no fields to assign — use set_add(s, x) / set_remove(s, x)");
+    auto eit = obj.map->find("__enum");
+    if (eit != obj.map->end() && eit->second.kind == Value::Kind::Str)
+        throw RuntimeError(line, "enum '" + eit->second.s + "' cannot be changed — its variants are fixed");
+}
+if (recordType && !recordType->always.empty()) {
+    // Tentative assignment: if the new value breaks the
+    // record's `always`, put the old value back — a failed
+    // assignment must never leave a broken record behind.
+    auto oldIt = obj.map->find(field);
+    bool hadOld = oldIt != obj.map->end();
+    Value oldValue = hadOld ? oldIt->second : Value::Nil();
+    (*obj.map)[field] = v;
+    try {
+        I.checkRecordAlways(recordType, obj, line);
+    } catch (...) {
+        if (hadOld) (*obj.map)[field] = oldValue;
+        else obj.map->erase(field);
+        throw;
+    }
+    return;
+}
+(*obj.map)[field] = v;
+}
+
 Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
     // s <- s + text : append in place instead of copying the whole
     // string each time (quadratic in a loop). Strings are values, so
@@ -7350,60 +7857,7 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
         if (op == ":=") {
             throw RuntimeError(line, "':=' cannot be used for field targets (use '<-')");
         }
-        Value obj = fe->object->eval(env, I);
-        if (obj.kind != Value::Kind::Map) {
-            throw RuntimeError(line, "cannot assign field on type " + typeName(obj));
-        }
-        auto rit = obj.map->find("__record");
-        std::shared_ptr<RecordType> recordType;
-        if (rit != obj.map->end() && rit->second.kind == Value::Kind::Str) {
-            std::shared_ptr<RecordType>& rt = recordType;
-            auto tokIt = obj.map->find("__record_token");
-            if (tokIt != obj.map->end() && tokIt->second.kind == Value::Kind::Str) {
-                auto byTok = I.recordByToken.find(tokIt->second.s);
-                if (byTok != I.recordByToken.end()) rt = byTok->second;
-            }
-            if (rt) {
-                bool declared = false;
-                for (const auto& df : rt->fields) {
-                    if (df.first == fe->field) { declared = true; checkType(v, df.second, line, env, I); }
-                }
-                if (!declared)
-                    throw RuntimeError(line, "record '" + rit->second.s + "' has no field '" + fe->field + "'");
-            } else if (!obj.map->count(fe->field)) {
-                throw RuntimeError(line, "record '" + rit->second.s + "' has no field '" + fe->field + "'");
-            }
-        } else {
-            // Sets and enum values have a fixed shape; adding a field
-            // would corrupt their internals (a set would gain a member
-            // that is not a member, an enum payload would desync).
-            auto tit = obj.map->find("__tag");
-            if (tit != obj.map->end() && tit->second.kind == Value::Kind::Str)
-                throw RuntimeError(line, "enum value '" + tit->second.s + "' cannot be changed — make a new one instead");
-            if (isSetMap(obj))
-                throw RuntimeError(line, "a set has no fields to assign — use set_add(s, x) / set_remove(s, x)");
-            auto eit = obj.map->find("__enum");
-            if (eit != obj.map->end() && eit->second.kind == Value::Kind::Str)
-                throw RuntimeError(line, "enum '" + eit->second.s + "' cannot be changed — its variants are fixed");
-        }
-        if (recordType && !recordType->always.empty()) {
-            // Tentative assignment: if the new value breaks the
-            // record's `always`, put the old value back — a failed
-            // assignment must never leave a broken record behind.
-            auto oldIt = obj.map->find(fe->field);
-            bool hadOld = oldIt != obj.map->end();
-            Value oldValue = hadOld ? oldIt->second : Value::Nil();
-            (*obj.map)[fe->field] = v;
-            try {
-                I.checkRecordAlways(recordType, obj, line);
-            } catch (...) {
-                if (hadOld) (*obj.map)[fe->field] = oldValue;
-                else obj.map->erase(fe->field);
-                throw;
-            }
-            return Value::Nil();
-        }
-        (*obj.map)[fe->field] = v;
+        fieldSet(I, fe->object->eval(env, I), fe->field, v, line, env);
         return Value::Nil();
     }
 
@@ -7729,6 +8183,16 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
         return Value::Nil();
     }
 
+    if (it.kind == Value::Kind::Bytes) {
+        std::string snapshot = it.s;
+        for (unsigned char c : snapshot) {
+            EnvPtr iter = makeEnv(env);
+            iter->define(var, Value::Num(c), false);
+            if (!runBody(iter)) break;
+        }
+        return Value::Nil();
+    }
+
     if (it.kind == Value::Kind::Str) {
         for (const auto& c : utf8Chars(it.s)) {
             EnvPtr iter = makeEnv(env);
@@ -7829,11 +8293,15 @@ Value FuncDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     fn->returnType = returnType;
     fn->needs = needs;
     fn->promises = promises;
+    fn->touchesDeclared = touchesDeclared;
+    fn->touchesMask = touchesMask;
+    fn->touchesLine = line;
     fn->body = body;
     fn->isFlow = isFlow;
     fn->closure = env;
     gcRegisterEnvChain(env);
     if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
+    I.checkTouchesDeclaration(fn, name);
     env->define(name, Value::Func(fn), true);
     env->declKinds[name] = "function";
     return Value::Nil();
@@ -8008,6 +8476,9 @@ Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     rt->declEnv = env;
     for (auto& fn : methods) {
         if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
+        fn->closure = env;
+        gcRegisterEnvChain(env);
+        I.checkTouchesDeclaration(fn, "");
         rt->methods.push_back({fn->name, fn});
     }
     // Redeclaring a record keeps earlier impl methods (unless the new
@@ -8147,6 +8618,7 @@ Value TraitDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
         if (sig.defaultFn) {
             sig.defaultFn->closure = env;
             gcRegisterEnvChain(env);
+            I.checkTouchesDeclaration(sig.defaultFn, "");
         }
     bool replaced = false;
     for (auto& d : env->traitDecls)
@@ -8158,8 +8630,8 @@ Value TraitDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
 }
 
 Value ImplStmt::exec(const EnvPtr& env, Interpreter& I) {
-    static const char* builtins[] = {"num", "bigint", "decimal", "str", "bool",
-        "arr", "array", "map", "set", "range", "fn", "function", "nil", "tensor", "any"};
+    static const char* builtins[] = {"num", "bigint", "decimal", "str", "bytes", "bool",
+        "arr", "array", "map", "set", "range", "fn", "function", "nil", "tensor", "flow", "any"};
     for (const char* b : builtins)
         if (typeName == b)
             throw RuntimeError(line, "impl " +
@@ -8276,6 +8748,25 @@ Value ImplStmt::exec(const EnvPtr& env, Interpreter& I) {
                 if (!ip.defaultValue && tp.defaultValue) ip.defaultValue = tp.defaultValue;
             }
         }
+        // A trait `touches` clause caps the impl: declaring more is
+        // an error, declaring nothing inherits the trait's promise.
+        if (sig.touchesDeclared && fn->touchesDeclared &&
+            (fn->touchesMask & ~sig.touchesMask)) {
+            auto capName = [](int bit) { return bit == 1 ? "files" : "net"; };
+            int extra = (fn->touchesMask & ~sig.touchesMask) & 1 ? 1 : 2;
+            throw RuntimeError(line, where + " declares touches " +
+                capName(extra) + " but trait '" + traitName +
+                "' only allows touches " +
+                (sig.touchesMask == 0 ? std::string("nothing")
+                 : sig.touchesMask == 3 ? std::string("files, net")
+                 : capName(sig.touchesMask)) +
+                " — an impl may touch less than its trait, never more");
+        }
+        if (apply && sig.touchesDeclared && !fn->touchesDeclared) {
+            fn->touchesDeclared = true;
+            fn->touchesMask = sig.touchesMask;
+            fn->touchesLine = line;
+        }
         std::string implRet = fn->returnType.empty() ? "any" : fn->returnType;
         if (implRet != "any" && sig.returnType != "any" && implRet != sig.returnType)
             throw RuntimeError(line, where + " returns " + implRet +
@@ -8330,6 +8821,9 @@ Value ImplStmt::exec(const EnvPtr& env, Interpreter& I) {
     }
     for (auto& fn : methods) {
         if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
+        fn->closure = env;
+        gcRegisterEnvChain(env);
+        I.checkTouchesDeclaration(fn, "");
         if (fn->params.empty() || fn->params[0].name != "self") {
             Param selfP; selfP.name = "self";
             fn->params.insert(fn->params.begin(), selfP);
@@ -8360,6 +8854,220 @@ Value ImplStmt::exec(const EnvPtr& env, Interpreter& I) {
 
 
 // loadModule implemented after Parser class
+
+// ---------------------------------------------------------------------------
+// FFI: borrow "m" as M { sqrt(x: num): num; }
+//
+// The signature is the whole contract. Vela has no pointer value, so
+// nothing here can name, store, or do arithmetic on an address:
+//   num   -> C double
+//   int   -> C signed 64-bit integer (int64_t / long / size_t on
+//            64-bit platforms; NOT C int, which is 32-bit)
+//   str   -> const char* in (NUL-terminated copy), char* out copied
+//            up to its NUL; the C side keeps ownership, Vela never frees
+//   bytes -> const unsigned char* in (buffer plus a trailing NUL, so
+//            C string functions also work; pass len(data) as an int
+//            parameter when the C function needs the length),
+//            unsigned char* out copied up to its NUL
+//   void  -> return only, answers nil
+// At most 8 parameters. No variadic functions, structs by value,
+// callbacks, or out-parameters — those have no safe Vela form here.
+//
+// Calling uses an exact-prototype cast generated per argument shape
+// (double vs 64-bit word per position), so the platform C calling
+// convention is honoured by the C++ compiler itself — no libffi
+// dependency. A wrong signature is still the caller's fault, exactly
+// as in C: borrow is explicit trust in a native library, so only
+// borrow libraries and signatures you have checked.
+// ---------------------------------------------------------------------------
+namespace vela_ffi {
+struct Arg {
+    bool isDouble = false;
+    double d = 0;
+    uint64_t u = 0;
+};
+template <int Depth, typename R, typename... A>
+R callRec(void* fn, const std::vector<Arg>& args, size_t i, A... acc) {
+    if constexpr (Depth == 0) {
+        auto f = reinterpret_cast<R (*)(A...)>(fn);
+        if constexpr (std::is_void<R>::value) { f(acc...); return; }
+        else return f(acc...);
+    } else {
+        if (i >= args.size()) {
+            auto f = reinterpret_cast<R (*)(A...)>(fn);
+            if constexpr (std::is_void<R>::value) { f(acc...); return; }
+            else return f(acc...);
+        }
+        if (args[i].isDouble)
+            return callRec<Depth - 1, R, A..., double>(fn, args, i + 1, acc..., args[i].d);
+        return callRec<Depth - 1, R, A..., uint64_t>(fn, args, i + 1, acc..., args[i].u);
+    }
+}
+inline std::vector<std::string> libraryCandidates(const std::string& name) {
+    std::vector<std::string> out;
+    auto add = [&](const std::string& c) {
+        if (std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
+    };
+    bool looksLikePath = name.find('/') != std::string::npos ||
+                         name.find(".so") != std::string::npos ||
+                         name.find(".dylib") != std::string::npos ||
+                         name.find(".dll") != std::string::npos;
+    if (looksLikePath) { add(name); return out; }
+    // "m" -> libm.so / libm.so.6 / libm.dylib; a name already carrying
+    // the lib prefix ("libm") is tried as written too.
+    std::string base = name.rfind("lib", 0) == 0 ? name : "lib" + name;
+#if defined(__APPLE__)
+    add(base + ".dylib");
+    add("/usr/lib/" + base + ".dylib");
+    add(base + ".so");
+#else
+    add(base + ".so");
+    add(base + ".so.6");
+    add(base + ".so.1");
+    add(base + ".so.0");
+    add(name + ".so");
+#endif
+    add(name);
+    return out;
+}
+} // namespace vela_ffi
+
+Value BorrowStmt::exec(const EnvPtr& env, Interpreter&) {
+#if defined(_WIN32)
+    throw RuntimeError(line,
+        "borrow is not available in this Windows build yet — native "
+        "library calls need dlopen, which this build does not have");
+#else
+    void* lib = nullptr;
+    std::string tried;
+    std::string lastError;
+    for (const std::string& cand : vela_ffi::libraryCandidates(library)) {
+        if (!tried.empty()) tried += ", ";
+        tried += cand;
+        dlerror(); // clear
+        lib = dlopen(cand.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (lib) break;
+        const char* e = dlerror();
+        if (e) lastError = e;
+    }
+    if (!lib)
+        throw RuntimeError(line,
+            "borrow: could not load library \"" + library + "\" (tried " + tried + ")" +
+            (lastError.empty() ? "" : " — " + lastError) +
+            ". Check the name, or give a full path: borrow \"/path/to/libfoo.so\" as Foo { ... }");
+    // The library stays loaded for the life of the process: borrowed
+    // functions may be called at any later point, and unloading under
+    // a live signature would be a crash, not a cleanup.
+    auto ns = gcMake<std::map<std::string, Value>>(GcKind::Map);
+    for (const FfiSig& sig : sigs) {
+        dlerror();
+        void* sym = dlsym(lib, sig.name.c_str());
+        const char* symErr = dlerror();
+        if (!sym)
+            throw RuntimeError(sig.line,
+                "borrow: library \"" + library + "\" has no function '" + sig.name + "'" +
+                (symErr ? std::string(" — ") + symErr : "") +
+                ". Check the spelling against the library's header");
+        auto native = std::make_shared<NativeFunction>();
+        native->displayName = sig.name;
+        std::vector<std::string> paramNames;
+        for (const auto& prm : sig.params) paramNames.push_back(prm.first);
+        native->paramNames = paramNames;
+        std::string libName = library;
+        FfiSig sigCopy = sig;
+        native->fn = [sym, sigCopy, libName](std::vector<Value>& args) -> Value {
+            auto plain = [&](const std::string& why) -> RuntimeError {
+                std::string shape = sigCopy.name + "(";
+                for (size_t i = 0; i < sigCopy.params.size(); i++) {
+                    if (i) shape += ", ";
+                    shape += sigCopy.params[i].first + ": " + sigCopy.params[i].second;
+                }
+                shape += "): " + sigCopy.returnType;
+                return RuntimeError(sigCopy.line,
+                    "borrowed " + shape + " from \"" + libName + "\": " + why);
+            };
+            if (args.size() != sigCopy.params.size())
+                throw plain("expects " + std::to_string(sigCopy.params.size()) +
+                            " argument(s), got " + std::to_string(args.size()));
+            // Buffers live until the call returns; a trailing NUL is
+            // appended so C string readers stop at the end.
+            std::vector<std::string> buffers;
+            buffers.reserve(args.size());
+            std::vector<vela_ffi::Arg> callArgs;
+            for (size_t i = 0; i < args.size(); i++) {
+                const std::string& type = sigCopy.params[i].second;
+                const std::string& pname = sigCopy.params[i].first;
+                const Value& v = args[i];
+                vela_ffi::Arg a;
+                if (type == "num") {
+                    if (!isNumeric(v))
+                        throw plain("parameter '" + pname + "' is num (C double), got " + typeName(v));
+                    a.isDouble = true;
+                    a.d = numericToDouble(v);
+                } else if (type == "int") {
+                    long long iv = 0;
+                    if (!isNumeric(v) || !numericWholeClamped(v, iv))
+                        throw plain("parameter '" + pname + "' is int (C 64-bit integer), got " +
+                                    v.toString(false) + " — pass a whole number");
+                    a.u = static_cast<uint64_t>(iv);
+                } else if (type == "str") {
+                    if (v.kind != Value::Kind::Str)
+                        throw plain("parameter '" + pname + "' is str (C char*), got " + typeName(v) +
+                                    (v.kind == Value::Kind::Bytes
+                                         ? " — declare it bytes, or convert with to_text(...)"
+                                         : ""));
+                    if (v.s.find('\0') != std::string::npos)
+                        throw plain("parameter '" + pname + "' contains a NUL byte, which a C string cannot hold — declare it bytes instead");
+                    buffers.push_back(v.s);
+                    a.u = reinterpret_cast<uint64_t>(buffers.back().c_str());
+                } else { // bytes
+                    if (v.kind != Value::Kind::Bytes)
+                        throw plain("parameter '" + pname + "' is bytes (C unsigned char*), got " + typeName(v) +
+                                    (v.kind == Value::Kind::Str
+                                         ? " — declare it str, or convert with from_text(...)"
+                                         : ""));
+                    buffers.push_back(v.s);
+                    buffers.back().push_back('\0');
+                    a.u = reinterpret_cast<uint64_t>(buffers.back().data());
+                }
+                callArgs.push_back(a);
+            }
+            const std::string& rt = sigCopy.returnType;
+            if (rt == "void") {
+                vela_ffi::callRec<8, void>(sym, callArgs, 0);
+                return Value::Nil();
+            }
+            if (rt == "num") {
+                double r = vela_ffi::callRec<8, double>(sym, callArgs, 0);
+                return Value::Num(r);
+            }
+            uint64_t r = vela_ffi::callRec<8, uint64_t>(sym, callArgs, 0);
+            if (rt == "int") {
+                int64_t iv = static_cast<int64_t>(r);
+                // Exact past 2^53: a big int answer is a bigint, never
+                // a rounded double.
+                if (iv > 9007199254740992LL || iv < -9007199254740992LL) {
+                    bool ok = false;
+                    BigInt big = bigFromString(std::to_string(iv), ok);
+                    if (ok) return Value::Big(big);
+                }
+                return Value::Num(static_cast<double>(iv));
+            }
+            // str / bytes return: copy up to the NUL. The C side keeps
+            // ownership; Vela never frees a borrowed pointer.
+            const char* text = reinterpret_cast<const char*>(r);
+            if (!text)
+                throw plain("returned a null pointer for " + rt +
+                            " — the C function failed, or the signature's return type is wrong");
+            std::string copied(text);
+            return rt == "str" ? Value::Str(copied) : Value::Bytes(copied);
+        };
+        (*ns)[sig.name] = Value::Native(native);
+    }
+    env->define(asName, Value::Map(ns), true);
+    return Value::Nil();
+#endif
+}
 
 Value ImportStmt::exec(const EnvPtr& env, Interpreter& I) {
     EnvPtr mod = I.loadModule(path, line);
@@ -8491,6 +9199,464 @@ struct DepthGuard {
     ~DepthGuard() { --d; }
 };
 } // namespace
+
+// ---------------------------------------------------------------------------
+// Effects: `touches files, net` / `touches nothing`
+// ---------------------------------------------------------------------------
+// A declared function promises which outside-world capabilities it
+// uses. Two halves enforce the promise:
+//   1. Static, at definition time (checkTouchesDeclaration below):
+//      walk the body, resolve every name that can be resolved —
+//      builtins by their registered native name (so aliases and std
+//      wrappers count), namespace members (Net.connect), local
+//      function values, and undeclared helper functions recursively
+//      (transitive where static). A body that visibly touches more
+//      than declared is refused before the function ever runs.
+//   2. Runtime backstop (Interpreter::callOnce): declared frames on
+//      the touches stack must allow every capability native actually
+//      invoked, so a dynamic call the static walk could not see (a
+//      function passed in as a parameter, a helper defined later, a
+//      record method) still cannot smuggle access in.
+// Undeclared functions are unchecked, exactly as before this feature.
+// Only files and net are tracked; terminal, clock, randomness and
+// environment are deliberately not capabilities here.
+static int nativeTouchesMask(const std::string& name) {
+    if (name.rfind("net_", 0) == 0 || name.rfind("ws_", 0) == 0 ||
+        name == "http_request" || name == "http_serve")
+        return 2; // net
+    if (name == "run" || name == "run_argv" || name == "parallel_together")
+        return 3; // a command can touch files and the network
+    static const char* files[] = {
+        "read_file", "write_file", "append_file", "list_dir",
+        "file_exists", "remove_file", "make_dir", "rename_file",
+        "copy_file", "fs_stat", "fs_is_link", "fs_remove_tree",
+        "sha256_file", "canonical_path", "save_art", "sqlite_open",
+        "read_bytes", "write_bytes", "archive_extract",
+        "sqlite_exec", "chdir", "cwd", "script_dir", nullptr};
+    for (int i = 0; files[i]; i++)
+        if (name == files[i]) return 1; // files
+    return 0;
+}
+static std::string touchesText(int mask) {
+    if (mask == 0) return "nothing";
+    if (mask == 3) return "files, net";
+    return mask == 1 ? "files" : "net";
+}
+
+namespace {
+struct TouchesScanner {
+    // First evidence per capability bit, for a plain error message:
+    // "read_file at line 4", "helper 'load' (line 2)".
+    std::map<int, std::string> evidence;
+    std::unordered_set<const Function*> visiting;
+    std::string selfName; // root function name (recursion), may be empty
+    int rootMask = 0;
+    int depth = 0;
+
+    using Bound = std::unordered_set<std::string>;
+    using Locals = std::map<std::string, int>; // local fn name -> mask
+
+    void note(int mask, const std::string& what, int line) {
+        for (int bit : {1, 2})
+            if ((mask & bit) && !evidence.count(bit))
+                evidence[bit] = what + " at line " + std::to_string(line);
+    }
+
+    // Mask of a resolved function/native value; -1 when the value is
+    // not a function at all.
+    int valueMask(const Value& v, const std::string& via, int line) {
+        if (v.kind == Value::Kind::Native) {
+            int m = nativeTouchesMask(v.native->nativeName);
+            if (m) note(m, via.empty() ? v.native->nativeName : via, line);
+            return m;
+        }
+        if (v.kind == Value::Kind::Func) {
+            auto fn = v.func;
+            if (fn->touchesDeclared) {
+                if (fn->touchesMask)
+                    note(fn->touchesMask,
+                         via.empty() ? "'" + fn->name + "'" : via, line);
+                return fn->touchesMask;
+            }
+            int m = scanFunction(fn);
+            if (m) note(m, via.empty() ? "helper '" + fn->name + "'" : via, line);
+            return m;
+        }
+        return -1;
+    }
+
+    int scanFunction(const std::shared_ptr<Function>& fn) {
+        if (!fn || visiting.count(fn.get()) || depth > 128) return 0;
+        visiting.insert(fn.get());
+        depth++;
+        Bound bound;
+        for (auto& p : fn->params) bound.insert(p.name);
+        Locals locals;
+        int mask = 0;
+        EnvPtr env = fn->closure;
+        for (auto& p : fn->params)
+            if (p.defaultValue) mask |= scanExpr(p.defaultValue, env, bound, locals);
+        for (auto& c : fn->needs) mask |= scanExpr(c.expr, env, bound, locals);
+        for (auto& c : fn->promises) mask |= scanExpr(c.expr, env, bound, locals);
+        if (fn->body) mask |= scanBlock(fn->body, env, bound, locals);
+        depth--;
+        visiting.erase(fn.get());
+        return mask;
+    }
+
+    // If `e` is a plain function value (name, namespace member, or
+    // lambda), its mask; otherwise -1 and the caller scans it as an
+    // ordinary expression. Used so `f := read_file;` alone touches
+    // nothing, while calling f later counts.
+    int aliasMask(const ExprPtr& e, const EnvPtr& env,
+                  const Bound& bound, const Locals& locals,
+                  const std::string& bindName) {
+        if (auto var = dynamic_cast<VarExpr*>(e.get())) {
+            if (bound.count(var->name)) {
+                auto it = locals.find(var->name);
+                return it == locals.end() ? -1 : it->second;
+            }
+            if (!selfName.empty() && var->name == selfName) return rootMask;
+            if (!env) return -1;
+            Value* v = env->lookup(var->name);
+            if (!v) return -1;
+            Value copy = *v;
+            int m = valueMask(copy, "", e->line);
+            return m;
+        }
+        if (auto field = dynamic_cast<FieldExpr*>(e.get())) {
+            if (auto obj = dynamic_cast<VarExpr*>(field->object.get())) {
+                if (!bound.count(obj->name) && env) {
+                    Value* v = env->lookup(obj->name);
+                    if (v && v->kind == Value::Kind::Map) {
+                        auto it = v->map->find(field->field);
+                        if (it != v->map->end()) {
+                            Value copy = it->second;
+                            return valueMask(copy, obj->name + "." + field->field,
+                                             e->line);
+                        }
+                    }
+                }
+            }
+            return -1;
+        }
+        if (auto lam = dynamic_cast<LambdaExpr*>(e.get())) {
+            if (lam->touchesDeclared) return lam->touchesMask;
+            // Iterate to a fixed point so a lambda that calls itself
+            // through its bind name reports its whole mask.
+            int mask = 0;
+            for (int pass = 0; pass < 4; pass++) {
+                Bound b = bound;
+                Locals l = locals;
+                for (auto& p : lam->params) b.insert(p.name);
+                if (!bindName.empty()) { b.insert(bindName); l[bindName] = mask; }
+                int m = 0;
+                for (auto& p : lam->params)
+                    if (p.defaultValue) m |= scanExpr(p.defaultValue, env, bound, locals);
+                for (auto& c : lam->needs) m |= scanExpr(c.expr, env, b, l);
+                for (auto& c : lam->promises) m |= scanExpr(c.expr, env, b, l);
+                if (lam->body) m |= scanBlock(lam->body, env, b, l);
+                if (m == mask) break;
+                mask = m;
+            }
+            return mask;
+        }
+        return -1;
+    }
+
+    int scanBlock(const std::shared_ptr<BlockStmt>& blk, const EnvPtr& env,
+                  Bound bound, Locals locals) {
+        int mask = 0;
+        for (auto& st : blk->stmts) mask |= scanStmt(st, env, bound, locals);
+        return mask;
+    }
+
+    static void patternBinds(const Pattern& pat, Bound& bound) {
+        if (!pat.bind.empty()) bound.insert(pat.bind);
+        if (!pat.rest.empty()) bound.insert(pat.rest);
+        for (auto& e : pat.elems) patternBinds(e, bound);
+        for (auto& e : pat.mapEntries) patternBinds(e.second, bound);
+    }
+
+    int scanStmt(const StmtPtr& st, const EnvPtr& env,
+                 Bound& bound, Locals& locals) {
+        if (auto blk = dynamic_cast<BlockStmt*>(st.get()))
+            return scanBlock(std::shared_ptr<BlockStmt>(blk, [](BlockStmt*) {}),
+                             env, bound, locals);
+        if (auto bind = dynamic_cast<BindStmt*>(st.get())) {
+            auto target = dynamic_cast<VarExpr*>(bind->target.get());
+            if (target) {
+                int m = aliasMask(bind->value, env, bound, locals, target->name);
+                bound.insert(target->name);
+                if (m >= 0) { locals[target->name] = m; return 0; }
+                locals.erase(target->name);
+                return scanExpr(bind->value, env, bound, locals);
+            }
+            return scanExpr(bind->target, env, bound, locals) |
+                   scanExpr(bind->value, env, bound, locals);
+        }
+        if (auto decl = dynamic_cast<FuncDeclStmt*>(st.get())) {
+            int m;
+            if (decl->touchesDeclared) {
+                m = decl->touchesMask;
+            } else {
+                m = 0;
+                for (int pass = 0; pass < 4; pass++) {
+                    Bound b = bound;
+                    Locals l = locals;
+                    for (auto& p : decl->params) b.insert(p.name);
+                    b.insert(decl->name);
+                    l[decl->name] = m;
+                    int got = 0;
+                    for (auto& p : decl->params)
+                        if (p.defaultValue)
+                            got |= scanExpr(p.defaultValue, env, bound, locals);
+                    for (auto& c : decl->needs) got |= scanExpr(c.expr, env, b, l);
+                    for (auto& c : decl->promises) got |= scanExpr(c.expr, env, b, l);
+                    if (decl->body) got |= scanBlock(decl->body, env, b, l);
+                    if (got == m) break;
+                    m = got;
+                }
+            }
+            bound.insert(decl->name);
+            locals[decl->name] = m;
+            return 0; // defining it touches nothing; calling it counts
+        }
+        if (auto imp = dynamic_cast<ImportStmt*>(st.get())) {
+            note(1, "import \"" + imp->path + "\" (reading a module file)",
+                 imp->line);
+            if (!imp->asName.empty()) bound.insert(imp->asName);
+            for (auto& n : imp->names) bound.insert(n);
+            return 1;
+        }
+        if (dynamic_cast<CheckStmt*>(st.get()) ||
+            dynamic_cast<RecordDeclStmt*>(st.get()) ||
+            dynamic_cast<EnumDeclStmt*>(st.get()) ||
+            dynamic_cast<TraitDeclStmt*>(st.get()) ||
+            dynamic_cast<ImplStmt*>(st.get()))
+            return 0; // checked at their own declaration; runtime backstops calls
+        if (auto e = dynamic_cast<ExprStmt*>(st.get()))
+            return scanExpr(e->expr, env, bound, locals);
+        if (auto r = dynamic_cast<ReturnStmt*>(st.get()))
+            return r->value ? scanExpr(r->value, env, bound, locals) : 0;
+        if (auto g = dynamic_cast<GiveStmt*>(st.get()))
+            return scanExpr(g->value, env, bound, locals);
+        if (auto t = dynamic_cast<ThrowStmt*>(st.get()))
+            return scanExpr(t->value, env, bound, locals);
+        if (auto a = dynamic_cast<AssertStmt*>(st.get())) {
+            int m = scanExpr(a->cond, env, bound, locals);
+            if (a->message) m |= scanExpr(a->message, env, bound, locals);
+            return m;
+        }
+        if (auto d = dynamic_cast<DeferStmt*>(st.get())) {
+            Bound b = bound; Locals l = locals;
+            return scanStmt(d->body, env, b, l);
+        }
+        if (auto i = dynamic_cast<IfStmt*>(st.get())) {
+            int m = scanExpr(i->cond, env, bound, locals);
+            m |= scanBlock(i->thenB, env, bound, locals);
+            if (i->elseB) { Bound b = bound; Locals l = locals;
+                            m |= scanStmt(i->elseB, env, b, l); }
+            return m;
+        }
+        if (auto w = dynamic_cast<WhileStmt*>(st.get()))
+            return scanExpr(w->cond, env, bound, locals) |
+                   scanBlock(w->body, env, bound, locals);
+        if (auto d = dynamic_cast<DrawStmt*>(st.get()))
+            return scanExpr(d->width, env, bound, locals) |
+                   scanExpr(d->height, env, bound, locals) |
+                   scanBlock(d->body, env, bound, locals);
+        if (auto f = dynamic_cast<ForRangeStmt*>(st.get())) {
+            int m = scanExpr(f->start, env, bound, locals) |
+                    scanExpr(f->end, env, bound, locals);
+            if (f->step) m |= scanExpr(f->step, env, bound, locals);
+            Bound b = bound; b.insert(f->var);
+            return m | scanBlock(f->body, env, b, locals);
+        }
+        if (auto f = dynamic_cast<ForEachStmt*>(st.get())) {
+            int m = scanExpr(f->iterable, env, bound, locals);
+            Bound b = bound;
+            if (!f->var.empty()) b.insert(f->var);
+            for (auto& n : f->destructure) b.insert(n);
+            return m | scanBlock(f->body, env, b, locals);
+        }
+        if (auto t = dynamic_cast<TryCatchStmt*>(st.get())) {
+            int m = scanBlock(t->tryBlock, env, bound, locals);
+            Bound b = bound;
+            if (!t->catchVar.empty()) b.insert(t->catchVar);
+            return m | scanBlock(t->catchBlock, env, b, locals);
+        }
+        return 0; // break / continue
+    }
+
+    int scanExpr(const ExprPtr& e, const EnvPtr& env,
+                 const Bound& bound, const Locals& locals) {
+        if (!e) return 0;
+        if (auto var = dynamic_cast<VarExpr*>(e.get())) {
+            if (bound.count(var->name)) {
+                auto it = locals.find(var->name);
+                if (it != locals.end() && it->second) {
+                    note(it->second, "'" + var->name + "'", e->line);
+                    return it->second;
+                }
+                return 0;
+            }
+            if (!selfName.empty() && var->name == selfName) return rootMask;
+            if (!env) return 0;
+            Value* v = env->lookup(var->name);
+            if (!v) return 0; // unknown/dynamic: runtime backstop decides
+            Value copy = *v;
+            int m = valueMask(copy, "", e->line);
+            return m < 0 ? 0 : m;
+        }
+        if (auto field = dynamic_cast<FieldExpr*>(e.get())) {
+            int m = aliasMask(e, env, bound, locals, "");
+            if (m >= 0) return m;
+            return scanExpr(field->object, env, bound, locals);
+        }
+        if (dynamic_cast<LambdaExpr*>(e.get())) {
+            int m = aliasMask(e, env, bound, locals, "");
+            if (m) note(m, "a lambda handed out here", e->line);
+            return m < 0 ? 0 : m;
+        }
+        if (auto a = dynamic_cast<AssignExpr*>(e.get()))
+            return scanExpr(a->target, env, bound, locals) |
+                   scanExpr(a->value, env, bound, locals);
+        if (auto c = dynamic_cast<CallExpr*>(e.get())) {
+            int m = scanExpr(c->callee, env, bound, locals);
+            for (auto& arg : c->args) m |= scanExpr(arg.expr, env, bound, locals);
+            return m;
+        }
+        if (auto b = dynamic_cast<BinaryExpr*>(e.get()))
+            return scanExpr(b->left, env, bound, locals) |
+                   scanExpr(b->right, env, bound, locals);
+        if (auto u = dynamic_cast<UnaryExpr*>(e.get()))
+            return scanExpr(u->operand, env, bound, locals);
+        if (auto u = dynamic_cast<MustExpr*>(e.get()))
+            return scanExpr(u->operand, env, bound, locals);
+        if (auto i = dynamic_cast<IndexExpr*>(e.get()))
+            return scanExpr(i->object, env, bound, locals) |
+                   scanExpr(i->index, env, bound, locals);
+        if (auto s = dynamic_cast<SliceExpr*>(e.get())) {
+            int m = scanExpr(s->object, env, bound, locals);
+            if (s->start) m |= scanExpr(s->start, env, bound, locals);
+            if (s->end) m |= scanExpr(s->end, env, bound, locals);
+            if (s->step) m |= scanExpr(s->step, env, bound, locals);
+            return m;
+        }
+        if (auto s = dynamic_cast<StringInterpExpr*>(e.get())) {
+            int m = 0;
+            for (auto& part : s->parts)
+                if (part.expr) m |= scanExpr(part.expr, env, bound, locals);
+            return m;
+        }
+        if (auto r = dynamic_cast<RangeExpr*>(e.get())) {
+            int m = scanExpr(r->start, env, bound, locals) |
+                    scanExpr(r->end, env, bound, locals);
+            if (r->step) m |= scanExpr(r->step, env, bound, locals);
+            return m;
+        }
+        if (auto p = dynamic_cast<PipeExpr*>(e.get()))
+            return scanExpr(p->left, env, bound, locals) |
+                   scanExpr(p->right, env, bound, locals);
+        if (auto mch = dynamic_cast<MatchExpr*>(e.get())) {
+            int m = scanExpr(mch->subject, env, bound, locals);
+            for (auto& arm : mch->arms) {
+                Bound b = bound;
+                patternBinds(arm.pat, b);
+                if (arm.guard) m |= scanExpr(arm.guard, env, b, locals);
+                if (arm.body) m |= scanExpr(arm.body, env, b, locals);
+                if (arm.blockBody) m |= scanBlock(arm.blockBody, env, b, locals);
+            }
+            return m;
+        }
+        if (auto i = dynamic_cast<IsExpr*>(e.get()))
+            return scanExpr(i->operand, env, bound, locals);
+        if (auto a = dynamic_cast<ArrayExpr*>(e.get())) {
+            int m = 0;
+            for (auto& el : a->elems) m |= scanExpr(el.expr, env, bound, locals);
+            return m;
+        }
+        if (auto mp = dynamic_cast<MapExpr*>(e.get())) {
+            int m = 0;
+            for (auto& en : mp->entries) {
+                if (en.key) m |= scanExpr(en.key, env, bound, locals);
+                m |= scanExpr(en.value, env, bound, locals);
+            }
+            return m;
+        }
+        if (auto d = dynamic_cast<DestructureGetExpr*>(e.get())) {
+            int m = scanExpr(d->object, env, bound, locals);
+            if (d->fallback) m |= scanExpr(d->fallback, env, bound, locals);
+            return m;
+        }
+        if (auto p = dynamic_cast<PeekExpr*>(e.get())) {
+            int m = 0;
+            for (auto& arg : p->args) m |= scanExpr(arg.expr, env, bound, locals);
+            if (p->pipeValue) m |= scanExpr(p->pipeValue, env, bound, locals);
+            return m;
+        }
+        if (auto s = dynamic_cast<SetLiteralExpr*>(e.get())) {
+            int m = 0;
+            for (auto& el : s->elems) m |= scanExpr(el, env, bound, locals);
+            return m;
+        }
+        if (auto c = dynamic_cast<CompExpr*>(e.get())) {
+            int m = 0;
+            Bound b = bound;
+            for (auto& cl : c->clauses) {
+                m |= scanExpr(cl.source, env, b, locals);
+                b.insert(cl.var);
+                if (cl.guard) m |= scanExpr(cl.guard, env, b, locals);
+            }
+            if (c->keyExpr) m |= scanExpr(c->keyExpr, env, b, locals);
+            m |= scanExpr(c->valueExpr, env, b, locals);
+            return m;
+        }
+        if (auto t = dynamic_cast<TernaryExpr*>(e.get()))
+            return scanExpr(t->cond, env, bound, locals) |
+                   scanExpr(t->thenE, env, bound, locals) |
+                   scanExpr(t->elseE, env, bound, locals);
+        if (auto r = dynamic_cast<RecordConstructExpr*>(e.get())) {
+            int m = 0;
+            for (auto& sp : r->spreads) m |= scanExpr(sp, env, bound, locals);
+            for (auto& f : r->fields) m |= scanExpr(f.second, env, bound, locals);
+            return m;
+        }
+        return 0; // literal
+    }
+};
+} // namespace
+
+void Interpreter::checkTouchesDeclaration(
+        const std::shared_ptr<Function>& fn, const std::string& selfName) {
+    if (!fn->touchesDeclared) return;
+    TouchesScanner scan;
+    scan.selfName = selfName;
+    scan.rootMask = fn->touchesMask;
+    scan.visiting.insert(fn.get());
+    int used = 0;
+    TouchesScanner::Bound bound;
+    for (auto& p : fn->params) bound.insert(p.name);
+    TouchesScanner::Locals locals;
+    EnvPtr env = fn->closure;
+    for (auto& p : fn->params)
+        if (p.defaultValue) used |= scan.scanExpr(p.defaultValue, env, bound, locals);
+    for (auto& c : fn->needs) used |= scan.scanExpr(c.expr, env, bound, locals);
+    for (auto& c : fn->promises) used |= scan.scanExpr(c.expr, env, bound, locals);
+    if (fn->body) used |= scan.scanBlock(fn->body, env, bound, locals);
+    int extra = used & ~fn->touchesMask;
+    if (!extra) return;
+    int bit = (extra & 1) ? 1 : 2;
+    std::string name = fn->name.empty() ? "<lambda>" : fn->name;
+    throw RuntimeError(fn->touchesLine,
+        "touches check failed: '" + name + "' declares 'touches " +
+        touchesText(fn->touchesMask) + "' but its body touches " +
+        touchesText(bit) + " through " + scan.evidence[bit] +
+        " — add " + touchesText(bit) + " to the touches clause of '" +
+        name + "' (touches " + touchesText(fn->touchesMask | bit) +
+        "), or move that work out of '" + name + "'");
+}
 
 // `promises` blames the function: it returned an answer that broke
 // its own word. `answer` is bound in the snapshot env (parameters as
@@ -8827,6 +9993,16 @@ Value Interpreter::call(const Value& calleeIn, std::vector<Value>& argsIn, int l
         tailReturnTypes.clear();
         tailPromises.clear();
     }
+    size_t tailTouchesAdded = 0;
+    struct TailTouchesGuard {
+        size_t& added;
+        ~TailTouchesGuard() {
+            while (added > 0 && !Interpreter::touchesStack.empty()) {
+                Interpreter::touchesStack.pop_back();
+                added--;
+            }
+        }
+    } tailTouchesGuard{tailTouchesAdded};
     struct RestorePending {
         bool had;
         Value& calleeSlot; std::vector<Value>& argsSlot; int& lineSlot;
@@ -8855,6 +10031,7 @@ Value Interpreter::call(const Value& calleeIn, std::vector<Value>& argsIn, int l
         } catch (...) {
             // The chain is aborted; no tail call from it may leak into
             // whatever catches the error.
+            tailTouches.clear();
             tailPending = false;
             tailCallee = Value::Nil();
             tailArgs.clear();
@@ -8871,6 +10048,11 @@ Value Interpreter::call(const Value& calleeIn, std::vector<Value>& argsIn, int l
         // tail-calling frames' return types and promises still bind
         // the final answer, so they accumulate here.
         tailPending = false;
+        for (auto& tf : tailTouches) {
+            touchesStack.push_back(tf);
+            tailTouchesAdded++;
+        }
+        tailTouches.clear();
         for (auto& rt : tailReturnTypes)
             pendingReturnTypes.push_back({rt.first, tailLine, rt.second});
         for (auto& pp : tailPromises) pendingPromises.push_back(std::move(pp));
@@ -8944,6 +10126,27 @@ void Interpreter::checkCallableShape(const std::shared_ptr<Function>& fn,
 Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int line,
                             bool runFlowBody) {
     if (callee.kind == Value::Kind::Native) {
+        // Touches backstop: every declared frame around this call
+        // must allow the capability this builtin uses. This catches
+        // what the static walk could not see (dynamic callees,
+        // helpers defined later, record methods).
+        int capMask = nativeTouchesMask(callee.native->nativeName);
+        if (capMask) {
+            for (auto& frame : touchesStack) {
+                int extra = capMask & ~frame.mask;
+                if (!extra) continue;
+                int bit = (extra & 1) ? 1 : 2;
+                throw RuntimeError(line,
+                    "touches check failed: '" + frame.name +
+                    "' declares 'touches " + touchesText(frame.mask) +
+                    "' but this call touches " + touchesText(bit) +
+                    " through " + callee.native->nativeName +
+                    " — add " + touchesText(bit) +
+                    " to the touches clause of '" + frame.name +
+                    "' (touches " + touchesText(frame.mask | bit) +
+                    "), or move that work out of '" + frame.name + "'");
+            }
+        }
         // A native that calls back into user code (map/filter/reduce/...)
         // uses several C++ stack frames per Vela level. Charge extra
         // depth so callback-routed recursion hits the clean limit
@@ -8968,6 +10171,20 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
     auto fn = callee.func;
     if (fn->isFlow && !runFlowBody) return makeFlow(fn, args, line);
     checkCallableShape(fn, args, line);
+    // Bytecode VM fast path for simple functions; anything with
+    // defaults/variadic/types/contracts/touches takes the normal
+    // path below, where the VM still runs the body if it compiled.
+    if (vmOn && !debugOn && !fn->isFlow && !fn->touchesDeclared &&
+        fn->needs.empty() && fn->promises.empty() &&
+        (fn->returnType.empty() || fn->returnType == "any") &&
+        args.size() == fn->params.size()) {
+        bool simple = true;
+        for (auto& param : fn->params)
+            if (param.variadic || param.defaultValue ||
+                !(param.type.empty() || param.type == "any")) simple = false;
+        if (simple && vmCompileFunction(*this, fn))
+            return vmCallFast(*this, fn, args, line);
+    }
     bool hasVariadic = !fn->params.empty() && fn->params.back().variadic;
     size_t fixedCount = hasVariadic ? fn->params.size() - 1 : fn->params.size();
     // Depth guard BEFORE default evaluation: f(x := f()) recursed
@@ -8981,6 +10198,18 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
     } guardReset;
     CachedEnv::Guard frameGuard(fn->frameCache, fn->closure);
     const EnvPtr& callEnv = frameGuard.local;
+    struct TouchesGuard {
+        bool active = false;
+        ~TouchesGuard() {
+            if (active && !Interpreter::touchesStack.empty())
+                Interpreter::touchesStack.pop_back();
+        }
+    } touchesGuard;
+    if (fn->touchesDeclared) {
+        touchesStack.push_back({fn->name.empty() ? "<lambda>" : fn->name,
+                                fn->touchesMask, line});
+        touchesGuard.active = true;
+    }
     for (size_t i = 0; i < fn->params.size(); i++) {
         Value argVal;
         if (fn->params[i].variadic) {
@@ -9057,7 +10286,17 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
     funcDepth++;
     try {
         funcFiles.push_back(&fn->sourceFile);
-        try { if (fn->body) fn->body->exec(callEnv, *this); }
+        try {
+            if (vmOn && !debugOn && fn->body && vmCompileFunction(*this, fn)) {
+                std::vector<Value> paramValues;
+                for (size_t i = 0; i < fn->params.size() &&
+                                i < callEnv->vars.entries.size(); i++)
+                    paramValues.push_back(callEnv->vars.entries[i].second);
+                vmRunBody(*this, fn, paramValues);
+            } else if (fn->body) {
+                fn->body->exec(callEnv, *this);
+            }
+        }
         catch (...) { funcFiles.pop_back(); throw; }
         funcFiles.pop_back();
         if (returning) { result = returnValue; returning = false; returnValue = Value::Nil(); }
@@ -9134,6 +10373,11 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
     funcDepth--;
     callStack.pop_back();
     if (tailPending) {
+        if (touchesGuard.active) {
+            tailTouches.push_back(touchesStack.back());
+            touchesStack.pop_back();
+            touchesGuard.active = false;
+        }
         // This frame tail-called: result is a placeholder. Its return
         // annotation and promises travel with the tail call and are
         // checked against the trampoline's final answer in call().
@@ -9259,9 +10503,15 @@ void Interpreter::run(const std::vector<StmtPtr>& program) {
     int passedBefore = checksPassed;
     int failedBefore = checksFailed;
     try {
-        for (const auto& s : program) {
-            debugHook(s->line, global); s->exec(global, *this);
+        bool ranVm = false;
+        if (vmOn && !debugOn) ranVm = vmRunTopLevel(*this, program);
+        if (ranVm) {
             if (returning) { returning = false; throw ReturnSignal{returnValue}; }
+        } else {
+            for (const auto& s : program) {
+                debugHook(s->line, global); s->exec(global, *this);
+                if (returning) { returning = false; throw ReturnSignal{returnValue}; }
+            }
         }
     } catch (...) {
         // Top-level defer runs even when the program fails: plain and
@@ -9299,6 +10549,2981 @@ void Interpreter::run(const std::vector<StmtPtr>& program) {
     if (deferError) std::rethrow_exception(deferError);
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Bytecode VM
+// ---------------------------------------------------------------------------
+// A stack-machine compiler + interpreter for the core language.
+// Dispatch is per function (and for the main program's top level):
+// a function whose body compiles runs on the VM; anything the
+// compiler does not handle falls back to the tree-walker for that
+// whole function, with identical semantics. Exotic sub-expressions
+// (match, comprehensions, slices, record construction, `is`, peek,
+// destructuring gets) compile to a tree-walk opcode that evaluates
+// that subtree with the frame's locals materialized into an Env and
+// synced back afterwards, so a hot loop around a match still runs
+// on the VM. Statements with no VM form (defer, give, check,
+// record/enum/trait/impl declarations, import, draw, borrow) make
+// the enclosing function fall back; at the main program's top level
+// they run as tree-walk statements in the global env.
+//
+// Locals are slot-indexed. A local captured by a nested function
+// gets a shared VmCell the first time a closure captures it; loads
+// and stores check for the cell, so capture is by reference exactly
+// like a shared Env entry. Upvalues are cells. Names that resolve
+// to no local are globals, looked up by name in the closure env
+// chain (with a validated slot cache). A `<-` binding whose name
+// is not a known local is dynamic, mirroring the tree-walker: it
+// assigns an outer/global owner if one exists at runtime, otherwise
+// it creates a local; the slot's active flag records which happened.
+//
+// VELA_VM=0 or --no-vm disables dispatch (pure tree-walk, the
+// differential-testing baseline). The debugger always tree-walks.
+
+enum VmOp {
+    VM_CONST, VM_NIL, VM_POP, VM_DUP, VM_SWAP,
+    VM_LOAD_LOCAL, VM_STORE_LOCAL, VM_DEFINE_LOCAL,
+    VM_LOAD_UPVALUE, VM_STORE_UPVALUE,
+    VM_LOAD_GLOBAL, VM_STORE_GLOBAL, VM_DEFINE_GLOBAL, VM_BIND_GLOBAL,
+    VM_CHECK_GLOBAL_ASSIGN, VM_ASSIGN_OP_GLOBAL, VM_APPEND_GLOBAL,
+    VM_LOAD_DYNAMIC_LOCAL, VM_STORE_DYNAMIC_LOCAL, VM_BIND_DYNAMIC_LOCAL,
+    VM_CHECK_DYNAMIC_LOCAL, VM_ASSIGN_OP_DYNAMIC_LOCAL, VM_APPEND_DYNAMIC_LOCAL,
+    VM_LOAD_DYNAMIC_UPVALUE, VM_STORE_DYNAMIC_UPVALUE,
+    VM_CHECK_DYNAMIC_UPVALUE, VM_ASSIGN_OP_DYNAMIC_UPVALUE, VM_APPEND_DYNAMIC_UPVALUE,
+    VM_ASSIGN_OP_LOCAL, VM_ASSIGN_OP_UPVALUE, VM_APPEND_LOCAL, VM_APPEND_UPVALUE,
+    VM_BINARY, VM_UNARY, VM_TRUTHY, VM_JUMP, VM_JUMP_IF_FALSE, VM_JUMP_IF_TRUE,
+    VM_JUMP_IF_NOT_NIL,
+    VM_CALL, VM_TAIL_CALL, VM_METHOD_CALL, VM_TAIL_METHOD_CALL,
+    VM_CLOSURE, VM_RETURN, VM_TREE_EXPR, VM_TREE_STMT,
+    VM_INDEX, VM_FIELD, VM_FIELD_SET, VM_INDEX_SET_CHAIN,
+    VM_NEW_ARRAY, VM_ARRAY_PUSH, VM_ARRAY_SPREAD,
+    VM_NEW_MAP, VM_MAP_PUT, VM_MAP_SPREAD, VM_NEW_SET, VM_SET_ADD,
+    VM_RANGE, VM_CONCAT, VM_TOSTRING, VM_FORMAT,
+    VM_CHECK_TYPE, VM_MUST_CHECK, VM_MUST,
+    VM_THROW_ERROR, VM_ASSERT_FAIL,
+    VM_TRY_PUSH, VM_TRY_POP,
+    VM_FOR_RANGE_INIT, VM_FOR_RANGE_NEXT,
+    VM_FOREACH_INIT, VM_FOREACH_NEXT, VM_FOREACH_CLOSE,
+    VM_DEFINE_FUNC_GLOBAL, VM_HALT, VM_DEFINE_FUNC_LOCAL, VM_RESET_CELL,
+    VM_TREE_STMT_LOCAL, VM_CMP_JUMP_FALSE,
+    VM_ASSIGN_OP_LOCAL_VAR, VM_ASSIGN_OP_LOCAL_CONST,
+    VM_ASSIGN_OP_GLOBAL_VAR, VM_ASSIGN_OP_GLOBAL_CONST,
+    VM_ASSIGN_OP_LOCAL_GLOBAL, VM_ASSIGN_OP_GLOBAL_LOCAL
+};
+
+struct VmInstr {
+    int op = 0, a = 0, b = 0, c = 0, line = 1;
+};
+
+struct VmChunk;
+struct VmTreeVar {
+    std::string name;
+    int kind = 0; // 0 local slot, 1 upvalue index
+    int idx = 0;
+    bool isConst = false;
+    bool dynamic = false;
+};
+struct VmTreeExpr {
+    Expr* expr = nullptr; // owned by the Function body / program AST
+    std::vector<VmTreeVar> vars;
+};
+struct VmClosureTpl {
+    std::shared_ptr<VmChunk> chunk; // null when treeOnly
+    bool treeOnly = false;
+    std::string name;
+    std::vector<Param> params;
+    std::string returnType;
+    std::vector<ContractClause> needs, promises;
+    bool touchesDeclared = false;
+    int touchesMask = 0;
+    bool isFlow = false;
+    int line = 1;
+    std::shared_ptr<BlockStmt> body;
+    // upvalue sources in the creating frame: {kind, idx, dynamic}
+    // kind 0 = local slot, 1 = upvalue index
+    std::vector<std::array<int, 3>> upvalues;
+};
+struct VmForeachSpec {
+    int stateIdx = 0;
+    int varSlot = -1;
+    std::vector<int> destructure;
+    Stmt* stmt = nullptr; // for the flow path (tree-walk with materialized env)
+    std::vector<VmTreeVar> vars;
+};
+struct VmChunk {
+    std::vector<VmInstr> code;
+    std::vector<Value> consts;
+    std::vector<std::string> names;
+    std::vector<VmTreeExpr> trees;
+    std::vector<VmClosureTpl> closures;
+    std::vector<VmForeachSpec> foreachs;
+    std::vector<Stmt*> treeStmts;
+    struct TreeStmtLocal { Stmt* stmt = nullptr; std::vector<VmTreeVar> vars; };
+    std::vector<TreeStmtLocal> treeStmtsLocal;
+    int numSlots = 0;
+    int numParams = 0;
+    int numIterStates = 0;
+    bool hasTree = false;
+    bool isTop = false;
+    // Global slot cache, one per name. Valid only for the same base
+    // env, while no define/alias has happened anywhere since
+    // (envDefineGen), and while the entry still holds this name.
+    struct GCache {
+        const Env* base = nullptr;
+        Env* owner = nullptr;
+        size_t idx = 0;
+        long long gen = -1;
+        bool isConst = false;
+        bool isAlias = false;
+    };
+    std::vector<GCache> gcache;
+};
+
+// ---- AST scanning helpers -------------------------------------------------
+struct VmScan {
+    bool hasLambda = false;
+    bool hasReturn = false;   // return not inside a nested function
+    bool hasExoticStmt = false;
+    std::unordered_set<std::string> refs;  // variable reads / assign targets
+    std::unordered_set<std::string> bound; // names bound anywhere inside
+};
+static void vmScanExpr(Expr* e, VmScan& sc, bool inLambda);
+static void vmScanStmt(Stmt* s, VmScan& sc, bool inLambda) {
+    if (!s) return;
+    if (auto b = dynamic_cast<BlockStmt*>(s)) {
+        for (auto& st : b->stmts) vmScanStmt(st.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<ExprStmt*>(s)) {
+        vmScanExpr(x->expr.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<BindStmt*>(s)) {
+        if (auto ve = dynamic_cast<VarExpr*>(x->target.get())) sc.bound.insert(ve->name);
+        else vmScanExpr(x->target.get(), sc, inLambda);
+        vmScanExpr(x->value.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<IfStmt*>(s)) {
+        vmScanExpr(x->cond.get(), sc, inLambda);
+        vmScanStmt(x->thenB.get(), sc, inLambda);
+        vmScanStmt(x->elseB.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<WhileStmt*>(s)) {
+        vmScanExpr(x->cond.get(), sc, inLambda);
+        vmScanStmt(x->body.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<DrawStmt*>(s)) {
+        sc.hasExoticStmt = true;
+        vmScanExpr(x->width.get(), sc, inLambda);
+        vmScanExpr(x->height.get(), sc, inLambda);
+        vmScanStmt(x->body.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<ForRangeStmt*>(s)) {
+        sc.bound.insert(x->var);
+        vmScanExpr(x->start.get(), sc, inLambda);
+        vmScanExpr(x->end.get(), sc, inLambda);
+        vmScanExpr(x->step.get(), sc, inLambda);
+        vmScanStmt(x->body.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<ForEachStmt*>(s)) {
+        if (!x->var.empty()) sc.bound.insert(x->var);
+        for (auto& d : x->destructure) sc.bound.insert(d);
+        vmScanExpr(x->iterable.get(), sc, inLambda);
+        vmScanStmt(x->body.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<FuncDeclStmt*>(s)) {
+        sc.bound.insert(x->name);
+        sc.hasLambda = true;
+        for (auto& p : x->params) {
+            sc.bound.insert(p.name);
+            vmScanExpr(p.defaultValue.get(), sc, true);
+        }
+        for (auto& cl : x->needs) vmScanExpr(cl.expr.get(), sc, true);
+        for (auto& cl : x->promises) vmScanExpr(cl.expr.get(), sc, true);
+        vmScanStmt(x->body.get(), sc, true);
+    } else if (auto x = dynamic_cast<ReturnStmt*>(s)) {
+        if (!inLambda) sc.hasReturn = true;
+        vmScanExpr(x->value.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<AssertStmt*>(s)) {
+        vmScanExpr(x->cond.get(), sc, inLambda);
+        vmScanExpr(x->message.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<ThrowStmt*>(s)) {
+        vmScanExpr(x->value.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<TryCatchStmt*>(s)) {
+        if (!x->catchVar.empty()) sc.bound.insert(x->catchVar);
+        vmScanStmt(x->tryBlock.get(), sc, inLambda);
+        vmScanStmt(x->catchBlock.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<DeferStmt*>(s)) {
+        sc.hasExoticStmt = true;
+        vmScanStmt(x->body.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<CheckStmt*>(s)) {
+        sc.hasExoticStmt = true;
+        vmScanStmt(x->body.get(), sc, inLambda);
+    } else if (dynamic_cast<BreakStmt*>(s) || dynamic_cast<ContinueStmt*>(s)) {
+    } else {
+        // give / record / enum / trait / impl / import / borrow / unknown
+        sc.hasExoticStmt = true;
+    }
+}
+static void vmScanExpr(Expr* e, VmScan& sc, bool inLambda) {
+    if (!e) return;
+    if (auto x = dynamic_cast<VarExpr*>(e)) {
+        sc.refs.insert(x->name);
+    } else if (auto x = dynamic_cast<AssignExpr*>(e)) {
+        if (auto ve = dynamic_cast<VarExpr*>(x->target.get())) sc.refs.insert(ve->name);
+        else vmScanExpr(x->target.get(), sc, inLambda);
+        vmScanExpr(x->value.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<BinaryExpr*>(e)) {
+        vmScanExpr(x->left.get(), sc, inLambda);
+        vmScanExpr(x->right.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<UnaryExpr*>(e)) {
+        vmScanExpr(x->operand.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<MustExpr*>(e)) {
+        vmScanExpr(x->operand.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<CallExpr*>(e)) {
+        vmScanExpr(x->callee.get(), sc, inLambda);
+        for (auto& a : x->args) vmScanExpr(a.expr.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<IndexExpr*>(e)) {
+        vmScanExpr(x->object.get(), sc, inLambda);
+        vmScanExpr(x->index.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<FieldExpr*>(e)) {
+        vmScanExpr(x->object.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<SliceExpr*>(e)) {
+        vmScanExpr(x->object.get(), sc, inLambda);
+        vmScanExpr(x->start.get(), sc, inLambda);
+        vmScanExpr(x->end.get(), sc, inLambda);
+        vmScanExpr(x->step.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<StringInterpExpr*>(e)) {
+        for (auto& p : x->parts) if (!p.isLiteral) vmScanExpr(p.expr.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<RangeExpr*>(e)) {
+        vmScanExpr(x->start.get(), sc, inLambda);
+        vmScanExpr(x->end.get(), sc, inLambda);
+        vmScanExpr(x->step.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<PipeExpr*>(e)) {
+        vmScanExpr(x->left.get(), sc, inLambda);
+        vmScanExpr(x->right.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<MatchExpr*>(e)) {
+        vmScanExpr(x->subject.get(), sc, inLambda);
+        for (auto& arm : x->arms) {
+            vmScanExpr(arm.guard.get(), sc, inLambda);
+            vmScanExpr(arm.body.get(), sc, inLambda);
+            if (arm.blockBody) vmScanStmt(arm.blockBody.get(), sc, inLambda);
+        }
+    } else if (auto x = dynamic_cast<IsExpr*>(e)) {
+        vmScanExpr(x->operand.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<ArrayExpr*>(e)) {
+        for (auto& el : x->elems) vmScanExpr(el.expr.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<MapExpr*>(e)) {
+        for (auto& en : x->entries) {
+            vmScanExpr(en.key.get(), sc, inLambda);
+            vmScanExpr(en.value.get(), sc, inLambda);
+        }
+    } else if (auto x = dynamic_cast<DestructureGetExpr*>(e)) {
+        vmScanExpr(x->object.get(), sc, inLambda);
+        vmScanExpr(x->fallback.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<PeekExpr*>(e)) {
+        for (auto& a : x->args) vmScanExpr(a.expr.get(), sc, inLambda);
+        vmScanExpr(x->pipeValue.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<SetLiteralExpr*>(e)) {
+        for (auto& el : x->elems) vmScanExpr(el.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<CompExpr*>(e)) {
+        vmScanExpr(x->keyExpr.get(), sc, inLambda);
+        vmScanExpr(x->valueExpr.get(), sc, inLambda);
+        for (auto& cl : x->clauses) {
+            sc.bound.insert(cl.var);
+            vmScanExpr(cl.source.get(), sc, inLambda);
+            vmScanExpr(cl.guard.get(), sc, inLambda);
+        }
+    } else if (auto x = dynamic_cast<LambdaExpr*>(e)) {
+        sc.hasLambda = true;
+        for (auto& p : x->params) {
+            sc.bound.insert(p.name);
+            vmScanExpr(p.defaultValue.get(), sc, true);
+        }
+        for (auto& cl : x->needs) vmScanExpr(cl.expr.get(), sc, true);
+        for (auto& cl : x->promises) vmScanExpr(cl.expr.get(), sc, true);
+        vmScanStmt(x->body.get(), sc, true);
+    } else if (auto x = dynamic_cast<TernaryExpr*>(e)) {
+        vmScanExpr(x->cond.get(), sc, inLambda);
+        vmScanExpr(x->thenE.get(), sc, inLambda);
+        vmScanExpr(x->elseE.get(), sc, inLambda);
+    } else if (auto x = dynamic_cast<RecordConstructExpr*>(e)) {
+        for (auto& f : x->fields) vmScanExpr(f.second.get(), sc, inLambda);
+        for (auto& sp : x->spreads) vmScanExpr(sp.get(), sc, inLambda);
+    }
+    // LiteralExpr: nothing
+}
+// Names declared in this function/program (not inside a nested
+// function): a nested function referencing one of these before its
+// declaration point would see it through the captured env in the
+// tree-walker, which slot resolution cannot reproduce — bail then.
+static void vmScanDecls(Stmt* s, std::unordered_set<std::string>& out) {
+    if (!s) return;
+    if (auto b = dynamic_cast<BlockStmt*>(s)) {
+        for (auto& st : b->stmts) vmScanDecls(st.get(), out);
+    } else if (auto x = dynamic_cast<BindStmt*>(s)) {
+        if (auto ve = dynamic_cast<VarExpr*>(x->target.get())) out.insert(ve->name);
+    } else if (auto x = dynamic_cast<IfStmt*>(s)) {
+        vmScanDecls(x->thenB.get(), out);
+        vmScanDecls(x->elseB.get(), out);
+    } else if (auto x = dynamic_cast<WhileStmt*>(s)) {
+        vmScanDecls(x->body.get(), out);
+    } else if (auto x = dynamic_cast<ForRangeStmt*>(s)) {
+        out.insert(x->var);
+        vmScanDecls(x->body.get(), out);
+    } else if (auto x = dynamic_cast<ForEachStmt*>(s)) {
+        if (!x->var.empty()) out.insert(x->var);
+        for (auto& d : x->destructure) out.insert(d);
+        vmScanDecls(x->body.get(), out);
+    } else if (auto x = dynamic_cast<FuncDeclStmt*>(s)) {
+        out.insert(x->name); // do not descend: nested function's own names
+    } else if (auto x = dynamic_cast<TryCatchStmt*>(s)) {
+        if (!x->catchVar.empty()) out.insert(x->catchVar);
+        vmScanDecls(x->tryBlock.get(), out);
+        vmScanDecls(x->catchBlock.get(), out);
+    }
+}
+static bool vmPureExpr(Expr* e) {
+    // No calls/assignments/lambdas: re-evaluating cannot run user code.
+    if (!e) return true;
+    if (dynamic_cast<LiteralExpr*>(e) || dynamic_cast<VarExpr*>(e)) return true;
+    if (auto x = dynamic_cast<BinaryExpr*>(e))
+        return x->op != "??" && vmPureExpr(x->left.get()) && vmPureExpr(x->right.get());
+    if (auto x = dynamic_cast<UnaryExpr*>(e)) return vmPureExpr(x->operand.get());
+    if (auto x = dynamic_cast<IndexExpr*>(e))
+        return vmPureExpr(x->object.get()) && vmPureExpr(x->index.get());
+    if (auto x = dynamic_cast<FieldExpr*>(e)) return vmPureExpr(x->object.get());
+    if (auto x = dynamic_cast<TernaryExpr*>(e))
+        return vmPureExpr(x->cond.get()) && vmPureExpr(x->thenE.get()) &&
+               vmPureExpr(x->elseE.get());
+    return false;
+}
+
+// ---- Compiler -------------------------------------------------------------
+struct VmCompiler {
+    Interpreter& I;
+    VmCompiler* enclosing = nullptr;
+    bool isTop = false;
+    std::shared_ptr<VmChunk> chunk = std::make_shared<VmChunk>();
+    bool failed = false;
+    std::unordered_set<std::string> futureNames;
+
+    struct Local {
+        std::string name;
+        int slot = -1; // -1 for known globals at top level
+        bool isConst = false;
+        bool dynamic = false;
+        bool isGlobal = false;
+        bool isFuncDecl = false;
+        int depth = 0;
+        bool isDestructure = false;
+    };
+    std::vector<Local> locals;
+    struct Upvalue {
+        std::string name;
+        int kind = 0; // in enclosing frame: 0 local slot, 1 upvalue index
+        int idx = 0;
+        bool dynamic = false;
+        bool isConst = false;
+    };
+    std::vector<Upvalue> upvalues;
+    int scopeDepth = 0;
+    int slotCount = 0;
+    int tryDepth = 0;
+    std::vector<int> foreachStack; // spec indices enclosing this point
+    struct LoopCtx {
+        std::vector<int> breaks, continues;
+        int continueTarget = -1;
+        int tryDepth = 0;
+        size_t foreachDepth = 0;
+        bool ownForeach = false;
+    };
+    std::vector<LoopCtx> loops;
+
+    explicit VmCompiler(Interpreter& i) : I(i) {}
+
+    int emit(int op, int a, int b, int c, int line) {
+        chunk->code.push_back({op, a, b, c, line});
+        return (int)chunk->code.size() - 1;
+    }
+    int emit(int op, int line) { return emit(op, 0, 0, 0, line); }
+    void patchJump(int at, int target) { chunk->code[at].a = target; }
+    int here() const { return (int)chunk->code.size(); }
+    int addConst(const Value& v) {
+        chunk->consts.push_back(v);
+        return (int)chunk->consts.size() - 1;
+    }
+    int addName(const std::string& n) {
+        for (size_t i = 0; i < chunk->names.size(); i++)
+            if (chunk->names[i] == n) return (int)i;
+        chunk->names.push_back(n);
+        chunk->gcache.push_back(VmChunk::GCache{});
+        return (int)chunk->names.size() - 1;
+    }
+    int allocSlot() { return slotCount++; }
+    int allocTemp() { return slotCount++; }
+
+    void beginScope() { scopeDepth++; }
+    void endScope() {
+        scopeDepth--;
+        while (!locals.empty() && locals.back().depth > scopeDepth)
+            locals.pop_back();
+    }
+    Local* findLocal(const std::string& name) {
+        for (int i = (int)locals.size() - 1; i >= 0; i--)
+            if (locals[i].name == name) return &locals[i];
+        return nullptr;
+    }
+    bool localInCurrentScope(const std::string& name) {
+        for (int i = (int)locals.size() - 1; i >= 0; i--) {
+            if (locals[i].depth < scopeDepth) break;
+            if (locals[i].name == name) return true;
+        }
+        return false;
+    }
+    // Resolve a name in enclosing compilers as an upvalue of this one.
+    // Returns upvalue index or -1. Sets failed on forward capture.
+    int resolveUpvalue(const std::string& name) {
+        if (!enclosing) return -1;
+        if (Local* l = enclosing->findLocal(name)) {
+            if (l->isGlobal) return -1; // top-level global: env lookup
+            for (size_t i = 0; i < upvalues.size(); i++)
+                if (upvalues[i].name == name) return (int)i;
+            upvalues.push_back({name, 0, l->slot, l->dynamic, l->isConst});
+            return (int)upvalues.size() - 1;
+        }
+        int outer = enclosing->resolveUpvalue(name);
+        if (outer >= 0) {
+            for (size_t i = 0; i < upvalues.size(); i++)
+                if (upvalues[i].name == name) return (int)i;
+            const Upvalue& u = enclosing->upvalues[outer];
+            upvalues.push_back({name, 1, outer, u.dynamic, u.isConst});
+            return (int)upvalues.size() - 1;
+        }
+        if (enclosing->failed) failed = true;
+        // A name the enclosing function declares later (or in a
+        // sibling scope) is visible to this closure through the
+        // captured env in the tree-walker. Slots cannot reproduce
+        // that, so the enclosing function must fall back. Top-level
+        // globals are exempt: they live in the env either way, but
+        // block locals of the top level are not globals.
+        if (!enclosing->isTop || enclosing->scopeDepth > 0) {
+            if (enclosing->futureNames.count(name)) failed = true;
+        }
+        // Enclosing is the top level at depth 0: the closure env is
+        // the global env, so later top-level globals resolve through
+        // it and later block locals are not in the chain at all.
+        // Neither is a forward-capture problem.
+        return -1;
+    }
+    std::unordered_set<std::string> topGlobals;
+
+    struct Res {
+        int kind = 2; // 0 local, 1 upvalue, 2 global, 3 known global
+        int idx = -1;
+        bool isConst = false;
+        bool dynamic = false;
+    };
+    Res resolve(const std::string& name) {
+        if (Local* l = findLocal(name)) {
+            if (l->isGlobal) return {3, -1, l->isConst, false};
+            return {0, l->slot, l->isConst, l->dynamic};
+        }
+        int uv = resolveUpvalue(name);
+        if (uv >= 0) return {1, uv, upvalues[uv].isConst, upvalues[uv].dynamic};
+        return {2, -1, false, false};
+    }
+
+    std::vector<VmTreeVar> treeVars() {
+        std::vector<VmTreeVar> out;
+        std::unordered_set<std::string> seen;
+        for (int i = (int)locals.size() - 1; i >= 0; i--) {
+            const Local& l = locals[i];
+            if (l.isGlobal || seen.count(l.name)) continue;
+            seen.insert(l.name);
+            out.push_back({l.name, 0, l.slot, l.isConst, l.dynamic});
+        }
+        for (size_t i = 0; i < upvalues.size(); i++) {
+            if (seen.count(upvalues[i].name)) continue;
+            seen.insert(upvalues[i].name);
+            out.push_back({upvalues[i].name, 1, (int)i,
+                           upvalues[i].isConst, upvalues[i].dynamic});
+        }
+        return out;
+    }
+    bool emitTreeExpr(Expr* e, int line, bool tail = false) {
+        VmScan sc;
+        vmScanExpr(e, sc, false);
+        if (sc.hasLambda || sc.hasReturn || sc.hasExoticStmt) {
+            failed = true;
+            return false;
+        }
+        VmTreeExpr te;
+        te.expr = e;
+        te.vars = treeVars();
+        chunk->trees.push_back(std::move(te));
+        chunk->hasTree = true;
+        // Tail position flows into match arms and whole call/pipe
+        // subtrees, exactly as ReturnStmt arms it in the tree-walker.
+        bool armTail = tail && !isTop &&
+            (dynamic_cast<MatchExpr*>(e) || dynamic_cast<CallExpr*>(e) ||
+             dynamic_cast<PipeExpr*>(e));
+        emit(VM_TREE_EXPR, (int)chunk->trees.size() - 1, armTail ? 1 : 0, 0, line);
+        return true;
+    }
+
+    bool emitTreeStmtLocal(Stmt* st, int line) {
+        VmScan sc;
+        vmScanStmt(st, sc, false);
+        if (sc.hasLambda || sc.hasReturn || sc.hasExoticStmt) {
+            failed = true;
+            return false;
+        }
+        VmChunk::TreeStmtLocal tsl;
+        tsl.stmt = st;
+        tsl.vars = treeVars();
+        chunk->treeStmtsLocal.push_back(std::move(tsl));
+        chunk->hasTree = true;
+        emit(VM_TREE_STMT_LOCAL, (int)chunk->treeStmtsLocal.size() - 1, 0, 0, line);
+        return true;
+    }
+
+    // Load/store helpers. kind: 0 local, 1 upvalue, 2/3 global.
+    void emitLoad(const Res& r, const std::string& name, int line) {
+        if (r.kind == 0 && r.dynamic)
+            emit(VM_LOAD_DYNAMIC_LOCAL, r.idx, addName(name), 0, line);
+        else if (r.kind == 0) emit(VM_LOAD_LOCAL, r.idx, addName(name), 0, line);
+        else if (r.kind == 1 && r.dynamic)
+            emit(VM_LOAD_DYNAMIC_UPVALUE, r.idx, addName(name), 0, line);
+        else if (r.kind == 1) emit(VM_LOAD_UPVALUE, r.idx, 0, 0, line);
+        else emit(VM_LOAD_GLOBAL, addName(name), 0, 0, line);
+    }
+    // Store stack top into an existing binding (bindKind: 0 assign
+    // expression messages, 1 `<-` bind messages). Const locals are
+    // rejected by the caller (compile bail).
+    void emitStore(const Res& r, const std::string& name, int bindKind, int line) {
+        if (r.kind == 0 && r.dynamic)
+            emit(VM_STORE_DYNAMIC_LOCAL, r.idx, addName(name), bindKind, line);
+        else if (r.kind == 0) emit(VM_STORE_LOCAL, r.idx, 0, 0, line);
+        else if (r.kind == 1 && r.dynamic)
+            emit(VM_STORE_DYNAMIC_UPVALUE, r.idx, addName(name), bindKind, line);
+        else if (r.kind == 1) emit(VM_STORE_UPVALUE, r.idx, 0, 0, line);
+        else emit(VM_STORE_GLOBAL, addName(name), bindKind, 0, line);
+    }
+    void emitCheckAssign(const Res& r, const std::string& name, int line) {
+        if (r.kind == 0 && r.dynamic)
+            emit(VM_CHECK_DYNAMIC_LOCAL, r.idx, addName(name), 0, line);
+        else if (r.kind == 1 && r.dynamic)
+            emit(VM_CHECK_DYNAMIC_UPVALUE, r.idx, addName(name), 0, line);
+        else if (r.kind >= 2)
+            emit(VM_CHECK_GLOBAL_ASSIGN, addName(name), 0, 0, line);
+        // plain local/upvalue: const already bailed at compile time
+    }
+    // Stack: rhs. Applies op with the binding's current value,
+    // stores, pushes the result (AssignExpr semantics).
+    void emitAssignOp(const Res& r, const std::string& name, int bopCodeIn,
+                      const std::string& bop, int line, bool noResult = false) {
+        int bopCode = bopCodeIn | (noResult ? 256 : 0);
+        if (r.kind == 0 && r.dynamic)
+            emit(VM_ASSIGN_OP_DYNAMIC_LOCAL, r.idx, bopCode, addName(name), line);
+        else if (r.kind == 0)
+            emit(VM_ASSIGN_OP_LOCAL, r.idx, bopCode, addName(bop), line);
+        else if (r.kind == 1 && r.dynamic)
+            emit(VM_ASSIGN_OP_DYNAMIC_UPVALUE, r.idx, bopCode, addName(name), line);
+        else if (r.kind == 1)
+            emit(VM_ASSIGN_OP_UPVALUE, r.idx, bopCode, addName(bop), line);
+        else
+            emit(VM_ASSIGN_OP_GLOBAL, addName(name), bopCode, addName(bop), line);
+        (void)bop;
+    }
+    // Stack: rhs. `x <- x + rhs` append-or-add, no result pushed.
+    void emitAppend(const Res& r, const std::string& name, int line) {
+        if (r.kind == 0 && r.dynamic)
+            emit(VM_APPEND_DYNAMIC_LOCAL, r.idx, addName(name), 0, line);
+        else if (r.kind == 0) emit(VM_APPEND_LOCAL, r.idx, 0, 0, line);
+        else if (r.kind == 1 && r.dynamic)
+            emit(VM_APPEND_DYNAMIC_UPVALUE, r.idx, addName(name), 0, line);
+        else if (r.kind == 1) emit(VM_APPEND_UPVALUE, r.idx, 0, 0, line);
+        else emit(VM_APPEND_GLOBAL, addName(name), 0, 0, line);
+    }
+
+    bool compileFunctionBody(const std::vector<Param>& params,
+                             const std::shared_ptr<BlockStmt>& body);
+    bool compileNested(const std::string& name, const std::vector<Param>& params,
+                       const std::string& returnType,
+                       const std::vector<ContractClause>& needs,
+                       const std::vector<ContractClause>& promises,
+                       bool touchesDeclared, int touchesMask,
+                       const std::shared_ptr<BlockStmt>& body, int line,
+                       int& tplIdx);
+    bool compileExpr(Expr* e, bool tail = false, bool noResult = false);
+    int compileCondJumpFalse(Expr* e, int line);
+    void patchCondJump(int at, int target);
+    bool compileCall(CallExpr* e, bool tail, int pipeTemp);
+    bool compileStmt(Stmt* s, bool directTop = false);
+    bool compileBlock(BlockStmt* b);
+};
+
+static bool vmCapturesName(VmCompiler* c, const std::string& name) {
+    for (VmCompiler* x = c; x; x = x->enclosing) {
+        if (auto* l = x->findLocal(name)) return !l->isGlobal;
+        for (auto& u : x->upvalues) if (u.name == name) return true;
+        if (x->futureNames.count(name) && !x->topGlobals.count(name) &&
+            !(x->isTop && x->scopeDepth == 0))
+            return true;
+        if (x->isTop) break;
+    }
+    return false;
+}
+
+bool VmCompiler::compileFunctionBody(const std::vector<Param>& params,
+                                     const std::shared_ptr<BlockStmt>& body) {
+    chunk->numParams = (int)params.size();
+    if (body) vmScanDecls(body.get(), futureNames);
+    scopeDepth = 0;
+    for (auto& p : params) {
+        int slot = allocSlot();
+        locals.push_back({p.name, slot, false, false, false, false, 0});
+    }
+    if (body && !compileBlock(body.get())) return false;
+    emit(VM_NIL, body ? body->line : 1);
+    emit(VM_RETURN, body ? body->line : 1);
+    chunk->numSlots = slotCount;
+    return !failed;
+}
+
+bool VmCompiler::compileNested(const std::string& name,
+                               const std::vector<Param>& params,
+                               const std::string& returnType,
+                               const std::vector<ContractClause>& needs,
+                               const std::vector<ContractClause>& promises,
+                               bool touchesDeclared, int touchesMask,
+                               const std::shared_ptr<BlockStmt>& body, int line,
+                               int& tplIdx) {
+    // Parameter defaults and contract clauses are evaluated by the
+    // tree-walker in an env whose parent is the closure env. A VM
+    // closure's env is the base (global/module) env, so a default or
+    // clause referencing an enclosing local cannot work: fall back.
+    {
+        VmScan sc;
+        for (auto& p : params) vmScanExpr(p.defaultValue.get(), sc, true);
+        for (auto& cl : needs) vmScanExpr(cl.expr.get(), sc, true);
+        for (auto& cl : promises) vmScanExpr(cl.expr.get(), sc, true);
+        std::unordered_set<std::string> paramNames;
+        for (auto& p : params) paramNames.insert(p.name);
+        for (auto& ref : sc.refs) {
+            if (paramNames.count(ref)) continue;
+            if (vmCapturesName(this, ref)) { failed = true; return false; }
+        }
+    }
+    VmCompiler child(I);
+    child.enclosing = this;
+    bool ok = child.compileFunctionBody(params, body);
+    VmClosureTpl tpl;
+    tpl.name = name;
+    tpl.params = params;
+    tpl.returnType = returnType;
+    tpl.needs = needs;
+    tpl.promises = promises;
+    tpl.touchesDeclared = touchesDeclared;
+    tpl.touchesMask = touchesMask;
+    tpl.line = line;
+    tpl.body = body;
+    if (ok && !child.failed) {
+        tpl.chunk = child.chunk;
+        for (auto& u : child.upvalues)
+            tpl.upvalues.push_back({u.kind, u.idx, u.dynamic ? 1 : 0});
+        if (child.chunk->hasTree) chunk->hasTree = true;
+        I.vmFnCompiled++;
+        if (child.chunk->hasTree) I.vmFnTree++;
+    } else {
+        // Tree-walk closure: only sound if it captures no enclosing
+        // local (its env will be the base env, not the block env).
+        VmScan sc;
+        for (auto& p : params) {
+            sc.bound.insert(p.name);
+            vmScanExpr(p.defaultValue.get(), sc, true);
+        }
+        for (auto& cl : needs) vmScanExpr(cl.expr.get(), sc, true);
+        for (auto& cl : promises) vmScanExpr(cl.expr.get(), sc, true);
+        if (body) vmScanStmt(body.get(), sc, true);
+        // No bound-name subtraction: a name bound in an inner scope
+        // but read in an outer one still captures, and telling
+        // those apart needs full scope analysis. Conservative.
+        for (auto& ref : sc.refs) {
+            if (vmCapturesName(this, ref)) { failed = true; return false; }
+        }
+        tpl.treeOnly = true;
+        chunk->hasTree = true;
+        I.vmFnFallback++;
+    }
+    chunk->closures.push_back(std::move(tpl));
+    tplIdx = (int)chunk->closures.size() - 1;
+    return true;
+}
+
+bool VmCompiler::compileBlock(BlockStmt* b) {
+    if (b->line == -1) { // flat block: shares the parent scope
+        for (auto& s : b->stmts) if (!compileStmt(s.get())) return false;
+        return true;
+    }
+    beginScope();
+    for (auto& s : b->stmts) {
+        if (!compileStmt(s.get())) { endScope(); return false; }
+    }
+    endScope();
+    return true;
+}
+
+bool VmCompiler::compileCall(CallExpr* e, bool tail, int pipeTemp) {
+    bool simpleArgs = true;
+    for (auto& a : e->args) if (!a.name.empty() || a.spread) simpleArgs = false;
+    if (!simpleArgs) return false; // caller tree-walks the whole call
+    int argc = (int)e->args.size() + (pipeTemp >= 0 ? 1 : 0);
+    if (auto fe = dynamic_cast<FieldExpr*>(e->callee.get())) {
+        if (fe->optional || !vmPureExpr(fe->object.get())) return false;
+        if (!compileExpr(fe->object.get())) return false;
+        if (pipeTemp >= 0) emit(VM_LOAD_LOCAL, pipeTemp, 0, 0, e->line);
+        for (auto& a : e->args) if (!compileExpr(a.expr.get())) return false;
+        emit(tail ? VM_TAIL_METHOD_CALL : VM_METHOD_CALL,
+             addName(fe->field), argc, 0, e->line);
+        return true;
+    }
+    if (!compileExpr(e->callee.get())) return false;
+    if (pipeTemp >= 0) emit(VM_LOAD_LOCAL, pipeTemp, 0, 0, e->line);
+    for (auto& a : e->args) if (!compileExpr(a.expr.get())) return false;
+    emit(tail ? VM_TAIL_CALL : VM_CALL, argc, 0, 0, e->line);
+    return true;
+}
+
+int VmCompiler::compileCondJumpFalse(Expr* e, int line) {
+    if (auto x = dynamic_cast<BinaryExpr*>(e)) {
+        if (x->opCode == OP_LT || x->opCode == OP_LE || x->opCode == OP_GT ||
+            x->opCode == OP_GE || x->opCode == OP_EQ || x->opCode == OP_NE) {
+            if (!compileExpr(x->left.get())) return -1;
+            if (!compileExpr(x->right.get())) return -1;
+            return emit(VM_CMP_JUMP_FALSE, x->opCode, 0, addName(x->op), line);
+        }
+    }
+    if (!compileExpr(e)) return -1;
+    return emit(VM_JUMP_IF_FALSE, 0, 0, 0, line);
+}
+void VmCompiler::patchCondJump(int at, int target) {
+    if (chunk->code[at].op == VM_CMP_JUMP_FALSE) chunk->code[at].b = target;
+    else chunk->code[at].a = target;
+}
+
+bool VmCompiler::compileExpr(Expr* e, bool tail, bool noResult) {
+    if (failed) return false;
+    if (auto x = dynamic_cast<LiteralExpr*>(e)) {
+        emit(VM_CONST, addConst(x->value), 0, 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<VarExpr*>(e)) {
+        Res r = resolve(x->name);
+        if (failed) return false;
+        emitLoad(r, x->name, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<AssignExpr*>(e)) {
+        if (auto ve = dynamic_cast<VarExpr*>(x->target.get())) {
+            Res r = resolve(ve->name);
+            if (failed) return false;
+            if (r.kind <= 1 && r.isConst) { failed = true; return false; }
+            if (r.kind >= 1 && r.dynamic && x->bopCode == OP_OTHER) {
+                failed = true; return false;
+            }
+            if (r.kind >= 2 && x->bopCode == OP_OTHER) {
+                failed = true; return false;
+            }
+            int enc = x->bopCode | (noResult ? 256 : 0);
+            bool canFuse = x->bopCode != OP_OTHER;
+            bool fusableRhs = canFuse &&
+                (dynamic_cast<LiteralExpr*>(x->value.get()) ||
+                 dynamic_cast<VarExpr*>(x->value.get()));
+            // Fused global assign-op opcodes check the target
+            // themselves before loading the rhs; other paths need
+            // the check before rhs evaluation.
+            if (!(r.kind >= 2 && fusableRhs))
+                emitCheckAssign(r, ve->name, x->line);
+            if (canFuse) if (auto lit = dynamic_cast<LiteralExpr*>(x->value.get())) {
+                if (r.kind == 0 && !r.dynamic) {
+                    emit(VM_ASSIGN_OP_LOCAL_CONST, r.idx, enc,
+                         addConst(lit->value), x->line);
+                    return true;
+                }
+                if (r.kind >= 2) {
+                    emit(VM_ASSIGN_OP_GLOBAL_CONST, addName(ve->name), enc,
+                         addConst(lit->value), x->line);
+                    return true;
+                }
+            }
+            if (canFuse) if (auto rv = dynamic_cast<VarExpr*>(x->value.get())) {
+                Res rr = resolve(rv->name);
+                if (failed) return false;
+                bool rhsLocal = rr.kind == 0 && !rr.dynamic &&
+                    !(findLocal(rv->name) && findLocal(rv->name)->isDestructure);
+                if (r.kind == 0 && !r.dynamic && rhsLocal) {
+                    emit(VM_ASSIGN_OP_LOCAL_VAR, r.idx, enc, rr.idx, x->line);
+                    return true;
+                }
+                if (r.kind == 0 && !r.dynamic && rr.kind >= 2) {
+                    emit(VM_ASSIGN_OP_LOCAL_GLOBAL, r.idx, enc,
+                         addName(rv->name), x->line);
+                    return true;
+                }
+                if (r.kind >= 2 && rhsLocal) {
+                    emit(VM_ASSIGN_OP_GLOBAL_LOCAL, addName(ve->name), enc,
+                         rr.idx, x->line);
+                    return true;
+                }
+                if (r.kind >= 2 && rr.kind >= 2) {
+                    emit(VM_ASSIGN_OP_GLOBAL_VAR, addName(ve->name), enc,
+                         addName(rv->name), x->line);
+                    return true;
+                }
+            }
+            if (!compileExpr(x->value.get())) return false;
+            emitAssignOp(r, ve->name, x->bopCode, x->bop, x->line, noResult);
+            return true;
+        }
+        if (auto ie = dynamic_cast<IndexExpr*>(x->target.get())) {
+            // Replicate the tree-walker: read current, evaluate rhs,
+            // apply, then re-evaluate root+indices for the write.
+            // Only when root/indices are pure (no user code runs).
+            std::vector<IndexExpr*> chain;
+            Expr* root = ie;
+            while (auto cur = dynamic_cast<IndexExpr*>(root)) {
+                chain.push_back(cur);
+                root = cur->object.get();
+            }
+            std::reverse(chain.begin(), chain.end());
+            if (!vmPureExpr(root)) {
+                if (!emitTreeExpr(e, x->line, tail)) return false;
+                if (noResult) emit(VM_POP, x->line);
+                return true;
+            }
+            for (auto* c : chain)
+                if (!vmPureExpr(c->index.get())) {
+                    if (!emitTreeExpr(e, x->line, tail)) return false;
+                    if (noResult) emit(VM_POP, x->line);
+                    return true;
+                }
+            if (!compileExpr(ie)) return false; // current value
+            if (!compileExpr(x->value.get())) return false;
+            emit(VM_BINARY, x->bopCode, addName(x->bop), 0, x->line);
+            if (!compileExpr(root)) return false;
+            for (auto* c : chain) if (!compileExpr(c->index.get())) return false;
+            // INDEX_SET_CHAIN leaves the stored value on the stack:
+            // stack was [newValue, root, idx...] -> [newValue].
+            emit(VM_INDEX_SET_CHAIN, (int)chain.size(), 0, 0, x->line);
+            if (noResult) emit(VM_POP, x->line);
+            return true;
+        }
+        // Field/other assign-op: tree-walk (it errors there).
+        if (!emitTreeExpr(e, x->line, tail)) return false;
+        if (noResult) emit(VM_POP, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<BinaryExpr*>(e)) {
+        if (x->opCode == OP_AND) {
+            if (!compileExpr(x->left.get())) return false;
+            int jf = emit(VM_JUMP_IF_FALSE, 0, 0, 0, x->line);
+            if (!compileExpr(x->right.get())) return false;
+            emit(VM_TRUTHY, x->line);
+            int jend = emit(VM_JUMP, 0, 0, 0, x->line);
+            patchJump(jf, here());
+            emit(VM_CONST, addConst(Value::Bool(false)), 0, 0, x->line);
+            patchJump(jend, here());
+            return true;
+        }
+        if (x->opCode == OP_OR) {
+            if (!compileExpr(x->left.get())) return false;
+            int jt = emit(VM_JUMP_IF_TRUE, 0, 0, 0, x->line);
+            if (!compileExpr(x->right.get())) return false;
+            emit(VM_TRUTHY, x->line);
+            int jend = emit(VM_JUMP, 0, 0, 0, x->line);
+            patchJump(jt, here());
+            emit(VM_CONST, addConst(Value::Bool(true)), 0, 0, x->line);
+            patchJump(jend, here());
+            return true;
+        }
+        if (x->opCode == OP_COALESCE) {
+            if (!compileExpr(x->left.get())) return false;
+            emit(VM_DUP, x->line);
+            int jnn = emit(VM_JUMP_IF_NOT_NIL, 0, 0, 0, x->line);
+            emit(VM_POP, x->line);
+            if (!compileExpr(x->right.get(), tail)) return false;
+            patchJump(jnn, here());
+            return true;
+        }
+        if (!compileExpr(x->left.get())) return false;
+        if (!compileExpr(x->right.get())) return false;
+        emit(VM_BINARY, x->opCode, addName(x->op), 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<UnaryExpr*>(e)) {
+        if (!compileExpr(x->operand.get())) return false;
+        emit(VM_UNARY, addName(x->op), 0, 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<MustExpr*>(e)) {
+        emit(VM_MUST_CHECK, x->line);
+        if (!compileExpr(x->operand.get())) return false;
+        emit(VM_MUST, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<CallExpr*>(e)) {
+        // Peek at compilability without emitting: named/spread args
+        // or an impure method receiver tree-walk as one subtree.
+        bool simpleArgs = true;
+        for (auto& a : x->args) if (!a.name.empty() || a.spread) simpleArgs = false;
+        bool methodOk = true;
+        if (auto fe = dynamic_cast<FieldExpr*>(x->callee.get()))
+            methodOk = !fe->optional && vmPureExpr(fe->object.get());
+        if (!simpleArgs || !methodOk) return emitTreeExpr(e, x->line, tail);
+        return compileCall(x, tail, -1);
+    }
+    if (auto x = dynamic_cast<PipeExpr*>(e)) {
+        if (auto call = dynamic_cast<CallExpr*>(x->right.get())) {
+            bool simpleArgs = true;
+            for (auto& a : call->args)
+                if (!a.name.empty() || a.spread) simpleArgs = false;
+            bool methodOk = true;
+            if (auto fe = dynamic_cast<FieldExpr*>(call->callee.get()))
+                methodOk = !fe->optional && vmPureExpr(fe->object.get());
+            if (!simpleArgs || !methodOk) return emitTreeExpr(e, x->line, tail);
+        }
+        int temp = allocTemp();
+        if (!compileExpr(x->left.get())) return false;
+        emit(VM_STORE_LOCAL, temp, 0, 0, x->line);
+        if (auto call = dynamic_cast<CallExpr*>(x->right.get())) {
+            bool simpleArgs = true;
+            for (auto& a : call->args)
+                if (!a.name.empty() || a.spread) simpleArgs = false;
+            bool methodOk = true;
+            if (auto fe = dynamic_cast<FieldExpr*>(call->callee.get()))
+                methodOk = !fe->optional && vmPureExpr(fe->object.get());
+            if (simpleArgs && methodOk) return compileCall(call, tail, temp);
+            failed = true; // unreachable: checked above
+            return false;
+        }
+        if (!compileExpr(x->right.get())) return false;
+        emit(VM_LOAD_LOCAL, temp, 0, 0, x->line);
+        emit(tail ? VM_TAIL_CALL : VM_CALL, 1, 0, 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<IndexExpr*>(e)) {
+        if (!compileExpr(x->object.get())) return false;
+        if (!compileExpr(x->index.get())) return false;
+        emit(VM_INDEX, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<FieldExpr*>(e)) {
+        if (!compileExpr(x->object.get())) return false;
+        emit(VM_FIELD, addName(x->field), x->optional ? 1 : 0, 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<RangeExpr*>(e)) {
+        if (!compileExpr(x->start.get())) return false;
+        if (!compileExpr(x->end.get())) return false;
+        if (x->step && !compileExpr(x->step.get())) return false;
+        emit(VM_RANGE, x->inclusive ? 1 : 0, x->step ? 1 : 0, 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<StringInterpExpr*>(e)) {
+        int n = 0;
+        for (auto& p : x->parts) {
+            if (p.isLiteral) {
+                emit(VM_CONST, addConst(Value::Str(p.text)), 0, 0, x->line);
+            } else {
+                if (!compileExpr(p.expr.get())) return false;
+                if (!p.spec.empty())
+                    emit(VM_FORMAT, addName(p.spec), 0, 0, x->line);
+                else
+                    emit(VM_TOSTRING, x->line);
+            }
+            n++;
+        }
+        if (n == 0) emit(VM_CONST, addConst(Value::Str("")), 0, 0, x->line);
+        else if (n > 1) emit(VM_CONCAT, n, 0, 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<ArrayExpr*>(e)) {
+        emit(VM_NEW_ARRAY, x->line);
+        for (auto& el : x->elems) {
+            if (!compileExpr(el.expr.get())) return false;
+            emit(el.spread ? VM_ARRAY_SPREAD : VM_ARRAY_PUSH, x->line);
+        }
+        return true;
+    }
+    if (auto x = dynamic_cast<MapExpr*>(e)) {
+        int tempM = allocTemp();
+        int tempE = allocTemp();
+        emit(VM_NEW_MAP, x->line);
+        emit(VM_STORE_LOCAL, tempM, 0, 0, x->line);
+        emit(VM_NEW_MAP, x->line);
+        emit(VM_STORE_LOCAL, tempE, 0, 0, x->line);
+        for (auto& en : x->entries) {
+            if (en.spread) {
+                if (!compileExpr(en.value.get())) return false;
+                emit(VM_MAP_SPREAD, tempM, 0, 0, x->line);
+            } else {
+                if (!compileExpr(en.key.get())) return false;
+                if (!compileExpr(en.value.get())) return false;
+                emit(VM_MAP_PUT, tempM, tempE, 0, x->line);
+            }
+        }
+        emit(VM_LOAD_LOCAL, tempM, 0, 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<SetLiteralExpr*>(e)) {
+        emit(VM_NEW_SET, x->line);
+        for (auto& el : x->elems) {
+            if (!compileExpr(el.get())) return false;
+            emit(VM_SET_ADD, x->line);
+        }
+        return true;
+    }
+    if (auto x = dynamic_cast<LambdaExpr*>(e)) {
+        int tplIdx = -1;
+        if (!compileNested("<lambda>", x->params, x->returnType, x->needs,
+                           x->promises, x->touchesDeclared, x->touchesMask,
+                           x->body, x->line, tplIdx))
+            return false;
+        emit(VM_CLOSURE, tplIdx, 0, 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<TernaryExpr*>(e)) {
+        int jf = compileCondJumpFalse(x->cond.get(), x->line);
+        if (jf < 0) return false;
+        if (!compileExpr(x->thenE.get(), tail)) return false;
+        int jend = emit(VM_JUMP, 0, 0, 0, x->line);
+        patchCondJump(jf, here());
+        if (!compileExpr(x->elseE.get(), tail)) return false;
+        patchJump(jend, here());
+        return true;
+    }
+    // Match / comprehension / slice / is / peek / record construct /
+    // destructure-get / anything new: tree-walk this subtree.
+    return emitTreeExpr(e, e->line, tail);
+}
+
+bool VmCompiler::compileStmt(Stmt* s, bool directTop) {
+    if (failed) return false;
+    if (auto x = dynamic_cast<BlockStmt*>(s)) return compileBlock(x);
+    if (auto x = dynamic_cast<ExprStmt*>(s)) {
+        if (dynamic_cast<AssignExpr*>(x->expr.get())) {
+            return compileExpr(x->expr.get(), false, true);
+        }
+        if (!compileExpr(x->expr.get())) return false;
+        emit(VM_POP, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<BindStmt*>(s)) {
+        // s <- s + text append fast path (mirrors BindStmt::exec):
+        // only when the right side cannot run user code.
+        if (x->op == "<-" && (x->type.empty() || x->type == "str" || x->type == "any")) {
+            if (auto ve0 = dynamic_cast<VarExpr*>(x->target.get())) {
+                if (auto be = dynamic_cast<BinaryExpr*>(x->value.get())) {
+                    if (be->op == "+") {
+                        if (auto lv = dynamic_cast<VarExpr*>(be->left.get())) {
+                            if (lv->name == ve0->name && vmPureExpr(be->right.get())) {
+                                Res r = resolve(ve0->name);
+                                if (failed) return false;
+                                if (r.kind <= 1 && r.isConst) { failed = true; return false; }
+                                if (r.kind == 2) {
+                                    // Unknown name: the tree-walker's
+                                    // fast path needs an existing owner;
+                                    // without one it errors on the read.
+                                    // Dynamic bind below handles both.
+                                } else {
+                                    if (!compileExpr(be->right.get())) return false;
+                                    emitAppend(r, ve0->name, x->line);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (auto ve = dynamic_cast<VarExpr*>(x->target.get())) {
+            if (x->op == ":=") {
+                if (isTop && scopeDepth == 0) {
+                    if (!compileExpr(x->value.get())) return false;
+                    if (!x->type.empty() && x->type != "any")
+                        emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
+                    emit(VM_DEFINE_GLOBAL, addName(ve->name), 0, 0, x->line);
+                    if (!findLocal(ve->name))
+                        locals.push_back({ve->name, -1, true, false, true, false, 0});
+                    return true;
+                }
+                if (localInCurrentScope(ve->name)) { failed = true; return false; }
+                if (!compileExpr(x->value.get())) return false;
+                if (!x->type.empty() && x->type != "any")
+                    emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
+                int slot = allocSlot();
+                locals.push_back({ve->name, slot, true, false, false, false, scopeDepth});
+                emit(VM_DEFINE_LOCAL, slot, 0, 0, x->line);
+                return true;
+            }
+            // `<-`
+            Res r = resolve(ve->name);
+            if (failed) return false;
+            if (r.kind <= 1 && r.isConst) { failed = true; return false; }
+            if (!compileExpr(x->value.get())) return false;
+            if (!x->type.empty() && x->type != "any")
+                emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
+            if (r.kind == 2) {
+                if (isTop && scopeDepth == 0) {
+                    emit(VM_BIND_GLOBAL, addName(ve->name), 0, 0, x->line);
+                    locals.push_back({ve->name, -1, false, false, true, false, 0});
+                } else {
+                    int slot = allocSlot();
+                    locals.push_back({ve->name, slot, false, true, false, false, scopeDepth});
+                    emit(VM_BIND_DYNAMIC_LOCAL, slot, addName(ve->name), 0, x->line);
+                }
+                return true;
+            }
+            emitStore(r, ve->name, 1, x->line);
+            return true;
+        }
+        if (auto ie = dynamic_cast<IndexExpr*>(x->target.get())) {
+            if (x->op == ":=") { failed = true; return false; }
+            std::vector<IndexExpr*> chain;
+            Expr* root = ie;
+            while (auto cur = dynamic_cast<IndexExpr*>(root)) {
+                chain.push_back(cur);
+                root = cur->object.get();
+            }
+            std::reverse(chain.begin(), chain.end());
+            if (!compileExpr(x->value.get())) return false;
+            if (!x->type.empty() && x->type != "any")
+                emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
+            if (!compileExpr(root)) return false;
+            for (auto* c : chain) if (!compileExpr(c->index.get())) return false;
+            emit(VM_INDEX_SET_CHAIN, (int)chain.size(), 0, 0, x->line);
+            emit(VM_POP, x->line);
+            return true;
+        }
+        if (auto fe = dynamic_cast<FieldExpr*>(x->target.get())) {
+            if (x->op == ":=") { failed = true; return false; }
+            if (!compileExpr(x->value.get())) return false;
+            if (!x->type.empty() && x->type != "any")
+                emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
+            if (!compileExpr(fe->object.get())) return false;
+            emit(VM_FIELD_SET, addName(fe->field), 0, 0, x->line);
+            return true;
+        }
+        // Slice assignment (and any other bind target shape):
+        // tree-walk this one statement with materialized locals.
+        return emitTreeStmtLocal(s, x->line);
+    }
+    if (auto x = dynamic_cast<IfStmt*>(s)) {
+        int jf = compileCondJumpFalse(x->cond.get(), x->line);
+        if (jf < 0) return false;
+        if (!compileBlock(x->thenB.get())) return false;
+        if (x->elseB) {
+            int jend = emit(VM_JUMP, 0, 0, 0, x->line);
+            patchCondJump(jf, here());
+            if (!compileStmt(x->elseB.get())) return false;
+            patchJump(jend, here());
+        } else {
+            patchCondJump(jf, here());
+        }
+        return true;
+    }
+    if (auto x = dynamic_cast<WhileStmt*>(s)) {
+        int condAt = here();
+        int jf = compileCondJumpFalse(x->cond.get(), x->line);
+        if (jf < 0) return false;
+        loops.push_back(LoopCtx{});
+        loops.back().continueTarget = condAt;
+        loops.back().tryDepth = tryDepth;
+        loops.back().foreachDepth = foreachStack.size();
+        bool ok = compileBlock(x->body.get());
+        LoopCtx ctx = std::move(loops.back());
+        loops.pop_back();
+        if (!ok) return false;
+        emit(VM_JUMP, condAt, 0, 0, x->line);
+        patchCondJump(jf, here());
+        for (int b : ctx.breaks) patchJump(b, here());
+        return true;
+    }
+    if (auto x = dynamic_cast<ForRangeStmt*>(s)) {
+        if (!compileExpr(x->start.get())) return false;
+        if (!compileExpr(x->end.get())) return false;
+        if (x->step && !compileExpr(x->step.get())) return false;
+        int base = allocTemp(); // temps: start, step, count, k
+        allocTemp(); allocTemp(); allocTemp();
+        beginScope();
+        int varSlot = allocSlot();
+        locals.push_back({x->var, varSlot, false, false, false, false, scopeDepth});
+        int flags = (x->inclusive ? 1 : 0) | (x->step ? 2 : 0) |
+                    (x->var == "__times" ? 4 : 0);
+        emit(VM_FOR_RANGE_INIT, base, varSlot, flags, x->line);
+        int nextAt = here();
+        int jend = emit(VM_FOR_RANGE_NEXT, base, varSlot, 0, x->line);
+        loops.push_back(LoopCtx{});
+        loops.back().continueTarget = nextAt;
+        loops.back().tryDepth = tryDepth;
+        loops.back().foreachDepth = foreachStack.size();
+        bool ok = compileBlock(x->body.get());
+        LoopCtx ctx = std::move(loops.back());
+        loops.pop_back();
+        endScope();
+        if (!ok) return false;
+        emit(VM_JUMP, nextAt, 0, 0, x->line);
+        chunk->code[jend].c = here(); // FOR_RANGE_NEXT end target is in c
+        for (int b : ctx.breaks) patchJump(b, here());
+        return true;
+    }
+    if (auto x = dynamic_cast<ForEachStmt*>(s)) {
+        if (!compileExpr(x->iterable.get())) return false;
+        VmForeachSpec spec;
+        spec.stateIdx = chunk->numIterStates++;
+        spec.stmt = s;
+        spec.vars = treeVars();
+        beginScope();
+        if (!x->destructure.empty()) {
+            for (auto& d : x->destructure) {
+                int slot = allocSlot();
+                locals.push_back({d, slot, false, false, false, false, scopeDepth, true});
+                spec.destructure.push_back(slot);
+            }
+        } else {
+            spec.varSlot = allocSlot();
+            locals.push_back({x->var, spec.varSlot, false, false, false, false, scopeDepth});
+        }
+        chunk->foreachs.push_back(spec);
+        int specIdx = (int)chunk->foreachs.size() - 1;
+        int initAt = emit(VM_FOREACH_INIT, specIdx, 0, 0, x->line);
+        int nextAt = here();
+        int jend = emit(VM_FOREACH_NEXT, specIdx, 0, 0, x->line);
+        chunk->code[jend].b = 0; // end target patched below (in c)
+        loops.push_back(LoopCtx{});
+        loops.back().continueTarget = nextAt;
+        loops.back().tryDepth = tryDepth;
+        loops.back().foreachDepth = foreachStack.size();
+        loops.back().ownForeach = true;
+        foreachStack.push_back(specIdx);
+        bool ok = compileBlock(x->body.get());
+        foreachStack.pop_back();
+        LoopCtx ctx = std::move(loops.back());
+        loops.pop_back();
+        endScope();
+        if (!ok) return false;
+        emit(VM_JUMP, nextAt, 0, 0, x->line);
+        int endAt = here();
+        chunk->code[jend].c = endAt;
+        chunk->code[initAt].b = endAt; // flow path jumps straight here
+        for (int b : ctx.breaks) patchJump(b, endAt);
+        return true;
+    }
+    if (auto x = dynamic_cast<FuncDeclStmt*>(s)) {
+        if (x->isFlow) {
+            // Flows run on the tree-walker; only sound as a VM
+            // closure if the body captures no enclosing local.
+            VmScan sc;
+            for (auto& p : x->params) {
+                sc.bound.insert(p.name);
+                vmScanExpr(p.defaultValue.get(), sc, true);
+            }
+            if (x->body) vmScanStmt(x->body.get(), sc, true);
+            for (auto& ref : sc.refs) {
+                if (vmCapturesName(this, ref)) { failed = true; return false; }
+            }
+            VmClosureTpl tpl;
+            tpl.treeOnly = true;
+            tpl.isFlow = true;
+            tpl.name = x->name;
+            tpl.params = x->params;
+            tpl.returnType = x->returnType;
+            tpl.needs = x->needs;
+            tpl.promises = x->promises;
+            tpl.touchesDeclared = x->touchesDeclared;
+            tpl.touchesMask = x->touchesMask;
+            tpl.line = x->line;
+            tpl.body = x->body;
+            chunk->closures.push_back(std::move(tpl));
+            chunk->hasTree = true;
+            int tplIdx = (int)chunk->closures.size() - 1;
+            emit(VM_CLOSURE, tplIdx, 0, 0, x->line);
+        } else {
+            // Declare the name before compiling the body so the
+            // function can call itself (recursion through its cell).
+            bool topGlobal = isTop && scopeDepth == 0;
+            int slot = -1;
+            size_t localPos = 0;
+            if (!topGlobal) {
+                if (Local* existing = findLocal(x->name)) {
+                    if (existing->depth == scopeDepth && existing->isFuncDecl) {
+                        // Redeclaring replaces the env binding; an
+                        // old closure's recursion would see the new
+                        // function in the tree-walker but its own
+                        // cell on the VM. Fall back.
+                        failed = true; return false;
+                    } else if (existing->depth == scopeDepth) {
+                        failed = true; return false;
+                    }
+                }
+                if (slot < 0) {
+                    slot = allocSlot();
+                    locals.push_back({x->name, slot, true, false, false, true, scopeDepth});
+                    localPos = locals.size() - 1;
+                }
+            }
+            int tplIdx = -1;
+            if (!compileNested(x->name, x->params, x->returnType, x->needs,
+                               x->promises, x->touchesDeclared, x->touchesMask,
+                               x->body, x->line, tplIdx))
+                return false;
+            (void)localPos;
+            // Fresh cell per execution (loop iterations), then the
+            // closure captures it and DEFINE_FUNC_LOCAL fills it, so
+            // recursion through the upvalue sees the function.
+            if (!topGlobal) emit(VM_RESET_CELL, slot, 0, 0, x->line);
+            emit(VM_CLOSURE, tplIdx, 0, 0, x->line);
+            if (topGlobal) {
+                emit(VM_DEFINE_FUNC_GLOBAL, addName(x->name), 0, 0, x->line);
+                if (!findLocal(x->name))
+                    locals.push_back({x->name, -1, true, false, true, true, 0});
+                return true;
+            }
+            emit(VM_DEFINE_FUNC_LOCAL, slot, 0, 0, x->line);
+            return true;
+        }
+        // flow decl define
+        if (isTop && scopeDepth == 0) {
+            emit(VM_DEFINE_FUNC_GLOBAL, addName(x->name), 0, 0, x->line);
+            if (!findLocal(x->name))
+                locals.push_back({x->name, -1, true, false, true, true, 0});
+            return true;
+        }
+        if (localInCurrentScope(x->name)) { failed = true; return false; }
+        int slot = allocSlot();
+        locals.push_back({x->name, slot, true, false, false, true, scopeDepth});
+        emit(VM_DEFINE_LOCAL, slot, 0, 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<ReturnStmt*>(s)) {
+        if (x->value) {
+            bool tail = !isTop;
+            if (!compileExpr(x->value.get(), tail)) return false;
+        } else {
+            emit(VM_NIL, x->line);
+        }
+        for (int i = (int)foreachStack.size() - 1; i >= 0; i--)
+            emit(VM_FOREACH_CLOSE, foreachStack[i], 0, 0, x->line);
+        emit(VM_RETURN, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<BreakStmt*>(s)) {
+        if (loops.empty()) { failed = true; return false; }
+        LoopCtx& ctx = loops.back();
+        for (int i = (int)foreachStack.size() - 1; i >= (int)ctx.foreachDepth; i--)
+            emit(VM_FOREACH_CLOSE, foreachStack[i], 0, 0, x->line);
+        for (int i = tryDepth; i > ctx.tryDepth; i--)
+            emit(VM_TRY_POP, x->line);
+        int j = emit(VM_JUMP, 0, 0, 0, x->line);
+        ctx.breaks.push_back(j);
+        return true;
+    }
+    if (auto x = dynamic_cast<ContinueStmt*>(s)) {
+        if (loops.empty()) { failed = true; return false; }
+        LoopCtx& ctx = loops.back();
+        size_t floorDepth = ctx.foreachDepth + (ctx.ownForeach ? 1 : 0);
+        for (int i = (int)foreachStack.size() - 1; i >= (int)floorDepth; i--)
+            emit(VM_FOREACH_CLOSE, foreachStack[i], 0, 0, x->line);
+        for (int i = tryDepth; i > ctx.tryDepth; i--)
+            emit(VM_TRY_POP, x->line);
+        emit(VM_JUMP, ctx.continueTarget, 0, 0, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<AssertStmt*>(s)) {
+        if (!compileExpr(x->cond.get())) return false;
+        int jt = emit(VM_JUMP_IF_TRUE, 0, 0, 0, x->line);
+        if (x->message) {
+            if (!compileExpr(x->message.get())) return false;
+            emit(VM_TOSTRING, x->line);
+        } else {
+            emit(VM_CONST, addConst(Value::Str("assertion failed")), 0, 0, x->line);
+        }
+        emit(VM_ASSERT_FAIL, x->line);
+        patchJump(jt, here());
+        return true;
+    }
+    if (auto x = dynamic_cast<ThrowStmt*>(s)) {
+        if (!compileExpr(x->value.get())) return false;
+        emit(VM_THROW_ERROR, x->line);
+        return true;
+    }
+    if (auto x = dynamic_cast<TryCatchStmt*>(s)) {
+        int catchSlot = -1;
+        // Handler address patched after the try block; catch var
+        // scope wraps the catch block.
+        int pushAt = emit(VM_TRY_PUSH, 0, -1, 0, x->line);
+        tryDepth++;
+        bool ok = compileBlock(x->tryBlock.get());
+        tryDepth--;
+        if (!ok) return false;
+        emit(VM_TRY_POP, x->line);
+        int jend = emit(VM_JUMP, 0, 0, 0, x->line);
+        patchJump(pushAt, here());
+        beginScope();
+        if (!x->catchVar.empty()) {
+            catchSlot = allocSlot();
+            locals.push_back({x->catchVar, catchSlot, true, false, false, false, scopeDepth});
+            emit(VM_DEFINE_LOCAL, catchSlot, 0, 0, x->line);
+        } else {
+            emit(VM_POP, x->line);
+        }
+        chunk->code[pushAt].b = catchSlot;
+        ok = compileBlock(x->catchBlock.get());
+        endScope();
+        if (!ok) return false;
+        patchJump(jend, here());
+        return true;
+    }
+    // Exotic statements: at the main program's top level they run
+    // as tree-walk statements in the global env; inside a function
+    // (or nested at top level) the whole unit falls back.
+    if (isTop && directTop) {
+        if (auto d = dynamic_cast<DrawStmt*>(s)) {
+            VmScan sc;
+            vmScanStmt(d->body.get(), sc, false);
+            if (sc.hasReturn) { failed = true; return false; }
+        }
+        chunk->treeStmts.push_back(s);
+        chunk->hasTree = true;
+        emit(VM_TREE_STMT, (int)chunk->treeStmts.size() - 1, 0, 0, s->line);
+        return true;
+    }
+    failed = true;
+    return false;
+}
+
+// ---- Runtime --------------------------------------------------------------
+struct VmFrame {
+    std::shared_ptr<VmChunk> chunk;
+    std::vector<Value> slots;
+    std::vector<std::shared_ptr<VmCell>> cells;
+    std::vector<char> active;
+    std::vector<char> poison; // destructure names a range/str/bytes repeat never binds
+    std::vector<Value> stack;
+    std::vector<std::shared_ptr<VmCell>> upvalues;
+    EnvPtr baseEnv;
+    struct Handler { int ip; size_t stackSize; };
+    std::vector<Handler> handlers;
+    struct IterState {
+        std::vector<Value> items;
+        size_t pos = 0;
+        int srcKind = 0; // 0 arr/set/str/range, 1 map, 2 tensor, 3 flow
+        bool isFlow = false;
+        bool flowActive = false;
+        Value flowVal;
+    };
+    std::vector<IterState> iters;
+
+    Value loadLocal(int slot) const {
+        if (cells[slot]) return cells[slot]->v;
+        return slots[slot];
+    }
+    void storeLocal(int slot, const Value& v) {
+        poison[slot] = 0;
+        if (cells[slot]) cells[slot]->v = v;
+        else slots[slot] = v;
+    }
+    void defineLocal(int slot, const Value& v) {
+        cells[slot].reset();
+        slots[slot] = v;
+        active[slot] = 1;
+        poison[slot] = 0;
+    }
+    bool dynamicActiveLocal(int slot) const {
+        return cells[slot] ? cells[slot]->active : active[slot] != 0;
+    }
+    std::shared_ptr<VmCell> ensureCell(int slot) {
+        if (!cells[slot]) {
+            cells[slot] = std::make_shared<VmCell>();
+            cells[slot]->v = slots[slot];
+            cells[slot]->active = active[slot] != 0;
+        }
+        return cells[slot];
+    }
+    Value& localRef(int slot) {
+        return cells[slot] ? cells[slot]->v : slots[slot];
+    }
+};
+
+struct VmGlobalHit {
+    Env* owner = nullptr;
+    size_t idx = 0;
+    bool isAlias = false;
+    bool isConst = false;
+    bool found = false;
+};
+static VmGlobalHit vmGlobalLookup(VmFrame& fr, int nameIdx) {
+    VmChunk& chunk = *fr.chunk;
+    const std::string& name = chunk.names[nameIdx];
+    auto& cache = chunk.gcache[nameIdx];
+    // envDefineGen bumps on every define/alias anywhere, so a
+    // same-generation cache entry cannot have moved or changed kind.
+    if (cache.base == fr.baseEnv.get() && cache.gen == envDefineGen) {
+        if (!cache.owner) return {nullptr, 0, cache.isAlias, false, false};
+        if (cache.idx < cache.owner->vars.entries.size())
+            return {cache.owner, cache.idx, cache.isAlias, cache.isConst, true};
+    }
+    VmGlobalHit hit;
+    for (EnvPtr e = fr.baseEnv; e; e = e->parent) {
+        auto it = e->vars.find(name);
+        if (it != e->vars.end()) {
+            hit.owner = e.get();
+            hit.idx = (size_t)(it - e->vars.entries.begin());
+            hit.isConst = e->consts.count(name) > 0;
+            hit.found = true;
+            break;
+        }
+        bool aliasMiss = false;
+        for (auto& al : e->aliases) {
+            if (al.first == name) {
+                auto mit = al.second.first->vars.find(al.second.second);
+                if (mit == al.second.first->vars.end()) { aliasMiss = true; break; }
+                hit.owner = al.second.first.get();
+                hit.idx = (size_t)(mit - al.second.first->vars.entries.begin());
+                hit.isAlias = true;
+                hit.isConst = true;
+                hit.found = true;
+                break;
+            }
+        }
+        if (hit.found) break;
+        // VarExpr keeps searching parents after an alias whose
+        // module value is missing; mirror that.
+        (void)aliasMiss;
+    }
+    cache.base = fr.baseEnv.get();
+    cache.owner = hit.found ? hit.owner : nullptr;
+    cache.idx = hit.idx;
+    cache.gen = envDefineGen;
+    cache.isConst = hit.isConst;
+    cache.isAlias = hit.isAlias || fr.baseEnv->isAlias(name);
+    if (!hit.found) hit.isAlias = cache.isAlias;
+    return hit;
+}
+static Value vmGlobalLoad(VmFrame& fr, int nameIdx, int line) {
+    VmGlobalHit hit = vmGlobalLookup(fr, nameIdx);
+    if (!hit.found)
+        throw RuntimeError(line, "undefined variable '" +
+            fr.chunk->names[nameIdx] +
+            "' — create it first with := (fixed) or <- (changeable)");
+    return hit.owner->vars.entries[hit.idx].second;
+}
+static void vmGlobalCheckAssign(VmFrame& fr, int nameIdx, int line) {
+    const std::string& name = fr.chunk->names[nameIdx];
+    VmGlobalHit hit = vmGlobalLookup(fr, nameIdx);
+    if (hit.isAlias)
+        throw RuntimeError(line, "cannot assign to imported name '" + name +
+            "' — imports are fixed bindings; change it inside its module");
+    if (!hit.found)
+        throw RuntimeError(line, "undefined variable '" + name +
+            "' — create it first with := (fixed) or <- (changeable)");
+    if (hit.isConst)
+        throw RuntimeError(line, "cannot assign to immutable variable '" + name + "'");
+}
+static void vmGlobalStore(VmFrame& fr, int nameIdx, const Value& v,
+                          int bindKind, int line) {
+    const std::string& name = fr.chunk->names[nameIdx];
+    if (bindKind == 1) {
+        VmGlobalHit hit = vmGlobalLookup(fr, nameIdx);
+        if (hit.isAlias)
+            throw RuntimeError(line, "cannot change '" + name +
+                "' — it is an imported name (fixed binding); change it inside its module");
+        if (!hit.found) { // define in the base env, like BindStmt
+            fr.baseEnv->define(name, v, false);
+            return;
+        }
+        if (hit.isConst)
+            throw RuntimeError(line, "cannot change '" + name +
+                "' — it was created with := (immutable). "
+                "Use <- when you first create it if it needs to change. "
+                "Example: score <- 0; score <- score + 1;  (not score := 0)");
+        hit.owner->vars.entries[hit.idx].second = v;
+        return;
+    }
+    vmGlobalCheckAssign(fr, nameIdx, line);
+    VmGlobalHit hit = vmGlobalLookup(fr, nameIdx);
+    hit.owner->vars.entries[hit.idx].second = v;
+}
+static std::string vmBopString(int code) {
+    switch (code) {
+        case OP_ADD: return "+"; case OP_SUB: return "-";
+        case OP_MUL: return "*"; case OP_DIV: return "/";
+        case OP_MOD: return "%"; case OP_POW: return "**";
+        case OP_LT: return "<"; case OP_LE: return "<=";
+        case OP_GT: return ">"; case OP_GE: return ">=";
+        case OP_EQ: return "=="; case OP_NE: return "!=";
+        case OP_AT: return "@"; case OP_IN: return "in";
+        default: return "?";
+    }
+}
+static Value vmApplyBinary(Interpreter& I, int code, const std::string& op,
+                           const Value& a, const Value& b, int line) {
+    if (code == OP_ADD) {
+        Value plusOut;
+        if (evalPlus(I, a, b, line, plusOut)) return plusOut;
+    }
+    return applyBinaryCode(code, op, a, b, line);
+}
+// Assign-op / append against a stored slot, with in-place string
+// append (strings are values; other names keep their own copy).
+static Value vmAssignOpRef(Interpreter& I, Value& slot, const Value& rhs,
+                           int bopCode, const std::string& bop, int line) {
+    if (bopCode == OP_ADD && slot.kind == Value::Kind::Str &&
+        rhs.kind == Value::Kind::Str) {
+        slot.s += rhs.s;
+        return slot;
+    }
+    slot = vmApplyBinary(I, bopCode, bop, slot, rhs, line);
+    return slot;
+}
+
+static EnvPtr vmMaterialize(VmFrame& fr, const std::vector<VmTreeVar>& vars,
+                            std::vector<char>& included) {
+    EnvPtr env = makeEnv(fr.baseEnv);
+    included.assign(vars.size(), 0);
+    for (size_t i = 0; i < vars.size(); i++) {
+        const VmTreeVar& tv = vars[i];
+        Value v;
+        if (tv.kind == 0) {
+            if (fr.poison[tv.idx]) continue;
+            if (tv.dynamic && !fr.dynamicActiveLocal(tv.idx)) continue;
+            v = fr.loadLocal(tv.idx);
+        } else {
+            if (tv.dynamic && !fr.upvalues[tv.idx]->active) continue;
+            v = fr.upvalues[tv.idx]->v;
+        }
+        env->vars.entries.push_back({tv.name, v});
+        if (tv.isConst) env->consts.insert(tv.name);
+        included[i] = 1;
+    }
+    return env;
+}
+static void vmSyncBack(VmFrame& fr, const std::vector<VmTreeVar>& vars,
+                       const std::vector<char>& included, const EnvPtr& env) {
+    size_t pos = 0;
+    for (size_t i = 0; i < vars.size(); i++) {
+        if (!included[i]) continue;
+        if (pos >= env->vars.entries.size()) break;
+        Value v = env->vars.entries[pos++].second;
+        const VmTreeVar& tv = vars[i];
+        if (tv.kind == 0) fr.storeLocal(tv.idx, v);
+        else fr.upvalues[tv.idx]->v = v;
+    }
+}
+
+static bool vmFnSimple(const std::shared_ptr<Function>& fn) {
+    if (fn->isFlow || fn->touchesDeclared || !fn->needs.empty() ||
+        !fn->promises.empty() ||
+        !(fn->returnType.empty() || fn->returnType == "any"))
+        return false;
+    for (auto& param : fn->params)
+        if (param.variadic || param.defaultValue ||
+            !(param.type.empty() || param.type == "any"))
+            return false;
+    return true;
+}
+static void vmForeachSnapshot(Interpreter& I, VmFrame& fr,
+                              const VmForeachSpec& spec, const Value& it,
+                              int line) {
+    auto& st = fr.iters[spec.stateIdx];
+    st.items.clear();
+    st.pos = 0;
+    st.isFlow = false;
+    st.flowActive = false;
+    bool destructure = !spec.destructure.empty();
+    if (it.kind == Value::Kind::Flow) {
+        st.srcKind = 3;
+        st.isFlow = true;
+        st.flowActive = true;
+        st.flowVal = it;
+        return;
+    }
+    if (it.kind == Value::Kind::Arr) {
+        st.srcKind = 0;
+        st.items = *it.arr;
+        return;
+    }
+    if (it.kind == Value::Kind::Map && isSetMap(it)) {
+        st.srcKind = 0;
+        for (const auto& kv : *it.map) {
+            if (kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_')
+                continue;
+            st.items.push_back(snapshotValue(kv.second));
+        }
+        return;
+    }
+    if (it.kind == Value::Kind::Map) {
+        st.srcKind = 1;
+        for (const auto& kv : *it.map) {
+            if (kv.first.size() >= 2 && kv.first[0] == '_' && kv.first[1] == '_')
+                continue;
+            if (it.map->count("__tag") && !kv.first.empty() &&
+                kv.first[0] >= '0' && kv.first[0] <= '9' &&
+                kv.first.find_first_not_of("0123456789") == std::string::npos)
+                continue;
+            auto pair = gcMake<std::vector<Value>>(GcKind::Arr);
+            pair->push_back(Value::Str(kv.first));
+            pair->push_back(kv.second);
+            if (destructure) {
+                while (pair->size() < spec.destructure.size())
+                    pair->push_back(Value::Nil());
+            }
+            st.items.push_back(Value::Arr(pair));
+        }
+        return;
+    }
+    if (it.kind == Value::Kind::Bytes) {
+        st.srcKind = destructure ? 4 : 0;
+        for (unsigned char c : it.s) st.items.push_back(Value::Num(c));
+        return;
+    }
+    if (it.kind == Value::Kind::Range) {
+        st.srcKind = destructure ? 4 : 0;
+        double step = it.rangeStep == 0 ? 1.0 : it.rangeStep;
+        double count = rangeCount(it.rangeStart, it.rangeEnd, step, it.rangeIncl);
+        for (double k = 0; k < count; k += 1)
+            st.items.push_back(Value::Num(it.rangeStart + k * step));
+        return;
+    }
+    if (it.kind == Value::Kind::Str) {
+        st.srcKind = destructure ? 4 : 0;
+        for (const auto& c : utf8Chars(it.s)) st.items.push_back(Value::Str(c));
+        return;
+    }
+    if (it.kind == Value::Kind::Tensor) {
+        st.srcKind = 2;
+        const TensorData& t = *it.tensor;
+        if (t.shape.empty())
+            throw TypeMismatchError(line, "cannot iterate over a scalar tensor");
+        long long n = t.shape[0];
+        long long block = tensorNumel(t.shape) / (n == 0 ? 1 : n);
+        for (long long i = 0; i < n; i++) {
+            st.items.push_back(t.shape.size() == 1
+                ? Value::Num(t.data[static_cast<size_t>(i)])
+                : makeTensor(std::vector<long long>(t.shape.begin() + 1, t.shape.end()),
+                             std::vector<double>(t.data.begin() + i * block,
+                                                 t.data.begin() + (i + 1) * block),
+                             t.device));
+        }
+        return;
+    }
+    (void)I;
+    throw TypeMismatchError(line, "cannot iterate over value of type " + typeName(it));
+}
+static void vmForeachBind(VmFrame& fr, const VmForeachSpec& spec,
+                          const Value& v, int srcKind, int line) {
+    if (spec.destructure.empty()) {
+        fr.defineLocal(spec.varSlot, v);
+        return;
+    }
+    if (srcKind == 4) {
+        // repeat [a, b] over a range/string/bytes never binds a/b
+        // in the tree-walker; reading them is an undefined-variable
+        // error, reproduced via the poison flag on load.
+        for (int slot : spec.destructure) {
+            fr.defineLocal(slot, Value::Nil());
+            fr.poison[slot] = 1;
+        }
+        return;
+    }
+    if (srcKind == 2) { // tensor row
+        if (v.kind == Value::Kind::Tensor && v.tensor->shape.size() == 1) {
+            for (size_t d = 0; d < spec.destructure.size(); d++)
+                fr.defineLocal(spec.destructure[d],
+                    d < v.tensor->data.size()
+                        ? Value::Num(v.tensor->data[d]) : Value::Nil());
+            return;
+        }
+        throw RuntimeError(line, "cannot destructure tensor row in repeat");
+    }
+    if (v.kind == Value::Kind::Arr) {
+        if (v.arr->size() < spec.destructure.size())
+            throw RuntimeError(line, "cannot destructure " +
+                std::to_string(v.arr->size()) + " values into " +
+                std::to_string(spec.destructure.size()) + " names in repeat");
+        for (size_t i = 0; i < spec.destructure.size(); i++)
+            fr.defineLocal(spec.destructure[i], (*v.arr)[i]);
+        return;
+    }
+    if (v.kind == Value::Kind::Map) {
+        for (size_t i = 0; i < spec.destructure.size(); i++) {
+            auto kit = v.map->find(std::to_string(i));
+            fr.defineLocal(spec.destructure[i],
+                           kit == v.map->end() ? Value::Nil() : kit->second);
+        }
+        return;
+    }
+    throw RuntimeError(line, "cannot destructure value in repeat (need array or pair)");
+}
+
+static Value vmMakeClosure(Interpreter& I, VmFrame& fr, int tplIdx, int line) {
+    const VmClosureTpl& tpl = fr.chunk->closures[tplIdx];
+    auto fn = gcMake<Function>(GcKind::Func);
+    if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
+    fn->name = tpl.name;
+    fn->params = tpl.params;
+    fn->returnType = tpl.returnType;
+    fn->needs = tpl.needs;
+    fn->promises = tpl.promises;
+    fn->touchesDeclared = tpl.touchesDeclared;
+    fn->touchesMask = tpl.touchesMask;
+    fn->touchesLine = tpl.line;
+    fn->body = tpl.body;
+    fn->isFlow = tpl.isFlow;
+    fn->closure = fr.baseEnv;
+    gcRegisterEnvChain(fr.baseEnv);
+    for (auto& src : tpl.upvalues) {
+        if (src[0] == 0) fn->vmUpvalues.push_back(fr.ensureCell(src[1]));
+        else fn->vmUpvalues.push_back(fr.upvalues[src[1]]);
+    }
+    if (tpl.chunk) {
+        fn->vmState = 1;
+        fn->vmSimple = vmFnSimple(fn);
+        fn->vmChunk = tpl.chunk;
+    }
+    I.checkTouchesDeclaration(fn, tpl.name == "<lambda>" ? "" : tpl.name);
+    (void)line;
+    return Value::Func(fn);
+}
+
+static Value vmCallDirect(Interpreter& I, Value& callee,
+                          std::vector<Value>& args, int line);
+static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
+                        const EnvPtr& baseEnv,
+                        const std::vector<Value>& paramValues,
+                        const std::vector<std::shared_ptr<VmCell>>& upvalues) {
+    // Pooled frames: recursion re-enters vmRunChunk, so frames are
+    // acquired by depth and their vectors keep capacity between
+    // calls instead of allocating per call.
+    static thread_local std::vector<std::unique_ptr<VmFrame>> framePool;
+    static thread_local int frameDepth = 0;
+    if (frameDepth == (int)framePool.size())
+        framePool.push_back(std::make_unique<VmFrame>());
+    VmFrame& fr = *framePool[frameDepth++];
+    struct FrameGuard {
+        VmFrame& fr;
+        int& depth;
+        ~FrameGuard() {
+            fr.stack.clear();
+            fr.handlers.clear();
+            fr.iters.clear();
+            fr.cells.clear();
+            fr.upvalues.clear();
+            fr.baseEnv.reset();
+            fr.chunk.reset();
+            depth--;
+        }
+    } frameGuard{fr, frameDepth};
+    fr.chunk = chunk;
+    fr.baseEnv = baseEnv;
+    fr.slots.assign(chunk->numSlots, Value::Nil());
+    fr.cells.assign(chunk->numSlots, nullptr);
+    fr.active.assign(chunk->numSlots, 0);
+    fr.poison.assign(chunk->numSlots, 0);
+    for (size_t i = 0; i < paramValues.size() && i < fr.slots.size(); i++) {
+        fr.slots[i] = paramValues[i];
+        fr.active[i] = 1;
+    }
+    fr.upvalues = upvalues;
+    fr.iters.assign(chunk->numIterStates, VmFrame::IterState{});
+    fr.stack.clear();
+    fr.handlers.clear();
+    if (fr.stack.capacity() < 64) fr.stack.reserve(64);
+    int savedTryDepth = I.tryDepth;
+    size_t ip = 0;
+    auto pop = [&]() {
+        Value v = std::move(fr.stack.back());
+        fr.stack.pop_back();
+        return v;
+    };
+    auto closeFlowsQuiet = [&]() -> std::exception_ptr {
+        std::exception_ptr first = nullptr;
+        for (auto& st : fr.iters) {
+            if (st.flowActive) {
+                st.flowActive = false;
+                if (auto e = I.flowCloseQuiet(st.flowVal.flow, 0))
+                    if (!first) first = e;
+            }
+        }
+        return first;
+    };
+    while (true) {
+        try {
+            while (ip < chunk->code.size()) {
+                const VmInstr& in = chunk->code[ip++];
+                switch (in.op) {
+                case VM_CONST: fr.stack.push_back(chunk->consts[in.a]); break;
+                case VM_NIL: fr.stack.push_back(Value::Nil()); break;
+                case VM_POP: fr.stack.pop_back(); break;
+                case VM_DUP: fr.stack.push_back(fr.stack.back()); break;
+                case VM_SWAP: std::swap(fr.stack[fr.stack.size()-1],
+                                        fr.stack[fr.stack.size()-2]); break;
+                case VM_LOAD_LOCAL:
+                    if (fr.poison[in.a])
+                        throw RuntimeError(in.line, "undefined variable '" +
+                            chunk->names[in.b] +
+                            "' — create it first with := (fixed) or <- (changeable)");
+                    fr.stack.push_back(fr.loadLocal(in.a)); break;
+                case VM_STORE_LOCAL: fr.storeLocal(in.a, pop()); break;
+                case VM_DEFINE_LOCAL: fr.defineLocal(in.a, pop()); break;
+                case VM_RESET_CELL: fr.cells[in.a].reset(); break;
+                case VM_DEFINE_FUNC_LOCAL: {
+                    Value v = pop();
+                    fr.slots[in.a] = v;
+                    fr.active[in.a] = 1;
+                    if (fr.cells[in.a]) {
+                        fr.cells[in.a]->v = v;
+                        fr.cells[in.a]->active = true;
+                    }
+                    break;
+                }
+                case VM_LOAD_UPVALUE:
+                    fr.stack.push_back(fr.upvalues[in.a]->v); break;
+                case VM_STORE_UPVALUE: fr.upvalues[in.a]->v = pop(); break;
+                case VM_LOAD_GLOBAL:
+                    fr.stack.push_back(vmGlobalLoad(fr, in.a, in.line)); break;
+                case VM_STORE_GLOBAL:
+                    vmGlobalStore(fr, in.a, pop(), in.b, in.line); break;
+                case VM_DEFINE_GLOBAL: {
+                    Value v = pop();
+                    const std::string& name = chunk->names[in.a];
+                    if (baseEnv->vars.count(name)) {
+                        bool wasConst = baseEnv->consts.count(name) > 0;
+                        throw RuntimeError(in.line,
+                            "cannot use := on '" + name + "' again — name already exists in this scope"
+                            + (wasConst ? " as immutable" : "") + ". "
+                            "Rule: := creates a name once (fixed). To change a value, create it with <- then update with <-. "
+                            "Example: count <- 0; count <- count + 1;");
+                    }
+                    baseEnv->define(name, v, true);
+                    break;
+                }
+                case VM_BIND_GLOBAL:
+                    vmGlobalStore(fr, in.a, pop(), 1, in.line); break;
+                case VM_DEFINE_FUNC_GLOBAL: {
+                    Value v = pop();
+                    const std::string& name = chunk->names[in.a];
+                    checkDeclaration(baseEnv, name, "function", in.line);
+                    baseEnv->define(name, v, true);
+                    baseEnv->declKinds[name] = "function";
+                    break;
+                }
+                case VM_CHECK_GLOBAL_ASSIGN:
+                    vmGlobalCheckAssign(fr, in.a, in.line); break;
+                case VM_LOAD_DYNAMIC_LOCAL:
+                    if (fr.dynamicActiveLocal(in.a))
+                        fr.stack.push_back(fr.loadLocal(in.a));
+                    else
+                        fr.stack.push_back(vmGlobalLoad(fr, in.b, in.line));
+                    break;
+                case VM_LOAD_DYNAMIC_UPVALUE:
+                    if (fr.upvalues[in.a]->active)
+                        fr.stack.push_back(fr.upvalues[in.a]->v);
+                    else
+                        fr.stack.push_back(vmGlobalLoad(fr, in.b, in.line));
+                    break;
+                case VM_BIND_DYNAMIC_LOCAL: {
+                    Value v = pop();
+                    const std::string& name = chunk->names[in.b];
+                    VmGlobalHit hit = vmGlobalLookup(fr, in.b);
+                    if (hit.isAlias)
+                        throw RuntimeError(in.line, "cannot change '" + name +
+                            "' — it is an imported name (fixed binding); change it inside its module");
+                    if (hit.found) {
+                        if (hit.isConst)
+                            throw RuntimeError(in.line, "cannot change '" + name +
+                                "' — it was created with := (immutable). "
+                                "Use <- when you first create it if it needs to change. "
+                                "Example: score <- 0; score <- score + 1;  (not score := 0)");
+                        hit.owner->vars.entries[hit.idx].second = v;
+                        fr.active[in.a] = 0;
+                        if (fr.cells[in.a]) fr.cells[in.a]->active = false;
+                    } else {
+                        fr.defineLocal(in.a, v);
+                    }
+                    break;
+                }
+                case VM_STORE_DYNAMIC_LOCAL: {
+                    Value v = pop();
+                    if (fr.dynamicActiveLocal(in.a)) fr.storeLocal(in.a, v);
+                    else vmGlobalStore(fr, in.b, v, in.c, in.line);
+                    break;
+                }
+                case VM_STORE_DYNAMIC_UPVALUE: {
+                    Value v = pop();
+                    if (fr.upvalues[in.a]->active) fr.upvalues[in.a]->v = v;
+                    else vmGlobalStore(fr, in.b, v, in.c, in.line);
+                    break;
+                }
+                case VM_CHECK_DYNAMIC_LOCAL:
+                    if (!fr.dynamicActiveLocal(in.a))
+                        vmGlobalCheckAssign(fr, in.b, in.line);
+                    break;
+                case VM_CHECK_DYNAMIC_UPVALUE:
+                    if (!fr.upvalues[in.a]->active)
+                        vmGlobalCheckAssign(fr, in.b, in.line);
+                    break;
+                case VM_ASSIGN_OP_LOCAL: {
+                    Value rhs = pop();
+                    Value res = vmAssignOpRef(I, fr.localRef(in.a), rhs,
+                        in.b & 255, chunk->names[in.c], in.line);
+                    if (!(in.b & 256)) fr.stack.push_back(res);
+                    break;
+                }
+                case VM_ASSIGN_OP_UPVALUE: {
+                    Value rhs = pop();
+                    Value res = vmAssignOpRef(I, fr.upvalues[in.a]->v, rhs,
+                        in.b & 255, chunk->names[in.c], in.line);
+                    if (!(in.b & 256)) fr.stack.push_back(res);
+                    break;
+                }
+                case VM_ASSIGN_OP_DYNAMIC_LOCAL: {
+                    Value rhs = pop();
+                    if (fr.dynamicActiveLocal(in.a)) {
+                        Value res = vmAssignOpRef(I, fr.localRef(in.a), rhs,
+                            in.b & 255, vmBopString(in.b & 255), in.line);
+                        if (!(in.b & 256)) fr.stack.push_back(res);
+                    } else {
+                        VmGlobalHit hit = vmGlobalLookup(fr, in.c);
+                        Value res = vmAssignOpRef(I,
+                            hit.owner->vars.entries[hit.idx].second, rhs,
+                            in.b & 255, vmBopString(in.b & 255), in.line);
+                        if (!(in.b & 256)) fr.stack.push_back(res);
+                    }
+                    break;
+                }
+                case VM_ASSIGN_OP_DYNAMIC_UPVALUE: {
+                    Value rhs = pop();
+                    if (fr.upvalues[in.a]->active) {
+                        Value res = vmAssignOpRef(I, fr.upvalues[in.a]->v, rhs,
+                            in.b & 255, vmBopString(in.b & 255), in.line);
+                        if (!(in.b & 256)) fr.stack.push_back(res);
+                    } else {
+                        VmGlobalHit hit = vmGlobalLookup(fr, in.c);
+                        Value res = vmAssignOpRef(I,
+                            hit.owner->vars.entries[hit.idx].second, rhs,
+                            in.b & 255, vmBopString(in.b & 255), in.line);
+                        if (!(in.b & 256)) fr.stack.push_back(res);
+                    }
+                    break;
+                }
+                case VM_ASSIGN_OP_GLOBAL: {
+                    Value rhs = pop();
+                    VmGlobalHit hit = vmGlobalLookup(fr, in.a);
+                    Value res = vmAssignOpRef(I,
+                        hit.owner->vars.entries[hit.idx].second, rhs,
+                        in.b & 255, chunk->names[in.c], in.line);
+                    if (!(in.b & 256)) fr.stack.push_back(res);
+                    break;
+                }
+                case VM_CMP_JUMP_FALSE: {
+                    Value b = std::move(fr.stack.back());
+                    fr.stack.pop_back();
+                    Value a = std::move(fr.stack.back());
+                    fr.stack.pop_back();
+                    bool r;
+                    if (a.kind == Value::Kind::Num && b.kind == Value::Kind::Num) {
+                        switch (in.a) {
+                            case OP_LT: r = a.n < b.n; break;
+                            case OP_LE: r = a.n <= b.n; break;
+                            case OP_GT: r = a.n > b.n; break;
+                            case OP_GE: r = a.n >= b.n; break;
+                            case OP_EQ: r = a.n == b.n; break;
+                            default: r = a.n != b.n; break;
+                        }
+                    } else {
+                        r = truthy(vmApplyBinary(I, in.a, chunk->names[in.c],
+                                                 a, b, in.line));
+                    }
+                    if (!r) ip = (size_t)in.b;
+                    break;
+                }
+                case VM_ASSIGN_OP_LOCAL_VAR: {
+                    Value rhs = fr.loadLocal(in.c);
+                    Value res = vmAssignOpRef(I, fr.localRef(in.a), rhs,
+                        in.b & 255, vmBopString(in.b & 255), in.line);
+                    if (!(in.b & 256)) fr.stack.push_back(res);
+                    break;
+                }
+                case VM_ASSIGN_OP_LOCAL_CONST: {
+                    Value res = vmAssignOpRef(I, fr.localRef(in.a),
+                        chunk->consts[in.c], in.b & 255,
+                        vmBopString(in.b & 255), in.line);
+                    if (!(in.b & 256)) fr.stack.push_back(res);
+                    break;
+                }
+                case VM_ASSIGN_OP_LOCAL_GLOBAL: {
+                    Value rhs = vmGlobalLoad(fr, in.c, in.line);
+                    Value res = vmAssignOpRef(I, fr.localRef(in.a), rhs,
+                        in.b & 255, vmBopString(in.b & 255), in.line);
+                    if (!(in.b & 256)) fr.stack.push_back(res);
+                    break;
+                }
+                case VM_ASSIGN_OP_GLOBAL_VAR: {
+                    VmGlobalHit hit = vmGlobalLookup(fr, in.a);
+                    if (hit.isAlias || !hit.found || hit.isConst)
+                        vmGlobalCheckAssign(fr, in.a, in.line);
+                    Value rhs = vmGlobalLoad(fr, in.c, in.line);
+                    Value res = vmAssignOpRef(I,
+                        hit.owner->vars.entries[hit.idx].second, rhs,
+                        in.b & 255, vmBopString(in.b & 255), in.line);
+                    if (!(in.b & 256)) fr.stack.push_back(res);
+                    break;
+                }
+                case VM_ASSIGN_OP_GLOBAL_CONST: {
+                    VmGlobalHit hit = vmGlobalLookup(fr, in.a);
+                    if (hit.isAlias || !hit.found || hit.isConst)
+                        vmGlobalCheckAssign(fr, in.a, in.line);
+                    Value res = vmAssignOpRef(I,
+                        hit.owner->vars.entries[hit.idx].second,
+                        chunk->consts[in.c], in.b & 255,
+                        vmBopString(in.b & 255), in.line);
+                    if (!(in.b & 256)) fr.stack.push_back(res);
+                    break;
+                }
+                case VM_ASSIGN_OP_GLOBAL_LOCAL: {
+                    VmGlobalHit hit = vmGlobalLookup(fr, in.a);
+                    if (hit.isAlias || !hit.found || hit.isConst)
+                        vmGlobalCheckAssign(fr, in.a, in.line);
+                    Value rhs = fr.loadLocal(in.c);
+                    Value res = vmAssignOpRef(I,
+                        hit.owner->vars.entries[hit.idx].second, rhs,
+                        in.b & 255, vmBopString(in.b & 255), in.line);
+                    if (!(in.b & 256)) fr.stack.push_back(res);
+                    break;
+                }
+                case VM_APPEND_LOCAL: {
+                    Value rhs = pop();
+                    vmAssignOpRef(I, fr.localRef(in.a), rhs, OP_ADD, "+", in.line);
+                    break;
+                }
+                case VM_APPEND_UPVALUE: {
+                    Value rhs = pop();
+                    vmAssignOpRef(I, fr.upvalues[in.a]->v, rhs, OP_ADD, "+", in.line);
+                    break;
+                }
+                case VM_APPEND_DYNAMIC_LOCAL: {
+                    Value rhs = pop();
+                    if (fr.dynamicActiveLocal(in.a)) {
+                        vmAssignOpRef(I, fr.localRef(in.a), rhs, OP_ADD, "+", in.line);
+                    } else {
+                        VmGlobalHit hit = vmGlobalLookup(fr, in.b);
+                        vmAssignOpRef(I, hit.owner->vars.entries[hit.idx].second,
+                                      rhs, OP_ADD, "+", in.line);
+                    }
+                    break;
+                }
+                case VM_APPEND_DYNAMIC_UPVALUE: {
+                    Value rhs = pop();
+                    if (fr.upvalues[in.a]->active) {
+                        vmAssignOpRef(I, fr.upvalues[in.a]->v, rhs, OP_ADD, "+", in.line);
+                    } else {
+                        VmGlobalHit hit = vmGlobalLookup(fr, in.b);
+                        vmAssignOpRef(I, hit.owner->vars.entries[hit.idx].second,
+                                      rhs, OP_ADD, "+", in.line);
+                    }
+                    break;
+                }
+                case VM_APPEND_GLOBAL: {
+                    Value rhs = pop();
+                    const std::string& name = chunk->names[in.a];
+                    VmGlobalHit hit = vmGlobalLookup(fr, in.a);
+                    if (hit.isAlias)
+                        throw RuntimeError(in.line, "cannot change '" + name +
+                            "' — it is an imported name (fixed binding); change it inside its module");
+                    if (!hit.found)
+                        throw RuntimeError(in.line, "undefined variable '" + name +
+                            "' — create it first with := (fixed) or <- (changeable)");
+                    if (hit.isConst)
+                        throw RuntimeError(in.line, "cannot change '" + name +
+                            "' — it was created with := (immutable). "
+                            "Use <- when you first create it if it needs to change. "
+                            "Example: score <- 0; score <- score + 1;  (not score := 0)");
+                    vmAssignOpRef(I, hit.owner->vars.entries[hit.idx].second,
+                                  rhs, OP_ADD, "+", in.line);
+                    break;
+                }
+                case VM_BINARY: {
+                    Value b = std::move(fr.stack.back());
+                    fr.stack.pop_back();
+                    Value& a = fr.stack.back();
+                    // Numeric fast path, identical to applyBinaryCode.
+                    if (a.kind == Value::Kind::Num && b.kind == Value::Kind::Num) {
+                        double x = a.n, y = b.n;
+                        switch (in.a) {
+                            case OP_ADD: a = Value::Num(x + y); continue;
+                            case OP_SUB: a = Value::Num(x - y); continue;
+                            case OP_MUL: a = Value::Num(x * y); continue;
+                            case OP_DIV:
+                                if (y == 0.0) throw RuntimeError(in.line, "division by zero");
+                                a = Value::Num(x / y); continue;
+                            case OP_MOD:
+                                if (y == 0.0) throw RuntimeError(in.line, "modulo by zero");
+                                a = Value::Num(std::fmod(x, y)); continue;
+                            case OP_LT: a = Value::Bool(x < y); continue;
+                            case OP_LE: a = Value::Bool(x <= y); continue;
+                            case OP_GT: a = Value::Bool(x > y); continue;
+                            case OP_GE: a = Value::Bool(x >= y); continue;
+                            case OP_EQ: a = Value::Bool(x == y); continue;
+                            case OP_NE: a = Value::Bool(x != y); continue;
+                            default: break;
+                        }
+                    }
+                    a = vmApplyBinary(I, in.a, chunk->names[in.b],
+                                      a, b, in.line);
+                    break;
+                }
+                case VM_UNARY:
+                    fr.stack.back() = applyUnary(chunk->names[in.a],
+                                                 fr.stack.back(), in.line);
+                    break;
+                case VM_TRUTHY:
+                    fr.stack.back() = Value::Bool(truthy(fr.stack.back()));
+                    break;
+                case VM_JUMP: ip = (size_t)in.a; break;
+                case VM_JUMP_IF_FALSE:
+                    if (!truthy(pop())) ip = (size_t)in.a;
+                    break;
+                case VM_JUMP_IF_TRUE:
+                    if (truthy(pop())) ip = (size_t)in.a;
+                    break;
+                case VM_JUMP_IF_NOT_NIL: {
+                    Value v = pop();
+                    if (!v.isNil()) ip = (size_t)in.a;
+                    break;
+                }
+                case VM_CALL:
+                case VM_TAIL_CALL: {
+                    int argc = in.a;
+                    static thread_local std::vector<std::unique_ptr<std::vector<Value>>> argsPool;
+                    static thread_local int argsDepth = 0;
+                    if (argsDepth == (int)argsPool.size())
+                        argsPool.push_back(std::make_unique<std::vector<Value>>());
+                    std::vector<Value>& args = *argsPool[argsDepth++];
+                    struct ArgsGuard {
+                        std::vector<Value>& args;
+                        int& depth;
+                        ~ArgsGuard() { args.clear(); depth--; }
+                    } argsGuard{args, argsDepth};
+                    args.assign(std::make_move_iterator(fr.stack.end() - argc),
+                                std::make_move_iterator(fr.stack.end()));
+                    fr.stack.resize(fr.stack.size() - argc);
+                    Value callee = pop();
+                    bool inFlowBody = g_currentFlow &&
+                        I.funcDepth == g_currentFlow->giveFuncDepth;
+                    if (in.op == VM_TAIL_CALL &&
+                        callee.kind == Value::Kind::Func &&
+                        I.tryDepth == 0 && !inFlowBody && !chunk->isTop) {
+                        I.tailPending = true;
+                        I.tailCallee = callee;
+                        I.tailArgs = std::move(args);
+                        I.tailLine = in.line;
+                        fr.stack.push_back(Value::Nil());
+                    } else {
+                        fr.stack.push_back(vmCallDirect(I, callee, args, in.line));
+                    }
+                    break;
+                }
+                case VM_METHOD_CALL:
+                case VM_TAIL_METHOD_CALL: {
+                    int argc = in.b;
+                    std::vector<Value> args(fr.stack.end() - argc, fr.stack.end());
+                    fr.stack.resize(fr.stack.size() - argc);
+                    Value obj = pop();
+                    const std::string& field = chunk->names[in.a];
+                    syncModuleMap(obj, I);
+                    Value callee;
+                    bool hasSelf = false;
+                    if (obj.kind == Value::Kind::Map) {
+                        auto it = obj.map->find(field);
+                        if (it != obj.map->end() &&
+                            it->second.kind == Value::Kind::Func) {
+                            callee = it->second;
+                            if (!callee.func->params.empty() &&
+                                callee.func->params[0].name == "self")
+                                hasSelf = true;
+                        } else if (it != obj.map->end()) {
+                            callee = it->second;
+                        } else {
+                            callee = fieldGet(I, obj, field, false, in.line);
+                        }
+                    } else {
+                        callee = fieldGet(I, obj, field, false, in.line);
+                    }
+                    if (hasSelf) args.insert(args.begin(), obj);
+                    bool inFlowBody = g_currentFlow &&
+                        I.funcDepth == g_currentFlow->giveFuncDepth;
+                    if (in.op == VM_TAIL_METHOD_CALL &&
+                        callee.kind == Value::Kind::Func &&
+                        I.tryDepth == 0 && !inFlowBody && !chunk->isTop) {
+                        I.tailPending = true;
+                        I.tailCallee = callee;
+                        I.tailArgs = std::move(args);
+                        I.tailLine = in.line;
+                        fr.stack.push_back(Value::Nil());
+                    } else {
+                        fr.stack.push_back(vmCallDirect(I, callee, args, in.line));
+                    }
+                    break;
+                }
+                case VM_CLOSURE:
+                    fr.stack.push_back(vmMakeClosure(I, fr, in.a, in.line));
+                    break;
+                case VM_HALT:
+                    I.tryDepth = savedTryDepth;
+                    closeFlowsQuiet();
+                    return Value::Nil();
+                case VM_RETURN: {
+                    Value v = pop();
+                    I.returning = true;
+                    I.returnValue = v;
+                    I.tryDepth = savedTryDepth;
+                    closeFlowsQuiet();
+                    return v;
+                }
+                case VM_TREE_EXPR: {
+                    const VmTreeExpr& te = chunk->trees[in.a];
+                    std::vector<char> included;
+                    EnvPtr env = vmMaterialize(fr, te.vars, included);
+                    bool inFlowBody = g_currentFlow &&
+                        I.funcDepth == g_currentFlow->giveFuncDepth;
+                    I.tailArmed = in.b != 0 && I.tryDepth == 0 && !inFlowBody;
+                    Value v;
+                    try {
+                        v = te.expr->eval(env, I);
+                    } catch (...) {
+                        I.tailArmed = false;
+                        vmSyncBack(fr, te.vars, included, env);
+                        throw;
+                    }
+                    I.tailArmed = false;
+                    vmSyncBack(fr, te.vars, included, env);
+                    fr.stack.push_back(v);
+                    break;
+                }
+                case VM_TREE_STMT: {
+                    I.tailArmed = false;
+                    chunk->treeStmts[in.a]->exec(baseEnv, I);
+                    if (I.returning) {
+                        I.tryDepth = savedTryDepth;
+                        closeFlowsQuiet();
+                        return I.returnValue;
+                    }
+                    break;
+                }
+                case VM_TREE_STMT_LOCAL: {
+                    const auto& tsl = chunk->treeStmtsLocal[in.a];
+                    std::vector<char> included;
+                    EnvPtr env = vmMaterialize(fr, tsl.vars, included);
+                    I.tailArmed = false;
+                    try {
+                        tsl.stmt->exec(env, I);
+                    } catch (...) {
+                        vmSyncBack(fr, tsl.vars, included, env);
+                        throw;
+                    }
+                    vmSyncBack(fr, tsl.vars, included, env);
+                    break;
+                }
+                case VM_INDEX: {
+                    Value idx = pop();
+                    Value obj = pop();
+                    fr.stack.push_back(indexGetModule(I, obj, idx, in.line));
+                    break;
+                }
+                case VM_FIELD: {
+                    Value obj = pop();
+                    fr.stack.push_back(fieldGet(I, obj, chunk->names[in.a],
+                                                in.b != 0, in.line));
+                    break;
+                }
+                case VM_FIELD_SET: {
+                    Value obj = pop();
+                    Value v = pop();
+                    fieldSet(I, obj, chunk->names[in.a], v, in.line, baseEnv);
+                    break;
+                }
+                case VM_INDEX_SET_CHAIN: {
+                    int depth = in.a;
+                    std::vector<Value> idxs(fr.stack.end() - depth, fr.stack.end());
+                    fr.stack.resize(fr.stack.size() - depth);
+                    Value obj = pop();
+                    Value v = fr.stack.back();
+                    std::function<void(Value&, size_t)> setAt =
+                        [&](Value& cur, size_t d) {
+                            if (d + 1 == idxs.size()) {
+                                indexSet(cur, idxs[d], v, in.line);
+                                return;
+                            }
+                            Value child = indexGet(cur, idxs[d], in.line);
+                            setAt(child, d + 1);
+                            indexSet(cur, idxs[d], child, in.line);
+                        };
+                    setAt(obj, 0);
+                    // Stored value stays on the stack.
+                    break;
+                }
+                case VM_NEW_ARRAY: {
+                    auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
+                    fr.stack.push_back(Value::Arr(arr));
+                    break;
+                }
+                case VM_ARRAY_PUSH: {
+                    Value v = pop();
+                    fr.stack.back().arr->push_back(v);
+                    break;
+                }
+                case VM_ARRAY_SPREAD: {
+                    Value val = pop();
+                    auto& out = *fr.stack.back().arr;
+                    if (val.kind == Value::Kind::Arr) {
+                        for (const auto& e : *val.arr) out.push_back(e);
+                    } else if (val.kind == Value::Kind::Bytes) {
+                        for (unsigned char c : val.s) out.push_back(Value::Num(c));
+                    } else if (val.kind == Value::Kind::Range) {
+                        double step = val.rangeStep == 0 ? 1.0 : val.rangeStep;
+                        double count = rangeCount(val.rangeStart, val.rangeEnd,
+                                                  step, val.rangeIncl);
+                        if (count > 10000000)
+                            throw RuntimeError(in.line, "range spread would build " +
+                                std::to_string(static_cast<long long>(count)) +
+                                " values — too many to hold in memory; repeat over the range instead of spreading it");
+                        for (double k = 0; k < count; k += 1)
+                            out.push_back(Value::Num(val.rangeStart + k * step));
+                    } else if (val.kind == Value::Kind::Map && isSetMap(val)) {
+                        for (const auto& kv : *val.map) {
+                            if (kv.first.size() >= 2 && kv.first[0] == '_' &&
+                                kv.first[1] == '_') continue;
+                            out.push_back(snapshotValue(kv.second));
+                        }
+                    } else if (val.kind == Value::Kind::Tensor) {
+                        const TensorData& t = *val.tensor;
+                        if (t.shape.empty())
+                            throw RuntimeError(in.line, "cannot spread a scalar tensor — use item(t) for its number");
+                        long long n = t.shape[0];
+                        long long block = tensorNumel(t.shape) / (n == 0 ? 1 : n);
+                        for (long long i = 0; i < n; i++) {
+                            if (t.shape.size() == 1) {
+                                out.push_back(Value::Num(t.data[static_cast<size_t>(i)]));
+                            } else {
+                                out.push_back(makeTensor(
+                                    std::vector<long long>(t.shape.begin() + 1, t.shape.end()),
+                                    std::vector<double>(t.data.begin() + i * block,
+                                                        t.data.begin() + (i + 1) * block),
+                                    t.device));
+                            }
+                        }
+                    } else if (val.kind == Value::Kind::Flow) {
+                        Value item;
+                        size_t pulled = 0;
+                        while (I.flowPull(val.flow, in.line, item)) {
+                            out.push_back(item);
+                            if (++pulled > 10000000) {
+                                I.flowCloseQuiet(val.flow, in.line);
+                                throw RuntimeError(in.line,
+                                    "spread of this flow would build over 10000000 "
+                                    "values — too many to hold in memory; repeat "
+                                    "over the flow and stop early instead");
+                            }
+                        }
+                    } else {
+                        throw RuntimeError(in.line, "spread expects array, bytes, set, range, tensor or flow");
+                    }
+                    break;
+                }
+                case VM_NEW_MAP: {
+                    auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+                    fr.stack.push_back(Value::Map(m));
+                    break;
+                }
+                case VM_MAP_PUT: {
+                    Value v = pop();
+                    Value k = pop();
+                    if (k.kind != Value::Kind::Str)
+                        throw RuntimeError(in.line, "map keys must be strings");
+                    Value& explicitMap = fr.localRef(in.b);
+                    if (explicitMap.map->count(k.s))
+                        throw RuntimeError(in.line, "duplicate key '" + k.s +
+                            "' in map literal — keep one of them");
+                    (*explicitMap.map)[k.s] = Value::Bool(true);
+                    (*fr.localRef(in.a).map)[k.s] = v;
+                    break;
+                }
+                case VM_MAP_SPREAD: {
+                    Value src = pop();
+                    if (src.kind != Value::Kind::Map || isSetMap(src) ||
+                        src.map->count("__enum") || src.map->count("__channel") ||
+                        src.map->count("__sqlite"))
+                        throw RuntimeError(in.line, "map spread %{...m} expects a map to copy entries from, got " +
+                            typeName(src) + " — example: cfg := %{...defaults, size: 14};");
+                    syncModuleMap(src, I);
+                    bool shaped = isShapedMap(src);
+                    auto& m = *fr.localRef(in.a).map;
+                    for (const auto& kv : *src.map) {
+                        if (shaped && isInternalKey(kv.first)) continue;
+                        if (shaped && (kv.second.kind == Value::Kind::Func ||
+                                       kv.second.kind == Value::Kind::Native)) continue;
+                        if (src.map->count("__tag") && !kv.first.empty() &&
+                            kv.first.find_first_not_of("0123456789") == std::string::npos)
+                            continue;
+                        m[kv.first] = kv.second;
+                    }
+                    break;
+                }
+                case VM_NEW_SET: {
+                    auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+                    (*m)["__set"] = Value::Str(setToken());
+                    fr.stack.push_back(Value::Map(m));
+                    break;
+                }
+                case VM_SET_ADD: {
+                    Value v = pop();
+                    (*fr.stack.back().map)[setKey(v)] = snapshotValue(v);
+                    break;
+                }
+                case VM_RANGE: {
+                    double st = 1.0;
+                    Value stepV;
+                    if (in.b) stepV = pop();
+                    Value e = pop();
+                    Value s = pop();
+                    if (!isNumeric(s) || !isNumeric(e))
+                        throw RuntimeError(in.line, "range bounds must be numbers");
+                    if (in.b) {
+                        if (!isNumeric(stepV))
+                            throw RuntimeError(in.line, "range step must be a number");
+                        st = numericToDouble(stepV);
+                    }
+                    if (st == 0.0)
+                        throw RuntimeError(in.line, "range step cannot be 0");
+                    double sd = numericToDouble(s), ed = numericToDouble(e);
+                    if (!std::isfinite(sd) || !std::isfinite(ed) || !std::isfinite(st))
+                        throw RuntimeError(in.line, "range bounds must be finite");
+                    fr.stack.push_back(Value::Range(sd, ed, in.a != 0, st));
+                    break;
+                }
+                case VM_CONCAT: {
+                    std::string out;
+                    size_t start = fr.stack.size() - in.a;
+                    size_t total = 0;
+                    for (size_t i = start; i < fr.stack.size(); i++)
+                        total += fr.stack[i].s.size();
+                    out.reserve(total);
+                    for (size_t i = start; i < fr.stack.size(); i++)
+                        out += fr.stack[i].s;
+                    fr.stack.resize(start);
+                    fr.stack.push_back(Value::Str(std::move(out)));
+                    break;
+                }
+                case VM_TOSTRING: {
+                    Value v = pop();
+                    fr.stack.push_back(Value::Str(v.toString(false)));
+                    break;
+                }
+                case VM_FORMAT: {
+                    Value v = pop();
+                    fr.stack.push_back(Value::Str(
+                        formatWithSpec(v, chunk->names[in.a], in.line)));
+                    break;
+                }
+                case VM_CHECK_TYPE:
+                    checkType(fr.stack.back(), chunk->names[in.a], in.line,
+                              baseEnv, I);
+                    break;
+                case VM_MUST_CHECK:
+                    if (I.noMustDepth > 0)
+                        throw RuntimeError(in.line,
+                            "'must' does not work inside a needs/promises/always clause "
+                            "or a parameter/field default — there is no enclosing "
+                            "function for it to return the err from. Move the fallible "
+                            "step into the function body: x := must parse_age(text);");
+                    if (I.funcDepth == 0)
+                        throw RuntimeError(in.line,
+                            "'must' only works inside a function — it hands the err "
+                            "result back from the enclosing function. At top level, "
+                            "check r.ok yourself or use Result.unwrap(r) from "
+                            "std/result.vel. Example inside a function: "
+                            "x := must parse_age(text);");
+                    break;
+                case VM_MUST: {
+                    Value r = pop();
+                    bool shape = r.kind == Value::Kind::Map && !isSetMap(r) &&
+                                 r.map->size() == 2;
+                    if (shape) {
+                        auto okIt = r.map->find("ok");
+                        shape = okIt != r.map->end() &&
+                                okIt->second.kind == Value::Kind::Bool &&
+                                r.map->count(okIt->second.b ? "value" : "error") == 1;
+                    }
+                    if (!shape)
+                        throw RuntimeError(in.line,
+                            "'must' needs a result from Result.ok(...) / Result.err(...) "
+                            "(std/result.vel), got " + typeName(r) + " " + r.toString(true) +
+                            " — example: x := must parse_age(text); where parse_age "
+                            "answers Result.ok(age) or Result.err(\"not a number\")");
+                    if (r.map->at("ok").b) {
+                        fr.stack.push_back(r.map->at("value"));
+                    } else {
+                        throw ReturnSignal{r};
+                    }
+                    break;
+                }
+                case VM_THROW_ERROR: {
+                    Value v = pop();
+                    throw ErrorSignal{v, in.line};
+                }
+                case VM_ASSERT_FAIL: {
+                    Value v = pop();
+                    throw RuntimeError(in.line, v.s);
+                }
+                case VM_TRY_PUSH:
+                    fr.handlers.push_back({in.a, fr.stack.size()});
+                    I.tryDepth++;
+                    break;
+                case VM_TRY_POP:
+                    fr.handlers.pop_back();
+                    I.tryDepth--;
+                    break;
+                case VM_FOR_RANGE_INIT: {
+                    double st = 1.0;
+                    Value stepV;
+                    if (in.c & 2) stepV = pop();
+                    Value e = pop();
+                    Value s = pop();
+                    if (!isNumeric(s) || !isNumeric(e))
+                        throw RuntimeError(in.line, "range bounds must be numbers");
+                    double sd = numericToDouble(s), ed = numericToDouble(e);
+                    if (in.c & 2) {
+                        if (!isNumeric(stepV))
+                            throw RuntimeError(in.line, "range step must be a number");
+                        st = numericToDouble(stepV);
+                        if (st == 0.0)
+                            throw RuntimeError(in.line, "range step cannot be 0");
+                    }
+                    if (!std::isfinite(sd) || !std::isfinite(ed) || !std::isfinite(st))
+                        throw RuntimeError(in.line, "range bounds must be finite");
+                    if ((in.c & 4) && (ed < 0 || ed != std::floor(ed)))
+                        throw RuntimeError(in.line, "repeat N times needs a whole number of times, got " + numToString(ed));
+                    fr.slots[in.a] = Value::Num(sd);
+                    fr.slots[in.a + 1] = Value::Num(st);
+                    fr.slots[in.a + 2] = Value::Num(
+                        rangeCount(sd, ed, st, (in.c & 1) != 0));
+                    fr.slots[in.a + 3] = Value::Num(0);
+                    break;
+                }
+                case VM_FOR_RANGE_NEXT: {
+                    double k = fr.slots[in.a + 3].n;
+                    if (k >= fr.slots[in.a + 2].n) {
+                        ip = (size_t)in.c;
+                    } else {
+                        fr.defineLocal(in.b, Value::Num(
+                            fr.slots[in.a].n + k * fr.slots[in.a + 1].n));
+                        fr.slots[in.a + 3] = Value::Num(k + 1);
+                    }
+                    break;
+                }
+                case VM_FOREACH_INIT: {
+                    Value it = pop();
+                    vmForeachSnapshot(I, fr, chunk->foreachs[in.a], it, in.line);
+                    break;
+                }
+                case VM_FOREACH_NEXT: {
+                    const VmForeachSpec& spec = chunk->foreachs[in.a];
+                    auto& st = fr.iters[spec.stateIdx];
+                    if (st.isFlow) {
+                        Value item;
+                        if (!I.flowPull(st.flowVal.flow, in.line, item)) {
+                            st.flowActive = false;
+                            ip = (size_t)in.c;
+                        } else {
+                            vmForeachBind(fr, spec, item, 3, in.line);
+                        }
+                    } else if (st.pos >= st.items.size()) {
+                        ip = (size_t)in.c;
+                    } else {
+                        Value item = st.items[st.pos++];
+                        vmForeachBind(fr, spec, item, st.srcKind, in.line);
+                    }
+                    break;
+                }
+                case VM_FOREACH_CLOSE: {
+                    const VmForeachSpec& spec = chunk->foreachs[in.a];
+                    auto& st = fr.iters[spec.stateIdx];
+                    if (st.flowActive) {
+                        st.flowActive = false;
+                        I.flowClose(st.flowVal.flow, in.line);
+                    }
+                    break;
+                }
+                default:
+                    throw RuntimeError(in.line, "internal VM error: bad opcode");
+                }
+            }
+            I.tryDepth = savedTryDepth;
+            closeFlowsQuiet();
+            return Value::Nil();
+        } catch (const ErrorSignal& e) {
+            if (!fr.handlers.empty()) {
+                auto h = fr.handlers.back();
+                fr.handlers.pop_back();
+                I.tryDepth--;
+                fr.stack.resize(h.stackSize);
+                fr.stack.push_back(e.value);
+                I.returning = false;
+                I.errorStackLive = false;
+                ip = (size_t)h.ip;
+                continue;
+            }
+            I.tryDepth = savedTryDepth;
+            std::exception_ptr orig = std::current_exception();
+            rethrowWithDefer(orig, closeFlowsQuiet());
+        } catch (const RuntimeError& e) {
+            if (!fr.handlers.empty()) {
+                auto h = fr.handlers.back();
+                fr.handlers.pop_back();
+                I.tryDepth--;
+                fr.stack.resize(h.stackSize);
+                fr.stack.push_back(Value::Str(e.what()));
+                I.returning = false;
+                I.errorStackLive = false;
+                ip = (size_t)h.ip;
+                continue;
+            }
+            I.tryDepth = savedTryDepth;
+            std::exception_ptr orig = std::current_exception();
+            rethrowWithDefer(orig, closeFlowsQuiet());
+        } catch (...) {
+            I.tryDepth = savedTryDepth;
+            std::exception_ptr orig = std::current_exception();
+            rethrowWithDefer(orig, closeFlowsQuiet());
+        }
+    }
+}
+
+// ---- Entry points ---------------------------------------------------------
+static bool vmCompileFunction(Interpreter& I, const std::shared_ptr<Function>& fn) {
+    if (fn->vmState != 0) return fn->vmState == 1;
+    VmCompiler c(I);
+    bool ok = fn->body && c.compileFunctionBody(fn->params, fn->body);
+    if (ok && !c.failed) {
+        fn->vmState = 1;
+        fn->vmSimple = vmFnSimple(fn);
+        fn->vmChunk = c.chunk;
+        I.vmFnCompiled++;
+        if (c.chunk->hasTree) I.vmFnTree++;
+        return true;
+    }
+    if (std::getenv("VELA_VM_DEBUG"))
+        std::cerr << "vm: function fallback: "
+                  << (fn->name.empty() ? "<lambda>" : fn->name) << "\n";
+    fn->vmState = 2;
+    I.vmFnFallback++;
+    return false;
+}
+
+static Value vmRunBody(Interpreter& I, const std::shared_ptr<Function>& fn,
+                       const std::vector<Value>& paramValues) {
+    auto chunk = std::static_pointer_cast<VmChunk>(fn->vmChunk);
+    return vmRunChunk(I, chunk, fn->closure, paramValues, fn->vmUpvalues);
+}
+
+// Fast call path for simple functions (no defaults/variadic/types/
+// contracts/touches): skips the Env frame entirely. Everything the
+// tree-walk call sets up that is observable — depth limit, call
+// stack, funcDepth, profile, error stack, tail-call stash — is
+// reproduced here.
+static Value vmCallFast(Interpreter& I, const std::shared_ptr<Function>& fn,
+                        std::vector<Value>& args, int line) {
+    DepthGuard guard(I.depth);
+    if (I.depth > I.maxDepth)
+        throw RuntimeError(line, "maximum call depth exceeded (limit " +
+                           std::to_string(I.maxDepth) + ")");
+    struct GuardDirectReset {
+        int saved;
+        GuardDirectReset() : saved(g_guardDirect) { g_guardDirect = 0; }
+        ~GuardDirectReset() { g_guardDirect = saved; }
+    } guardReset;
+    {
+        static const std::string lambdaName = "<lambda>";
+        Interpreter::FrameInfo fi;
+        fi.name = fn->name.empty() ? &lambdaName : &fn->name;
+        fi.line = line;
+        I.callStack.push_back(std::move(fi));
+    }
+    struct ProfileGuard {
+        Interpreter& I; std::string name;
+        std::chrono::steady_clock::time_point t0; bool on;
+        ~ProfileGuard() {
+            if (!on) return;
+            double sec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t0).count();
+            auto& e = I.profile[name]; e.first++; e.second += sec;
+        }
+    } pg{I, I.profiling ? (fn->name.empty() ? std::string("<lambda>") : fn->name)
+                        : std::string(),
+         I.profiling ? std::chrono::steady_clock::now()
+                     : std::chrono::steady_clock::time_point{}, I.profiling};
+    struct NoMustReset {
+        int saved;
+        NoMustReset() : saved(Interpreter::noMustDepth) {
+            Interpreter::noMustDepth = 0;
+        }
+        ~NoMustReset() { Interpreter::noMustDepth = saved; }
+    } noMustReset;
+    I.funcDepth++;
+    Value result = Value::Nil();
+    auto clearTail = [&]() {
+        I.tailPending = false;
+        I.tailCallee = Value::Nil();
+        I.tailArgs.clear();
+        I.tailReturnTypes.clear();
+        I.tailPromises.clear();
+    };
+    try {
+        I.funcFiles.push_back(&fn->sourceFile);
+        try { result = vmRunBody(I, fn, args); }
+        catch (...) { I.funcFiles.pop_back(); throw; }
+        I.funcFiles.pop_back();
+        if (I.returning) {
+            result = I.returnValue;
+            I.returning = false;
+            I.returnValue = Value::Nil();
+        }
+    } catch (const ReturnSignal& r) {
+        I.returning = false;
+        result = r.value;
+    } catch (const FlowCloseSignal&) {
+        clearTail();
+        I.returning = false;
+        I.funcDepth--;
+        I.callStack.pop_back();
+        throw;
+    } catch (const BreakSignal&) {
+        clearTail();
+        I.returning = false;
+        I.funcDepth--;
+        I.callStack.pop_back();
+        throw RuntimeError(line, "'stop'/'bail' only works inside a loop or repeat");
+    } catch (const ContinueSignal&) {
+        clearTail();
+        I.returning = false;
+        I.funcDepth--;
+        I.callStack.pop_back();
+        throw RuntimeError(line, "'next'/'skip' only works inside a loop or repeat");
+    } catch (const RuntimeError& e) {
+        if (!I.errorStackLive) {
+            I.errorStack = I.callStack;
+            for (auto& f : I.errorStack) if (f.name) f.owned = *f.name;
+            if (!I.errorStack.empty() && e.line > 0)
+                I.errorStack.back().line = e.line;
+            I.errorStackLive = true;
+        }
+        I.funcDepth--;
+        I.callStack.pop_back();
+        if (!fn->sourceFile.empty() &&
+            std::string(e.what()).find('\n') == std::string::npos &&
+            std::string(e.what()).find(fn->sourceFile) == std::string::npos)
+            throw RuntimeError(line, std::string(e.what()) + " (inside " +
+                               fn->sourceFile + " line " +
+                               std::to_string(e.line) + ")");
+        throw;
+    } catch (const ErrorSignal& e) {
+        clearTail();
+        if (!I.errorStackLive) {
+            I.errorStack = I.callStack;
+            for (auto& f : I.errorStack) if (f.name) f.owned = *f.name;
+            if (!I.errorStack.empty() && e.line > 0)
+                I.errorStack.back().line = e.line;
+            I.errorStackLive = true;
+        }
+        I.funcDepth--;
+        I.callStack.pop_back();
+        throw;
+    } catch (...) {
+        clearTail();
+        if (!I.errorStackLive) {
+            I.errorStack = I.callStack;
+            for (auto& f : I.errorStack) if (f.name) f.owned = *f.name;
+            I.errorStackLive = true;
+        }
+        I.funcDepth--;
+        I.callStack.pop_back();
+        throw;
+    }
+    I.funcDepth--;
+    I.callStack.pop_back();
+    return result;
+}
+
+static Value vmCallDirect(Interpreter& I, Value& callee,
+                          std::vector<Value>& args, int line) {
+    // Direct fast dispatch from VM call sites, bypassing the
+    // I.call/callOnce layers for simple compiled functions. A tail
+    // call made by a fast frame is consumed here in a loop; a
+    // non-fast tail target goes through I.call, which owns the
+    // trampoline and promise/return-type checks for its chain.
+    if (I.tailPending) return I.call(callee, args, line);
+    Value ownedCallee;
+    std::vector<Value> ownedArgs;
+    Value* curCallee = &callee;
+    std::vector<Value>* curArgs = &args;
+    int curLine = line;
+    while (true) {
+        if (curCallee->kind == Value::Kind::Func && I.vmOn && !I.debugOn) {
+            auto fn = curCallee->func;
+            if (fn->checked && fn->vmSimple &&
+                curArgs->size() == fn->params.size() &&
+                vmCompileFunction(I, fn)) {
+                Value result = vmCallFast(I, fn, *curArgs, curLine);
+                if (!I.tailPending) return result;
+                ownedCallee = std::move(I.tailCallee);
+                ownedArgs = std::move(I.tailArgs);
+                curLine = I.tailLine;
+                I.tailPending = false;
+                I.tailCallee = Value::Nil();
+                I.tailArgs.clear();
+                I.tailReturnTypes.clear();
+                I.tailPromises.clear();
+                curCallee = &ownedCallee;
+                curArgs = &ownedArgs;
+                continue;
+            }
+        }
+        return I.call(*curCallee, *curArgs, curLine);
+    }
+}
+
+static bool vmRunTopLevel(Interpreter& I, const std::vector<StmtPtr>& program) {
+    VmCompiler c(I);
+    c.isTop = true;
+    c.chunk->isTop = true;
+    for (auto& s : program) {
+        vmScanDecls(s.get(), c.futureNames);
+        if (auto b = dynamic_cast<BindStmt*>(s.get())) {
+            if (auto ve = dynamic_cast<VarExpr*>(b->target.get()))
+                c.topGlobals.insert(ve->name);
+        } else if (auto f = dynamic_cast<FuncDeclStmt*>(s.get())) {
+            c.topGlobals.insert(f->name);
+        }
+    }
+    c.scopeDepth = 0;
+    for (auto& s : program) {
+        if (!c.compileStmt(s.get(), true)) {
+            if (std::getenv("VELA_VM_DEBUG"))
+                std::cerr << "vm: top-level fallback at line " << s->line << "\n";
+            I.vmTopFallback++;
+            return false;
+        }
+    }
+    c.emit(VM_HALT, 1);
+    c.chunk->numSlots = c.slotCount;
+    I.vmTopCompiled++;
+    vmRunChunk(I, c.chunk, I.global, {}, {});
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // Visual art — software canvas + BMP/PPM export (Vela drawing)
@@ -10007,7 +14232,614 @@ static std::string hmac(const std::string& key, const std::string& data) {
 }
 } // namespace vela_sha
 
+void Interpreter::closeNetStates() {
+    for (auto& kv : netStates) {
+        auto& st = kv.second;
+        if (!st || st->closed) continue;
+        st->closed = true;
+        if (st->ssl) {
+            if (st->sslShutdownFn) st->sslShutdownFn(st->ssl);
+            if (st->sslFreeFn) st->sslFreeFn(st->ssl);
+            st->ssl = nullptr;
+        }
+        if (st->sslCtx) {
+            if (st->ctxFreeFn) st->ctxFreeFn(st->sslCtx);
+            st->sslCtx = nullptr;
+        }
+        if (st->fd >= 0) { close(st->fd); st->fd = -1; }
+    }
+    netStates.clear();
+}
+
+
+// ---------------------------------------------------------------------------
+// Archive + gzip (std/archive): ZIP create/list/read/extract and gzip.
+// Creation uses stored (method 0) ZIP entries and stored DEFLATE blocks
+// inside gzip, so output is deterministic and needs no zlib. Reading
+// implements full DEFLATE inflate (stored/fixed/dynamic Huffman), so
+// archives made by other tools (method 8, gzip) open too. Extraction
+// is traversal-safe by construction: every entry name is validated
+// before anything is written, symlinks/devices are refused, and each
+// destination component is checked for symlinks as it is created.
+// ---------------------------------------------------------------------------
+namespace vela_archive {
+static uint32_t crc32(const std::string& data) {
+    static uint32_t table[256];
+    static bool ready = false;
+    if (!ready) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        ready = true;
+    }
+    uint32_t c = 0xFFFFFFFFu;
+    for (unsigned char ch : data) c = table[(c ^ ch) & 0xff] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+static void put16(std::string& out, uint32_t v) {
+    out += (char)(v & 0xff); out += (char)((v >> 8) & 0xff);
+}
+static void put32(std::string& out, uint32_t v) {
+    for (int i = 0; i < 4; i++) out += (char)((v >> (8 * i)) & 0xff);
+}
+static uint16_t get16(const std::string& s, size_t at) {
+    return (uint16_t)((unsigned char)s[at] | ((unsigned char)s[at + 1] << 8));
+}
+static uint32_t get32(const std::string& s, size_t at) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) v |= (uint32_t)(unsigned char)s[at + i] << (8 * i);
+    return v;
+}
+// A safe archive member name: relative, '/'-separated, no empty, "."
+// or ".." components (a trailing slash marks a directory), no
+// backslash, drive letter, NUL or control characters.
+static bool safeName(const std::string& name, std::string& why) {
+    if (name.empty()) { why = "empty name"; return false; }
+    if (name.size() > 4096) { why = "name too long"; return false; }
+    if (name[0] == '/') { why = "absolute path"; return false; }
+    if (name.size() >= 2 && std::isalpha((unsigned char)name[0]) && name[1] == ':') {
+        why = "drive-letter path"; return false;
+    }
+    for (unsigned char c : name) {
+        if (c == '\\') { why = "backslash in name"; return false; }
+        if (c < 0x20 || c == 0x7f) { why = "control character in name"; return false; }
+    }
+    size_t start = 0;
+    while (start < name.size()) {
+        size_t slash = name.find('/', start);
+        std::string part = name.substr(start, slash == std::string::npos
+                                              ? std::string::npos : slash - start);
+        if (part.empty()) {
+            if (slash != name.size() - 1) { why = "empty path component"; return false; }
+        } else if (part == "." || part == "..") {
+            why = "'" + part + "' path component"; return false;
+        }
+        if (slash == std::string::npos) break;
+        start = slash + 1;
+    }
+    return true;
+}
+
+// ---- DEFLATE inflate (RFC 1951) -------------------------------------
+struct BitReader {
+    const std::string& s; size_t pos = 0; uint32_t bitbuf = 0; int bitcnt = 0;
+    explicit BitReader(const std::string& str) : s(str) {}
+    int bits(int n) {
+        while (bitcnt < n) {
+            if (pos >= s.size()) return -1;
+            bitbuf |= (uint32_t)(unsigned char)s[pos++] << bitcnt;
+            bitcnt += 8;
+        }
+        int v = (int)(bitbuf & ((n == 32) ? 0xFFFFFFFFu : ((1u << n) - 1)));
+        bitbuf >>= n; bitcnt -= n;
+        return v;
+    }
+    void alignByte() { int drop = bitcnt % 8; bitbuf >>= drop; bitcnt -= drop; }
+    size_t bytePos() const { return pos - (size_t)(bitcnt / 8); }
+};
+struct Huffman {
+    // Canonical decoding by (length, code) lookup tables.
+    int counts[16] = {0};
+    std::vector<int> symbols;
+    bool build(const std::vector<int>& lengths) {
+        for (int l : lengths) {
+            if (l < 0 || l > 15) return false;
+            counts[l]++;
+        }
+        if (counts[0] == (int)lengths.size()) return false; // no codes
+        int left = 1;
+        for (int len = 1; len <= 15; len++) {
+            left <<= 1; left -= counts[len];
+            if (left < 0) return false; // over-subscribed
+        }
+        int offs[16] = {0};
+        for (int len = 1; len < 15; len++) offs[len + 1] = offs[len] + counts[len];
+        symbols.assign(lengths.size(), 0);
+        for (size_t i = 0; i < lengths.size(); i++)
+            if (lengths[i]) symbols[offs[lengths[i]]++] = (int)i;
+        return true;
+    }
+    int decode(BitReader& br) const {
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len <= 15; len++) {
+            int bit = br.bits(1);
+            if (bit < 0) return -1;
+            code |= bit;
+            int count = counts[len];
+            if (code - first < count) return symbols[index + (code - first)];
+            index += count; first = (first + count) << 1; code <<= 1;
+        }
+        return -1;
+    }
+};
+// Inflate `data` starting at byte `start`; on success `used` is the
+// number of input bytes consumed (rounded up to a byte). Output is
+// capped at maxOut so a zip bomb fails instead of exhausting memory.
+static bool inflate(const std::string& data, size_t start, size_t maxOut,
+                    std::string& out, size_t& used, std::string& err) {
+    static const int lenBase[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,
+        35,43,51,59,67,83,99,115,131,163,195,227,258};
+    static const int lenExtra[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,
+        3,3,3,3,4,4,4,4,5,5,5,5,0};
+    static const int distBase[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,
+        193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+    static const int distExtra[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,
+        7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+    std::string window; // view into `data` from start, for BitReader
+    window = data.substr(start);
+    BitReader br(window);
+    out.clear();
+    while (true) {
+        int bfinal = br.bits(1);
+        int btype = br.bits(2);
+        if (bfinal < 0 || btype < 0) { err = "truncated deflate stream"; return false; }
+        if (btype == 0) {
+            br.alignByte();
+            size_t at = br.bytePos();
+            if (at + 4 > window.size()) { err = "truncated stored block"; return false; }
+            uint32_t len = get16(window, at);
+            uint32_t nlen = get16(window, at + 2);
+            if ((len ^ 0xFFFFu) != nlen) { err = "stored block length check failed"; return false; }
+            if (at + 4 + len > window.size()) { err = "truncated stored block"; return false; }
+            if (out.size() + len > maxOut) { err = "decompressed data too large"; return false; }
+            out.append(window, at + 4, len);
+            // Resync the bit reader past the stored bytes.
+            br.pos = at + 4 + len; br.bitbuf = 0; br.bitcnt = 0;
+        } else if (btype == 1 || btype == 2) {
+            Huffman lit, dist;
+            if (btype == 1) {
+                std::vector<int> ll(288), dd(32, 5);
+                for (int i = 0; i < 288; i++)
+                    ll[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+                if (!lit.build(ll) || !dist.build(dd)) { err = "bad fixed Huffman table"; return false; }
+            } else {
+                int hlit = br.bits(5), hdist = br.bits(5), hclen = br.bits(4);
+                if (hlit < 0 || hdist < 0 || hclen < 0) { err = "truncated dynamic table"; return false; }
+                hlit += 257; hdist += 1; hclen += 4;
+                if (hlit > 288 || hdist > 32) { err = "dynamic table too large"; return false; }
+                static const int order[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+                std::vector<int> cl(19, 0);
+                for (int i = 0; i < hclen; i++) {
+                    int v = br.bits(3);
+                    if (v < 0) { err = "truncated dynamic table"; return false; }
+                    cl[order[i]] = v;
+                }
+                Huffman ch;
+                if (!ch.build(cl)) { err = "bad code-length Huffman table"; return false; }
+                std::vector<int> lengths;
+                while ((int)lengths.size() < hlit + hdist) {
+                    int sym = ch.decode(br);
+                    if (sym < 0) { err = "bad code length symbol"; return false; }
+                    if (sym < 16) lengths.push_back(sym);
+                    else if (sym == 16) {
+                        if (lengths.empty()) { err = "repeat with no previous length"; return false; }
+                        int rep = br.bits(2);
+                        if (rep < 0) { err = "truncated code lengths"; return false; }
+                        for (int i = 0; i < rep + 3; i++) lengths.push_back(lengths.back());
+                    } else if (sym == 17 || sym == 18) {
+                        int rep = br.bits(sym == 17 ? 3 : 7);
+                        if (rep < 0) { err = "truncated code lengths"; return false; }
+                        int n = rep + (sym == 17 ? 3 : 11);
+                        for (int i = 0; i < n; i++) lengths.push_back(0);
+                    } else { err = "bad code length symbol"; return false; }
+                }
+                if ((int)lengths.size() != hlit + hdist) { err = "code lengths overrun table"; return false; }
+                std::vector<int> ll(lengths.begin(), lengths.begin() + hlit);
+                std::vector<int> dd(lengths.begin() + hlit, lengths.end());
+                if (ll[256] == 0) { err = "missing end-of-block code"; return false; }
+                // A single distance code of length 0/1 is legal-ish in
+                // the wild; Huffman::build rejects all-zero, so pad.
+                bool anyDist = false;
+                for (int d : dd) if (d) anyDist = true;
+                if (!anyDist) dd[0] = 1;
+                if (!lit.build(ll) || !dist.build(dd)) { err = "bad dynamic Huffman table"; return false; }
+            }
+            while (true) {
+                int sym = lit.decode(br);
+                if (sym < 0) { err = "bad literal/length symbol"; return false; }
+                if (sym < 256) {
+                    if (out.size() + 1 > maxOut) { err = "decompressed data too large"; return false; }
+                    out += (char)sym;
+                } else if (sym == 256) {
+                    break;
+                } else {
+                    int li = sym - 257;
+                    if (li >= 29) { err = "bad length symbol"; return false; }
+                    int length = lenBase[li];
+                    if (lenExtra[li]) {
+                        int ex = br.bits(lenExtra[li]);
+                        if (ex < 0) { err = "truncated length"; return false; }
+                        length += ex;
+                    }
+                    int dsym = dist.decode(br);
+                    if (dsym < 0 || dsym >= 30) { err = "bad distance symbol"; return false; }
+                    int distance = distBase[dsym];
+                    if (distExtra[dsym]) {
+                        int ex = br.bits(distExtra[dsym]);
+                        if (ex < 0) { err = "truncated distance"; return false; }
+                        distance += ex;
+                    }
+                    if ((size_t)distance > out.size()) { err = "distance too far back"; return false; }
+                    if (out.size() + (size_t)length > maxOut) { err = "decompressed data too large"; return false; }
+                    size_t from = out.size() - (size_t)distance;
+                    for (int i = 0; i < length; i++) out += out[from + (size_t)i];
+                }
+            }
+        } else {
+            err = "reserved deflate block type"; return false;
+        }
+        if (bfinal) break;
+    }
+    used = br.bytePos(); // ceil(consumed bits / 8); bitbuf holds the rest
+    if (used > window.size()) used = window.size();
+    return true;
+}
+// Stored-block DEFLATE: valid, deterministic, no compression ratio.
+static std::string deflateStored(const std::string& data) {
+    std::string out;
+    size_t at = 0;
+    do {
+        size_t chunk = std::min<size_t>(data.size() - at, 65535);
+        bool last = at + chunk >= data.size();
+        out += (char)(last ? 1 : 0); // BFINAL in bit 0, BTYPE=00, pad to byte
+        put16(out, (uint32_t)chunk);
+        put16(out, (uint32_t)(chunk ^ 0xFFFFu));
+        out.append(data, at, chunk);
+        at += chunk;
+    } while (at < data.size());
+    return out;
+}
+static std::string gzipMake(const std::string& data) {
+    std::string out = std::string("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 10);
+    out += deflateStored(data);
+    put32(out, crc32(data));
+    put32(out, (uint32_t)(data.size() & 0xFFFFFFFFu));
+    return out;
+}
+static bool gzipRead(const std::string& data, size_t maxOut,
+                     std::string& out, std::string& err) {
+    out.clear();
+    size_t at = 0;
+    if (data.empty()) { err = "empty input is not gzip data"; return false; }
+    while (at < data.size()) {
+        if (at + 18 > data.size() || (unsigned char)data[at] != 0x1f ||
+            (unsigned char)data[at + 1] != 0x8b) { err = "missing gzip header"; return false; }
+        if ((unsigned char)data[at + 2] != 8) { err = "gzip method is not deflate"; return false; }
+        unsigned flg = (unsigned char)data[at + 3];
+        if (flg & 0xE0) { err = "reserved gzip flags set"; return false; }
+        size_t p = at + 10;
+        if (flg & 0x04) { // FEXTRA
+            if (p + 2 > data.size()) { err = "truncated gzip extra field"; return false; }
+            p += 2 + get16(data, p);
+            if (p > data.size()) { err = "truncated gzip extra field"; return false; }
+        }
+        for (int which = 0; which < 2; which++) {
+            if (flg & (which == 0 ? 0x08 : 0x10)) { // FNAME, FCOMMENT
+                size_t z = data.find('\0', p);
+                if (z == std::string::npos) { err = "truncated gzip name/comment"; return false; }
+                p = z + 1;
+            }
+        }
+        if (flg & 0x02) p += 2; // FHCRC (not verified, per common practice)
+        if (p > data.size()) { err = "truncated gzip header"; return false; }
+        std::string member;
+        size_t used = 0;
+        if (!inflate(data, p, maxOut - std::min(maxOut, out.size()), member, used, err)) return false;
+        size_t trailer = p + used;
+        if (trailer + 8 > data.size()) { err = "truncated gzip trailer"; return false; }
+        if (get32(data, trailer) != crc32(member)) { err = "gzip CRC mismatch — data is corrupt"; return false; }
+        if (get32(data, trailer + 4) != (uint32_t)(member.size() & 0xFFFFFFFFu)) {
+            err = "gzip size mismatch — data is corrupt"; return false;
+        }
+        out += member;
+        at = trailer + 8;
+    }
+    return true;
+}
+
+// ---- ZIP -------------------------------------------------------------
+struct ZipEntry {
+    std::string name;
+    uint16_t method = 0, flags = 0;
+    uint32_t crc = 0, compSize = 0, size = 0, localAt = 0, extAttrs = 0;
+    bool isDir() const { return !name.empty() && name.back() == '/'; }
+};
+static const size_t kMaxEntries = 10000;
+static const size_t kMaxTotal = (size_t)512 * 1024 * 1024;
+static bool zipParse(const std::string& data, std::vector<ZipEntry>& entries,
+                     std::string& err) {
+    entries.clear();
+    if (data.size() < 22) { err = "too small to be a zip archive"; return false; }
+    // Find End Of Central Directory (comment up to 64KiB).
+    size_t eocd = std::string::npos;
+    size_t scanBack = std::min<size_t>(data.size(), 22 + 65536);
+    for (size_t i = data.size() - 22 + 1; i-- > data.size() - scanBack;) {
+        if (get32(data, i) == 0x06054b50u &&
+            i + 22 + get16(data, i + 20) == data.size()) { eocd = i; break; }
+        if (i == 0) break;
+    }
+    if (eocd == std::string::npos) { err = "no zip end-of-central-directory — not a zip archive (or truncated)"; return false; }
+    uint32_t count = get16(data, eocd + 10);
+    uint32_t cdSize = get32(data, eocd + 12);
+    uint32_t cdAt = get32(data, eocd + 16);
+    if (count == 0xFFFFu || cdSize == 0xFFFFFFFFu || cdAt == 0xFFFFFFFFu) {
+        err = "zip64 archives are not supported"; return false;
+    }
+    if (count > kMaxEntries) { err = "too many entries in archive"; return false; }
+    if ((size_t)cdAt + cdSize > eocd) { err = "central directory runs past the archive"; return false; }
+    size_t p = cdAt;
+    uint64_t total = 0;
+    std::unordered_set<std::string> seen;
+    for (uint32_t i = 0; i < count; i++) {
+        if (p + 46 > data.size() || get32(data, p) != 0x02014b50u) {
+            err = "corrupt central directory"; return false;
+        }
+        ZipEntry e;
+        e.flags = get16(data, p + 8);
+        e.method = get16(data, p + 10);
+        e.crc = get32(data, p + 16);
+        e.compSize = get32(data, p + 20);
+        e.size = get32(data, p + 24);
+        uint32_t nameLen = get16(data, p + 28);
+        uint32_t extraLen = get16(data, p + 30);
+        uint32_t commentLen = get16(data, p + 32);
+        e.extAttrs = get32(data, p + 38);
+        e.localAt = get32(data, p + 42);
+        if (e.compSize == 0xFFFFFFFFu || e.size == 0xFFFFFFFFu ||
+            e.localAt == 0xFFFFFFFFu) { err = "zip64 archives are not supported"; return false; }
+        if (p + 46 + nameLen + extraLen + commentLen > data.size()) {
+            err = "corrupt central directory entry"; return false;
+        }
+        e.name = data.substr(p + 46, nameLen);
+        std::string why;
+        if (!safeName(e.name, why)) {
+            err = "unsafe entry name '" + e.name + "' (" + why + ") — refusing the whole archive";
+            return false;
+        }
+        if (!seen.insert(e.name).second) {
+            err = "duplicate entry '" + e.name + "' — refusing the whole archive";
+            return false;
+        }
+        if (e.flags & 0x1) { err = "entry '" + e.name + "' is encrypted — not supported"; return false; }
+        if (e.method != 0 && e.method != 8) {
+            err = "entry '" + e.name + "' uses compression method " +
+                  std::to_string(e.method) + " — only stored (0) and deflate (8) are supported";
+            return false;
+        }
+        uint32_t unixMode = e.extAttrs >> 16;
+        if (unixMode && (unixMode & 0170000u) != 0 &&
+            (unixMode & 0170000u) != 0100000u && (unixMode & 0170000u) != 0040000u) {
+            err = "entry '" + e.name + "' is a link or device — refusing the whole archive";
+            return false;
+        }
+        total += e.size;
+        if (total > kMaxTotal) { err = "archive expands past 512 MiB — refusing"; return false; }
+        entries.push_back(e);
+        p += 46 + nameLen + extraLen + commentLen;
+    }
+    return true;
+}
+static bool zipEntryData(const std::string& data, const ZipEntry& e,
+                         std::string& out, std::string& err) {
+    size_t p = e.localAt;
+    if (p + 30 > data.size() || get32(data, p) != 0x04034b50u) {
+        err = "corrupt local header for '" + e.name + "'"; return false;
+    }
+    uint32_t nameLen = get16(data, p + 26);
+    uint32_t extraLen = get16(data, p + 28);
+    if (p + 30 + nameLen + extraLen > data.size()) {
+        err = "corrupt local header for '" + e.name + "'"; return false;
+    }
+    if (data.substr(p + 30, nameLen) != e.name) {
+        err = "local and central names disagree for '" + e.name + "'"; return false;
+    }
+    size_t at = p + 30 + nameLen + extraLen;
+    if (at + e.compSize > data.size()) {
+        err = "entry '" + e.name + "' runs past the archive"; return false;
+    }
+    if (e.method == 0) {
+        out = data.substr(at, e.compSize);
+    } else {
+        size_t used = 0;
+        std::string slice = data.substr(at, e.compSize);
+        if (!inflate(slice, 0, e.size, out, used, err)) {
+            err = "entry '" + e.name + "': " + err; return false;
+        }
+    }
+    if (out.size() != e.size) {
+        err = "entry '" + e.name + "' size mismatch — archive is corrupt"; return false;
+    }
+    if (crc32(out) != e.crc) {
+        err = "entry '" + e.name + "' CRC mismatch — archive is corrupt"; return false;
+    }
+    return true;
+}
+static std::string zipMake(const std::vector<std::pair<std::string, std::string>>& files) {
+    std::string out, central;
+    for (auto& f : files) {
+        uint32_t crc = crc32(f.second);
+        uint32_t at = (uint32_t)out.size();
+        bool dir = !f.first.empty() && f.first.back() == '/';
+        put32(out, 0x04034b50u); put16(out, 20); put16(out, 0x0800); // UTF-8 names
+        put16(out, 0); put16(out, 0); put16(out, 0x21); // method, time, date 1980-01-01
+        put32(out, crc); put32(out, (uint32_t)f.second.size());
+        put32(out, (uint32_t)f.second.size());
+        put16(out, (uint32_t)f.first.size()); put16(out, 0);
+        out += f.first; out += f.second;
+        put32(central, 0x02014b50u); put16(central, 20); put16(central, 20);
+        put16(central, 0x0800); put16(central, 0); put16(central, 0); put16(central, 0x21);
+        put32(central, crc); put32(central, (uint32_t)f.second.size());
+        put32(central, (uint32_t)f.second.size());
+        put16(central, (uint32_t)f.first.size());
+        put16(central, 0); put16(central, 0); put16(central, 0); put16(central, 0);
+        put32(central, (dir ? 0040755u : 0100644u) << 16);
+        put32(central, at);
+        central += f.first;
+    }
+    uint32_t cdAt = (uint32_t)out.size();
+    out += central;
+    put32(out, 0x06054b50u); put16(out, 0); put16(out, 0);
+    put16(out, (uint32_t)files.size()); put16(out, (uint32_t)files.size());
+    put32(out, (uint32_t)central.size()); put32(out, cdAt); put16(out, 0);
+    return out;
+}
+} // namespace vela_archive
+
+
+// ---------------------------------------------------------------------------
+// Parallel workers (std/parallel): each job runs in a forked child
+// process, so a job cannot mutate the parent's (or a sibling's)
+// values — isolation is the operating system's, not a promise.
+// Results and captured stdout come back in input order, however the
+// workers finish, so `together` is deterministic. Only plain data
+// crosses back (nil/bool/number/bigint/decimal/text/bytes/list/map);
+// functions, flows, tensors and records are refused by name.
+// ---------------------------------------------------------------------------
+namespace vela_parallel {
+static void putLen(std::string& out, size_t n) {
+    for (int i = 0; i < 8; i++) out += (char)((n >> (8 * i)) & 0xff);
+}
+static bool getLen(const std::string& s, size_t& at, size_t& n) {
+    if (at + 8 > s.size()) return false;
+    n = 0;
+    for (int i = 0; i < 8; i++) n |= (size_t)(unsigned char)s[at + i] << (8 * i);
+    at += 8;
+    return true;
+}
+static bool encode(const Value& v, std::string& out, std::string& err,
+                   int depth, std::unordered_set<const void*>& seen) {
+    if (depth > 100) { err = "value nested too deeply"; return false; }
+    if (out.size() > (size_t)64 * 1024 * 1024) { err = "result larger than 64 MiB"; return false; }
+    switch (v.kind) {
+        case Value::Kind::Nil: out += 'N'; return true;
+        case Value::Kind::Bool: out += v.b ? 'T' : 'F'; return true;
+        case Value::Kind::Num: {
+            if (!std::isfinite(v.n)) { err = "non-finite number"; return false; }
+            uint64_t bits; std::memcpy(&bits, &v.n, 8);
+            out += 'D'; putLen(out, (size_t)bits); return true;
+        }
+        case Value::Kind::Str: case Value::Kind::Bytes:
+            out += v.kind == Value::Kind::Str ? 'S' : 'B';
+            putLen(out, v.s.size()); out += v.s; return true;
+        case Value::Kind::Big: {
+            std::string t = bigToString(*v.big);
+            out += 'G'; putLen(out, t.size()); out += t; return true;
+        }
+        case Value::Kind::Dec: {
+            std::string t = decToString(DecVal{*v.big, v.decScale});
+            out += 'E'; putLen(out, t.size()); out += t; return true;
+        }
+        case Value::Kind::Arr: {
+            if (!seen.insert(v.arr.get()).second) { err = "cyclic list"; return false; }
+            out += 'A'; putLen(out, v.arr->size());
+            for (auto& item : *v.arr)
+                if (!encode(item, out, err, depth + 1, seen)) return false;
+            seen.erase(v.arr.get());
+            return true;
+        }
+        case Value::Kind::Map: {
+            if (v.map->count("__record") || v.map->count("__set") ||
+                v.map->count("__channel") || v.map->count("__tag")) {
+                err = "record/set/channel/enum value"; return false;
+            }
+            if (!seen.insert(v.map.get()).second) { err = "cyclic map"; return false; }
+            out += 'M'; putLen(out, v.map->size());
+            for (auto& kv : *v.map) {
+                putLen(out, kv.first.size()); out += kv.first;
+                if (!encode(kv.second, out, err, depth + 1, seen)) return false;
+            }
+            seen.erase(v.map.get());
+            return true;
+        }
+        default:
+            err = "function/flow/tensor/range value"; return false;
+    }
+}
+static bool decode(const std::string& s, size_t& at, Value& out, int depth) {
+    if (depth > 100 || at >= s.size()) return false;
+    char tag = s[at++];
+    size_t n = 0;
+    switch (tag) {
+        case 'N': out = Value::Nil(); return true;
+        case 'T': out = Value::Bool(true); return true;
+        case 'F': out = Value::Bool(false); return true;
+        case 'D': {
+            if (!getLen(s, at, n)) return false;
+            uint64_t bits = n; double d; std::memcpy(&d, &bits, 8);
+            out = Value::Num(d); return true;
+        }
+        case 'S': case 'B': case 'G': case 'E': {
+            if (!getLen(s, at, n) || at + n > s.size()) return false;
+            std::string t = s.substr(at, n); at += n;
+            if (tag == 'S') out = Value::Str(t);
+            else if (tag == 'B') out = Value::Bytes(t);
+            else if (tag == 'G') {
+                bool ok = false; BigInt b = bigFromString(t, ok);
+                if (!ok) return false;
+                out = Value::Big(b);
+            } else {
+                bool ok = false; DecVal d = decParse(t, ok);
+                if (!ok) return false;
+                out = Value::Dec(d);
+            }
+            return true;
+        }
+        case 'A': {
+            if (!getLen(s, at, n) || n > 10000000) return false;
+            auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
+            for (size_t i = 0; i < n; i++) {
+                Value item;
+                if (!decode(s, at, item, depth + 1)) return false;
+                arr->push_back(item);
+            }
+            out = Value::Arr(arr); return true;
+        }
+        case 'M': {
+            if (!getLen(s, at, n) || n > 10000000) return false;
+            auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+            for (size_t i = 0; i < n; i++) {
+                size_t klen = 0;
+                if (!getLen(s, at, klen) || at + klen > s.size()) return false;
+                std::string key = s.substr(at, klen); at += klen;
+                Value item;
+                if (!decode(s, at, item, depth + 1)) return false;
+                (*m)[key] = item;
+            }
+            out = Value::Map(m); return true;
+        }
+        default: return false;
+    }
+}
+} // namespace vela_parallel
+
 Interpreter::Interpreter() : rng(std::random_device{}()) {
+    if (const char* e = std::getenv("VELA_VM")) {
+        std::string v = e;
+        if (v == "0" || v == "off" || v == "false" || v == "no") vmOn = false;
+        else if (v == "1" || v == "on" || v == "true" || v == "yes") vmOn = true;
+    }
     builtins = makeEnv();
     global = makeEnv(builtins);
 
@@ -10015,6 +14847,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                    std::function<Value(std::vector<Value>&)> f) {
         auto nf = std::make_shared<NativeFunction>();
         nf->fn = std::move(f);
+        nf->nativeName = name;
         builtins->define(name, Value::Native(nf), true);
     };
     // Array-or-flow snapshot for the collection builtins that consume
@@ -10045,6 +14878,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (args.size() != 1) throw RuntimeError(0, "len expects 1 argument");
         const Value& v = args[0];
         if (v.kind == Value::Kind::Str) return Value::Num(static_cast<double>(utf8Len(v.s)));
+        if (v.kind == Value::Kind::Bytes) return Value::Num(static_cast<double>(v.s.size()));
         if (v.kind == Value::Kind::Arr) return Value::Num(static_cast<double>(v.arr->size()));
         if (v.kind == Value::Kind::Map) {
             Value vv = v;
@@ -10071,7 +14905,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         }
         if (v.kind == Value::Kind::Flow)
             throw RuntimeError(0, "a flow has no length until it runs — repeat over it, or spread it: len([...flow])");
-        throw RuntimeError(0, "len expects a string, array, map, set, range, or tensor");
+        throw RuntimeError(0, "len expects a string, bytes, array, map, set, range, or tensor");
     });
 
     def("type", [](std::vector<Value>& args) -> Value {
@@ -10168,9 +15002,67 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     });
 
     def("byte_len", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
-            throw RuntimeError(0, "byte_len expects a string");
+        if (args.size() != 1 ||
+            (args[0].kind != Value::Kind::Str && args[0].kind != Value::Kind::Bytes))
+            throw RuntimeError(0, "byte_len expects a string or bytes");
         return Value::Num((double)args[0].s.size());
+    });
+    // bytes: raw byte values (0-255), for files, hashing, HTTP bodies
+    // and native calls — where text (UTF-8 str) is the wrong shape.
+    def("bytes", [](std::vector<Value>& args) -> Value {
+        if (args.empty()) return Value::Bytes("");
+        if (args.size() != 1)
+            throw RuntimeError(0, "bytes expects one value: bytes([104, 105]), bytes(\"hi\"), or bytes() for empty");
+        const Value& v = args[0];
+        if (v.kind == Value::Kind::Bytes) return v;
+        if (v.kind == Value::Kind::Str) return Value::Bytes(v.s);
+        if (v.kind == Value::Kind::Arr) {
+            std::string out;
+            out.reserve(v.arr->size());
+            for (size_t i = 0; i < v.arr->size(); i++) {
+                long long b = 0;
+                if (!numericWholeClamped((*v.arr)[i], b) || b < 0 || b > 255)
+                    throw RuntimeError(0, "bytes([...]) expects whole byte values from 0 to 255 — element " +
+                                              std::to_string(i) + " is " + (*v.arr)[i].toString(false));
+                out += static_cast<char>(b);
+            }
+            return Value::Bytes(out);
+        }
+        throw RuntimeError(0, "bytes expects a list of byte values or text — examples: bytes([104, 105]), bytes(\"hi\"), bytes\"hi\"");
+    });
+    def("from_text", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "from_text expects a string — example: from_text(\"hi\") is bytes\"hi\"");
+        return Value::Bytes(args[0].s);
+    });
+    def("to_text", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Bytes)
+            throw RuntimeError(0, "to_text expects bytes — example: to_text(bytes\"hi\") is \"hi\"");
+        size_t badAt = 0;
+        if (!validUtf8(args[0].s, badAt))
+            throw RuntimeError(0, "to_text: these bytes are not valid UTF-8 text (bad byte at position " +
+                                      std::to_string(badAt) + ") — keep them as bytes, or use bytes_hex(data) / bytes_base64(data) to show them");
+        return Value::Str(args[0].s);
+    });
+    def("bytes_hex", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Bytes)
+            throw RuntimeError(0, "bytes_hex expects bytes — example: bytes_hex(bytes\"Hi\") is \"4869\"");
+        return Value::Str(bytesToHex(args[0].s));
+    });
+    def("bytes_from_hex", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "bytes_from_hex expects hex text — example: bytes_from_hex(\"4869\") is bytes\"Hi\"");
+        return Value::Bytes(hexToBytesRaw(args[0].s, "bytes_from_hex"));
+    });
+    def("bytes_base64", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Bytes)
+            throw RuntimeError(0, "bytes_base64 expects bytes — example: bytes_base64(bytes\"Hi\") is \"SGk=\"");
+        return Value::Str(bytesToBase64(args[0].s));
+    });
+    def("bytes_from_base64", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "bytes_from_base64 expects base64 text — example: bytes_from_base64(\"SGk=\") is bytes\"Hi\"");
+        return Value::Bytes(base64ToBytesRaw(args[0].s, "bytes_from_base64"));
     });
     def("canonical_path", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
@@ -10619,6 +15511,8 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (args[0].kind == Value::Kind::Str && args[1].kind == Value::Kind::Str) {
             return Value::Bool(args[0].s.find(args[1].s) != std::string::npos);
         }
+        if (args[0].kind == Value::Kind::Bytes)
+            return applyBinary("in", args[1], args[0], 0);
         if (args[0].kind == Value::Kind::Map) {
             if (isSetMap(args[0])) {
                 return Value::Bool(args[0].map->count(setKey(args[1])) > 0);
@@ -10632,7 +15526,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         // Ranges and tensors answer contains() exactly like `in`.
         if (args[0].kind == Value::Kind::Range || args[0].kind == Value::Kind::Tensor)
             return applyBinary("in", args[1], args[0], 0);
-        throw RuntimeError(0, "contains expects an array, string, map, set, range, or tensor");
+        throw RuntimeError(0, "contains expects an array, string, bytes, map, set, range, or tensor");
     });
 
     def("sorted", [this, arrOrFlow](std::vector<Value>& args) -> Value {
@@ -10679,15 +15573,17 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                 if (v.kind == Value::Kind::Num && std::isnan(v.n))
                     throw RuntimeError(0, "sorted cannot order nan — nan is neither smaller nor larger than any number; remove it or pass a compare function");
                 if (v.kind != Value::Kind::Num && v.kind != Value::Kind::Str &&
+                    v.kind != Value::Kind::Bytes &&
                     v.kind != Value::Kind::Big && v.kind != Value::Kind::Dec)
-                    throw RuntimeError(0, "sorted expects all numbers or all strings (got " + typeName(v) + ") — pass a compare function for other values");
-                bool vText = v.kind == Value::Kind::Str;
-                bool firstText = (*out)[0].kind == Value::Kind::Str;
-                if (vText != firstText)
-                    throw RuntimeError(0, "sorted cannot mix numbers and strings — pass a compare function to define the order");
+                    throw RuntimeError(0, "sorted expects all numbers, all strings, or all bytes (got " + typeName(v) + ") — pass a compare function for other values");
+                int vGroup = v.kind == Value::Kind::Str ? 1 : v.kind == Value::Kind::Bytes ? 2 : 0;
+                int firstGroup = (*out)[0].kind == Value::Kind::Str ? 1
+                               : (*out)[0].kind == Value::Kind::Bytes ? 2 : 0;
+                if (vGroup != firstGroup)
+                    throw RuntimeError(0, "sorted cannot mix numbers, strings and bytes — pass a compare function to define the order");
             }
             std::sort(out->begin(), out->end(), [](const Value& a, const Value& b) {
-                if (a.kind == Value::Kind::Str) return a.s < b.s;
+                if (a.kind == Value::Kind::Str || a.kind == Value::Kind::Bytes) return a.s < b.s;
                 DecVal da, db;
                 if ((a.kind == Value::Kind::Dec || b.kind == Value::Kind::Dec) &&
                     toDecimal(a, da) && toDecimal(b, db))
@@ -10711,6 +15607,11 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     });
 
     def("reverse", [](std::vector<Value>& args) -> Value {
+        if (args.size() == 1 && args[0].kind == Value::Kind::Bytes) {
+            std::string out = args[0].s;
+            std::reverse(out.begin(), out.end());
+            return Value::Bytes(out);
+        }
         if (args.size() == 1 && args[0].kind == Value::Kind::Str) {
             auto cs = utf8Chars(args[0].s);
             std::string out;
@@ -10718,7 +15619,7 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             return Value::Str(out);
         }
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
-            throw RuntimeError(0, "reverse expects an array or string");
+            throw RuntimeError(0, "reverse expects an array, string, or bytes");
         auto out = gcMake<std::vector<Value>>(GcKind::Arr, *args[0].arr);
         std::reverse(out->begin(), out->end());
         return Value::Arr(out);
@@ -10859,8 +15760,13 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                 if (valuesEqual((*args[0].arr)[i], args[1])) return Value::Num(static_cast<double>(i));
             return Value::Num(-1);
         }
+        if (args.size() == 2 && args[0].kind == Value::Kind::Bytes &&
+            args[1].kind == Value::Kind::Bytes) {
+            auto p = args[0].s.find(args[1].s);
+            return Value::Num(p == std::string::npos ? -1.0 : static_cast<double>(p));
+        }
         if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
-            throw RuntimeError(0, "index_of expects (string, substring) or (array, value)");
+            throw RuntimeError(0, "index_of expects (string, substring), (bytes, part), or (array, value)");
         auto p = args[0].s.find(args[1].s);
         if (p == std::string::npos) return Value::Num(-1);
         return Value::Num(static_cast<double>(utf8Len(args[0].s.substr(0, p))));
@@ -11020,8 +15926,184 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Str(ss.str());
     });
 
+    def("read_bytes", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
+            throw RuntimeError(0, "read_bytes expects a path string");
+        struct stat st {};
+        if (::stat(args[0].s.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+            throw RuntimeError(0, "read_bytes: '" + args[0].s +
+                                  "' is a folder, not a file — use list_dir to see inside it");
+        std::ifstream in(args[0].s, std::ios::binary);
+        if (!in) throw RuntimeError(0, "cannot open file '" + args[0].s + "'");
+        std::stringstream ss; ss << in.rdbuf();
+        return Value::Bytes(ss.str());
+    });
+
+    def("write_bytes", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[0].kind != Value::Kind::Str ||
+            args[1].kind != Value::Kind::Bytes)
+            throw RuntimeError(0, "write_bytes expects (path, bytes) — example: write_bytes(\"data.bin\", bytes\"hi\")");
+        std::ofstream out(args[0].s, std::ios::binary);
+        if (!out) throw RuntimeError(0, "cannot write file '" + args[0].s + "'");
+        out.write(args[1].s.data(), static_cast<std::streamsize>(args[1].s.size()));
+        out.flush();
+        if (!out) throw RuntimeError(0, "failed writing file '" + args[0].s + "'");
+        return Value::Nil();
+    });
+
+
+    // ---- Archive + gzip natives behind std/archive.vel ----
+    def("archive_zip", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || args[0].kind != Value::Kind::Map)
+            throw RuntimeError(0, "archive_zip expects a map of name -> text/bytes");
+        std::vector<std::pair<std::string, std::string>> files;
+        for (auto& kv : *args[0].map) {
+            if (kv.first.rfind("__", 0) == 0)
+                throw RuntimeError(0, "archive_zip: '" + kv.first + "' is not a file name");
+            std::string why;
+            if (!vela_archive::safeName(kv.first, why))
+                throw RuntimeError(0, "archive_zip: unsafe entry name '" + kv.first + "' (" + why + ")");
+            if (kv.second.kind != Value::Kind::Str && kv.second.kind != Value::Kind::Bytes)
+                throw RuntimeError(0, "archive_zip: entry '" + kv.first + "' must be text or bytes");
+            if (!kv.first.empty() && kv.first.back() == '/' && !kv.second.s.empty())
+                throw RuntimeError(0, "archive_zip: directory entry '" + kv.first + "' must be empty");
+            files.push_back({kv.first, kv.second.s});
+        }
+        std::sort(files.begin(), files.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        return Value::Bytes(vela_archive::zipMake(files));
+    });
+    def("archive_list", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || (args[0].kind != Value::Kind::Bytes && args[0].kind != Value::Kind::Str))
+            throw RuntimeError(0, "archive_list expects zip bytes");
+        std::vector<vela_archive::ZipEntry> entries; std::string err;
+        if (!vela_archive::zipParse(args[0].s, entries, err))
+            throw RuntimeError(0, "archive_list: " + err);
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        for (auto& e : entries) {
+            auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+            (*m)["name"] = Value::Str(e.name);
+            (*m)["size"] = Value::Num((double)e.size);
+            (*m)["compressed_size"] = Value::Num((double)e.compSize);
+            (*m)["method"] = Value::Num(e.method);
+            (*m)["is_dir"] = Value::Bool(e.isDir());
+            out->push_back(Value::Map(m));
+        }
+        return Value::Arr(out);
+    });
+    def("archive_read", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || (args[0].kind != Value::Kind::Bytes && args[0].kind != Value::Kind::Str) ||
+            args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "archive_read expects (zip bytes, entry name)");
+        std::vector<vela_archive::ZipEntry> entries; std::string err;
+        if (!vela_archive::zipParse(args[0].s, entries, err))
+            throw RuntimeError(0, "archive_read: " + err);
+        for (auto& e : entries) {
+            if (e.name != args[1].s) continue;
+            if (e.isDir()) throw RuntimeError(0, "archive_read: '" + e.name + "' is a directory");
+            std::string data;
+            if (!vela_archive::zipEntryData(args[0].s, e, data, err))
+                throw RuntimeError(0, "archive_read: " + err);
+            return Value::Bytes(data);
+        }
+        throw RuntimeError(0, "archive_read: no entry '" + args[1].s + "' in this archive");
+    });
+    def("archive_extract", [](std::vector<Value>& args) -> Value {
+        if (args.size() < 2 || args.size() > 3 ||
+            (args[0].kind != Value::Kind::Bytes && args[0].kind != Value::Kind::Str) ||
+            args[1].kind != Value::Kind::Str ||
+            (args.size() == 3 && args[2].kind != Value::Kind::Bool))
+            throw RuntimeError(0, "archive_extract expects (zip bytes, folder[, overwrite])");
+        bool overwrite = args.size() == 3 && args[2].b;
+        std::vector<vela_archive::ZipEntry> entries; std::string err;
+        if (!vela_archive::zipParse(args[0].s, entries, err))
+            throw RuntimeError(0, "archive_extract: " + err);
+        // Decode everything first: a corrupt entry must not leave a
+        // half-extracted tree behind.
+        std::vector<std::string> datas(entries.size());
+        for (size_t i = 0; i < entries.size(); i++)
+            if (!entries[i].isDir() &&
+                !vela_archive::zipEntryData(args[0].s, entries[i], datas[i], err))
+                throw RuntimeError(0, "archive_extract: " + err);
+        std::error_code ec;
+        std::filesystem::path root = args[1].s;
+        if (root.empty()) throw RuntimeError(0, "archive_extract: folder must not be empty");
+        // The root itself may be a symlink the user chose; components
+        // the archive creates below it may not be.
+        std::filesystem::create_directories(root, ec);
+        if (!std::filesystem::is_directory(root))
+            throw RuntimeError(0, "archive_extract: '" + args[1].s + "' is not a folder");
+        auto ensureDirs = [&](const std::filesystem::path& rel) {
+            std::filesystem::path cur = root;
+            for (auto& part : rel) {
+                if (part.empty() || part == ".") continue;
+                cur /= part;
+                struct stat st {};
+                if (::lstat(cur.c_str(), &st) == 0) {
+                    if (S_ISLNK(st.st_mode))
+                        throw RuntimeError(0, "archive_extract: refusing to write through symlink '" +
+                                              cur.string() + "'");
+                    if (!S_ISDIR(st.st_mode))
+                        throw RuntimeError(0, "archive_extract: '" + cur.string() +
+                                              "' exists and is not a folder");
+                } else if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+                    throw RuntimeError(0, "archive_extract: cannot create folder '" +
+                                          cur.string() + "': " + std::strerror(errno));
+                }
+            }
+        };
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        for (size_t i = 0; i < entries.size(); i++) {
+            std::filesystem::path rel = entries[i].name;
+            if (entries[i].isDir()) { ensureDirs(rel); continue; }
+            ensureDirs(rel.parent_path());
+            std::filesystem::path dest = root / rel;
+            struct stat st {};
+            bool exists = ::lstat(dest.c_str(), &st) == 0;
+            if (exists && S_ISLNK(st.st_mode))
+                throw RuntimeError(0, "archive_extract: refusing to overwrite symlink '" +
+                                      dest.string() + "'");
+            if (exists && !S_ISREG(st.st_mode))
+                throw RuntimeError(0, "archive_extract: '" + dest.string() +
+                                      "' exists and is not a regular file");
+            if (exists && !overwrite)
+                throw RuntimeError(0, "archive_extract: '" + dest.string() +
+                                      "' already exists — pass overwrite true to replace it");
+            // Write to a temp name in the same folder, then rename, so
+            // a failure never leaves a truncated destination file.
+            std::filesystem::path tmp = dest;
+            tmp += ".vela-extract-tmp";
+            {
+                std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+                if (!f) throw RuntimeError(0, "archive_extract: cannot write '" + dest.string() + "'");
+                f.write(datas[i].data(), (std::streamsize)datas[i].size());
+                f.flush();
+                if (!f) { std::filesystem::remove(tmp, ec);
+                          throw RuntimeError(0, "archive_extract: failed writing '" + dest.string() + "'"); }
+            }
+            std::filesystem::rename(tmp, dest, ec);
+            if (ec) { std::filesystem::remove(tmp, ec);
+                      throw RuntimeError(0, "archive_extract: cannot place '" + dest.string() + "'"); }
+            out->push_back(Value::Str(entries[i].name));
+        }
+        return Value::Arr(out);
+    });
+    def("gzip_bytes", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || (args[0].kind != Value::Kind::Bytes && args[0].kind != Value::Kind::Str))
+            throw RuntimeError(0, "gzip_bytes expects bytes or text");
+        return Value::Bytes(vela_archive::gzipMake(args[0].s));
+    });
+    def("gunzip_bytes", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 1 || (args[0].kind != Value::Kind::Bytes && args[0].kind != Value::Kind::Str))
+            throw RuntimeError(0, "gunzip_bytes expects gzip bytes");
+        std::string out, err;
+        if (!vela_archive::gzipRead(args[0].s, vela_archive::kMaxTotal, out, err))
+            throw RuntimeError(0, "gunzip_bytes: " + err);
+        return Value::Bytes(out);
+    });
     def("write_file", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
+        if (args.size() != 2 || args[0].kind != Value::Kind::Str ||
+            (args[1].kind != Value::Kind::Str && args[1].kind != Value::Kind::Bytes))
             throw RuntimeError(0, "write_file expects (path, content)");
         std::ofstream out(args[0].s, std::ios::binary);
         if (!out) throw RuntimeError(0, "cannot write file '" + args[0].s + "'");
@@ -11030,7 +16112,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
 
     def("append_file", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
+        if (args.size() != 2 || args[0].kind != Value::Kind::Str ||
+            (args[1].kind != Value::Kind::Str && args[1].kind != Value::Kind::Bytes))
             throw RuntimeError(0, "append_file expects (path, content)");
         std::ofstream out(args[0].s, std::ios::binary | std::ios::app);
         if (!out) throw RuntimeError(0, "cannot append file '" + args[0].s + "'");
@@ -11054,35 +16137,17 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
 
     def("base64_encode", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
-            throw RuntimeError(0, "base64_encode expects a string");
-        static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        const std::string& in = args[0].s;
-        std::string out;
-        unsigned val = 0; int valb = -6;
-        for (unsigned char c : in) {
-            val = (val << 8) + c;
-            valb += 8;
-            while (valb >= 0) {
-                out.push_back(T[(val >> valb) & 0x3F]);
-                valb -= 6;
-            }
-        }
-        if (valb > -6) out.push_back(T[((val << 8) >> (valb + 8)) & 0x3F]);
-        while (out.size() % 4) out.push_back('=');
-        return Value::Str(out);
+        if (args.size() != 1 ||
+            (args[0].kind != Value::Kind::Str && args[0].kind != Value::Kind::Bytes))
+            throw RuntimeError(0, "base64_encode expects a string or bytes");
+        return Value::Str(bytesToBase64(args[0].s));
     });
 
     def("hex_encode", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
-            throw RuntimeError(0, "hex_encode expects a string");
-        static const char* H = "0123456789abcdef";
-        std::string out;
-        for (unsigned char c : args[0].s) {
-            out.push_back(H[c >> 4]);
-            out.push_back(H[c & 0xF]);
-        }
-        return Value::Str(out);
+        if (args.size() != 1 ||
+            (args[0].kind != Value::Kind::Str && args[0].kind != Value::Kind::Bytes))
+            throw RuntimeError(0, "hex_encode expects a string or bytes");
+        return Value::Str(bytesToHex(args[0].s));
     });
 
     // ---- JSON (minimal) ----
@@ -11191,6 +16256,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     throw RuntimeError(0, "json_stringify: a function has no JSON form — remove it or replace it with data first");
                 case Value::Kind::Flow:
                     throw RuntimeError(0, "json_stringify: a flow has no JSON form — spread it first: json_stringify([...flow])");
+                case Value::Kind::Bytes:
+                    throw RuntimeError(0, "json_stringify: bytes have no JSON form — encode them first: bytes_base64(data) or bytes_hex(data)");
             }
             return "null";
         };
@@ -12256,8 +17323,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Str(out);
     });
     def("sha256", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || args[0].kind != Value::Kind::Str)
-            throw RuntimeError(0, "sha256 expects a string");
+        if (args.size() != 1 ||
+            (args[0].kind != Value::Kind::Str && args[0].kind != Value::Kind::Bytes))
+            throw RuntimeError(0, "sha256 expects a string or bytes");
         return Value::Str(vela_sha::hex(vela_sha::digest(args[0].s)));
     });
     def("sha256_file", [](std::vector<Value>& args) -> Value {
@@ -12269,15 +17337,20 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return Value::Str(vela_sha::hex(vela_sha::digest(ss.str())));
     });
     def("hmac_sha256", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Str)
-            throw RuntimeError(0, "hmac_sha256 expects (key, message) strings");
+        auto textOrBytes = [](const Value& v) {
+            return v.kind == Value::Kind::Str || v.kind == Value::Kind::Bytes;
+        };
+        if (args.size() != 2 || !textOrBytes(args[0]) || !textOrBytes(args[1]))
+            throw RuntimeError(0, "hmac_sha256 expects (key, message) as strings or bytes");
         return Value::Str(vela_sha::hex(vela_sha::hmac(args[0].s, args[1].s)));
     });
     def("pbkdf2_sha256", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 3 || args[0].kind != Value::Kind::Str ||
-            args[1].kind != Value::Kind::Str || args[2].kind != Value::Kind::Num ||
+        if (args.size() != 3 ||
+            (args[0].kind != Value::Kind::Str && args[0].kind != Value::Kind::Bytes) ||
+            (args[1].kind != Value::Kind::Str && args[1].kind != Value::Kind::Bytes) ||
+            args[2].kind != Value::Kind::Num ||
             args[2].n < 1 || args[2].n != std::floor(args[2].n) || args[2].n > 10000000)
-            throw RuntimeError(0, "pbkdf2_sha256 expects (password, salt, rounds 1..10000000)");
+            throw RuntimeError(0, "pbkdf2_sha256 expects (password, salt, rounds 1..10000000) — password and salt may be strings or bytes");
         std::string u = vela_sha::hmac(args[0].s, args[1].s + std::string("\0\0\0\x01", 4));
         std::string acc = u;
         for (long i = 1; i < (long)args[2].n; i++) {
@@ -12619,7 +17692,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     (kv.second.kind == Value::Kind::Str && hasCrlf(kv.second.s)))
                     throw RuntimeError(0, "http_request: header names and values must not contain line breaks");
         std::string body;
-        bool hasBody = args.size() >= 3 && args[2].kind == Value::Kind::Str;
+        bool hasBody = args.size() >= 3 &&
+                       (args[2].kind == Value::Kind::Str ||
+                        args[2].kind == Value::Kind::Bytes);
+        if (args.size() >= 3 && !args[2].isNil() && !hasBody)
+            throw RuntimeError(0, "http_request: body must be a string, bytes, or nil — got " + typeName(args[2]));
         if (hasBody) body = args[2].s;
         long timeoutMs = 10000;
         if (args.size() >= 5 && args[4].kind == Value::Kind::Num) timeoutMs = (long)args[4].n;
@@ -12973,6 +18050,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         (*m)["status"] = Value::Num(status);
         (*m)["headers"] = Value::Map(headers);
         (*m)["body"] = Value::Str(respBody);
+        (*m)["body_bytes"] = Value::Bytes(respBody);
         return Value::Map(m);
     });
 
@@ -13189,6 +18267,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             (*req)["query"] = Value::Str(query);
             (*req)["headers"] = Value::Map(reqHeaders);
             (*req)["body"] = Value::Str(reqBody);
+            (*req)["body_bytes"] = Value::Bytes(reqBody);
             (*req)["port"] = Value::Num(port);
             try {
                 std::vector<Value> hargs = {Value::Map(req)};
@@ -13196,8 +18275,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 if (out.isNil()) {
                     respond(client, 404, "text/plain; charset=utf-8",
                             "not found: " + path, nullptr, headOnly);
-                } else if (out.kind == Value::Kind::Str) {
-                    respond(client, 200, "text/html; charset=utf-8",
+                } else if (out.kind == Value::Kind::Str ||
+                           out.kind == Value::Kind::Bytes) {
+                    respond(client, 200,
+                            out.kind == Value::Kind::Bytes
+                                ? "application/octet-stream"
+                                : "text/html; charset=utf-8",
                             out.s, nullptr, headOnly);
                 } else if (out.kind == Value::Kind::Map) {
                     int status = 200;
@@ -13215,7 +18298,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                         return;
                     }
                     auto bit = out.map->find("body");
-                    if (bit != out.map->end() && bit->second.kind == Value::Kind::Str)
+                    if (bit != out.map->end() &&
+                        (bit->second.kind == Value::Kind::Str ||
+                         bit->second.kind == Value::Kind::Bytes))
                         respBody = bit->second.s;
                     const std::map<std::string, Value>* extra = nullptr;
                     auto hit = out.map->find("headers");
@@ -13228,7 +18313,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     respond(client, status, ctype, respBody, extra, headOnly);
                 } else {
                     std::cerr << "http_serve handler error: handler must return "
-                                 "a string, a response map, or nil\n";
+                                 "a string, bytes, a response map, or nil\n";
                     respond(client, 500, "text/plain; charset=utf-8",
                             "internal error", nullptr, headOnly);
                 }
@@ -14406,6 +19491,184 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         });
         return Value::Num(id);
     });
+
+    def("parallel_together", [this](std::vector<Value>& args) -> Value {
+        if (g_currentFlow)
+            throw RuntimeError(0, "parallel_together inside a flow is not supported");
+        if (taskTurn >= 0)
+            throw RuntimeError(0, "parallel_together inside a cooperative task is not supported — call it from the main program");
+        if (args.empty() || args.size() > 3 || args[0].kind != Value::Kind::Arr)
+            throw RuntimeError(0, "parallel_together expects (jobs[, workers[, timeout_ms]])");
+        long long workers = 4;
+        long long timeoutMs = 0;
+        if (args.size() >= 2) {
+            if (args[1].kind != Value::Kind::Num || args[1].n != std::floor(args[1].n) ||
+                args[1].n < 1 || args[1].n > 32)
+                throw RuntimeError(0, "parallel_together workers must be a whole number from 1 to 32");
+            workers = (long long)args[1].n;
+        }
+        if (args.size() == 3) {
+            if (args[2].kind != Value::Kind::Num || args[2].n != std::floor(args[2].n) ||
+                args[2].n < 0 || args[2].n > 3600000)
+                throw RuntimeError(0, "parallel_together timeout_ms must be a whole number from 0 (none) to 3600000");
+            timeoutMs = (long long)args[2].n;
+        }
+        struct Job { Value fn; std::vector<Value> callArgs; };
+        std::vector<Job> jobs;
+        for (auto& j : *args[0].arr) {
+            if (j.kind != Value::Kind::Arr || j.arr->empty() ||
+                ((*j.arr)[0].kind != Value::Kind::Func && (*j.arr)[0].kind != Value::Kind::Native))
+                throw RuntimeError(0, "parallel_together jobs must be [function, args...] lists");
+            Job job; job.fn = (*j.arr)[0];
+            job.callArgs.assign(j.arr->begin() + 1, j.arr->end());
+            jobs.push_back(job);
+        }
+        struct Running {
+            size_t index; pid_t pid; int outFd; int resFd;
+            std::string out, res; bool outOpen = true, resOpen = true;
+            std::chrono::steady_clock::time_point started;
+            bool timedOut = false;
+        };
+        std::vector<std::string> stdouts(jobs.size()), errors(jobs.size());
+        std::vector<Value> results(jobs.size());
+        std::vector<char> have(jobs.size(), 0);
+        std::vector<Running> running;
+        size_t next = 0;
+        std::cout.flush(); std::cerr.flush();
+        auto launch = [&](size_t index) {
+            int outPipe[2], resPipe[2];
+            if (::pipe(outPipe) != 0 || ::pipe(resPipe) != 0)
+                throw RuntimeError(0, "parallel_together: cannot create worker pipes");
+            pid_t pid = ::fork();
+            if (pid < 0) throw RuntimeError(0, "parallel_together: cannot fork a worker");
+            if (pid == 0) {
+                // Child: isolated copy of the interpreter. stdout goes
+                // to its capture pipe; the result frame to the other.
+                ::close(outPipe[0]); ::close(resPipe[0]);
+                ::dup2(outPipe[1], STDOUT_FILENO);
+                ::close(outPipe[1]);
+                std::string frame;
+                try {
+                    std::vector<Value> a = jobs[index].callArgs;
+                    Value r = this->call(jobs[index].fn, a, 0);
+                    std::string err;
+                    std::unordered_set<const void*> seen;
+                    std::string body;
+                    if (vela_parallel::encode(r, body, err, 0, seen)) {
+                        frame = "OK";
+                        vela_parallel::putLen(frame, body.size());
+                        frame += body;
+                    } else {
+                        frame = "ER";
+                        std::string msg = "result cannot cross back from a worker (" + err +
+                                          ") — return plain data";
+                        vela_parallel::putLen(frame, msg.size());
+                        frame += msg;
+                    }
+                } catch (const std::exception& e) {
+                    frame = "ER";
+                    std::string msg = e.what();
+                    vela_parallel::putLen(frame, msg.size());
+                    frame += msg;
+                } catch (...) {
+                    frame = "ER";
+                    std::string msg = "unknown worker error";
+                    vela_parallel::putLen(frame, msg.size());
+                    frame += msg;
+                }
+                std::cout.flush();
+                const char* p = frame.data();
+                size_t left = frame.size();
+                while (left > 0) {
+                    ssize_t w = ::write(resPipe[1], p, left);
+                    if (w <= 0) break;
+                    p += w; left -= (size_t)w;
+                }
+                ::close(resPipe[1]);
+                ::_exit(0);
+            }
+            ::close(outPipe[1]); ::close(resPipe[1]);
+            for (int fd : {outPipe[0], resPipe[0]}) {
+                int flags = ::fcntl(fd, F_GETFL, 0);
+                ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            }
+            running.push_back({index, pid, outPipe[0], resPipe[0], "", "",
+                               true, true, std::chrono::steady_clock::now(), false});
+        };
+        while (next < jobs.size() || !running.empty()) {
+            while (next < jobs.size() && (long long)running.size() < workers)
+                launch(next++);
+            std::vector<pollfd> fds;
+            std::vector<std::pair<size_t, bool>> owners; // running idx, isResult
+            for (size_t i = 0; i < running.size(); i++) {
+                if (running[i].outOpen) { fds.push_back({running[i].outFd, POLLIN, 0}); owners.push_back({i, false}); }
+                if (running[i].resOpen) { fds.push_back({running[i].resFd, POLLIN, 0}); owners.push_back({i, true}); }
+            }
+            int pr = fds.empty() ? 0 : ::poll(fds.data(), fds.size(), 20);
+            if (pr > 0) {
+                for (size_t k = 0; k < fds.size(); k++) {
+                    if (!(fds[k].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+                    Running& r = running[owners[k].first];
+                    char buf[65536];
+                    ssize_t n = ::read(fds[k].fd, buf, sizeof(buf));
+                    if (n > 0) (owners[k].second ? r.res : r.out).append(buf, (size_t)n);
+                    else if (n == 0) {
+                        ::close(fds[k].fd);
+                        if (owners[k].second) r.resOpen = false; else r.outOpen = false;
+                    }
+                }
+            }
+            auto now = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < running.size();) {
+                Running& r = running[i];
+                if (timeoutMs > 0 && !r.timedOut &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - r.started).count() > timeoutMs) {
+                    ::kill(r.pid, SIGKILL);
+                    r.timedOut = true;
+                }
+                int status = 0;
+                pid_t done = ::waitpid(r.pid, &status, WNOHANG);
+                if (done == r.pid && !r.outOpen && !r.resOpen) {
+                    stdouts[r.index] = r.out;
+                    if (r.timedOut) {
+                        errors[r.index] = "worker timed out after " +
+                                          std::to_string(timeoutMs) + " ms";
+                    } else if (r.res.size() < 10) {
+                        errors[r.index] = WIFSIGNALED(status)
+                            ? "worker was killed by signal " + std::to_string(WTERMSIG(status))
+                            : "worker exited without a result";
+                    } else {
+                        std::string tag = r.res.substr(0, 2);
+                        size_t at = 2, len = 0;
+                        if (!vela_parallel::getLen(r.res, at, len) || at + len > r.res.size()) {
+                            errors[r.index] = "worker sent a corrupt result";
+                        } else if (tag == "ER") {
+                            errors[r.index] = r.res.substr(at, len);
+                        } else if (tag == "OK") {
+                            std::string body = r.res.substr(at, len);
+                            size_t bat = 0;
+                            if (vela_parallel::decode(body, bat, results[r.index], 0) &&
+                                bat == body.size())
+                                have[r.index] = 1;
+                            else errors[r.index] = "worker sent a corrupt result";
+                        } else errors[r.index] = "worker sent a corrupt result";
+                    }
+                    running.erase(running.begin() + (long)i);
+                } else i++;
+            }
+        }
+        // Deterministic: captured stdout replays in job order, then
+        // the lowest-index failure (if any) is the one thrown.
+        for (auto& s : stdouts) std::cout << s;
+        std::cout.flush();
+        for (size_t i = 0; i < jobs.size(); i++)
+            if (!errors[i].empty())
+                throw RuntimeError(0, "parallel job " + std::to_string(i + 1) +
+                                      " failed: " + errors[i]);
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        for (size_t i = 0; i < jobs.size(); i++) out->push_back(results[i]);
+        return Value::Arr(out);
+    });
     def("yield_task", [this](std::vector<Value>&) -> Value {
         if (g_currentFlow)
             throw RuntimeError(0, "yield_task inside a flow is not supported — give a value to hand control back instead");
@@ -14669,6 +19932,880 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         }
         return Value::Nil();
     });
+
+    // ---- Networking behind std/net.vel: TCP, UDP, DNS, WebSocket ----
+    // Handles are maps carrying only an id; fds and TLS sessions live
+    // in netStates, so a forged map cannot invent a socket. Every
+    // operation takes an explicit timeout in milliseconds (0 waits
+    // forever); a timeout is a plain error, never a silent empty
+    // answer. wss:// verifies certificate chain and hostname through
+    // dlopen'd OpenSSL, the same no-link-dependency pattern as https.
+    {
+        auto netFail = [](const std::string& what, const std::string& why) {
+            return RuntimeError(0, what + ": " + why);
+        };
+        auto netWhole = [&](const Value& v, const std::string& what,
+                            long long lo, long long hi) -> long long {
+            long long out = 0;
+            if (!numericWholeClamped(v, out) || out < lo || out > hi)
+                throw netFail(what, "expected a whole number from " +
+                              std::to_string(lo) + " to " + std::to_string(hi) +
+                              ", got " + v.toString(true));
+            return out;
+        };
+        auto netHandle = [this](long long id, const std::shared_ptr<NetState>& st) {
+            auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+            (*m)["__net"] = Value::Num((double)id);
+            (*m)["kind"] = Value::Str(st->kind == 1 ? "listener"
+                                      : st->kind == 2 ? "udp"
+                                      : st->kind == 3 ? "websocket" : "tcp");
+            (*m)["host"] = Value::Str(st->host);
+            (*m)["port"] = Value::Num(st->port);
+            return Value::Map(m);
+        };
+        auto netOf = [this, netFail](const Value& v, const std::string& what,
+                                     bool allowClosed = false)
+            -> std::pair<long long, std::shared_ptr<NetState>> {
+            if (v.kind != Value::Kind::Map || !v.map->count("__net") ||
+                v.map->at("__net").kind != Value::Kind::Num ||
+                v.map->at("__net").n != std::floor(v.map->at("__net").n))
+                throw netFail(what, "expected a connection from std/net.vel "
+                              "(Net.connect, Net.listen, Net.udp_open, Net.websocket)");
+            long long id = (long long)v.map->at("__net").n;
+            auto it = netStates.find(id);
+            if (it == netStates.end())
+                throw netFail(what, "unknown connection — it was not opened "
+                              "by this program, or its handle was forged");
+            if (it->second->closed && !allowClosed)
+                throw netFail(what, "this connection is already closed");
+            return {id, it->second};
+        };
+        auto netAddrText = [](const struct sockaddr* sa, std::string& host,
+                              int& port) {
+            char buf[INET6_ADDRSTRLEN] = {0};
+            if (sa->sa_family == AF_INET) {
+                auto* sin = (const struct sockaddr_in*)sa;
+                inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf));
+                port = ntohs(sin->sin_port);
+            } else if (sa->sa_family == AF_INET6) {
+                auto* sin = (const struct sockaddr_in6*)sa;
+                inet_ntop(AF_INET6, &sin->sin6_addr, buf, sizeof(buf));
+                port = ntohs(sin->sin6_port);
+            } else {
+                host = "?"; port = 0; return;
+            }
+            host = buf;
+        };
+        // Resolve host:port; caller frees with freeaddrinfo.
+        auto netResolve = [netFail](const std::string& what,
+                                    const std::string& host, int port,
+                                    int socktype, bool passive)
+            -> struct addrinfo* {
+            struct addrinfo hints{}, *res = nullptr;
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = socktype;
+            if (passive) hints.ai_flags = AI_PASSIVE;
+            const char* node = host.empty() ? nullptr : host.c_str();
+            int rc = getaddrinfo(node, std::to_string(port).c_str(), &hints, &res);
+            if (rc != 0 || !res)
+                throw netFail(what, "could not look up '" +
+                              (host.empty() ? std::string("(any address)") : host) +
+                              "' — check the name and your network/DNS");
+            return res;
+        };
+        auto netWait = [netFail](int fd, short events, long long timeoutMs,
+                                 const std::string& what,
+                                 const std::string& doing) -> bool {
+            // true = ready, false = timed out (only when timeoutMs > 0)
+            auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(timeoutMs);
+            while (true) {
+                long long waitMs = -1;
+                if (timeoutMs > 0) {
+                    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now()).count();
+                    if (left <= 0) return false;
+                    waitMs = left;
+                }
+                struct pollfd pfd{fd, events, 0};
+                int rc = poll(&pfd, 1, (int)waitMs);
+                if (rc > 0) return true;
+                if (rc == 0) return false;
+                if (errno == EINTR) continue;
+                throw netFail(what, "failed while " + doing + " (" +
+                              std::strerror(errno) + ")");
+            }
+        };
+        // TLS via dlopen'd OpenSSL (wss://). Function pointers are
+        // stored on the state so close/shutdown can release them.
+        struct NetTlsApi {
+            void* sslLib = nullptr; void* cryptoLib = nullptr;
+            const void* (*clientMethod)() = nullptr;
+            void* (*ctxNew)(const void*) = nullptr;
+            int (*ctxDefaultPaths)(void*) = nullptr;
+            void (*ctxSetVerify)(void*, int, void*) = nullptr;
+            void* (*sslNew)(void*) = nullptr;
+            int (*sslSetFd)(void*, int) = nullptr;
+            int (*sslSet1Host)(void*, const char*) = nullptr;
+            long (*sslCtrl)(void*, int, long, void*) = nullptr;
+            int (*sslConnect)(void*) = nullptr;
+            int (*sslWrite)(void*, const void*, int) = nullptr;
+            int (*sslRead)(void*, void*, int) = nullptr;
+            int (*sslPending)(void*) = nullptr;
+            int (*sslShutdown)(void*) = nullptr;
+            void (*sslFree)(void*) = nullptr;
+            void (*ctxFree)(void*) = nullptr;
+            long (*sslVerifyResult)(void*) = nullptr;
+            bool tried = false; bool ok = false;
+        };
+        static NetTlsApi netTls;
+        auto netTlsLoad = []() -> bool {
+#if defined(_WIN32) || defined(VELA_NO_GPU)
+            return false;
+#else
+            if (netTls.tried) return netTls.ok;
+            netTls.tried = true;
+            const char* sslNames[] = {"libssl.so.3", "libssl.so", "libssl.dylib", nullptr};
+            const char* cryptoNames[] = {"libcrypto.so.3", "libcrypto.so", "libcrypto.dylib", nullptr};
+            for (int i = 0; sslNames[i] && !netTls.sslLib; i++)
+                netTls.sslLib = dlopen(sslNames[i], RTLD_NOW);
+            for (int i = 0; cryptoNames[i] && !netTls.cryptoLib; i++)
+                netTls.cryptoLib = dlopen(cryptoNames[i], RTLD_NOW);
+            if (!netTls.sslLib || !netTls.cryptoLib) return false;
+            auto sym = [](void* lib, const char* n) { return dlsym(lib, n); };
+            netTls.clientMethod = (const void* (*)())sym(netTls.sslLib, "TLS_client_method");
+            netTls.ctxNew = (void* (*)(const void*))sym(netTls.sslLib, "SSL_CTX_new");
+            netTls.ctxDefaultPaths = (int (*)(void*))sym(netTls.sslLib, "SSL_CTX_set_default_verify_paths");
+            netTls.ctxSetVerify = (void (*)(void*, int, void*))sym(netTls.sslLib, "SSL_CTX_set_verify");
+            netTls.sslNew = (void* (*)(void*))sym(netTls.sslLib, "SSL_new");
+            netTls.sslSetFd = (int (*)(void*, int))sym(netTls.sslLib, "SSL_set_fd");
+            netTls.sslSet1Host = (int (*)(void*, const char*))sym(netTls.sslLib, "SSL_set1_host");
+            netTls.sslCtrl = (long (*)(void*, int, long, void*))sym(netTls.sslLib, "SSL_ctrl");
+            netTls.sslConnect = (int (*)(void*))sym(netTls.sslLib, "SSL_connect");
+            netTls.sslWrite = (int (*)(void*, const void*, int))sym(netTls.sslLib, "SSL_write");
+            netTls.sslRead = (int (*)(void*, void*, int))sym(netTls.sslLib, "SSL_read");
+            netTls.sslPending = (int (*)(void*))sym(netTls.sslLib, "SSL_pending");
+            netTls.sslShutdown = (int (*)(void*))sym(netTls.sslLib, "SSL_shutdown");
+            netTls.sslFree = (void (*)(void*))sym(netTls.sslLib, "SSL_free");
+            netTls.ctxFree = (void (*)(void*))sym(netTls.sslLib, "SSL_CTX_free");
+            netTls.sslVerifyResult = (long (*)(void*))sym(netTls.sslLib, "SSL_get_verify_result");
+            netTls.ok = netTls.clientMethod && netTls.ctxNew && netTls.ctxDefaultPaths &&
+                        netTls.ctxSetVerify && netTls.sslNew && netTls.sslSetFd &&
+                        netTls.sslSet1Host && netTls.sslCtrl && netTls.sslConnect &&
+                        netTls.sslWrite && netTls.sslRead && netTls.sslShutdown &&
+                        netTls.sslFree && netTls.ctxFree && netTls.sslVerifyResult;
+            return netTls.ok;
+#endif
+        };
+        auto netCloseState = [](const std::shared_ptr<NetState>& st) {
+            if (st->closed) return;
+            st->closed = true;
+            if (st->ssl) {
+                if (st->sslShutdownFn) st->sslShutdownFn(st->ssl);
+                if (st->sslFreeFn) st->sslFreeFn(st->ssl);
+                st->ssl = nullptr;
+            }
+            if (st->sslCtx) {
+                if (st->ctxFreeFn) st->ctxFreeFn(st->sslCtx);
+                st->sslCtx = nullptr;
+            }
+            if (st->fd >= 0) { close(st->fd); st->fd = -1; }
+        };
+        auto netSendAll = [netFail](const std::shared_ptr<NetState>& st,
+                                    const std::string& data,
+                                    const std::string& what) {
+            size_t sent = 0;
+            while (sent < data.size()) {
+                ssize_t w;
+                if (st->ssl) {
+                    w = netTls.sslWrite(st->ssl, data.data() + sent,
+                                        (int)std::min<size_t>(data.size() - sent, 1 << 20));
+                } else {
+#ifdef MSG_NOSIGNAL
+                    w = send(st->fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+#else
+                    w = send(st->fd, data.data() + sent, data.size() - sent, 0);
+#endif
+                }
+                if (w < 0 && errno == EINTR && !st->ssl) continue;
+                if (w <= 0)
+                    throw netFail(what, "the connection broke while sending (" +
+                                  std::to_string(sent) + " of " +
+                                  std::to_string(data.size()) + " bytes sent)");
+                sent += (size_t)w;
+            }
+        };
+        // One raw read. Returns >0 bytes, 0 = peer closed cleanly.
+        // Throws on timeout / breakage. timeoutMs 0 waits forever.
+        auto netRecvSome = [netFail, netWait](
+                const std::shared_ptr<NetState>& st, char* buf, size_t cap,
+                long long timeoutMs, const std::string& what) -> ssize_t {
+            bool tlsBuffered = st->ssl && netTls.sslPending &&
+                               netTls.sslPending(st->ssl) > 0;
+            if (!tlsBuffered &&
+                !netWait(st->fd, POLLIN, timeoutMs, what, "waiting to receive"))
+                throw netFail(what, "timed out after " +
+                              std::to_string(timeoutMs) +
+                              " ms waiting for data — the other side sent "
+                              "nothing (raise timeout_ms, or 0 to wait forever)");
+            while (true) {
+                ssize_t r = st->ssl
+                    ? netTls.sslRead(st->ssl, buf, (int)cap)
+                    : recv(st->fd, buf, cap, 0);
+                if (r < 0 && errno == EINTR && !st->ssl) continue;
+                if (r < 0)
+                    throw netFail(what, "the connection broke while receiving (" +
+                                  std::string(st->ssl ? "TLS read failed"
+                                                      : std::strerror(errno)) + ")");
+                return r;
+            }
+        };
+        auto netConnectFd = [netFail, netResolve, netWait](
+                const std::string& what, const std::string& host, int port,
+                long long timeoutMs) -> int {
+            struct addrinfo* res = netResolve(what, host, port, SOCK_STREAM, false);
+            int sock = -1;
+            std::string lastWhy = "connection refused";
+            for (auto* rp = res; rp; rp = rp->ai_next) {
+                sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+                if (sock < 0) continue;
+                int flags = fcntl(sock, F_GETFL, 0);
+                fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+                int rc = connect(sock, rp->ai_addr, rp->ai_addrlen);
+                bool ok = rc == 0;
+                if (!ok && errno == EINPROGRESS) {
+                    if (netWait(sock, POLLOUT, timeoutMs, what, "connecting")) {
+                        int err = 0; socklen_t elen = sizeof(err);
+                        getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &elen);
+                        ok = err == 0;
+                        if (!ok) lastWhy = std::strerror(err);
+                    } else {
+                        lastWhy = "timed out after " + std::to_string(timeoutMs) + " ms";
+                    }
+                } else if (!ok) {
+                    lastWhy = std::strerror(errno);
+                }
+                fcntl(sock, F_SETFL, flags);
+                if (ok) break;
+                close(sock); sock = -1;
+            }
+            freeaddrinfo(res);
+            if (sock < 0)
+                throw netFail(what, "could not connect to " + host + ":" +
+                              std::to_string(port) + " — " + lastWhy +
+                              ". Is the server running and reachable?");
+            return sock;
+        };
+        auto netBindFd = [netFail, netResolve, netAddrText](
+                const std::string& what, const std::string& host, int port,
+                int socktype, std::string& boundHost, int& boundPort) -> int {
+            struct addrinfo* res = netResolve(what, host, port, socktype, true);
+            int sock = -1;
+            std::string lastWhy = "address in use";
+            for (auto* rp = res; rp; rp = rp->ai_next) {
+                sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+                if (sock < 0) continue;
+                int yes = 1;
+                setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+                if (bind(sock, rp->ai_addr, rp->ai_addrlen) == 0) break;
+                lastWhy = std::strerror(errno);
+                close(sock); sock = -1;
+            }
+            freeaddrinfo(res);
+            if (sock < 0)
+                throw netFail(what, "could not bind " +
+                              (host.empty() ? std::string("any address") : host) +
+                              ":" + std::to_string(port) + " — " + lastWhy +
+                              " (is another program already using that port?)");
+            struct sockaddr_storage ss{}; socklen_t slen = sizeof(ss);
+            if (getsockname(sock, (struct sockaddr*)&ss, &slen) == 0)
+                netAddrText((struct sockaddr*)&ss, boundHost, boundPort);
+            else { boundHost = host; boundPort = port; }
+            return sock;
+        };
+        auto netNewState = [this, netHandle](int kind, int fd,
+                                             const std::string& host, int port) {
+            auto st = std::make_shared<NetState>();
+            st->kind = kind; st->fd = fd; st->host = host; st->port = port;
+            long long id = nextNetId++;
+            netStates[id] = st;
+            return std::pair<Value, std::shared_ptr<NetState>>(
+                netHandle(id, st), st);
+        };
+
+        def("net_lookup", [netFail, netAddrText](std::vector<Value>& args) -> Value {
+            if (args.size() != 1 || args[0].kind != Value::Kind::Str ||
+                args[0].s.empty())
+                throw netFail("net_lookup", "expected a host name like \"localhost\"");
+            struct addrinfo hints{}, *res = nullptr;
+            hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+            if (getaddrinfo(args[0].s.c_str(), nullptr, &hints, &res) != 0 || !res)
+                throw netFail("net_lookup", "could not look up '" + args[0].s +
+                              "' — check the name and your network/DNS");
+            auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+            for (auto* rp = res; rp; rp = rp->ai_next) {
+                std::string host; int port = 0;
+                netAddrText(rp->ai_addr, host, port);
+                bool seen = false;
+                for (auto& v : *out) if (v.s == host) seen = true;
+                if (!seen) out->push_back(Value::Str(host));
+            }
+            freeaddrinfo(res);
+            return Value::Arr(out);
+        });
+        def("net_listen", [this, netFail, netWhole, netBindFd, netNewState](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 2 || args[0].kind != Value::Kind::Str)
+                throw netFail("net_listen", "expected (host, port)");
+            int port = (int)netWhole(args[1], "net_listen port", 0, 65535);
+            std::string boundHost; int boundPort = 0;
+            int fd = netBindFd("net_listen", args[0].s, port, SOCK_STREAM,
+                               boundHost, boundPort);
+            if (listen(fd, 128) != 0) {
+                std::string why = std::strerror(errno);
+                close(fd);
+                throw netFail("net_listen", "could not listen on " + boundHost +
+                              ":" + std::to_string(boundPort) + " — " + why);
+            }
+            return netNewState(1, fd, boundHost, boundPort).first;
+        });
+        def("net_accept", [this, netFail, netWhole, netOf, netWait,
+                           netAddrText, netNewState](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 2)
+                throw netFail("net_accept", "expected (listener, timeout_ms)");
+            auto st = netOf(args[0], "net_accept").second;
+            if (st->kind != 1)
+                throw netFail("net_accept", "expected a listener from Net.listen");
+            long long timeoutMs = netWhole(args[1], "net_accept timeout_ms",
+                                           0, 3600000);
+            if (!netWait(st->fd, POLLIN, timeoutMs, "net_accept",
+                         "waiting for a connection"))
+                return Value::Nil(); // nobody came in time; not an error
+            struct sockaddr_storage ss{}; socklen_t slen = sizeof(ss);
+            int fd = accept(st->fd, (struct sockaddr*)&ss, &slen);
+            if (fd < 0)
+                throw netFail("net_accept", std::string("accept failed (") +
+                              std::strerror(errno) + ")");
+            std::string host; int port = 0;
+            netAddrText((struct sockaddr*)&ss, host, port);
+            return netNewState(0, fd, host, port).first;
+        });
+        def("net_connect", [netFail, netWhole, netConnectFd, netNewState](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 3 || args[0].kind != Value::Kind::Str ||
+                args[0].s.empty())
+                throw netFail("net_connect", "expected (host, port, timeout_ms)");
+            int port = (int)netWhole(args[1], "net_connect port", 1, 65535);
+            long long timeoutMs = netWhole(args[2], "net_connect timeout_ms",
+                                           0, 3600000);
+            int fd = netConnectFd("net_connect", args[0].s, port, timeoutMs);
+            return netNewState(0, fd, args[0].s, port).first;
+        });
+        def("net_send", [netFail, netOf, netSendAll](std::vector<Value>& args) -> Value {
+            if (args.size() != 2 || args[1].kind != Value::Kind::Str)
+                throw netFail("net_send", "expected (connection, text)");
+            auto st = netOf(args[0], "net_send").second;
+            if (st->kind != 0)
+                throw netFail("net_send", "expected a TCP connection — use "
+                              "Net.udp_send for UDP, Net.ws_send for websockets");
+            netSendAll(st, args[1].s, "net_send");
+            return Value::Num((double)args[1].s.size());
+        });
+        def("net_recv", [netFail, netWhole, netOf, netRecvSome](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 3)
+                throw netFail("net_recv", "expected (connection, max_bytes, timeout_ms)");
+            auto st = netOf(args[0], "net_recv").second;
+            if (st->kind != 0)
+                throw netFail("net_recv", "expected a TCP connection — use "
+                              "Net.udp_recv for UDP, Net.ws_recv for websockets");
+            long long cap = netWhole(args[1], "net_recv max_bytes", 1, 16777216);
+            long long timeoutMs = netWhole(args[2], "net_recv timeout_ms",
+                                           0, 3600000);
+            std::string buf((size_t)cap, '\0');
+            ssize_t r = netRecvSome(st, buf.data(), buf.size(), timeoutMs,
+                                    "net_recv");
+            if (r == 0) return Value::Nil(); // peer closed cleanly
+            buf.resize((size_t)r);
+            return Value::Str(buf);
+        });
+        def("net_ready", [netFail, netWhole, netOf, netWait](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 2)
+                throw netFail("net_ready", "expected (connection, timeout_ms)");
+            auto st = netOf(args[0], "net_ready").second;
+            long long timeoutMs = netWhole(args[1], "net_ready timeout_ms",
+                                           0, 3600000);
+            if (!st->buffer.empty()) return Value::Bool(true);
+            if (st->ssl && netTls.sslPending && netTls.sslPending(st->ssl) > 0)
+                return Value::Bool(true);
+            if (timeoutMs == 0) {
+                struct pollfd pfd{st->fd, POLLIN, 0};
+                return Value::Bool(poll(&pfd, 1, 0) > 0);
+            }
+            return Value::Bool(netWait(st->fd, POLLIN, timeoutMs, "net_ready",
+                                       "waiting"));
+        });
+        def("net_close", [netFail, netOf, netCloseState](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 1)
+                throw netFail("net_close", "expected (connection)");
+            auto st = netOf(args[0], "net_close", true).second;
+            bool wasOpen = !st->closed;
+            netCloseState(st);
+            return Value::Bool(wasOpen);
+        });
+        def("net_port", [netFail, netOf, netAddrText](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 1)
+                throw netFail("net_port", "expected (connection)");
+            auto st = netOf(args[0], "net_port").second;
+            struct sockaddr_storage ss{}; socklen_t slen = sizeof(ss);
+            std::string host; int port = st->port;
+            if (getsockname(st->fd, (struct sockaddr*)&ss, &slen) == 0)
+                netAddrText((struct sockaddr*)&ss, host, port);
+            return Value::Num(port);
+        });
+        def("net_peer", [netFail, netOf, netAddrText](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 1)
+                throw netFail("net_peer", "expected (connection)");
+            auto st = netOf(args[0], "net_peer").second;
+            struct sockaddr_storage ss{}; socklen_t slen = sizeof(ss);
+            if (getpeername(st->fd, (struct sockaddr*)&ss, &slen) != 0)
+                return Value::Nil(); // listener / unconnected UDP
+            std::string host; int port = 0;
+            netAddrText((struct sockaddr*)&ss, host, port);
+            auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+            (*m)["host"] = Value::Str(host);
+            (*m)["port"] = Value::Num(port);
+            return Value::Map(m);
+        });
+        def("net_udp_open", [netFail, netWhole, netBindFd, netNewState](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 2 || args[0].kind != Value::Kind::Str)
+                throw netFail("net_udp_open", "expected (host, port)");
+            int port = (int)netWhole(args[1], "net_udp_open port", 0, 65535);
+            std::string boundHost; int boundPort = 0;
+            int fd = netBindFd("net_udp_open", args[0].s, port, SOCK_DGRAM,
+                               boundHost, boundPort);
+            return netNewState(2, fd, boundHost, boundPort).first;
+        });
+        def("net_udp_send", [netFail, netWhole, netOf, netResolve](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 4 || args[1].kind != Value::Kind::Str ||
+                args[1].s.empty() || args[3].kind != Value::Kind::Str)
+                throw netFail("net_udp_send", "expected (socket, host, port, text)");
+            auto st = netOf(args[0], "net_udp_send").second;
+            if (st->kind != 2)
+                throw netFail("net_udp_send", "expected a UDP socket from Net.udp_open");
+            int port = (int)netWhole(args[2], "net_udp_send port", 1, 65535);
+            if (args[3].s.size() > 65507)
+                throw netFail("net_udp_send", "one UDP packet holds at most "
+                              "65507 bytes, got " +
+                              std::to_string(args[3].s.size()) +
+                              " — split it, or use TCP for streams");
+            struct addrinfo* res = netResolve("net_udp_send", args[1].s, port,
+                                              SOCK_DGRAM, false);
+            ssize_t sent = -1;
+            for (auto* rp = res; rp && sent < 0; rp = rp->ai_next) {
+                sent = sendto(st->fd, args[3].s.data(), args[3].s.size(), 0,
+                              rp->ai_addr, rp->ai_addrlen);
+                if (sent < 0 && (errno == EPERM || errno == EACCES) &&
+                    connect(st->fd, rp->ai_addr, rp->ai_addrlen) == 0)
+                    sent = send(st->fd, args[3].s.data(), args[3].s.size(), 0);
+            }
+            freeaddrinfo(res);
+            if (sent < 0)
+                throw netFail("net_udp_send", "could not send to " + args[1].s +
+                              ":" + std::to_string(port) + " (" +
+                              std::strerror(errno) + ")");
+            return Value::Num((double)sent);
+        });
+        def("net_udp_recv", [netFail, netWhole, netOf, netWait, netAddrText](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 3)
+                throw netFail("net_udp_recv", "expected (socket, max_bytes, timeout_ms)");
+            auto st = netOf(args[0], "net_udp_recv").second;
+            if (st->kind != 2)
+                throw netFail("net_udp_recv", "expected a UDP socket from Net.udp_open");
+            long long cap = netWhole(args[1], "net_udp_recv max_bytes", 1, 65536);
+            long long timeoutMs = netWhole(args[2], "net_udp_recv timeout_ms",
+                                           0, 3600000);
+            if (!netWait(st->fd, POLLIN, timeoutMs, "net_udp_recv",
+                         "waiting for a packet"))
+                return Value::Nil(); // no packet in time; not an error
+            std::string buf((size_t)cap, '\0');
+            struct sockaddr_storage ss{}; socklen_t slen = sizeof(ss);
+            ssize_t r = recvfrom(st->fd, buf.data(), buf.size(), 0,
+                                 (struct sockaddr*)&ss, &slen);
+            if (r < 0)
+                throw netFail("net_udp_recv", std::string("receiving failed (") +
+                              std::strerror(errno) + ")");
+            buf.resize((size_t)r);
+            std::string host; int port = 0;
+            netAddrText((struct sockaddr*)&ss, host, port);
+            auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+            (*m)["data"] = Value::Str(buf);
+            (*m)["host"] = Value::Str(host);
+            (*m)["port"] = Value::Num(port);
+            return Value::Map(m);
+        });
+
+        // ---- WebSocket client (ws:// and wss://) ----
+        auto wsSha1 = [](const std::string& data) {
+            // Small SHA-1 for the handshake accept key (RFC 6455).
+            uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE,
+                             0x10325476, 0xC3D2E1F0};
+            std::string msg = data;
+            uint64_t bits = (uint64_t)data.size() * 8;
+            msg += (char)0x80;
+            while (msg.size() % 64 != 56) msg += (char)0;
+            for (int i = 7; i >= 0; i--) msg += (char)((bits >> (i * 8)) & 0xff);
+            auto rol = [](uint32_t x, int n) { return (x << n) | (x >> (32 - n)); };
+            for (size_t off = 0; off < msg.size(); off += 64) {
+                uint32_t w[80];
+                for (int i = 0; i < 16; i++)
+                    w[i] = ((uint32_t)(unsigned char)msg[off + 4 * i] << 24) |
+                           ((uint32_t)(unsigned char)msg[off + 4 * i + 1] << 16) |
+                           ((uint32_t)(unsigned char)msg[off + 4 * i + 2] << 8) |
+                           (uint32_t)(unsigned char)msg[off + 4 * i + 3];
+                for (int i = 16; i < 80; i++)
+                    w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+                uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+                for (int i = 0; i < 80; i++) {
+                    uint32_t f, k;
+                    if (i < 20)      { f = (b & c) | (~b & d);          k = 0x5A827999; }
+                    else if (i < 40) { f = b ^ c ^ d;                   k = 0x6ED9EBA1; }
+                    else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+                    else             { f = b ^ c ^ d;                   k = 0xCA62C1D6; }
+                    uint32_t tmp = rol(a, 5) + f + e + k + w[i];
+                    e = d; d = c; c = rol(b, 30); b = a; a = tmp;
+                }
+                h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+            }
+            std::string out;
+            for (int i = 0; i < 5; i++)
+                for (int j = 3; j >= 0; j--) out += (char)((h[i] >> (j * 8)) & 0xff);
+            return out;
+        };
+        auto wsBase64 = [](const std::string& in) {
+            static const char* T =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string out;
+            for (size_t i = 0; i < in.size(); i += 3) {
+                size_t rem = in.size() - i;
+                unsigned v = (unsigned char)in[i] << 16;
+                if (rem > 1) v |= (unsigned char)in[i + 1] << 8;
+                if (rem > 2) v |= (unsigned char)in[i + 2];
+                out += T[(v >> 18) & 63];
+                out += T[(v >> 12) & 63];
+                out += rem > 1 ? T[(v >> 6) & 63] : '=';
+                out += rem > 2 ? T[v & 63] : '=';
+            }
+            return out;
+        };
+        // Send one masked client frame (clients must mask, RFC 6455).
+        auto wsSendFrame = [netSendAll](const std::shared_ptr<NetState>& st,
+                                        int opcode, const std::string& payload,
+                                        const std::string& what) {
+            std::string frame;
+            frame += (char)(0x80 | opcode);
+            size_t len = payload.size();
+            if (len < 126) {
+                frame += (char)(0x80 | len);
+            } else if (len <= 0xFFFF) {
+                frame += (char)(0x80 | 126);
+                frame += (char)((len >> 8) & 0xff);
+                frame += (char)(len & 0xff);
+            } else {
+                frame += (char)(0x80 | 127);
+                for (int i = 7; i >= 0; i--)
+                    frame += (char)(((uint64_t)len >> (i * 8)) & 0xff);
+            }
+            unsigned char mask[4];
+            std::random_device rd;
+            for (int i = 0; i < 4; i++) mask[i] = (unsigned char)(rd() & 0xFF);
+            frame.append((const char*)mask, 4);
+            for (size_t i = 0; i < len; i++)
+                frame += (char)(payload[i] ^ mask[i % 4]);
+            netSendAll(st, frame, what);
+        };
+        def("ws_connect", [this, netFail, netWhole, netConnectFd, netNewState,
+                           netSendAll, netRecvSome, netCloseState, netTlsLoad,
+                           wsSha1, wsBase64](std::vector<Value>& args) -> Value {
+            if (args.size() != 2 || args[0].kind != Value::Kind::Str)
+                throw netFail("ws_connect", "expected (url, timeout_ms)");
+            std::string url = args[0].s;
+            long long timeoutMs = netWhole(args[1], "ws_connect timeout_ms",
+                                           0, 3600000);
+            bool tls = url.rfind("wss://", 0) == 0;
+            if (!tls && url.rfind("ws://", 0) != 0)
+                throw netFail("ws_connect", "url must start with ws:// or "
+                              "wss:// (got '" + url + "')");
+            std::string rest = url.substr(tls ? 6 : 5);
+            if (rest.find('#') != std::string::npos ||
+                rest.find(' ') != std::string::npos ||
+                rest.find('\r') != std::string::npos ||
+                rest.find('\n') != std::string::npos)
+                throw netFail("ws_connect", "url must not contain spaces, "
+                              "line breaks, or a #fragment");
+            size_t slash = rest.find('/');
+            std::string hostport = slash == std::string::npos
+                                       ? rest : rest.substr(0, slash);
+            std::string path = slash == std::string::npos
+                                   ? "/" : rest.substr(slash);
+            if (hostport.find('@') != std::string::npos)
+                throw netFail("ws_connect", "urls with user:pass@ are not "
+                              "supported — pass credentials in a header "
+                              "your server understands, or use a token in "
+                              "the path/query");
+            std::string host = hostport;
+            int port = tls ? 443 : 80;
+            if (!hostport.empty() && hostport[0] == '[') {
+                size_t closeBracket = hostport.find(']');
+                if (closeBracket == std::string::npos)
+                    throw netFail("ws_connect", "bad IPv6 host in url '" + url + "'");
+                host = hostport.substr(1, closeBracket - 1);
+                if (closeBracket + 1 < hostport.size()) {
+                    if (hostport[closeBracket + 1] != ':')
+                        throw netFail("ws_connect", "bad host in url '" + url + "'");
+                    std::string p = hostport.substr(closeBracket + 2);
+                    char* endp = nullptr;
+                    long v = std::strtol(p.c_str(), &endp, 10);
+                    if (endp == p.c_str() || *endp != '\0' || v < 1 || v > 65535)
+                        throw netFail("ws_connect", "bad port in url '" + url + "'");
+                    port = (int)v;
+                }
+            } else {
+                size_t colon = hostport.rfind(':');
+                if (colon != std::string::npos) {
+                    host = hostport.substr(0, colon);
+                    std::string p = hostport.substr(colon + 1);
+                    char* endp = nullptr;
+                    long v = std::strtol(p.c_str(), &endp, 10);
+                    if (endp == p.c_str() || *endp != '\0' || v < 1 || v > 65535)
+                        throw netFail("ws_connect", "bad port in url '" + url + "'");
+                    port = (int)v;
+                }
+            }
+            if (host.empty())
+                throw netFail("ws_connect", "url has no host");
+            int fd = netConnectFd("ws_connect", host, port, timeoutMs);
+            if (timeoutMs > 0) {
+                // Bound the TLS + handshake phase too, not just connect.
+                struct timeval tv{(long)(timeoutMs / 1000),
+                                  (long)((timeoutMs % 1000) * 1000)};
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            }
+            auto made = netNewState(3, fd, host, port);
+            auto st = made.second;
+            try {
+                if (tls) {
+                    if (!netTlsLoad())
+                        throw netFail("ws_connect", "wss:// needs OpenSSL "
+                                      "(libssl), which was not found on "
+                                      "this system — use ws:// for a local "
+                                      "server, or install OpenSSL");
+                    st->sslCtx = netTls.ctxNew(netTls.clientMethod());
+                    if (!st->sslCtx)
+                        throw netFail("ws_connect", "could not create TLS context");
+                    st->sslShutdownFn = netTls.sslShutdown;
+                    st->sslFreeFn = netTls.sslFree;
+                    st->ctxFreeFn = netTls.ctxFree;
+                    netTls.ctxDefaultPaths(st->sslCtx);
+                    netTls.ctxSetVerify(st->sslCtx, 1 /* SSL_VERIFY_PEER */, nullptr);
+                    st->ssl = netTls.sslNew(st->sslCtx);
+                    if (!st->ssl)
+                        throw netFail("ws_connect", "could not create TLS session");
+                    netTls.sslSetFd(st->ssl, fd);
+                    netTls.sslSet1Host(st->ssl, host.c_str());
+                    // SNI: SSL_CTRL_SET_TLSEXT_HOSTNAME=55
+                    netTls.sslCtrl(st->ssl, 55, 0, (void*)host.c_str());
+                    if (netTls.sslConnect(st->ssl) != 1)
+                        throw netFail("ws_connect", "TLS handshake with " +
+                                      host + " failed");
+                    if (netTls.sslVerifyResult(st->ssl) != 0)
+                        throw netFail("ws_connect", "certificate for " + host +
+                                      " did not verify — refusing to continue");
+                }
+                std::string nonce;
+                std::random_device rd;
+                for (int i = 0; i < 16; i++) nonce += (char)(rd() & 0xFF);
+                std::string key = wsBase64(nonce);
+                std::string req = "GET " + path + " HTTP/1.1\r\nHost: " +
+                    hostport + "\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: " + key +
+                    "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+                netSendAll(st, req, "ws_connect");
+                std::string head;
+                char buf[4096];
+                while (head.find("\r\n\r\n") == std::string::npos) {
+                    if (head.size() > 65536)
+                        throw netFail("ws_connect", host +
+                                      " sent an oversized handshake reply");
+                    ssize_t r = netRecvSome(st, buf, sizeof(buf), timeoutMs,
+                                            "ws_connect");
+                    if (r == 0)
+                        throw netFail("ws_connect", host +
+                                      " closed the connection during the "
+                                      "websocket handshake — is it really a "
+                                      "websocket server?");
+                    head.append(buf, (size_t)r);
+                }
+                size_t headEnd = head.find("\r\n\r\n");
+                st->buffer = head.substr(headEnd + 4); // early frames
+                head = head.substr(0, headEnd);
+                int status = 0;
+                { std::istringstream hs(head); std::string ver; hs >> ver >> status; }
+                if (status != 101)
+                    throw netFail("ws_connect", host + " answered status " +
+                                  std::to_string(status) +
+                                  " to the websocket handshake (expected "
+                                  "101) — check the url path");
+                std::string want = wsBase64(wsSha1(
+                    key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+                std::string lowerHead = head;
+                for (auto& ch : lowerHead) ch = std::tolower((unsigned char)ch);
+                size_t at = lowerHead.find("sec-websocket-accept:");
+                std::string got;
+                if (at != std::string::npos) {
+                    size_t b = head.find_first_not_of(" \t", at + 21);
+                    size_t e = head.find("\r\n", at);
+                    if (b != std::string::npos)
+                        got = head.substr(b, (e == std::string::npos
+                                                  ? head.size() : e) - b);
+                }
+                if (got != want)
+                    throw netFail("ws_connect", host +
+                                  " sent a wrong Sec-WebSocket-Accept — "
+                                  "it is not speaking websocket correctly");
+            } catch (...) {
+                netCloseState(st);
+                throw;
+            }
+            return made.first;
+        });
+        def("ws_send", [netFail, netOf, wsSendFrame](std::vector<Value>& args) -> Value {
+            if (args.size() != 3 || args[1].kind != Value::Kind::Str ||
+                args[2].kind != Value::Kind::Bool)
+                throw netFail("ws_send", "expected (connection, text, binary)");
+            auto st = netOf(args[0], "ws_send").second;
+            if (st->kind != 3)
+                throw netFail("ws_send", "expected a websocket from Net.websocket");
+            wsSendFrame(st, args[2].b ? 2 : 1, args[1].s, "ws_send");
+            return Value::Num((double)args[1].s.size());
+        });
+        def("ws_recv", [netFail, netWhole, netOf, netRecvSome, wsSendFrame,
+                        netCloseState](std::vector<Value>& args) -> Value {
+            if (args.size() != 2)
+                throw netFail("ws_recv", "expected (connection, timeout_ms)");
+            auto st = netOf(args[0], "ws_recv").second;
+            if (st->kind != 3)
+                throw netFail("ws_recv", "expected a websocket from Net.websocket");
+            long long timeoutMs = netWhole(args[1], "ws_recv timeout_ms",
+                                           0, 3600000);
+            auto readExact = [&](size_t n) -> std::string {
+                while (st->buffer.size() < n) {
+                    char buf[16384];
+                    ssize_t r = netRecvSome(st, buf, sizeof(buf), timeoutMs,
+                                            "ws_recv");
+                    if (r == 0) return ""; // peer closed mid-frame
+                    st->buffer.append(buf, (size_t)r);
+                }
+                std::string out = st->buffer.substr(0, n);
+                st->buffer.erase(0, n);
+                return out;
+            };
+            std::string message;
+            int messageOpcode = -1;
+            while (true) {
+                std::string head = readExact(2);
+                if (head.size() < 2) { netCloseState(st); return Value::Nil(); }
+                bool fin = (unsigned char)head[0] & 0x80;
+                int opcode = (unsigned char)head[0] & 0x0F;
+                bool masked = (unsigned char)head[1] & 0x80;
+                uint64_t len = (unsigned char)head[1] & 0x7F;
+                if (len == 126) {
+                    std::string ext = readExact(2);
+                    if (ext.size() < 2) { netCloseState(st); return Value::Nil(); }
+                    len = ((uint64_t)(unsigned char)ext[0] << 8) |
+                          (unsigned char)ext[1];
+                } else if (len == 127) {
+                    std::string ext = readExact(8);
+                    if (ext.size() < 8) { netCloseState(st); return Value::Nil(); }
+                    len = 0;
+                    for (int i = 0; i < 8; i++)
+                        len = (len << 8) | (unsigned char)ext[i];
+                }
+                if (len > 16777216)
+                    throw netFail("ws_recv", "the server sent a frame of " +
+                                  std::to_string(len) +
+                                  " bytes — over the 16 MB limit, refusing it");
+                std::string maskKey;
+                if (masked) {
+                    maskKey = readExact(4);
+                    if (maskKey.size() < 4) { netCloseState(st); return Value::Nil(); }
+                }
+                std::string payload = len ? readExact((size_t)len) : "";
+                if (payload.size() < len) { netCloseState(st); return Value::Nil(); }
+                if (masked)
+                    for (size_t i = 0; i < payload.size(); i++)
+                        payload[i] = (char)(payload[i] ^ maskKey[i % 4]);
+                if (opcode == 9) { // ping -> pong, same payload
+                    wsSendFrame(st, 10, payload, "ws_recv");
+                    continue;
+                }
+                if (opcode == 10) continue; // pong: nothing to do
+                if (opcode == 8) { // close: answer, then report closed
+                    try { wsSendFrame(st, 8, payload, "ws_recv"); } catch (...) {}
+                    netCloseState(st);
+                    return Value::Nil();
+                }
+                if (opcode == 1 || opcode == 2) {
+                    if (messageOpcode != -1)
+                        throw netFail("ws_recv", "the server started a new "
+                                      "message before finishing the last one");
+                    messageOpcode = opcode;
+                    message = payload;
+                } else if (opcode == 0) {
+                    if (messageOpcode == -1)
+                        throw netFail("ws_recv", "the server sent a "
+                                      "continuation frame with no message "
+                                      "before it");
+                    message += payload;
+                    if (message.size() > 16777216)
+                        throw netFail("ws_recv", "the server's message is "
+                                      "over the 16 MB limit, refusing it");
+                } else {
+                    throw netFail("ws_recv", "the server sent unknown "
+                                  "websocket opcode " +
+                                  std::to_string(opcode));
+                }
+                if (fin) break;
+            }
+            auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
+            (*m)["kind"] = Value::Str(messageOpcode == 2 ? "binary" : "text");
+            (*m)["data"] = Value::Str(message);
+            return Value::Map(m);
+        });
+        def("ws_close", [netFail, netOf, wsSendFrame, netCloseState](
+                std::vector<Value>& args) -> Value {
+            if (args.size() != 1)
+                throw netFail("ws_close", "expected (connection)");
+            auto st = netOf(args[0], "ws_close", true).second;
+            if (st->kind != 3)
+                throw netFail("ws_close", "expected a websocket from Net.websocket");
+            bool wasOpen = !st->closed;
+            if (wasOpen) {
+                try { wsSendFrame(st, 8, "", "ws_close"); } catch (...) {}
+            }
+            netCloseState(st);
+            return Value::Bool(wasOpen);
+        });
+    }
 
     // ---- SQLite via dlopen (no link dependency; honest error if absent) ----
     def("sqlite_open", [this](std::vector<Value>& args) -> Value {
@@ -14965,7 +21102,7 @@ private:
         for (size_t i = begin; i < end && i < toks.size(); i++) {
             const Token& t = toks[i];
             std::string text;
-            if (t.type == Tok::String) text = quoteString(t.str);
+            if (t.type == Tok::String) text = t.bytes ? quoteBytes(t.str) : quoteString(t.str);
             else if (t.type == Tok::Number) text = t.lexeme + (t.big ? "n" : t.dec ? "d" : "");
             else text = t.lexeme;
             if (!out.empty()) {
@@ -15108,9 +21245,69 @@ private:
     //     ==> balance - amount;
     // Clauses may repeat, and one clause may list several conditions
     // separated by commas: needs amount > 0, amount <= balance
+    // Also parses the effects clause in the same position:
+    //     save(path, text) touches files ==> write_file(path, text);
+    //     fetch(url) touches net needs url != "" ==> ...;
+    //     pure(x) touches nothing ==> x * 2;
+    // `touches` is contextual like needs/promises: a variable or
+    // function named touches keeps working everywhere else. The only
+    // capabilities are files and net (1 and 2 in the mask).
     void parseContracts(std::vector<ContractClause>& needs,
-                        std::vector<ContractClause>& promises) {
-        while (peekIdent("needs") || peekIdent("promises")) {
+                        std::vector<ContractClause>& promises,
+                        bool& touchesDeclared, int& touchesMask) {
+        bool sawNothing = false;
+        while (peekIdent("needs") || peekIdent("promises") ||
+               peekIdent("touches")) {
+            if (peekIdent("touches")) {
+                int l = advance().line;
+                touchesDeclared = true;
+                if (peekIdent("nothing")) {
+                    advance();
+                    if (touchesMask != 0)
+                        throw ParseError(l,
+                            "'touches nothing' cannot be combined with "
+                            "'touches files' / 'touches net' — write only "
+                            "the capabilities the function really uses");
+                    sawNothing = true;
+                } else {
+                    while (true) {
+                        if (!check(Tok::Ident))
+                            throw ParseError(peek().line,
+                                "touches needs a capability — write "
+                                "'touches files', 'touches net', "
+                                "'touches files, net', or 'touches nothing'");
+                        Token cap = advance();
+                        int bit = cap.lexeme == "files" ? 1
+                                : cap.lexeme == "net" ? 2 : 0;
+                        if (!bit)
+                            throw ParseError(cap.line,
+                                "unknown capability '" + cap.lexeme +
+                                "' after touches — the capabilities are "
+                                "files and net (example: touches files, net)");
+                        if (sawNothing)
+                            throw ParseError(l,
+                                "'touches nothing' cannot be combined with "
+                                "'touches " + cap.lexeme + "' — write only "
+                                "the capabilities the function really uses");
+                        touchesMask |= bit;
+                        if (!check(Tok::Comma)) break;
+                        // A comma before the next clause word, ==>, or
+                        // a flow body is punctuation; before another
+                        // capability it continues this list.
+                        if (peekIdent("needs", 1) || peekIdent("promises", 1) ||
+                            peekIdent("touches", 1) ||
+                            peek(1).type == Tok::DefineFunc ||
+                            peek(1).type == Tok::LBrace ||
+                            peek(1).type == Tok::RBrace) {
+                            advance();
+                            break;
+                        }
+                        advance();
+                    }
+                }
+                match(Tok::Comma);
+                continue;
+            }
             bool isNeeds = peekIdent("needs");
             int l = advance().line;
             while (true) {
@@ -15123,6 +21320,7 @@ private:
                 // punctuation; a comma before anything else continues
                 // this clause's list of conditions.
                 if (peekIdent("needs", 1) || peekIdent("promises", 1) ||
+                    peekIdent("touches", 1) ||
                     peek(1).type == Tok::DefineFunc) {
                     advance();
                     break;
@@ -15275,7 +21473,8 @@ private:
             if (match(Tok::Colon))
                 rt = parseTypeAnnotation("expected the type every give must match, e.g. flow count(n) : num { give n; }");
             std::vector<ContractClause> needs, promises;
-            parseContracts(needs, promises);
+            bool touchesDeclared = false; int touchesMask = 0;
+            parseContracts(needs, promises, touchesDeclared, touchesMask);
             if (!promises.empty())
                 throw ParseError(l,
                     "a flow cannot have promises — it gives many values, "
@@ -15291,6 +21490,8 @@ private:
                 name.lexeme, std::move(params), std::move(rt), body, l);
             decl->isFlow = true;
             decl->needs = std::move(needs);
+            decl->touchesDeclared = touchesDeclared;
+            decl->touchesMask = touchesMask;
             return decl;
         }
         // give expr; — only when a value follows. `give := 1;`,
@@ -15399,7 +21600,8 @@ private:
                 std::string retType = "any";
                 if (match(Tok::Colon)) retType = parseTypeAnnotation("expected return type");
                 std::vector<ContractClause> mNeeds, mPromises;
-                parseContracts(mNeeds, mPromises);
+                bool mTouchesDeclared = false; int mTouchesMask = 0;
+                parseContracts(mNeeds, mPromises, mTouchesDeclared, mTouchesMask);
                 expect(Tok::DefineFunc, "expected '==>' after method params");
                 std::shared_ptr<BlockStmt> body;
                 if (check(Tok::LBrace)) body = block();
@@ -15411,6 +21613,9 @@ private:
                 }
                 auto fn = gcMake<Function>(GcKind::Func);
                 fn->name = fname.lexeme;
+                fn->touchesDeclared = mTouchesDeclared;
+                fn->touchesMask = mTouchesMask;
+                fn->touchesLine = fname.line;
                 fn->params = std::move(params);
                 fn->returnType = retType;
                 fn->needs = std::move(mNeeds);
@@ -15453,7 +21658,10 @@ private:
                 expect(Tok::RParen, "expected ')' after trait method params");
                 if (match(Tok::Colon)) sig.returnType = parseTypeAnnotation("expected return type");
                 std::vector<ContractClause> tNeeds, tPromises;
-                parseContracts(tNeeds, tPromises);
+                bool tTouchesDeclared = false; int tTouchesMask = 0;
+                parseContracts(tNeeds, tPromises, tTouchesDeclared, tTouchesMask);
+                sig.touchesDeclared = tTouchesDeclared;
+                sig.touchesMask = tTouchesMask;
                 if ((!tNeeds.empty() || !tPromises.empty()) && !check(Tok::DefineFunc))
                     throw ParseError(peek().line,
                         "needs/promises in a trait need a default body (==> ...) — "
@@ -15477,6 +21685,9 @@ private:
                     fn->returnType = sig.returnType;
                     fn->needs = std::move(tNeeds);
                     fn->promises = std::move(tPromises);
+                    fn->touchesDeclared = tTouchesDeclared;
+                    fn->touchesMask = tTouchesMask;
+                    fn->touchesLine = mname.line;
                     fn->body = body;
                     sig.defaultFn = fn;
                 }
@@ -15518,7 +21729,8 @@ private:
                 std::string retType = "any";
                 if (match(Tok::Colon)) retType = parseTypeAnnotation("expected return type");
                 std::vector<ContractClause> mNeeds, mPromises;
-                parseContracts(mNeeds, mPromises);
+                bool mTouchesDeclared = false; int mTouchesMask = 0;
+                parseContracts(mNeeds, mPromises, mTouchesDeclared, mTouchesMask);
                 expect(Tok::DefineFunc, "expected '==>' after method params");
                 std::shared_ptr<BlockStmt> body;
                 if (check(Tok::LBrace)) body = block();
@@ -15534,6 +21746,9 @@ private:
                 fn->returnType = retType;
                 fn->needs = std::move(mNeeds);
                 fn->promises = std::move(mPromises);
+                fn->touchesDeclared = mTouchesDeclared;
+                fn->touchesMask = mTouchesMask;
+                fn->touchesLine = mname.line;
                 fn->body = body;
                 methods.push_back(fn);
                 if (!match(Tok::Comma)) break;
@@ -15570,6 +21785,83 @@ private:
                 if (!replaced) knownEnums.push_back({name.lexeme, std::move(shape)});
             }
             return std::make_shared<EnumDeclStmt>(name.lexeme, std::move(variants), l);
+        }
+        // borrow "m" as M { sqrt(x: num): num; } — FFI signatures.
+        // Only this exact shape is a borrow, so a variable or function
+        // named borrow keeps working everywhere else.
+        if (peekIdent("borrow") && peek(1).type == Tok::String &&
+            !peek(1).bytes && peek(2).type == Tok::As) {
+            int l = advance().line; // borrow
+            Token lib = advance();
+            if (lib.str.empty())
+                throw ParseError(l, "borrow needs a library name — example: borrow \"m\" as M { sqrt(x: num): num; }");
+            advance(); // as
+            Token asName = expect(Tok::Ident,
+                "expected a name after 'as' in borrow — example: borrow \"m\" as M { sqrt(x: num): num; }");
+            expect(Tok::LBrace,
+                "expected '{' after borrow name — example: borrow \"m\" as M { sqrt(x: num): num; }");
+            auto ffiType = [&](bool isReturn) -> std::string {
+                Token t = expect(Tok::Ident,
+                    "expected a type in borrow signature — types are num, int, str, bytes" +
+                    std::string(isReturn ? ", or void" : ""));
+                if (t.lexeme == "num" || t.lexeme == "int" ||
+                    t.lexeme == "str" || t.lexeme == "bytes")
+                    return t.lexeme;
+                if (t.lexeme == "void") {
+                    if (isReturn) return t.lexeme;
+                    throw ParseError(t.line,
+                        "void cannot be a borrow parameter type — parameters are num, int, str, or bytes; void is only for a function that returns nothing");
+                }
+                throw ParseError(t.line,
+                    "unknown type '" + t.lexeme + "' in borrow signature — types are num (C double), int (C 64-bit integer), str (C char*), bytes (C unsigned char*)" +
+                    std::string(isReturn ? ", and void" : "") +
+                    "; structs, callbacks and pointers have no Vela form");
+            };
+            std::vector<FfiSig> sigs;
+            while (!check(Tok::RBrace) && !check(Tok::Eof)) {
+                FfiSig sig;
+                Token fname = expect(Tok::Ident,
+                    "expected a function name in borrow block — example: sqrt(x: num): num;");
+                sig.name = fname.lexeme;
+                sig.line = fname.line;
+                for (const auto& prev : sigs)
+                    if (prev.name == sig.name)
+                        throw ParseError(fname.line,
+                            "duplicate borrow signature '" + sig.name + "' — keep one signature per function");
+                expect(Tok::LParen,
+                    "expected '(' after borrow function name — example: sqrt(x: num): num;");
+                if (!check(Tok::RParen)) {
+                    do {
+                        Token pname = expect(Tok::Ident,
+                            "expected a parameter name in borrow signature — example: sqrt(x: num): num;");
+                        expect(Tok::Colon,
+                            "expected ':' and a type after borrow parameter '" + pname.lexeme +
+                            "' — every borrow parameter needs an explicit type, example: sqrt(x: num): num;");
+                        std::string ptype = ffiType(false);
+                        for (const auto& prev : sig.params)
+                            if (prev.first == pname.lexeme)
+                                throw ParseError(pname.line,
+                                    "duplicate parameter name '" + pname.lexeme + "' in borrow signature '" + sig.name + "'");
+                        sig.params.push_back({pname.lexeme, ptype});
+                        if (sig.params.size() > 8)
+                            throw ParseError(fname.line,
+                                "borrow signature '" + sig.name + "' has more than 8 parameters — Vela borrow supports at most 8; wrap the C function in a smaller helper library function");
+                    } while (match(Tok::Comma) && !check(Tok::RParen));
+                }
+                expect(Tok::RParen,
+                    "expected ')' after borrow parameters — example: sqrt(x: num): num;");
+                if (match(Tok::Colon)) sig.returnType = ffiType(true);
+                expect(Tok::Semi,
+                    "expected ';' after borrow signature — example: sqrt(x: num): num;");
+                sigs.push_back(std::move(sig));
+            }
+            expect(Tok::RBrace, "expected '}' to close the borrow block");
+            if (sigs.empty())
+                throw ParseError(l,
+                    "borrow block is empty — name at least one function, example: borrow \"m\" as M { sqrt(x: num): num; }");
+            match(Tok::Semi);
+            return std::make_shared<BorrowStmt>(lib.str, asName.lexeme,
+                                                std::move(sigs), l);
         }
         if (check(Tok::Import)) {
             int l = advance().line;
@@ -15645,11 +21937,12 @@ private:
             rt = parseTypeAnnotation("expected return type");
         }
         std::vector<ContractClause> needs, promises;
-        parseContracts(needs, promises);
+        bool touchesDeclared = false; int touchesMask = 0;
+        parseContracts(needs, promises, touchesDeclared, touchesMask);
         if (!check(Tok::DefineFunc)) {
-            if (!needs.empty() || !promises.empty())
+            if (!needs.empty() || !promises.empty() || touchesDeclared)
                 throw ParseError(peek().line,
-                    "expected '==>' after needs/promises — example: withdraw(balance, amount) needs amount > 0 promises answer == balance - amount ==> balance - amount;");
+                    "expected '==>' after needs/promises/touches — example: withdraw(balance, amount) needs amount > 0 promises answer == balance - amount ==> balance - amount;");
             pos = save; return nullptr;
         }
         advance();
@@ -15667,6 +21960,8 @@ private:
         auto decl = std::make_shared<FuncDeclStmt>(name.lexeme, std::move(params), std::move(rt), blk, name.line);
         decl->needs = std::move(needs);
         decl->promises = std::move(promises);
+        decl->touchesDeclared = touchesDeclared;
+        decl->touchesMask = touchesMask;
         return decl;
     }
 
@@ -16388,6 +22683,8 @@ private:
         }
         if (check(Tok::String)) {
             Token t = advance();
+            if (t.bytes)
+                return std::make_shared<LiteralExpr>(Value::Bytes(t.str), t.line);
             if (t.str.find("${") == std::string::npos) {
                 return std::make_shared<LiteralExpr>(Value::Str(t.str), t.line);
             }
@@ -16651,7 +22948,7 @@ private:
                         advance(); // ':'
                         std::string cand = parseTypeAnnotation("expected return type");
                         if (check(Tok::DefineFunc) || peekIdent("needs") ||
-                            peekIdent("promises")) {
+                            peekIdent("promises") || peekIdent("touches")) {
                             rt = cand;
                             hasRt = true;
                         } else {
@@ -16674,8 +22971,10 @@ private:
                     }
                 }
                 std::vector<ContractClause> needs, promises;
-                if (check(Tok::DefineFunc) || peekIdent("needs") || peekIdent("promises"))
-                    parseContracts(needs, promises);
+                bool touchesDeclared = false; int touchesMask = 0;
+                if (check(Tok::DefineFunc) || peekIdent("needs") ||
+                    peekIdent("promises") || peekIdent("touches"))
+                    parseContracts(needs, promises, touchesDeclared, touchesMask);
                 if (check(Tok::DefineFunc)) {
                     advance();
                     std::shared_ptr<BlockStmt> blk;
@@ -16690,11 +22989,13 @@ private:
                     auto lam = std::make_shared<LambdaExpr>(std::move(ps), blk, rt, l);
                     lam->needs = std::move(needs);
                     lam->promises = std::move(promises);
+                    lam->touchesDeclared = touchesDeclared;
+                    lam->touchesMask = touchesMask;
                     return lam;
                 }
-                if (hasRt || !needs.empty() || !promises.empty())
+                if (hasRt || !needs.empty() || !promises.empty() || touchesDeclared)
                     throw ParseError(peek().line,
-                        "expected '==>' after lambda needs/promises — example: (x) needs x > 0 ==> x * 2");
+                        "expected '==>' after lambda needs/promises/touches — example: (x) needs x > 0 ==> x * 2");
             }
         }
 
@@ -17046,7 +23347,7 @@ private:
         if (check(Tok::String)) {
             Token t = advance();
             p.kind = Pattern::PKind::Literal;
-            p.literal = Value::Str(t.str);
+            p.literal = t.bytes ? Value::Bytes(t.str) : Value::Str(t.str);
             return p;
         }
         if (check(Tok::True))  { advance(); p.kind = Pattern::PKind::Literal; p.literal = Value::Bool(true); return p; }
@@ -17548,6 +23849,8 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
     I.mainFile = !displayPath.empty() ? displayPath
                  : !mainPath.empty() ? mainPath : "<input>";
     I.profiling = g_profile;
+    if (g_vmMode >= 0) I.vmOn = g_vmMode != 0;
+    if (g_debug) I.vmOn = false; // the debugger tree-walks
     I.runChecks = g_runChecks;
     if (g_debug) {
         I.debugOn = true;
@@ -17564,7 +23867,22 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
     }
     if (!mainPath.empty()) I.loadingModules.insert(mainPath);
     g_activeInterp = &I;
+    auto printVmStats = [&]() {
+        bool want = g_vmStats;
+        if (!want) {
+            const char* e = std::getenv("VELA_VM_STATS");
+            want = e && std::string(e) != "0";
+        }
+        if (!want) return;
+        std::cerr << "vm: " << (I.vmOn ? "on" : "off")
+                  << " functions compiled " << I.vmFnCompiled
+                  << " (with tree subtrees " << I.vmFnTree << ")"
+                  << " fallback " << I.vmFnFallback
+                  << " top-level compiled " << I.vmTopCompiled
+                  << " fallback " << I.vmTopFallback << "\n";
+    };
     auto printProfile = [&]() {
+        printVmStats();
         if (!g_profile) return;
         std::vector<std::pair<std::string, std::pair<long long, double>>> rows(I.profile.begin(), I.profile.end());
         std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.second.second > b.second.second; });
@@ -18038,7 +24356,8 @@ static std::string formatSourceUnchecked(const std::string& src) {
                    //       promises answer == balance - amount
                    //       ==> balance - amount;
                    t.rfind("==> ", 0) == 0 || t == "==>" ||
-                   ((t.rfind("needs ", 0) == 0 || t.rfind("promises ", 0) == 0) &&
+                   ((t.rfind("needs ", 0) == 0 || t.rfind("promises ", 0) == 0 ||
+                     t.rfind("touches ", 0) == 0) &&
                     t.find(":=") == std::string::npos &&
                     t.find("<-") == std::string::npos)) {
             // Continuation line: the author's alignment is kept
@@ -18080,7 +24399,8 @@ static std::string formatSourceUnchecked(const std::string& src) {
                 // A needs/promises clause line continues onto the
                 // next clause or the ==> line.
                 if ((codeOnly.rfind("needs ", 0) == 0 ||
-                     codeOnly.rfind("promises ", 0) == 0) &&
+                     codeOnly.rfind("promises ", 0) == 0 ||
+                     codeOnly.rfind("touches ", 0) == 0) &&
                     codeOnly.find(":=") == std::string::npos &&
                     codeOnly.find("<-") == std::string::npos)
                     prevContinues = true;
@@ -18900,7 +25220,7 @@ static int runLsp() {
             caps.set("hoverProvider", LspJson::boolean(true));
             LspJson serverInfo = LspJson::object();
             serverInfo.set("name", LspJson::str("vela lsp"));
-            serverInfo.set("version", LspJson::str("1.4.0"));
+            serverInfo.set("version", LspJson::str("1.5.0"));
             LspJson result = LspJson::object();
             result.set("capabilities", caps);
             result.set("serverInfo", serverInfo);
@@ -19019,7 +25339,8 @@ static int runLsp() {
                     "throw", "try", "catch", "record", "new", "match",
                     "import", "as", "enum", "defer", "by", "until",
                     "needs", "promises", "always", "check", "answer",
-                    "flow", "give", "must",
+                    "touches", "files", "net", "nothing",
+                    "flow", "give", "must", "borrow",
                     "unless", "trait", "impl", "for", "draw", "true",
                     "false", "nil", "and", "or", "not", nullptr};
                 for (int i = 0; keywords[i]; i++)
@@ -19142,6 +25463,552 @@ static int runLsp() {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Static contract check (vela check): constant/range-decidable
+// needs/promises warnings. This never runs the program and never
+// guesses: a warning is emitted only when constant folding or
+// interval arithmetic PROVES the clause false (or trivially true),
+// a needs set is contradictory, a return value cannot satisfy a
+// promises clause, or a call site provably breaks a needs clause.
+// Anything undecidable is left to the runtime contract checks.
+// Warnings do not fail `vela check` (match diagnostics still do).
+// ---------------------------------------------------------------------------
+namespace vela_contracts {
+struct Interval {
+    bool known = false;
+    double lo = 0, hi = 0;
+    bool loOpen = false, hiOpen = false;
+    static Interval point(double v) { Interval i; i.known = true; i.lo = i.hi = v; return i; }
+    static Interval range(double a, double b, bool ao = false, bool bo = false) {
+        Interval i; i.known = true; i.lo = a; i.hi = b; i.loOpen = ao; i.hiOpen = bo; return i;
+    }
+    bool empty() const {
+        return known && (lo > hi || (lo == hi && (loOpen || hiOpen)));
+    }
+};
+struct Const {
+    bool known = false;
+    int kind = 0; // 0 num, 1 bool, 2 str, 3 nil
+    double num = 0; bool boolean = false; std::string str;
+    static Const ofNum(double v) { Const c; c.known = true; c.num = v; return c; }
+    static Const ofBool(bool v) { Const c; c.known = true; c.kind = 1; c.boolean = v; return c; }
+    static Const ofStr(std::string v) { Const c; c.known = true; c.kind = 2; c.str = std::move(v); return c; }
+    static Const ofNil() { Const c; c.known = true; c.kind = 3; return c; }
+};
+using Env = std::map<std::string, Interval>;
+using ConstEnv = std::map<std::string, Const>;
+
+static Const constOf(const ExprPtr& e, const ConstEnv& env);
+static Interval intervalOf(const ExprPtr& e, const Env& env, const ConstEnv& cenv);
+// Tri-state clause truth: 1 provably true, -1 provably false, 0 unknown.
+static int clauseTruth(const ExprPtr& e, const Env& env, const ConstEnv& cenv);
+
+static Const constOf(const ExprPtr& e, const ConstEnv& env) {
+    if (!e) return Const{};
+    if (auto lit = dynamic_cast<LiteralExpr*>(e.get())) {
+        const Value& v = lit->value;
+        if (v.kind == Value::Kind::Num && std::isfinite(v.n)) return Const::ofNum(v.n);
+        if (v.kind == Value::Kind::Bool) return Const::ofBool(v.b);
+        if (v.kind == Value::Kind::Str) return Const::ofStr(v.s);
+        if (v.kind == Value::Kind::Nil) return Const::ofNil();
+        return Const{};
+    }
+    if (auto var = dynamic_cast<VarExpr*>(e.get())) {
+        auto it = env.find(var->name);
+        return it == env.end() ? Const{} : it->second;
+    }
+    if (auto un = dynamic_cast<UnaryExpr*>(e.get())) {
+        Const a = constOf(un->operand, env);
+        if (!a.known) return Const{};
+        if (un->op == "-" && a.kind == 0) return Const::ofNum(-a.num);
+        if (un->op == "!" && a.kind == 1) return Const::ofBool(!a.boolean);
+        if (un->op == "not" && a.kind == 1) return Const::ofBool(!a.boolean);
+        return Const{};
+    }
+    if (auto bin = dynamic_cast<BinaryExpr*>(e.get())) {
+        if (bin->op == "&&" || bin->op == "and" || bin->op == "||" || bin->op == "or") {
+            int t = clauseTruth(e, Env{}, env);
+            if (t != 0) return Const::ofBool(t > 0);
+            return Const{};
+        }
+        Const a = constOf(bin->left, env), b = constOf(bin->right, env);
+        if (!a.known || !b.known) return Const{};
+        if (a.kind == 0 && b.kind == 0) {
+            if (bin->op == "+") return Const::ofNum(a.num + b.num);
+            if (bin->op == "-") return Const::ofNum(a.num - b.num);
+            if (bin->op == "*") return Const::ofNum(a.num * b.num);
+            if (bin->op == "/" && b.num != 0) return Const::ofNum(a.num / b.num);
+            if (bin->op == "%" && b.num != 0) return Const::ofNum(std::fmod(a.num, b.num));
+            if (bin->op == "<") return Const::ofBool(a.num < b.num);
+            if (bin->op == "<=") return Const::ofBool(a.num <= b.num);
+            if (bin->op == ">") return Const::ofBool(a.num > b.num);
+            if (bin->op == ">=") return Const::ofBool(a.num >= b.num);
+            if (bin->op == "==") return Const::ofBool(a.num == b.num);
+            if (bin->op == "!=") return Const::ofBool(a.num != b.num);
+        }
+        if (bin->op == "==" || bin->op == "!=") {
+            bool eq = a.kind == b.kind &&
+                      (a.kind == 1 ? a.boolean == b.boolean
+                       : a.kind == 2 ? a.str == b.str : a.kind == 3);
+            return Const::ofBool(bin->op == "==" ? eq : !eq);
+        }
+        if (bin->op == "+" && a.kind == 2 && b.kind == 2)
+            return Const::ofStr(a.str + b.str);
+        return Const{};
+    }
+    if (auto ter = dynamic_cast<TernaryExpr*>(e.get())) {
+        Const c = constOf(ter->cond, env);
+        if (c.known && c.kind == 1)
+            return constOf(c.boolean ? ter->thenE : ter->elseE, env);
+    }
+    return Const{};
+}
+
+static Interval intervalOf(const ExprPtr& e, const Env& env, const ConstEnv& cenv) {
+    if (!e) return Interval{};
+    Const c = constOf(e, cenv);
+    if (c.known && c.kind == 0) return Interval::point(c.num);
+    if (auto var = dynamic_cast<VarExpr*>(e.get())) {
+        auto it = env.find(var->name);
+        return it == env.end() ? Interval{} : it->second;
+    }
+    if (auto un = dynamic_cast<UnaryExpr*>(e.get())) {
+        Interval a = intervalOf(un->operand, env, cenv);
+        if (a.known && un->op == "-")
+            return Interval::range(-a.hi, -a.lo, a.hiOpen, a.loOpen);
+        return Interval{};
+    }
+    if (auto bin = dynamic_cast<BinaryExpr*>(e.get())) {
+        Interval a = intervalOf(bin->left, env, cenv);
+        Interval b = intervalOf(bin->right, env, cenv);
+        if (!a.known || !b.known) return Interval{};
+        const double INF = std::numeric_limits<double>::infinity();
+        if (bin->op == "+")
+            return Interval::range(a.lo + b.lo, a.hi + b.hi,
+                                   a.loOpen || b.loOpen, a.hiOpen || b.hiOpen);
+        if (bin->op == "-")
+            return Interval::range(a.lo - b.hi, a.hi - b.lo,
+                                   a.loOpen || b.hiOpen, a.hiOpen || b.loOpen);
+        if (bin->op == "*") {
+            double p[4] = {a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi};
+            double lo = *std::min_element(p, p + 4), hi = *std::max_element(p, p + 4);
+            if (!std::isfinite(lo) || !std::isfinite(hi)) return Interval{};
+            return Interval::range(lo, hi);
+        }
+        if (bin->op == "/") {
+            if (b.lo <= 0 && b.hi >= 0) return Interval{}; // may cross zero
+            double p[4] = {a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi};
+            double lo = *std::min_element(p, p + 4), hi = *std::max_element(p, p + 4);
+            if (!std::isfinite(lo) || !std::isfinite(hi)) return Interval{};
+            (void)INF;
+            return Interval::range(lo, hi);
+        }
+    }
+    if (auto ter = dynamic_cast<TernaryExpr*>(e.get())) {
+        Interval a = intervalOf(ter->thenE, env, cenv);
+        Interval b = intervalOf(ter->elseE, env, cenv);
+        if (a.known && b.known)
+            return Interval::range(std::min(a.lo, b.lo), std::max(a.hi, b.hi));
+    }
+    return Interval{};
+}
+
+static int compareTruth(const std::string& op, const Interval& a, const Interval& b) {
+    if (!a.known || !b.known) return 0;
+    if (op == "<") {
+        if (a.hi < b.lo || (a.hi == b.lo && (a.hiOpen || b.loOpen))) return 1;
+        if (a.lo >= b.hi) return -1;
+    } else if (op == "<=") {
+        if (a.hi <= b.lo) return 1;
+        if (a.lo > b.hi || (a.lo == b.hi && (a.loOpen || b.hiOpen))) return -1;
+    } else if (op == ">") {
+        if (a.lo > b.hi || (a.lo == b.hi && (a.loOpen || b.hiOpen))) return 1;
+        if (a.hi <= b.lo) return -1;
+    } else if (op == ">=") {
+        if (a.lo >= b.hi) return 1;
+        if (a.hi < b.lo || (a.hi == b.lo && (a.hiOpen || b.loOpen))) return -1;
+    } else if (op == "==") {
+        if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo && !a.loOpen && !b.loOpen) return 1;
+        if (a.hi < b.lo || b.hi < a.lo ||
+            (a.hi == b.lo && (a.hiOpen || b.loOpen)) ||
+            (b.hi == a.lo && (b.hiOpen || a.loOpen))) return -1;
+    } else if (op == "!=") {
+        int eq = compareTruth("==", a, b);
+        return eq == 0 ? 0 : -eq;
+    }
+    return 0;
+}
+
+static int clauseTruth(const ExprPtr& e, const Env& env, const ConstEnv& cenv) {
+    if (!e) return 0;
+    Const c = constOf(e, cenv);
+    if (c.known && c.kind == 1) return c.boolean ? 1 : -1;
+    if (auto un = dynamic_cast<UnaryExpr*>(e.get())) {
+        if (un->op == "!" || un->op == "not") {
+            int t = clauseTruth(un->operand, env, cenv);
+            return t == 0 ? 0 : -t;
+        }
+    }
+    if (auto bin = dynamic_cast<BinaryExpr*>(e.get())) {
+        if (bin->op == "&&" || bin->op == "and") {
+            int a = clauseTruth(bin->left, env, cenv);
+            int b = clauseTruth(bin->right, env, cenv);
+            if (a < 0 || b < 0) return -1;
+            if (a > 0 && b > 0) return 1;
+            return 0;
+        }
+        if (bin->op == "||" || bin->op == "or") {
+            int a = clauseTruth(bin->left, env, cenv);
+            int b = clauseTruth(bin->right, env, cenv);
+            if (a > 0 || b > 0) return 1;
+            if (a < 0 && b < 0) return -1;
+            return 0;
+        }
+        if (bin->op == "<" || bin->op == "<=" || bin->op == ">" ||
+            bin->op == ">=" || bin->op == "==" || bin->op == "!=") {
+            // Identical variable on both sides: x < x is false, x == x true.
+            auto lv = dynamic_cast<VarExpr*>(bin->left.get());
+            auto rv = dynamic_cast<VarExpr*>(bin->right.get());
+            if (lv && rv && lv->name == rv->name) {
+                if (bin->op == "<" || bin->op == ">" || bin->op == "!=") return -1;
+                return 1;
+            }
+            return compareTruth(bin->op, intervalOf(bin->left, env, cenv),
+                                intervalOf(bin->right, env, cenv));
+        }
+    }
+    return 0;
+}
+
+// Narrow env[var] from a needs clause like `x > 0`, `0 < x`,
+// `x >= 1 and x <= 9`, `x == 3`. Returns false when contradictory.
+static bool narrowFromClause(const ExprPtr& e, Env& env, const ConstEnv& cenv) {
+    if (auto bin = dynamic_cast<BinaryExpr*>(e.get())) {
+        if (bin->op == "&&" || bin->op == "and") {
+            bool a = narrowFromClause(bin->left, env, cenv);
+            bool b = narrowFromClause(bin->right, env, cenv);
+            return a && b;
+        }
+        std::string op = bin->op;
+        ExprPtr varSide = bin->left, valSide = bin->right;
+        auto flip = [](const std::string& o) {
+            if (o == "<") return std::string(">");
+            if (o == "<=") return std::string(">=");
+            if (o == ">") return std::string("<");
+            if (o == ">=") return std::string("<=");
+            return o;
+        };
+        if (!dynamic_cast<VarExpr*>(varSide.get()) &&
+            dynamic_cast<VarExpr*>(valSide.get())) {
+            std::swap(varSide, valSide);
+            op = flip(op);
+        }
+        auto var = dynamic_cast<VarExpr*>(varSide.get());
+        if (!var) return true;
+        Interval bound = intervalOf(valSide, Env{}, cenv);
+        if (!bound.known || bound.lo != bound.hi) return true;
+        double v = bound.lo;
+        Interval cur;
+        auto it = env.find(var->name);
+        if (it != env.end()) cur = it->second;
+        else cur = Interval::range(-std::numeric_limits<double>::infinity(),
+                                   std::numeric_limits<double>::infinity());
+        if (op == ">") { if (v > cur.lo || (v == cur.lo)) { cur.lo = v; cur.loOpen = true; } }
+        else if (op == ">=") { if (v > cur.lo) { cur.lo = v; cur.loOpen = false; } }
+        else if (op == "<") { if (v < cur.hi || v == cur.hi) { cur.hi = v; cur.hiOpen = true; } }
+        else if (op == "<=") { if (v < cur.hi) { cur.hi = v; cur.hiOpen = false; } }
+        else if (op == "==") {
+            if (v > cur.lo) { cur.lo = v; cur.loOpen = false; }
+            if (v < cur.hi) { cur.hi = v; cur.hiOpen = false; }
+        } else return true;
+        env[var->name] = cur;
+        return !cur.empty();
+    }
+    return true;
+}
+
+struct FnInfo {
+    std::string name;
+    std::vector<Param> params;
+    std::vector<ContractClause> needs, promises;
+    std::shared_ptr<BlockStmt> body;
+    int line = 1;
+};
+
+struct Analyzer {
+    std::vector<std::pair<int, std::string>> warnings;
+    std::map<std::string, FnInfo> functions;
+    void warn(int line, const std::string& msg) { warnings.push_back({line, msg}); }
+
+    void analyzeFunction(const FnInfo& fn) {
+        Env env;
+        ConstEnv cenv;
+        bool contradictory = false;
+        for (auto& cl : fn.needs) {
+            int t = clauseTruth(cl.expr, Env{}, ConstEnv{});
+            if (t < 0)
+                warn(cl.line, "warning: '" + fn.name + "' can never be called — its needs clause is always false");
+            else if (t > 0)
+                warn(cl.line, "warning: '" + fn.name + "' needs clause is always true — it checks nothing");
+            if (!narrowFromClause(cl.expr, env, cenv)) contradictory = true;
+        }
+        if (contradictory)
+            warn(fn.line, "warning: '" + fn.name + "' needs clauses contradict each other — no argument can satisfy them all");
+        for (auto& cl : fn.promises) {
+            int t = clauseTruth(cl.expr, env, cenv);
+            // `answer` is unknown here, so only constant clauses decide.
+            if (t < 0)
+                warn(cl.line, "warning: '" + fn.name + "' promises clause is always false — every return breaks it");
+            else if (t > 0 && !mentionsVar(cl.expr, "answer"))
+                warn(cl.line, "warning: '" + fn.name + "' promises clause is always true — it checks nothing");
+        }
+        if (fn.body) walkBlock(fn.body, env, cenv, &fn);
+    }
+    bool mentionsVar(const ExprPtr& e, const std::string& name) {
+        if (!e) return false;
+        if (auto v = dynamic_cast<VarExpr*>(e.get())) return v->name == name;
+        if (auto b = dynamic_cast<BinaryExpr*>(e.get()))
+            return mentionsVar(b->left, name) || mentionsVar(b->right, name);
+        if (auto u = dynamic_cast<UnaryExpr*>(e.get()))
+            return mentionsVar(u->operand, name);
+        if (auto c = dynamic_cast<CallExpr*>(e.get())) {
+            if (mentionsVar(c->callee, name)) return true;
+            for (auto& a : c->args) if (mentionsVar(a.expr, name)) return true;
+        }
+        return false;
+    }
+    // Check a return expression against promises, with answer bound
+    // to the return value's interval/constant.
+    void checkReturn(const FnInfo& fn, const ExprPtr& value,
+                     const Env& env, const ConstEnv& cenv, int line) {
+        if (!value) return;
+        Env renv = env;
+        ConstEnv rcenv = cenv;
+        Interval iv = intervalOf(value, env, cenv);
+        if (iv.known) renv["answer"] = iv;
+        Const cv = constOf(value, cenv);
+        if (cv.known) rcenv["answer"] = cv;
+        for (auto& cl : fn.promises) {
+            if (clauseTruth(cl.expr, renv, rcenv) < 0)
+                warn(line, "warning: this return in '" + fn.name +
+                           "' cannot satisfy its promises clause");
+        }
+    }
+    void walkBlock(const std::shared_ptr<BlockStmt>& block, Env env,
+                   ConstEnv cenv, const FnInfo* fn) {
+        if (!block) return;
+        for (auto& st : block->stmts) walkStmt(st, env, cenv, fn);
+    }
+    void walkStmt(const StmtPtr& st, Env& env, ConstEnv& cenv, const FnInfo* fn) {
+        if (!st) return;
+        if (auto b = dynamic_cast<BlockStmt*>(st.get())) {
+            Env e2 = env; ConstEnv c2 = cenv;
+            for (auto& s : b->stmts) walkStmt(s, e2, c2, fn);
+        } else if (auto bind = dynamic_cast<BindStmt*>(st.get())) {
+            walkExpr(bind->value, env, cenv, fn);
+            if (auto var = dynamic_cast<VarExpr*>(bind->target.get())) {
+                Interval iv = intervalOf(bind->value, env, cenv);
+                if (iv.known) env[var->name] = iv; else env.erase(var->name);
+                Const cv = constOf(bind->value, cenv);
+                if (cv.known) cenv[var->name] = cv; else cenv.erase(var->name);
+            }
+        } else if (auto decl = dynamic_cast<FuncDeclStmt*>(st.get())) {
+            FnInfo info{decl->name, decl->params, decl->needs, decl->promises,
+                        decl->body, decl->line};
+            functions[decl->name] = info;
+            analyzeFunction(info);
+        } else if (auto rec = dynamic_cast<RecordDeclStmt*>(st.get())) {
+            for (auto& m : rec->methods) {
+                if (!m) continue;
+                FnInfo info{rec->name + "." + m->name, m->params, m->needs,
+                            m->promises, m->body, rec->line};
+                analyzeFunction(info);
+            }
+        } else if (auto impl = dynamic_cast<ImplStmt*>(st.get())) {
+            for (auto& m : impl->methods) {
+                if (!m) continue;
+                FnInfo info{impl->typeName + "." + m->name, m->params, m->needs,
+                            m->promises, m->body, impl->line};
+                analyzeFunction(info);
+            }
+        } else if (auto ret = dynamic_cast<ReturnStmt*>(st.get())) {
+            walkExpr(ret->value, env, cenv, fn);
+            if (fn) checkReturn(*fn, ret->value, env, cenv, ret->line);
+        } else if (auto expr = dynamic_cast<ExprStmt*>(st.get())) {
+            walkExpr(expr->expr, env, cenv, fn);
+            // Expression-bodied functions end in a bare expression
+            // statement (the parser wraps ==> expr that way in some
+            // forms); only treat it as the answer when it is the
+            // body's single statement — handled by caller shape, so
+            // here we check only via ReturnStmt to avoid false alarms.
+        } else if (auto ifs = dynamic_cast<IfStmt*>(st.get())) {
+            walkExpr(ifs->cond, env, cenv, fn);
+            Env e2 = env; ConstEnv c2 = cenv;
+            narrowFromClause(ifs->cond, e2, c2);
+            walkBlock(ifs->thenB, e2, c2, fn);
+            if (ifs->elseB) { Env e3 = env; ConstEnv c3 = cenv; walkStmt(ifs->elseB, e3, c3, fn); }
+        } else if (auto wh = dynamic_cast<WhileStmt*>(st.get())) {
+            walkExpr(wh->cond, env, cenv, fn);
+            Env e2 = env; ConstEnv c2 = cenv;
+            walkBlock(wh->body, e2, c2, fn);
+        } else if (auto fr = dynamic_cast<ForRangeStmt*>(st.get())) {
+            walkExpr(fr->start, env, cenv, fn);
+            walkExpr(fr->end, env, cenv, fn);
+            Env e2 = env; ConstEnv c2 = cenv;
+            Interval a = intervalOf(fr->start, env, cenv);
+            Interval b = intervalOf(fr->end, env, cenv);
+            if (a.known && b.known)
+                e2[fr->var] = Interval::range(std::min(a.lo, b.lo), std::max(a.hi, b.hi));
+            walkBlock(fr->body, e2, c2, fn);
+        } else if (auto fe = dynamic_cast<ForEachStmt*>(st.get())) {
+            walkExpr(fe->iterable, env, cenv, fn);
+            Env e2 = env; ConstEnv c2 = cenv;
+            e2.erase(fe->var); c2.erase(fe->var);
+            walkBlock(fe->body, e2, c2, fn);
+        } else if (auto tc = dynamic_cast<TryCatchStmt*>(st.get())) {
+            walkBlock(tc->tryBlock, env, cenv, fn);
+            walkBlock(tc->catchBlock, env, cenv, fn);
+        } else if (auto chk = dynamic_cast<CheckStmt*>(st.get())) {
+            walkBlock(chk->body, env, cenv, fn);
+        } else if (auto def = dynamic_cast<DeferStmt*>(st.get())) {
+            Env e2 = env; ConstEnv c2 = cenv;
+            walkStmt(def->body, e2, c2, fn);
+        } else if (auto as = dynamic_cast<AssertStmt*>(st.get())) {
+            walkExpr(as->cond, env, cenv, fn);
+        } else if (auto th = dynamic_cast<ThrowStmt*>(st.get())) {
+            walkExpr(th->value, env, cenv, fn);
+        } else if (auto gv = dynamic_cast<GiveStmt*>(st.get())) {
+            walkExpr(gv->value, env, cenv, fn);
+        } else if (auto dr = dynamic_cast<DrawStmt*>(st.get())) {
+            walkBlock(dr->body, env, cenv, fn);
+        }
+    }
+    void walkExpr(const ExprPtr& e, const Env& env, const ConstEnv& cenv,
+                  const FnInfo* fn) {
+        if (!e) return;
+        if (auto call = dynamic_cast<CallExpr*>(e.get())) {
+            // Call-site needs check for a known plain function.
+            if (auto callee = dynamic_cast<VarExpr*>(call->callee.get())) {
+                auto it = functions.find(callee->name);
+                if (it != functions.end() && !it->second.needs.empty()) {
+                    Env cenv2;
+                    ConstEnv ccenv;
+                    bool positional = true;
+                    for (auto& a : call->args) if (!a.name.empty() || a.spread) positional = false;
+                    if (positional) {
+                        size_t n = std::min(call->args.size(), it->second.params.size());
+                        for (size_t i = 0; i < n; i++) {
+                            Interval iv = intervalOf(call->args[i].expr, env, cenv);
+                            if (iv.known) cenv2[it->second.params[i].name] = iv;
+                            Const cv = constOf(call->args[i].expr, cenv);
+                            if (cv.known) ccenv[it->second.params[i].name] = cv;
+                        }
+                        for (auto& cl : it->second.needs) {
+                            if (clauseTruth(cl.expr, cenv2, ccenv) < 0)
+                                warn(call->line, "warning: this call to '" + callee->name +
+                                     "' provably breaks its needs clause");
+                        }
+                    }
+                }
+            }
+            walkExpr(call->callee, env, cenv, fn);
+            for (auto& a : call->args) walkExpr(a.expr, env, cenv, fn);
+        } else if (auto lam = dynamic_cast<LambdaExpr*>(e.get())) {
+            FnInfo info{"<lambda>", lam->params, lam->needs, lam->promises,
+                        lam->body, lam->line};
+            analyzeFunction(info);
+        } else if (auto bin = dynamic_cast<BinaryExpr*>(e.get())) {
+            walkExpr(bin->left, env, cenv, fn);
+            walkExpr(bin->right, env, cenv, fn);
+        } else if (auto un = dynamic_cast<UnaryExpr*>(e.get())) {
+            walkExpr(un->operand, env, cenv, fn);
+        } else if (auto idx = dynamic_cast<IndexExpr*>(e.get())) {
+            walkExpr(idx->object, env, cenv, fn);
+            walkExpr(idx->index, env, cenv, fn);
+        } else if (auto fld = dynamic_cast<FieldExpr*>(e.get())) {
+            walkExpr(fld->object, env, cenv, fn);
+        } else if (auto sl = dynamic_cast<SliceExpr*>(e.get())) {
+            walkExpr(sl->object, env, cenv, fn);
+            walkExpr(sl->start, env, cenv, fn);
+            walkExpr(sl->end, env, cenv, fn);
+            walkExpr(sl->step, env, cenv, fn);
+        } else if (auto arr = dynamic_cast<ArrayExpr*>(e.get())) {
+            for (auto& el : arr->elems) walkExpr(el.expr, env, cenv, fn);
+        } else if (auto map = dynamic_cast<MapExpr*>(e.get())) {
+            for (auto& en : map->entries) {
+                walkExpr(en.key, env, cenv, fn);
+                walkExpr(en.value, env, cenv, fn);
+            }
+        } else if (auto ter = dynamic_cast<TernaryExpr*>(e.get())) {
+            walkExpr(ter->cond, env, cenv, fn);
+            walkExpr(ter->thenE, env, cenv, fn);
+            walkExpr(ter->elseE, env, cenv, fn);
+        } else if (auto pipe = dynamic_cast<PipeExpr*>(e.get())) {
+            walkExpr(pipe->left, env, cenv, fn);
+            walkExpr(pipe->right, env, cenv, fn);
+        } else if (auto match = dynamic_cast<MatchExpr*>(e.get())) {
+            walkExpr(match->subject, env, cenv, fn);
+            for (auto& arm : match->arms) {
+                walkExpr(arm.guard, env, cenv, fn);
+                walkExpr(arm.body, env, cenv, fn);
+                if (arm.blockBody) walkBlock(arm.blockBody, env, cenv, fn);
+            }
+        } else if (auto comp = dynamic_cast<CompExpr*>(e.get())) {
+            for (auto& cl : comp->clauses) {
+                walkExpr(cl.source, env, cenv, fn);
+                walkExpr(cl.guard, env, cenv, fn);
+            }
+            walkExpr(comp->keyExpr, env, cenv, fn);
+            walkExpr(comp->valueExpr, env, cenv, fn);
+        } else if (auto interp = dynamic_cast<StringInterpExpr*>(e.get())) {
+            for (auto& part : interp->parts) walkExpr(part.expr, env, cenv, fn);
+        } else if (auto asg = dynamic_cast<AssignExpr*>(e.get())) {
+            walkExpr(asg->target, env, cenv, fn);
+            walkExpr(asg->value, env, cenv, fn);
+        } else if (auto must = dynamic_cast<MustExpr*>(e.get())) {
+            walkExpr(must->operand, env, cenv, fn);
+        } else if (auto is = dynamic_cast<IsExpr*>(e.get())) {
+            walkExpr(is->operand, env, cenv, fn);
+        } else if (auto rng = dynamic_cast<RangeExpr*>(e.get())) {
+            walkExpr(rng->start, env, cenv, fn);
+            walkExpr(rng->end, env, cenv, fn);
+            walkExpr(rng->step, env, cenv, fn);
+        } else if (auto rec = dynamic_cast<RecordConstructExpr*>(e.get())) {
+            for (auto& f : rec->fields) walkExpr(f.second, env, cenv, fn);
+            for (auto& s : rec->spreads) walkExpr(s, env, cenv, fn);
+        } else if (auto set = dynamic_cast<SetLiteralExpr*>(e.get())) {
+            for (auto& el : set->elems) walkExpr(el, env, cenv, fn);
+        }
+    }
+    // Expression-bodied functions: body is one ExprStmt/ReturnStmt.
+    void checkExprBody(const FnInfo& fn) {
+        if (!fn.body || fn.body->stmts.size() != 1) return;
+        Env env; ConstEnv cenv;
+        for (auto& cl : fn.needs) narrowFromClause(cl.expr, env, cenv);
+        if (auto expr = dynamic_cast<ExprStmt*>(fn.body->stmts[0].get()))
+            checkReturn(fn, expr->expr, env, cenv, expr->line);
+    }
+};
+static std::vector<std::pair<int, std::string>>
+checkContracts(const std::vector<StmtPtr>& program) {
+    Analyzer a;
+    // First pass: register top-level functions so call sites above a
+    // definition still resolve (Vela allows forward references).
+    for (auto& st : program)
+        if (auto decl = dynamic_cast<FuncDeclStmt*>(st.get()))
+            a.functions[decl->name] = FnInfo{decl->name, decl->params,
+                decl->needs, decl->promises, decl->body, decl->line};
+    Env env; ConstEnv cenv;
+    for (auto& st : program) a.walkStmt(st, env, cenv, nullptr);
+    for (auto& kv : a.functions) a.checkExprBody(kv.second);
+    std::sort(a.warnings.begin(), a.warnings.end());
+    a.warnings.erase(std::unique(a.warnings.begin(), a.warnings.end()),
+                     a.warnings.end());
+    return a.warnings;
+}
+} // namespace vela_contracts
+
 int main(int argc, char** argv) {
 #if !defined(_WIN32)
     // A client that resets a connection (or a child that closes its
@@ -19181,6 +26048,16 @@ int main(int argc, char** argv) {
                              g_exeDir.empty() ? "." : g_exeDir,
                              g_embeddedMain);
         }
+    }
+    // Leading VM flags: vela --vm|--no-vm|--vm-stats <verb|file> ...
+    while (argc >= 2) {
+        std::string a = argv[1];
+        if (a == "--vm") g_vmMode = 1;
+        else if (a == "--no-vm") g_vmMode = 0;
+        else if (a == "--vm-stats") g_vmStats = true;
+        else break;
+        argv++;
+        argc--;
     }
     // Verbs: check / test / -e / - (stdin)
     if (argc >= 2) {
@@ -19315,7 +26192,8 @@ int main(int argc, char** argv) {
                 int maxArgs = -1;
                 if (sub == "list") maxArgs = 3;
                 else if (sub == "init" || sub == "search" ||
-                         sub == "remove" || sub == "update") maxArgs = 4;
+                         sub == "remove" || sub == "update" ||
+                         sub == "publish" || sub == "audit") maxArgs = 4;
                 else if (sub == "add") maxArgs = 5;
                 if (maxArgs >= 0 && argc > maxArgs) {
                     std::cerr << "error: unexpected argument '" << argv[maxArgs]
@@ -19382,7 +26260,7 @@ int main(int argc, char** argv) {
             // source is a local folder or git/https address. This is
             // the design a hosted registry would serve; no central
             // registry exists yet and none is faked.
-            struct RegEntry { std::string name, version, source, deps; };
+            struct RegEntry { std::string name, version, source, deps, hash; };
             auto registryEntries = [&]() {
                 std::vector<RegEntry> out;
                 std::vector<std::string> dirs;
@@ -19402,7 +26280,7 @@ int main(int argc, char** argv) {
                         std::istringstream parts(line);
                         RegEntry e;
                         if (parts >> e.name >> e.version >> e.source) {
-                            parts >> e.deps;
+                            parts >> e.deps >> e.hash;
                             out.push_back(e);
                         }
                     }
@@ -19455,6 +26333,315 @@ int main(int argc, char** argv) {
                 }
                 return verCmp(version, con) == 0;
             };
+            // Local registry publish/audit: the proof that a hosted
+            // registry would only need to serve these same bytes.
+            // publish packs the project into a deterministic zip
+            // under <registry>/artifacts/, records its SHA-256 in
+            // index.txt, and refuses to replace a published
+            // name+version with different bytes. audit re-checks the
+            // index, every artifact hash, archive safety, the
+            // manifest inside each zip, and this project's vela.lock.
+            auto registryDir = [&](const std::string& given) {
+                if (!given.empty()) return given;
+                if (const char* e = std::getenv("VELA_REGISTRY")) return std::string(e);
+                if (const char* h = std::getenv("HOME"))
+                    return std::string(h) + "/.vela/registry";
+                return std::string();
+            };
+            auto manifestField = [](const std::string& text, const std::string& section,
+                                    const std::string& key) {
+                std::string cur;
+                std::istringstream in(text);
+                std::string line;
+                while (std::getline(in, line)) {
+                    std::string t = line;
+                    size_t a = t.find_first_not_of(" \t\r");
+                    size_t b = t.find_last_not_of(" \t\r");
+                    t = a == std::string::npos ? "" : t.substr(a, b - a + 1);
+                    if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
+                        cur = t.substr(1, t.size() - 2);
+                        continue;
+                    }
+                    if (cur != section) continue;
+                    size_t eq = t.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string k = t.substr(0, eq);
+                    size_t ka = k.find_first_not_of(" \t");
+                    size_t kb = k.find_last_not_of(" \t");
+                    k = ka == std::string::npos ? "" : k.substr(ka, kb - ka + 1);
+                    if (k != key) continue;
+                    std::string v = t.substr(eq + 1);
+                    size_t va = v.find_first_not_of(" \t");
+                    size_t vb = v.find_last_not_of(" \t\r");
+                    v = va == std::string::npos ? "" : v.substr(va, vb - va + 1);
+                    if (v.size() >= 2 && v.front() == '"' && v.back() == '"')
+                        v = v.substr(1, v.size() - 2);
+                    return v;
+                }
+                return std::string();
+            };
+            auto validVersion = [](const std::string& v) {
+                int parts = 0;
+                std::istringstream in(v);
+                std::string part;
+                while (std::getline(in, part, '.')) {
+                    if (part.empty()) return false;
+                    for (unsigned char c : part) if (!std::isdigit(c)) return false;
+                    parts++;
+                }
+                return parts == 3;
+            };
+            if (sub == "publish") {
+                std::string dir = registryDir(argc >= 4 ? argv[3] : "");
+                if (dir.empty()) {
+                    std::cerr << "error: no registry folder — pass one: vela pkg publish <registry-dir> (or set VELA_REGISTRY)\n";
+                    return 1;
+                }
+                std::string manifest;
+                if (!readFile("vela.toml", manifest)) {
+                    std::cerr << "error: no vela.toml here — run: vela pkg init\n";
+                    return 1;
+                }
+                std::string name = manifestField(manifest, "package", "name");
+                std::string version = manifestField(manifest, "package", "version");
+                if (!validPkgName(name)) return badName(name);
+                if (!validVersion(version)) {
+                    std::cerr << "error: [package] version '" << version
+                              << "' is not a version like 1.2.3\n";
+                    return 1;
+                }
+                // Collect project files deterministically. Build
+                // output, fetched packages and VCS data never ship;
+                // symlinks are refused rather than followed.
+                std::vector<std::pair<std::string, std::string>> files;
+                std::error_code ec;
+                std::filesystem::path regAbs =
+                    std::filesystem::weakly_canonical(std::filesystem::absolute(dir, ec), ec);
+                for (auto it = std::filesystem::recursive_directory_iterator(
+                         ".", std::filesystem::directory_options::skip_permission_denied, ec);
+                     !ec && it != std::filesystem::recursive_directory_iterator();
+                     it.increment(ec)) {
+                    std::filesystem::path rel = it->path().lexically_relative(".");
+                    std::string relText = rel.generic_string();
+                    std::string first = rel.begin()->generic_string();
+                    if (first == ".git" || first == "packages" || first == "__pycache__") {
+                        if (it->is_directory(ec)) it.disable_recursion_pending();
+                        continue;
+                    }
+                    std::filesystem::path abs =
+                        std::filesystem::weakly_canonical(std::filesystem::absolute(it->path(), ec), ec);
+                    if (abs.generic_string().rfind(regAbs.generic_string() + "/", 0) == 0 ||
+                        abs == regAbs) {
+                        if (it->is_directory(ec)) it.disable_recursion_pending();
+                        continue;
+                    }
+                    if (it->is_symlink(ec)) {
+                        std::cerr << "error: refusing to publish symlink '" << relText << "'\n";
+                        return 1;
+                    }
+                    if (!it->is_regular_file(ec)) continue;
+                    std::string ext = rel.extension().generic_string();
+                    bool include = ext == ".vel" || ext == ".toml" || ext == ".md" ||
+                                   ext == ".txt" || rel.filename() == "LICENSE";
+                    if (!include) continue;
+                    std::string why;
+                    if (!vela_archive::safeName(relText, why)) {
+                        std::cerr << "error: cannot publish '" << relText << "' (" << why << ")\n";
+                        return 1;
+                    }
+                    std::string bytes;
+                    if (!readFile(it->path().string(), bytes)) {
+                        std::cerr << "error: cannot read '" << relText << "'\n";
+                        return 1;
+                    }
+                    files.push_back({relText, bytes});
+                }
+                bool hasVel = false;
+                for (auto& f : files)
+                    if (f.first.size() > 4 && f.first.substr(f.first.size() - 4) == ".vel")
+                        hasVel = true;
+                if (!hasVel) {
+                    std::cerr << "error: nothing to publish — no .vel files in this project\n";
+                    return 1;
+                }
+                std::sort(files.begin(), files.end());
+                std::string zip = vela_archive::zipMake(files);
+                std::string hash = "sha256:" + vela_sha::hex(vela_sha::digest(zip));
+                std::filesystem::create_directories(dir + "/artifacts", ec);
+                std::string artifactName = name + "-" + version + ".zip";
+                std::string artifact = dir + "/artifacts/" + artifactName;
+                std::string existing;
+                if (readFile(artifact, existing)) {
+                    std::string oldHash = "sha256:" + vela_sha::hex(vela_sha::digest(existing));
+                    if (oldHash != hash) {
+                        std::cerr << "error: " << name << " " << version
+                                  << " is already published with different bytes — bump the version\n";
+                        return 1;
+                    }
+                    std::cout << name << " " << version << " already published (identical bytes)\n";
+                    return 0;
+                }
+                // Dependencies that look like version constraints
+                // travel in the index; local-path deps do not.
+                std::string deps;
+                {
+                    std::string cur;
+                    std::istringstream in(manifest);
+                    std::string line;
+                    while (std::getline(in, line)) {
+                        std::string t = line;
+                        size_t a = t.find_first_not_of(" \t\r");
+                        size_t b = t.find_last_not_of(" \t\r");
+                        t = a == std::string::npos ? "" : t.substr(a, b - a + 1);
+                        if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
+                            cur = t.substr(1, t.size() - 2);
+                            continue;
+                        }
+                        if (cur != "dependencies") continue;
+                        size_t eq = t.find('=');
+                        if (eq == std::string::npos) continue;
+                        std::string depName = t.substr(0, eq);
+                        size_t ka = depName.find_first_not_of(" \t");
+                        size_t kb = depName.find_last_not_of(" \t");
+                        depName = ka == std::string::npos ? "" : depName.substr(ka, kb - ka + 1);
+                        std::string val = manifestField(manifest, "dependencies", depName);
+                        bool constraint = !val.empty() &&
+                            (val[0] == '^' || val[0] == '~' || val[0] == '>' ||
+                             val[0] == '<' || val[0] == '=' || val == "*" ||
+                             std::isdigit((unsigned char)val[0]));
+                        if (validPkgName(depName) && constraint) {
+                            if (!deps.empty()) deps += ",";
+                            deps += depName + "@" + val;
+                        }
+                    }
+                }
+                {
+                    std::ofstream out(artifact, std::ios::binary);
+                    if (!out) {
+                        std::cerr << "error: cannot write " << artifact << "\n";
+                        return 1;
+                    }
+                    out << zip;
+                }
+                {
+                    std::string index;
+                    readFile(dir + "/index.txt", index);
+                    std::ofstream out(dir + "/index.txt", std::ios::app);
+                    out << name << " " << version << " " << artifact << " "
+                        << (deps.empty() ? "-" : deps) << " " << hash << "\n";
+                }
+                std::cout << "published " << name << " " << version << " -> " << artifact
+                          << "\n  " << hash << "\n  install it: VELA_REGISTRY=" << dir
+                          << " vela pkg add " << name << "@^" << version << "\n";
+                return 0;
+            }
+            if (sub == "audit") {
+                std::string dir = registryDir(argc >= 4 ? argv[3] : "");
+                int problems = 0, checked = 0;
+                auto problem = [&](const std::string& msg) {
+                    std::cerr << "audit: " << msg << "\n";
+                    problems++;
+                };
+                std::string index;
+                if (!dir.empty() && readFile(dir + "/index.txt", index)) {
+                    std::unordered_set<std::string> seen;
+                    std::istringstream in(index);
+                    std::string line;
+                    while (std::getline(in, line)) {
+                        if (line.empty() || line[0] == '#') continue;
+                        std::istringstream parts(line);
+                        std::string name, version, source, deps, hash;
+                        if (!(parts >> name >> version >> source)) {
+                            problem("malformed index line: " + line);
+                            continue;
+                        }
+                        parts >> deps >> hash;
+                        checked++;
+                        if (!validPkgName(name)) problem("bad package name '" + name + "' in index");
+                        if (!validVersion(version))
+                            problem(name + " has bad version '" + version + "' in index");
+                        if (!seen.insert(name + "@" + version).second)
+                            problem("duplicate index entry " + name + " " + version);
+                        if (insecureSource(source))
+                            problem(name + " " + version + " uses plain http:// source");
+                        bool isZip = source.size() > 4 &&
+                                     source.substr(source.size() - 4) == ".zip";
+                        if (isZip && source.find("://") == std::string::npos) {
+                            std::string bytes;
+                            if (!readFile(source, bytes)) {
+                                problem(name + " " + version + " artifact missing: " + source);
+                                continue;
+                            }
+                            if (!hash.empty()) {
+                                std::string actual =
+                                    "sha256:" + vela_sha::hex(vela_sha::digest(bytes));
+                                if (actual != hash)
+                                    problem(name + " " + version +
+                                            " hash mismatch — artifact changed after publish");
+                            } else {
+                                problem(name + " " + version + " has no recorded hash in index");
+                            }
+                            std::vector<vela_archive::ZipEntry> entries;
+                            std::string err;
+                            if (!vela_archive::zipParse(bytes, entries, err)) {
+                                problem(name + " " + version + " unsafe/corrupt zip: " + err);
+                                continue;
+                            }
+                            bool manifestOk = false;
+                            for (auto& e : entries) {
+                                if (e.name != "vela.toml") continue;
+                                std::string data;
+                                if (vela_archive::zipEntryData(bytes, e, data, err) &&
+                                    manifestField(data, "package", "name") == name &&
+                                    manifestField(data, "package", "version") == version)
+                                    manifestOk = true;
+                            }
+                            if (!manifestOk)
+                                problem(name + " " + version +
+                                        " zip has no vela.toml matching its index entry");
+                        }
+                    }
+                } else if (argc >= 4) {
+                    problem("no index.txt in registry folder " + dir);
+                }
+                // This project's lock: every entry must be present,
+                // safely named, and (for archives) hash-true.
+                std::string lock;
+                if (readFile("vela.lock", lock) && !lock.empty()) {
+                    std::istringstream in(lock);
+                    std::string line;
+                    while (std::getline(in, line)) {
+                        std::istringstream parts(line);
+                        std::string name, source, revision;
+                        if (!(parts >> name >> source >> revision)) continue;
+                        checked++;
+                        if (!validPkgName(name)) {
+                            problem("bad package name '" + name + "' in vela.lock");
+                            continue;
+                        }
+                        struct stat st {};
+                        if (::stat(("packages/" + name).c_str(), &st) != 0)
+                            problem(name + " is in vela.lock but packages/" + name + " is missing");
+                        if (revision.rfind("sha256:", 0) == 0 &&
+                            source.find("://") == std::string::npos &&
+                            source.size() > 4 &&
+                            source.substr(source.size() - 4) == ".zip") {
+                            std::string bytes;
+                            if (readFile(source, bytes) &&
+                                "sha256:" + vela_sha::hex(vela_sha::digest(bytes)) != revision)
+                                problem(name + " archive no longer matches the hash in vela.lock");
+                        }
+                    }
+                }
+                if (problems) {
+                    std::cout << "audit: " << problems << " problem(s) across "
+                              << checked << " checked entr" << (checked == 1 ? "y" : "ies") << "\n";
+                    return 1;
+                }
+                std::cout << "audit: ok (" << checked << " entr"
+                          << (checked == 1 ? "y" : "ies") << " checked)\n";
+                return 0;
+            }
             if (sub == "search") {
                 auto entries = registryEntries();
                 if (entries.empty()) {
@@ -19578,6 +26765,58 @@ int main(int argc, char** argv) {
                         }
                         std::string src = kv.second.source;
                         int rc;
+                        if (src.size() > 4 && src.substr(src.size() - 4) == ".zip" &&
+                            src.find("://") == std::string::npos) {
+                            // Published artifact: verify the recorded
+                            // hash, then extract with the traversal-
+                            // safe archive reader (no unzip/tar).
+                            std::string bytes;
+                            if (!readFile(src, bytes)) {
+                                std::cerr << "error: artifact missing: " << src << "\n";
+                                return 1;
+                            }
+                            if (!kv.second.hash.empty() &&
+                                "sha256:" + vela_sha::hex(vela_sha::digest(bytes)) != kv.second.hash) {
+                                std::cerr << "error: " << kv.first << " " << kv.second.version
+                                          << " hash mismatch — refusing to install\n";
+                                return 1;
+                            }
+                            std::vector<vela_archive::ZipEntry> entries;
+                            std::string zerr;
+                            if (!vela_archive::zipParse(bytes, entries, zerr)) {
+                                std::cerr << "error: unsafe/corrupt artifact for " << kv.first
+                                          << ": " << zerr << "\n";
+                                return 1;
+                            }
+                            runCmd("mkdir -p " + shellQuote(dest));
+                            rc = 0;
+                            for (auto& e : entries) {
+                                if (e.isDir()) {
+                                    runCmd("mkdir -p " + shellQuote(dest + "/" + e.name));
+                                    continue;
+                                }
+                                std::string data;
+                                if (!vela_archive::zipEntryData(bytes, e, data, zerr)) { rc = 1; break; }
+                                std::string parent = dest + "/" + e.name;
+                                size_t slash = parent.find_last_of('/');
+                                if (slash != std::string::npos)
+                                    runCmd("mkdir -p " + shellQuote(parent.substr(0, slash)));
+                                std::ofstream out(dest + "/" + e.name, std::ios::binary);
+                                out << data;
+                                if (!out) { rc = 1; break; }
+                            }
+                            if (rc != 0) {
+                                std::error_code ec2;
+                                std::filesystem::remove_all(dest, ec2);
+                                std::cerr << "error: extracting " << kv.first << " failed: " << zerr << "\n";
+                                return 1;
+                            }
+                            lockAppend(kv.first, src, kv.second.hash.empty()
+                                       ? kv.second.version : kv.second.hash);
+                            std::cout << "fetched " << kv.first << " " << kv.second.version
+                                      << " into " << dest << "\n";
+                            continue;
+                        }
                         if (src.rfind("http://", 0) == 0 ||
                             src.rfind("https://", 0) == 0 ||
                             src.rfind("git@", 0) == 0 ||
@@ -19872,7 +27111,8 @@ int main(int argc, char** argv) {
                          "       vela pkg add <git-url|archive-url> [name]\n"
                          "       vela pkg add <name> <local-path>\n"
                          "       vela pkg add <name>@<constraint>  (local registry index)\n"
-                         "       vela pkg search [term] | list | update [name] | remove <name>\n";
+                         "       vela pkg search [term] | list | update [name] | remove <name>\n"
+                         "       vela pkg publish [registry-dir] | audit [registry-dir]\n";
             return 1;
         }
         if (verb == "check") {
@@ -19913,7 +27153,13 @@ int main(int argc, char** argv) {
                 try {
                     Lexer lex(src);
                     Parser parser(lex.scan());
-                    parser.parseProgram();
+                    auto program = parser.parseProgram();
+                    // Static contract warnings: constant/range-decidable
+                    // needs/promises problems (see vela_contracts).
+                    // Warnings only — the program is not run and the
+                    // exit code is decided by match diagnostics below.
+                    for (const auto& w : vela_contracts::checkContracts(program))
+                        std::cerr << checkFile << ":" << w.first << ": " << w.second << "\n";
                     // Static match diagnostics: non-exhaustive enum/bool
                     // matches (naming missing variants) and unreachable
                     // arms. Either makes check fail; the program is not run.
@@ -20048,10 +27294,16 @@ int main(int argc, char** argv) {
             argsOnly = true;
         } else if (a == "--profile") {
             g_profile = true;
+        } else if (a == "--vm") {
+            g_vmMode = 1;
+        } else if (a == "--no-vm") {
+            g_vmMode = 0;
+        } else if (a == "--vm-stats") {
+            g_vmStats = true;
         } else if (a == "--tokens") {
             dumpTokens = true;
         } else if (a == "--version" || a == "-V") {
-            std::cout << "Vela 1.4.0\n";
+            std::cout << "Vela 1.5.0\n";
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::cout << "Vela — interpreted programming language\n"
@@ -20063,11 +27315,13 @@ int main(int argc, char** argv) {
                       << "  vela -e \"code\"             run code from the command line\n"
                       << "  vela -                     run a program read from stdin\n"
                       << "  vela fmt <file.vel> [--check]  format in place (idempotent)\n"
-                      << "  vela pkg init|add|search|list|update|remove  packages (vela.toml + vela.lock)\n"
+                      << "  vela pkg init|add|search|list|update|remove|publish|audit  packages (vela.toml + vela.lock)\n"
                       << "  vela build app.vel --name MyApp [--icon icon.png]  standalone app\n"
                       << "  vela lsp                   language server for editors (stdio)\n"
                       << "  vela debug <file.vel> --break N  debugger (step/next/locals/stack)\n"
                       << "  --profile                  print per-function calls/seconds after running\n"
+                      << "  --vm / --no-vm             bytecode VM on (default) / off (tree-walk only; VELA_VM=0 too)\n"
+                      << "  --vm-stats                 print VM compile/fallback counts after running\n"
                       << "  --tokens             dump lexer tokens and exit\n"
                       << "  --version            print version and exit\n"
                       << "  --help               show this help\n";

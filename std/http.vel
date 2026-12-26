@@ -7,7 +7,9 @@
 //     print(r.status, r.body);
 //     r2 := Http.post_json(url, %{name: "Ada"});
 //
-// Returns %{status, headers, body}; an HTTP error status (404, 500)
+// Returns %{status, headers, body, body_bytes}: body is the response
+// as text, body_bytes is the same response as raw bytes (for binary
+// downloads). An HTTP error status (404, 500)
 // is a normal result, not a throw. Transport failure throws naming
 // the URL.
 //
@@ -19,7 +21,8 @@
 
 _http_req := http_request;
 
-// request(method, url, opts := %{}) — opts: body, headers, timeout_ms
+// request(method, url, opts := %{}) — opts: body (str or bytes),
+// headers, timeout_ms
 request(method, url, opts := %{}) ==> {
     when type(method) != "str" or type(url) != "str" {
         throw "http.request: method and url must be strings";
@@ -34,6 +37,9 @@ request(method, url, opts := %{}) ==> {
     }
     when has(opts, "headers") and not (opts.headers is map) {
         throw "http.request: headers must be a map of name -> text";
+    }
+    when has(opts, "body") and type(opts.body) != "str" and type(opts.body) != "bytes" {
+        throw "http.request: body must be a string or bytes, got " + type(opts.body);
     }
     when has(opts, "timeout_ms") and (type(opts.timeout_ms) != "num" or opts.timeout_ms != floor(opts.timeout_ms) or opts.timeout_ms < 1 or opts.timeout_ms > 3600000) {
         throw "http.request: timeout_ms must be a whole number from 1 to 3600000, got " + str(opts.timeout_ms);

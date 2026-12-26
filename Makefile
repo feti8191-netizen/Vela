@@ -23,7 +23,10 @@ test: $(TARGET)
 	./vela audit-tests/scenarios_keep.vel
 	./vela audit-tests/scenarios_round3.vel
 	./vela audit-tests/scenarios_round4.vel
+	./vela audit-tests/scenarios_bytes_ffi.vel
+	./vela audit-tests/scenarios_net.vel
 	sh audit-tests/tools_test.sh
+	sh audit-tests/vm_test.sh
 	./vela fmt --check std/*.vel examples/*.vel projects/*/*.vel
 
 asan: vela.cpp
