@@ -56,7 +56,8 @@ enum VmOp {
     VM_TREE_STMT_LOCAL, VM_CMP_JUMP_FALSE,
     VM_ASSIGN_OP_LOCAL_VAR, VM_ASSIGN_OP_LOCAL_CONST,
     VM_ASSIGN_OP_GLOBAL_VAR, VM_ASSIGN_OP_GLOBAL_CONST,
-    VM_ASSIGN_OP_LOCAL_GLOBAL, VM_ASSIGN_OP_GLOBAL_LOCAL
+    VM_ASSIGN_OP_LOCAL_GLOBAL, VM_ASSIGN_OP_GLOBAL_LOCAL,
+    VM_BINARY_LOCAL_CONST, VM_CMP_LOCAL_CONST_JUMP_FALSE
 };
 
 struct VmInstr {
@@ -738,6 +739,15 @@ int VmCompiler::compileCondJumpFalse(Expr* e, int line) {
     if (auto x = dynamic_cast<BinaryExpr*>(e)) {
         if (x->opCode == OP_LT || x->opCode == OP_LE || x->opCode == OP_GT ||
             x->opCode == OP_GE || x->opCode == OP_EQ || x->opCode == OP_NE) {
+            if (auto ve = dynamic_cast<VarExpr*>(x->left.get()))
+                if (auto lit = dynamic_cast<LiteralExpr*>(x->right.get())) {
+                    Res r = resolve(ve->name);
+                    if (!failed && r.kind == 0 && !r.dynamic &&
+                        r.idx < chunk->numParams)
+                        return emit(VM_CMP_LOCAL_CONST_JUMP_FALSE, r.idx, 0,
+                                    x->opCode | (addConst(lit->value) << 8),
+                                    line);
+                }
             if (!compileExpr(x->left.get())) return -1;
             if (!compileExpr(x->right.get())) return -1;
             return emit(VM_CMP_JUMP_FALSE, x->opCode, 0, addName(x->op), line);
@@ -747,7 +757,9 @@ int VmCompiler::compileCondJumpFalse(Expr* e, int line) {
     return emit(VM_JUMP_IF_FALSE, 0, 0, 0, line);
 }
 void VmCompiler::patchCondJump(int at, int target) {
-    if (chunk->code[at].op == VM_CMP_JUMP_FALSE) chunk->code[at].b = target;
+    if (chunk->code[at].op == VM_CMP_JUMP_FALSE ||
+        chunk->code[at].op == VM_CMP_LOCAL_CONST_JUMP_FALSE)
+        chunk->code[at].b = target;
     else chunk->code[at].a = target;
 }
 
@@ -895,6 +907,17 @@ bool VmCompiler::compileExpr(Expr* e, bool tail, bool noResult) {
             patchJump(jnn, here());
             return true;
         }
+        if (x->opCode != OP_OTHER)
+            if (auto ve = dynamic_cast<VarExpr*>(x->left.get()))
+                if (auto lit = dynamic_cast<LiteralExpr*>(x->right.get())) {
+                    Res r = resolve(ve->name);
+                    if (!failed && r.kind == 0 && !r.dynamic &&
+                        r.idx < chunk->numParams) {
+                        emit(VM_BINARY_LOCAL_CONST, r.idx,
+                             addConst(lit->value), x->opCode, x->line);
+                        return true;
+                    }
+                }
         if (!compileExpr(x->left.get())) return false;
         if (!compileExpr(x->right.get())) return false;
         emit(VM_BINARY, x->opCode, addName(x->op), 0, x->line);
@@ -2230,6 +2253,60 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                     vmAppendGlobal(I, fr, in.a, rhs, in.line);
                     break;
                 }
+                case VM_BINARY_LOCAL_CONST: {
+                    const Value& b = chunk->consts[in.b];
+                    Value a = fr.loadLocal(in.a);
+                    if (a.kind == Value::Kind::Num &&
+                        b.kind == Value::Kind::Num) {
+                        double x = a.n, y = b.n;
+                        switch (in.c) {
+                            case OP_ADD: fr.stack.push_back(Value::Num(x + y)); break;
+                            case OP_SUB: fr.stack.push_back(Value::Num(x - y)); break;
+                            case OP_MUL: fr.stack.push_back(Value::Num(x * y)); break;
+                            case OP_DIV:
+                                if (y == 0.0) throw RuntimeError(in.line, "division by zero");
+                                fr.stack.push_back(Value::Num(x / y)); break;
+                            case OP_MOD:
+                                if (y == 0.0) throw RuntimeError(in.line, "modulo by zero");
+                                fr.stack.push_back(Value::Num(std::fmod(x, y))); break;
+                            case OP_LT: fr.stack.push_back(Value::Bool(x < y)); break;
+                            case OP_LE: fr.stack.push_back(Value::Bool(x <= y)); break;
+                            case OP_GT: fr.stack.push_back(Value::Bool(x > y)); break;
+                            case OP_GE: fr.stack.push_back(Value::Bool(x >= y)); break;
+                            case OP_EQ: fr.stack.push_back(Value::Bool(x == y)); break;
+                            case OP_NE: fr.stack.push_back(Value::Bool(x != y)); break;
+                            default:
+                                fr.stack.push_back(vmApplyBinary(
+                                    I, in.c, vmBopString(in.c), a, b, in.line));
+                                break;
+                        }
+                    } else {
+                        fr.stack.push_back(vmApplyBinary(
+                            I, in.c, vmBopString(in.c), a, b, in.line));
+                    }
+                    break;
+                }
+                case VM_CMP_LOCAL_CONST_JUMP_FALSE: {
+                    const Value& b = chunk->consts[in.c >> 8];
+                    Value a = fr.loadLocal(in.a);
+                    bool r;
+                    if (a.kind == Value::Kind::Num &&
+                        b.kind == Value::Kind::Num) {
+                        switch (in.c & 255) {
+                            case OP_LT: r = a.n < b.n; break;
+                            case OP_LE: r = a.n <= b.n; break;
+                            case OP_GT: r = a.n > b.n; break;
+                            case OP_GE: r = a.n >= b.n; break;
+                            case OP_EQ: r = a.n == b.n; break;
+                            default: r = a.n != b.n; break;
+                        }
+                    } else {
+                        r = truthy(vmApplyBinary(I, in.c & 255,
+                            vmBopString(in.c & 255), a, b, in.line));
+                    }
+                    if (!r) ip = (size_t)in.b;
+                    break;
+                }
                 case VM_BINARY: {
                     Value b = std::move(fr.stack.back());
                     fr.stack.pop_back();
@@ -2796,7 +2873,7 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
 }
 
 // ---- Entry points ---------------------------------------------------------
-static bool vmCompileFunction(Interpreter& I, const std::shared_ptr<Function>& fn) {
+bool vmCompileFunction(Interpreter& I, const std::shared_ptr<Function>& fn) {
     if (fn->vmState != 0) return fn->vmState == 1;
     VmCompiler c(I);
     bool ok = fn->body && c.compileFunctionBody(fn->params, fn->body);
@@ -2816,7 +2893,7 @@ static bool vmCompileFunction(Interpreter& I, const std::shared_ptr<Function>& f
     return false;
 }
 
-static Value vmRunBody(Interpreter& I, const std::shared_ptr<Function>& fn,
+Value vmRunBody(Interpreter& I, const std::shared_ptr<Function>& fn,
                        const std::vector<Value>& paramValues) {
     auto chunk = std::static_pointer_cast<VmChunk>(fn->vmChunk);
     return vmRunChunk(I, chunk, fn->closure, paramValues, fn->vmUpvalues);
@@ -2827,7 +2904,7 @@ static Value vmRunBody(Interpreter& I, const std::shared_ptr<Function>& fn,
 // tree-walk call sets up that is observable — depth limit, call
 // stack, funcDepth, profile, error stack, tail-call stash — is
 // reproduced here.
-static Value vmCallFast(Interpreter& I, const std::shared_ptr<Function>& fn,
+Value vmCallFast(Interpreter& I, const std::shared_ptr<Function>& fn,
                         std::vector<Value>& args, int line) {
     DepthGuard guard(I.depth);
     if (I.depth > I.maxDepth)
@@ -2988,7 +3065,7 @@ static Value vmCallDirect(Interpreter& I, Value& callee,
     }
 }
 
-static bool vmRunTopLevel(Interpreter& I, const std::vector<StmtPtr>& program) {
+bool vmRunTopLevel(Interpreter& I, const std::vector<StmtPtr>& program) {
     VmCompiler c(I);
     c.isTop = true;
     c.chunk->isTop = true;

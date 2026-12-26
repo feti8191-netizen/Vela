@@ -42,7 +42,7 @@ struct LiteralExpr : Expr {
 enum OpCode { OP_OTHER=0, OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_POW,
               OP_LT, OP_LE, OP_GT, OP_GE, OP_EQ, OP_NE, OP_AND, OP_OR,
               OP_COALESCE, OP_AT, OP_IN };
-static int opCodeOf(const std::string& op) {
+inline int opCodeOf(const std::string& op) {
     if (op.size() == 1) {
         switch (op[0]) {
             case '+': return OP_ADD; case '-': return OP_SUB;
@@ -176,7 +176,7 @@ struct InterpPart {
 // Validates an interpolation format spec (defined with the formatter
 // below); the parser uses it to split ${expr:spec} and to reject a
 // bad spec at parse time with a helpful message.
-static bool validFormatSpec(const std::string& spec, std::string& err);
+bool validFormatSpec(const std::string& spec, std::string& err);
 
 struct StringInterpExpr : Expr {
     std::vector<InterpPart> parts;
@@ -667,23 +667,23 @@ struct GcEntry {
     std::weak_ptr<void> weak;
     GcKind kind;
 };
-static std::vector<GcEntry>& gcRegistry() {
+inline std::vector<GcEntry>& gcRegistry() {
     static std::vector<GcEntry> reg;
     return reg;
 }
-static long long gcAllocTotal = 0;
-static long long gcNextCollectAt = 8192;
-static long long gcCollections = 0;
-static long long gcCollectedTotal = 0;
-static bool gcRunning = false;
+inline long long gcAllocTotal = 0;
+inline long long gcNextCollectAt = 8192;
+inline long long gcCollections = 0;
+inline long long gcCollectedTotal = 0;
+inline bool gcRunning = false;
 
-static long long gcCollect(); // defined below, after gcMake
+inline long long gcCollect(); // defined below, after gcMake
 
 // Iteratively dismantle deep containers: shared_ptr destruction of a
 // 150k-deep nested list recursed and segfaulted on drop. Children are
 // moved to a worklist and released one level at a time; shared/cyclic
 // children (use_count > 1) are left for the cycle collector.
-static void dismantleValue(Value v, std::vector<Value>& work) {
+inline void dismantleValue(Value v, std::vector<Value>& work) {
     if (v.kind == Value::Kind::Arr && v.arr && v.arr.use_count() == 1) {
         for (auto& e : *v.arr) work.push_back(std::move(e));
         v.arr->clear();
@@ -693,7 +693,7 @@ static void dismantleValue(Value v, std::vector<Value>& work) {
     }
 }
 template <typename T>
-static void gcDeleter(T* raw) {
+inline void gcDeleter(T* raw) {
     std::vector<Value> work;
     if constexpr (std::is_same<T, std::vector<Value>>::value) {
         for (auto& e : *raw) work.push_back(std::move(e));
@@ -710,7 +710,7 @@ static void gcDeleter(T* raw) {
     }
 }
 template <typename T, typename... Args>
-static std::shared_ptr<T> gcMake(GcKind kind, Args&&... args) {
+inline std::shared_ptr<T> gcMake(GcKind kind, Args&&... args) {
     // Env/Function need no dismantling deleter (only containers do),
     // so make_shared gives one allocation instead of two.
     std::shared_ptr<T> p;
@@ -728,7 +728,7 @@ static std::shared_ptr<T> gcMake(GcKind kind, Args&&... args) {
 // A closure capturing an env chain is what can create a reference
 // cycle (env -> function -> env). Register the chain at capture time;
 // envs nobody captures stay out of the registry entirely.
-static void gcRegisterEnvChain(const EnvPtr& env) {
+inline void gcRegisterEnvChain(const EnvPtr& env) {
     for (EnvPtr e = env; e && !e->gcRegistered; e = e->parent) {
         e->gcRegistered = true;
         gcRegistry().push_back({std::weak_ptr<void>(e), GcKind::Env});
@@ -743,7 +743,7 @@ static void gcRegisterEnvChain(const EnvPtr& env) {
 // references and mask a real external root — the collector then
 // cleared a live data-loader map whose batch/reset closures shared
 // one cell. seenHolders dedupes those edges across the whole scan.
-static void gcEdgesOf(const GcEntry& e, void* self,
+inline void gcEdgesOf(const GcEntry& e, void* self,
                       std::vector<void*>& out, std::vector<void*>& counted,
                       std::unordered_set<void*>& seenHolders) {
     auto pushValue = [&](const Value& v) {
@@ -797,7 +797,7 @@ static void gcEdgesOf(const GcEntry& e, void* self,
     }
 }
 
-static long long gcCollect() {
+inline long long gcCollect() {
     if (gcRunning) return 0;
     gcRunning = true;
     gcCollections++;

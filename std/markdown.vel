@@ -1,0 +1,1053 @@
+// std/markdown — Markdown to HTML, plain text, outline and links.
+//
+// Import:  import "std/markdown.vel" as Md;
+//     html := Md.to_html("# Hello\n\nSome **bold** text.");
+//     print(Md.headings(doc));   // [%{level: 1, text: "Hello", slug: "hello"}]
+//     print(Md.links(doc));      // [%{text: ..., url: ..., image: false}]
+//
+// Supported, deliberately as a safe subset (not all of CommonMark):
+// ATX and setext headings (with deduplicated slug ids), paragraphs,
+// **bold**, *italic*, ***both***, ~~strike~~, `code spans`, fenced
+// code blocks with a language, links and images with optional
+// titles, <https://...> autolinks, blockquotes (nested), bullet /
+// ordered / task lists (nested by two-space indent), tables with
+// column alignment, horizontal rules, backslash escapes and hard
+// line breaks (two trailing spaces or a trailing backslash).
+//
+// Safety choices, on purpose: raw HTML in the source is escaped,
+// never passed through, and link/image addresses with javascript:,
+// data:, vbscript: or file: schemes render as their text only —
+// so to_html output can be put on a page without trusting the
+// author. Not supported: reference links, footnotes, loose-list
+// paragraphs, HTML blocks, link titles in parentheses. Those read
+// as ordinary text instead of guessing.
+//
+// parse(text) returns block maps: %{kind: "heading", level, text,
+// slug}, %{kind: "paragraph", text}, %{kind: "code", language,
+// text}, %{kind: "quote", text, blocks}, %{kind: "list", ordered,
+// start, items: [%{text, level, checked}]}, %{kind: "table",
+// headers, aligns, rows}, %{kind: "rule"}. to_html / to_text take
+// either Markdown text or blocks from parse. Bad input throws
+// naming the function; nothing here mutates its input.
+
+_md_check_text(name, value) ==> {
+    when type(value) != "str" {
+        throw "markdown." + name + ": text must be a string, got " +
+              type(value) + " — convert it first, e.g. markdown." +
+              name + "(str(value))";
+    }
+    -> value;
+};
+
+// escape_html(text) -> text with & < > " ' made safe for HTML.
+escape_html(text) ==> {
+    _md_check_text("escape_html", text);
+    _out <- replace(text, "&", "&amp;");
+    _out <- replace(_out, "<", "&lt;");
+    _out <- replace(_out, ">", "&gt;");
+    _out <- replace(_out, "\"", "&quot;");
+    _out <- replace(_out, "'", "&#39;");
+    -> _out;
+};
+
+_md_is_space(c) ==> c == " " or c == "\t" or c == "\n" or c == "\r";
+
+_md_is_alnum(c) ==> {
+    when (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or
+         (c >= "0" and c <= "9") {
+        -> true;
+    }
+    // Letters beyond ASCII stay letters for slug/word purposes;
+    // common punctuation beyond ASCII does not.
+    -> ord(c) > 127 and not contains(
+        ["—", "–", "…", "«", "»", "“", "”", "‘", "’", "·", "•"], c);
+};
+
+_md_is_punct(c) ==>
+    contains("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", c);
+
+// slug(text) -> heading anchor: "Hello, World!" is "hello-world".
+// Inline markup is stripped first; an all-punctuation heading
+// slugs to "section" so the id is never empty.
+slug(text) ==> {
+    _md_check_text("slug", text);
+    _plain := lower(_md_inline(text, false));
+    _out <- "";
+    _pending_dash <- false;
+    repeat _c in chars(_plain) {
+        when _md_is_alnum(_c) {
+            when _pending_dash and _out != "" { _out <- _out + "-"; }
+            _pending_dash <- false;
+            _out <- _out + _c;
+        } else when _c == " " or _c == "-" or _c == "_" or
+                    _c == "\t" or _c == "\n" {
+            _pending_dash <- true;
+        }
+    }
+    when _out == "" { -> "section"; }
+    -> _out;
+};
+
+_md_safe_url(url) ==> {
+    _u := trim(url);
+    when _u == "" { -> false; }
+    repeat _c in chars(_u) {
+        when _md_is_space(_c) or ord(_c) < 32 { -> false; }
+    }
+    _lower := lower(_u);
+    repeat _scheme in ["javascript:", "data:", "vbscript:", "file:"] {
+        when starts_with(_lower, _scheme) { -> false; }
+    }
+    -> true;
+};
+
+// Parse [text](url "title") starting at s[start] == "[".
+// Returns %{end, text, url, title} (end just past ")") or nil.
+_md_parse_link(s, start) ==> {
+    _depth <- 0;
+    _close <- -1;
+    _j <- start;
+    until _j >= len(s) or _close >= 0 {
+        _c := s[_j];
+        when _c == "\\" and _j + 1 < len(s) {
+            _j <- _j + 2;
+        } else when _c == "`" {
+            _next <- index_of(substr(s, _j + 1, len(s) - _j - 1), "`");
+            when _next < 0 { _j <- len(s); }
+            else { _j <- _j + 2 + _next; }
+        } else when _c == "[" {
+            _depth <- _depth + 1;
+            _j <- _j + 1;
+        } else when _c == "]" {
+            _depth <- _depth - 1;
+            when _depth == 0 { _close <- _j; }
+            _j <- _j + 1;
+        } else {
+            _j <- _j + 1;
+        }
+    }
+    when _close < 0 or _close + 1 >= len(s) or s[_close + 1] != "(" {
+        -> nil;
+    }
+    _text <- substr(s, start + 1, _close - start - 1);
+    _k <- _close + 2;
+    until _k >= len(s) or not _md_is_space(s[_k]) { _k <- _k + 1; }
+    _url <- "";
+    when _k < len(s) and s[_k] == "<" {
+        _gt := index_of(substr(s, _k + 1, len(s) - _k - 1), ">");
+        when _gt < 0 { -> nil; }
+        _url <- substr(s, _k + 1, _gt);
+        _k <- _k + 2 + _gt;
+    } else {
+        _paren <- 0;
+        _url_start := _k;
+        _done <- false;
+        until _k >= len(s) or _done {
+            _c2 := s[_k];
+            when _c2 == "(" {
+                _paren <- _paren + 1;
+                _k <- _k + 1;
+            } else when _c2 == ")" and _paren == 0 {
+                _done <- true;
+            } else when _c2 == ")" {
+                _paren <- _paren - 1;
+                _k <- _k + 1;
+            } else when _md_is_space(_c2) {
+                _done <- true;
+            } else {
+                _k <- _k + 1;
+            }
+        }
+        _url <- substr(s, _url_start, _k - _url_start);
+    }
+    until _k >= len(s) or not _md_is_space(s[_k]) { _k <- _k + 1; }
+    _title <- "";
+    when _k < len(s) and (s[_k] == "\"" or s[_k] == "'") {
+        _quote := s[_k];
+        _endq := index_of(substr(s, _k + 1, len(s) - _k - 1), _quote);
+        when _endq < 0 { -> nil; }
+        _title <- substr(s, _k + 1, _endq);
+        _k <- _k + 2 + _endq;
+        until _k >= len(s) or not _md_is_space(s[_k]) { _k <- _k + 1; }
+    }
+    when _k >= len(s) or s[_k] != ")" { -> nil; }
+    -> %{end: _k + 1, text: _text, url: _url, title: _title};
+};
+
+// Find a closing emphasis delimiter at or after start, or -1.
+// The content must be non-empty and not end in a space; a single
+// "*" close must not be half of "**", and "_" must not close
+// inside a word (snake_case stays literal).
+_md_find_delim(s, start, delim) ==> {
+    _at <- start;
+    loop {
+        _found <- index_of(substr(s, _at, len(s) - _at), delim);
+        when _found < 0 { -> -1; }
+        _pos := _at + _found;
+        _content <- substr(s, start, _pos - start);
+        _after := _pos + len(delim);
+        _ok <- _content != "" and
+               not _md_is_space(_content[len(_content) - 1]);
+        when delim == "*" and _after < len(s) and s[_after] == "*" {
+            _ok <- false;
+        }
+        when delim == "*" and _pos > start and s[_pos - 1] == "*" {
+            _ok <- false;
+        }
+        when (delim == "_" or delim == "__" or delim == "___") and
+             _after < len(s) and _md_is_alnum(s[_after]) {
+            _ok <- false;
+        }
+        when _ok { -> _pos; }
+        _at <- _pos + 1;
+        when _at >= len(s) { -> -1; }
+    }
+};
+
+// Inline rendering: html true gives HTML, false gives plain text.
+_md_inline(s, html) ==> {
+    _out <- "";
+    _i <- 0;
+    until _i >= len(s) {
+        _c := s[_i];
+        _rest := substr(s, _i, len(s) - _i);
+        when _c == "\\" and _i + 1 < len(s) and
+             _md_is_punct(s[_i + 1]) {
+            _lit := s[_i + 1];
+            _out <- _out + (html ? escape_html(_lit) : _lit);
+            _i <- _i + 2;
+        } else when _c == "`" {
+            _run <- 0;
+            until _i + _run >= len(s) or s[_i + _run] != "`" {
+                _run <- _run + 1;
+            }
+            _j <- _i + _run;
+            _found <- -1;
+            until _j >= len(s) or _found >= 0 {
+                when s[_j] == "`" {
+                    _m <- 0;
+                    until _j + _m >= len(s) or s[_j + _m] != "`" {
+                        _m <- _m + 1;
+                    }
+                    when _m == _run { _found <- _j; }
+                    _j <- _j + _m;
+                } else {
+                    _j <- _j + 1;
+                }
+            }
+            when _found < 0 {
+                _ticks := substr(s, _i, _run);
+                _out <- _out + _ticks;
+                _i <- _i + _run;
+            } else {
+                _code <- substr(s, _i + _run, _found - _i - _run);
+                _code <- replace(_code, "\n", " ");
+                when len(_code) > 2 and starts_with(_code, " ") and
+                     ends_with(_code, " ") and trim(_code) != "" {
+                    _code <- substr(_code, 1, len(_code) - 2);
+                }
+                _out <- _out + (html
+                    ? "<code>" + escape_html(_code) + "</code>"
+                    : _code);
+                _i <- _found + _run;
+            }
+        } else when _c == "!" and _i + 1 < len(s) and s[_i + 1] == "[" and
+                    _md_parse_link(s, _i + 1) != nil {
+            _link := _md_parse_link(s, _i + 1);
+            _alt := _md_inline(_link.text, false);
+            when html and _md_safe_url(_link.url) {
+                _out <- _out + "<img src=\"" +
+                        escape_html(trim(_link.url)) +
+                        "\" alt=\"" + escape_html(_alt) + "\"";
+                when _link.title != "" {
+                    _out <- _out + " title=\"" +
+                            escape_html(_link.title) + "\"";
+                }
+                _out <- _out + ">";
+            } else {
+                _out <- _out + (html ? escape_html(_alt) : _alt);
+            }
+            _i <- _link.end;
+        } else when _c == "[" and _md_parse_link(s, _i) != nil {
+            _link2 := _md_parse_link(s, _i);
+            _inner <- _md_inline(_link2.text, html);
+            when html and _md_safe_url(_link2.url) {
+                _out <- _out + "<a href=\"" +
+                        escape_html(trim(_link2.url)) + "\"";
+                when _link2.title != "" {
+                    _out <- _out + " title=\"" +
+                            escape_html(_link2.title) + "\"";
+                }
+                _out <- _out + ">" + _inner + "</a>";
+            } else {
+                _out <- _out + _inner;
+            }
+            _i <- _link2.end;
+        } else when _c == "<" and contains(_rest, ">") and
+                    _md_autolink(substr(_rest, 1,
+                        index_of(_rest, ">") - 1)) != nil {
+            _gt := index_of(_rest, ">");
+            _addr := substr(_rest, 1, _gt - 1);
+            _href := _md_autolink(_addr);
+            when html {
+                _out <- _out + "<a href=\"" + escape_html(_href) +
+                        "\">" + escape_html(_addr) + "</a>";
+            } else {
+                _out <- _out + _addr;
+            }
+            _i <- _i + _gt + 1;
+        } else when starts_with(_rest, "***") or
+                    starts_with(_rest, "___") {
+            _delim := substr(_rest, 0, 3);
+            _close <- _md_find_delim(s, _i + 3, _delim);
+            when _close < 0 or
+                 (_delim == "___" and _i > 0 and _md_is_alnum(s[_i - 1])) {
+                _out <- _out + _delim;
+                _i <- _i + 3;
+            } else {
+                _inner2 := _md_inline(
+                    substr(s, _i + 3, _close - _i - 3), html);
+                _out <- _out + (html
+                    ? "<strong><em>" + _inner2 + "</em></strong>"
+                    : _inner2);
+                _i <- _close + 3;
+            }
+        } else when starts_with(_rest, "**") or
+                    starts_with(_rest, "__") or
+                    starts_with(_rest, "~~") {
+            _delim2 := substr(_rest, 0, 2);
+            _close2 := _md_find_delim(s, _i + 2, _delim2);
+            when _close2 < 0 or
+                 (_delim2 == "__" and _i > 0 and _md_is_alnum(s[_i - 1])) {
+                _out <- _out + _delim2;
+                _i <- _i + 2;
+            } else {
+                _inner3 := _md_inline(
+                    substr(s, _i + 2, _close2 - _i - 2), html);
+                _tag := _delim2 == "~~" ? "del" : "strong";
+                _out <- _out + (html
+                    ? "<" + _tag + ">" + _inner3 + "</" + _tag + ">"
+                    : _inner3);
+                _i <- _close2 + 2;
+            }
+        } else when (_c == "*" or _c == "_") and _i + 1 < len(s) and
+                    not _md_is_space(s[_i + 1]) and
+                    not (_c == "_" and _i > 0 and _md_is_alnum(s[_i - 1])) {
+            _close3 := _md_find_delim(s, _i + 1, _c);
+            when _close3 < 0 {
+                _out <- _out + _c;
+                _i <- _i + 1;
+            } else {
+                _inner4 := _md_inline(
+                    substr(s, _i + 1, _close3 - _i - 1), html);
+                _out <- _out + (html
+                    ? "<em>" + _inner4 + "</em>" : _inner4);
+                _i <- _close3 + 1;
+            }
+        } else when _c == "\n" {
+            _out <- _out + (html ? "<br>" : "\n");
+            _i <- _i + 1;
+        } else {
+            _out <- _out + (html ? escape_html(_c) : _c);
+            _i <- _i + 1;
+        }
+    }
+    -> _out;
+};
+
+// An autolink address -> its href, or nil when <...> is not one.
+_md_autolink(addr) ==> {
+    when addr == "" or contains(addr, " ") or contains(addr, "<") {
+        -> nil;
+    }
+    when contains(addr, "://") or starts_with(lower(addr), "mailto:") {
+        when _md_safe_url(addr) { -> addr; }
+        -> nil;
+    }
+    when contains(addr, "@") and contains(addr, ".") {
+        -> "mailto:" + addr;
+    }
+    -> nil;
+};
+
+// inline_html(text) -> the inline markup of one line/paragraph
+// rendered as HTML (no wrapping <p>).
+inline_html(text) ==> {
+    _md_check_text("inline_html", text);
+    -> _md_inline(text, true);
+};
+
+// --- block parsing ---------------------------------------------------
+
+_md_indent(line) ==> {
+    _n <- 0;
+    until _n >= len(line) or line[_n] != " " { _n <- _n + 1; }
+    -> _n;
+};
+
+_md_heading(line) ==> {
+    _indent <- _md_indent(line);
+    when _indent > 3 { -> nil; }
+    _rest := substr(line, _indent, len(line) - _indent);
+    _level <- 0;
+    until _level >= len(_rest) or _rest[_level] != "#" {
+        _level <- _level + 1;
+    }
+    when _level < 1 or _level > 6 { -> nil; }
+    when _level < len(_rest) and not _md_is_space(_rest[_level]) {
+        -> nil;
+    }
+    _text <- trim(substr(_rest, _level, len(_rest) - _level));
+    // A closing run of #s after a space is decoration, not text.
+    _tail <- len(_text);
+    until _tail <= 0 or _text[_tail - 1] != "#" { _tail <- _tail - 1; }
+    when _tail < len(_text) and _tail > 0 and
+         _md_is_space(_text[_tail - 1]) {
+        _text <- trim(substr(_text, 0, _tail));
+    }
+    -> %{level: _level, text: _text};
+};
+
+_md_fence(line) ==> {
+    _indent <- _md_indent(line);
+    when _indent > 3 { -> nil; }
+    _rest := substr(line, _indent, len(line) - _indent);
+    when len(_rest) < 3 or (_rest[0] != "`" and _rest[0] != "~") {
+        -> nil;
+    }
+    _marker <- _rest[0];
+    _run <- 0;
+    until _run >= len(_rest) or _rest[_run] != _marker {
+        _run <- _run + 1;
+    }
+    when _run < 3 { -> nil; }
+    _info := trim(substr(_rest, _run, len(_rest) - _run));
+    when _marker == "`" and contains(_info, "`") { -> nil; }
+    _language <- "";
+    when _info != "" { _language <- split(_info, " ")[0]; }
+    -> %{marker: _marker, run: _run, language: _language};
+};
+
+_md_is_rule(line) ==> {
+    when _md_indent(line) > 3 { -> false; }
+    _marker <- "";
+    _count <- 0;
+    repeat _c in chars(trim(line)) {
+        when _c == " " {
+            // spaces may separate the markers: - - -
+        } else when _c == "-" or _c == "*" or _c == "_" {
+            when _marker == "" { _marker <- _c; }
+            when _c != _marker { -> false; }
+            _count <- _count + 1;
+        } else {
+            -> false;
+        }
+    }
+    -> _count >= 3;
+};
+
+_md_quote_inner(line) ==> {
+    _indent <- _md_indent(line);
+    when _indent > 3 { -> nil; }
+    _rest := substr(line, _indent, len(line) - _indent);
+    when not starts_with(_rest, ">") { -> nil; }
+    _inner <- substr(_rest, 1, len(_rest) - 1);
+    when starts_with(_inner, " ") {
+        _inner <- substr(_inner, 1, len(_inner) - 1);
+    }
+    -> _inner;
+};
+
+_md_list_item(line) ==> {
+    _indent <- _md_indent(line);
+    _rest := substr(line, _indent, len(line) - _indent);
+    _ordered <- false;
+    _number <- 1;
+    _text <- nil;
+    when len(_rest) >= 2 and
+         (_rest[0] == "-" or _rest[0] == "*" or _rest[0] == "+") and
+         _md_is_space(_rest[1]) {
+        _text <- trim(substr(_rest, 1, len(_rest) - 1));
+    } else {
+        _digits <- 0;
+        until _digits >= len(_rest) or _rest[_digits] < "0" or
+              _rest[_digits] > "9" {
+            _digits <- _digits + 1;
+        }
+        when _digits >= 1 and _digits <= 9 and
+             _digits + 1 < len(_rest) and
+             (_rest[_digits] == "." or _rest[_digits] == ")") and
+             _md_is_space(_rest[_digits + 1]) {
+            _ordered <- true;
+            _number <- num(substr(_rest, 0, _digits));
+            _text <- trim(substr(_rest, _digits + 1,
+                                 len(_rest) - _digits - 1));
+        }
+    }
+    when _text == nil { -> nil; }
+    _checked <- nil;
+    when starts_with(_text, "[ ] ") or _text == "[ ]" {
+        _checked <- false;
+        _text <- trim(substr(_text, 3, len(_text) - 3));
+    } else when starts_with(lower(_text), "[x] ") or
+                lower(_text) == "[x]" {
+        _checked <- true;
+        _text <- trim(substr(_text, 3, len(_text) - 3));
+    }
+    _level <- floor(_indent / 2);
+    when _level > 10 { _level <- 10; }
+    -> %{ordered: _ordered, number: _number,
+         item: %{text: _text, level: _level, checked: _checked}};
+};
+
+_md_split_row(line) ==> {
+    _row <- trim(line);
+    _row <- replace(_row, "\\|", chr(1));
+    when starts_with(_row, "|") {
+        _row <- substr(_row, 1, len(_row) - 1);
+    }
+    when ends_with(_row, "|") and len(_row) > 0 {
+        _row <- substr(_row, 0, len(_row) - 1);
+    }
+    _cells <- [];
+    repeat _cell in split(_row, "|") {
+        push(_cells, trim(replace(_cell, chr(1), "|")));
+    }
+    -> _cells;
+};
+
+// Table at lines[i] (header) + lines[i+1] (separator), or nil.
+_md_table_head(lines, i) ==> {
+    when i + 1 >= len(lines) or not contains(lines[i], "|") {
+        -> nil;
+    }
+    _headers := _md_split_row(lines[i]);
+    _seps := _md_split_row(lines[i + 1]);
+    when len(_seps) != len(_headers) { -> nil; }
+    _aligns <- [];
+    repeat _sep in _seps {
+        _cell <- trim(_sep);
+        _left := starts_with(_cell, ":");
+        _right := ends_with(_cell, ":") and len(_cell) > 1;
+        _dashes <- _cell;
+        when _left { _dashes <- substr(_dashes, 1, len(_dashes) - 1); }
+        when _right and len(_dashes) > 0 {
+            _dashes <- substr(_dashes, 0, len(_dashes) - 1);
+        }
+        when _dashes == "" { -> nil; }
+        repeat _c in chars(_dashes) {
+            when _c != "-" { -> nil; }
+        }
+        push(_aligns, _left and _right ? "center"
+                      : _right ? "right" : _left ? "left" : "");
+    }
+    -> %{headers: _headers, aligns: _aligns};
+};
+
+_md_setext_level(line) ==> {
+    _t := trim(line);
+    when _t == "" or _md_indent(line) > 3 { -> 0; }
+    _all_eq <- true;
+    _all_dash <- true;
+    repeat _c in chars(_t) {
+        when _c != "=" { _all_eq <- false; }
+        when _c != "-" { _all_dash <- false; }
+    }
+    when _all_eq { -> 1; }
+    when _all_dash { -> 2; }
+    -> 0;
+};
+
+_md_unique_slug(counts, text) ==> {
+    _base := slug(text);
+    _seen <- has(counts, _base) ? counts[_base] : 0;
+    counts[_base] <- _seen + 1;
+    when _seen == 0 { -> _base; }
+    -> _base + "-" + str(_seen + 1);
+};
+
+_md_parse(text, slug_counts) ==> {
+    _normalized <- replace(replace(text, "\r\n", "\n"), "\r", "\n");
+    _lines <- [];
+    repeat _raw in split(_normalized, "\n") {
+        push(_lines, _raw);
+    }
+    _blocks <- [];
+    _i <- 0;
+    until _i >= len(_lines) {
+        _line := replace(_lines[_i], "\t", "    ");
+        when trim(_line) == "" {
+            _i <- _i + 1;
+        } else when _md_fence(_line) != nil {
+            _fence := _md_fence(_line);
+            _code_lines <- [];
+            _i <- _i + 1;
+            _closed <- false;
+            until _i >= len(_lines) or _closed {
+                _candidate := replace(_lines[_i], "\t", "    ");
+                _closing := _md_fence(_candidate);
+                when _closing != nil and
+                     _closing.marker == _fence.marker and
+                     _closing.run >= _fence.run and
+                     _closing.language == "" {
+                    _closed <- true;
+                    _i <- _i + 1;
+                } else {
+                    push(_code_lines, _lines[_i]);
+                    _i <- _i + 1;
+                }
+            }
+            _code_text <- join(_code_lines, "\n");
+            when len(_code_lines) > 0 { _code_text <- _code_text + "\n"; }
+            push(_blocks, %{kind: "code",
+                            language: _fence.language,
+                            text: _code_text});
+        } else when _md_heading(_line) != nil {
+            _heading := _md_heading(_line);
+            push(_blocks, %{kind: "heading", level: _heading.level,
+                            text: _heading.text,
+                            slug: _md_unique_slug(slug_counts,
+                                                  _heading.text)});
+            _i <- _i + 1;
+        } else when _md_is_rule(_line) {
+            push(_blocks, %{kind: "rule"});
+            _i <- _i + 1;
+        } else when _md_quote_inner(_line) != nil {
+            _inner_lines <- [];
+            until _i >= len(_lines) or
+                  _md_quote_inner(replace(_lines[_i], "\t", "    ")) == nil {
+                push(_inner_lines,
+                     _md_quote_inner(replace(_lines[_i], "\t", "    ")));
+                _i <- _i + 1;
+            }
+            _inner_text := join(_inner_lines, "\n");
+            push(_blocks, %{kind: "quote", text: _inner_text,
+                            blocks: _md_parse(_inner_text,
+                                              slug_counts)});
+        } else when _md_table_head(_lines, _i) != nil {
+            _head := _md_table_head(_lines, _i);
+            _rows <- [];
+            _i <- _i + 2;
+            until _i >= len(_lines) or trim(_lines[_i]) == "" or
+                  not contains(_lines[_i], "|") {
+                _cells <- _md_split_row(
+                    replace(_lines[_i], "\t", "    "));
+                until len(_cells) >= len(_head.headers) {
+                    push(_cells, "");
+                }
+                _row <- [];
+                repeat _col in (0 to len(_head.headers)) {
+                    push(_row, _cells[_col]);
+                }
+                push(_rows, _row);
+                _i <- _i + 1;
+            }
+            push(_blocks, %{kind: "table", headers: _head.headers,
+                            aligns: _head.aligns, rows: _rows});
+        } else when _md_list_item(_line) != nil {
+            _first := _md_list_item(_line);
+            _items <- [];
+            _ordered <- _first.ordered;
+            _start := _first.number;
+            _done <- false;
+            until _i >= len(_lines) or _done {
+                _current := replace(_lines[_i], "\t", "    ");
+                _entry := _md_list_item(_current);
+                when trim(_current) == "" {
+                    // A blank line ends the list unless the next
+                    // content line is another item of the same kind.
+                    _look <- _i + 1;
+                    until _look >= len(_lines) or
+                          trim(_lines[_look]) != "" {
+                        _look <- _look + 1;
+                    }
+                    _next <- _look < len(_lines)
+                        ? _md_list_item(replace(_lines[_look],
+                                                "\t", "    "))
+                        : nil;
+                    when _next != nil and _next.ordered == _ordered {
+                        _i <- _look;
+                    } else {
+                        _done <- true;
+                    }
+                } else when _entry != nil and
+                            _entry.ordered == _ordered and
+                            not _md_is_rule(_current) {
+                    push(_items, _entry.item);
+                    _i <- _i + 1;
+                } else when len(_items) > 0 and
+                            _md_indent(_current) >= 2 and
+                            _md_heading(_current) == nil and
+                            _md_fence(_current) == nil {
+                    _last := _items[len(_items) - 1];
+                    _last.text <- _last.text + " " + trim(_current);
+                    _i <- _i + 1;
+                } else {
+                    _done <- true;
+                }
+            }
+            push(_blocks, %{kind: "list", ordered: _ordered,
+                            start: _start, items: _items});
+        } else {
+            _para_lines <- [];
+            _setext <- 0;
+            _para_done <- false;
+            until _i >= len(_lines) or _para_done {
+                _current2 := replace(_lines[_i], "\t", "    ");
+                when trim(_current2) == "" {
+                    _para_done <- true;
+                } else when len(_para_lines) > 0 and
+                            _md_setext_level(_current2) > 0 {
+                    _setext <- _md_setext_level(_current2);
+                    _i <- _i + 1;
+                    _para_done <- true;
+                } else when len(_para_lines) > 0 and
+                            (_md_heading(_current2) != nil or
+                             _md_fence(_current2) != nil or
+                             _md_quote_inner(_current2) != nil or
+                             _md_is_rule(_current2) or
+                             _md_list_item(_current2) != nil or
+                             _md_table_head(_lines, _i) != nil) {
+                    _para_done <- true;
+                } else {
+                    push(_para_lines, _current2);
+                    _i <- _i + 1;
+                }
+            }
+            _joined <- "";
+            _prev_hard <- false;
+            repeat _idx in (0 to len(_para_lines)) {
+                _piece <- trim(_para_lines[_idx]);
+                _hard <- ends_with(_para_lines[_idx], "  ") or
+                         ends_with(_piece, "\\");
+                when ends_with(_piece, "\\") {
+                    _piece <- trim(substr(_piece, 0,
+                                          len(_piece) - 1));
+                }
+                when _idx > 0 {
+                    _joined <- _joined +
+                        (_prev_hard ? "\n" : " ");
+                }
+                _joined <- _joined + _piece;
+                _prev_hard <- _hard;
+            }
+            when _setext > 0 {
+                push(_blocks, %{kind: "heading", level: _setext,
+                                text: _joined,
+                                slug: _md_unique_slug(slug_counts,
+                                                      _joined)});
+            } else {
+                push(_blocks, %{kind: "paragraph", text: _joined});
+            }
+        }
+    }
+    -> _blocks;
+};
+
+// parse(text) -> list of block maps (see the header).
+parse(text) ==> {
+    _md_check_text("parse", text);
+    -> _md_parse(text, %{});
+};
+
+_md_blocks_of(name, input) ==> {
+    when type(input) == "str" { -> parse(input); }
+    when type(input) != "arr" {
+        throw "markdown." + name + ": expected Markdown text or " +
+              "blocks from markdown.parse, got " + type(input);
+    }
+    repeat _block in input {
+        when type(_block) != "map" or not has(_block, "kind") or
+             type(_block.kind) != "str" {
+            throw "markdown." + name + ": every block must be a map " +
+                  "with a kind, as markdown.parse returns";
+        }
+    }
+    -> input;
+};
+
+// --- rendering ---------------------------------------------------------
+
+_md_language_class(language) ==> {
+    when type(language) != "str" or language == "" { -> ""; }
+    repeat _c in chars(language) {
+        when not (_md_is_alnum(_c) or _c == "-" or _c == "_" or
+                  _c == "+" or _c == "#") {
+            -> "";
+        }
+    }
+    -> " class=\"language-" + escape_html(language) + "\"";
+};
+
+_md_list_level_html(items, start, level, ordered) ==> {
+    _tag := ordered ? "ol" : "ul";
+    _parts <- ["<" + _tag + ">"];
+    _i <- start;
+    until _i >= len(items) or items[_i].level < level {
+        _item := items[_i];
+        _i <- _i + 1;
+        _content <- "";
+        when _item.checked != nil {
+            _content <- "<input type=\"checkbox\" disabled" +
+                        (_item.checked ? " checked" : "") + "> ";
+        }
+        _content <- _content + _md_inline(_item.text, true);
+        when _i < len(items) and items[_i].level > level {
+            _sub := _md_list_level_html(items, _i, items[_i].level,
+                                        ordered);
+            _content <- _content + "\n" + _sub[0];
+            _i <- _sub[1];
+        }
+        push(_parts, "<li>" + _content + "</li>");
+    }
+    push(_parts, "</" + _tag + ">");
+    -> [join(_parts, "\n"), _i];
+};
+
+_md_align_attr(aligns, col) ==> {
+    when col >= len(aligns) or aligns[col] == "" { -> ""; }
+    -> " style=\"text-align:" + aligns[col] + "\"";
+};
+
+_md_block_html(block) ==> {
+    when block.kind == "heading" {
+        _level <- block.level;
+        when type(_level) != "num" or _level < 1 or _level > 6 {
+            throw "markdown.to_html: heading level must be 1..6, got " +
+                  str(_level);
+        }
+        _slug := has(block, "slug") ? block.slug : slug(block.text);
+        -> "<h" + str(_level) + " id=\"" + escape_html(_slug) +
+           "\">" + _md_inline(block.text, true) +
+           "</h" + str(_level) + ">";
+    }
+    when block.kind == "paragraph" {
+        -> "<p>" + _md_inline(block.text, true) + "</p>";
+    }
+    when block.kind == "code" {
+        -> "<pre><code" + _md_language_class(block.language) + ">" +
+           escape_html(block.text) + "</code></pre>";
+    }
+    when block.kind == "quote" {
+        _inner <- has(block, "blocks")
+            ? _md_blocks_html(block.blocks)
+            : _md_blocks_html(parse(block.text));
+        -> "<blockquote>\n" + _inner + "\n</blockquote>";
+    }
+    when block.kind == "list" {
+        when len(block.items) == 0 { -> ""; }
+        _html <- _md_list_level_html(block.items, 0,
+                                     block.items[0].level,
+                                     block.ordered)[0];
+        when block.ordered and has(block, "start") and
+             block.start != 1 {
+            // Only the outer <ol> takes the start; nested lists
+            // keep counting from 1.
+            _html <- "<ol start=\"" + str(block.start) + "\">" +
+                     substr(_html, 4, len(_html) - 4);
+        }
+        -> _html;
+    }
+    when block.kind == "table" {
+        _parts <- ["<table>", "<thead>"];
+        _head_cells <- [];
+        repeat _col in (0 to len(block.headers)) {
+            push(_head_cells, "<th" +
+                 _md_align_attr(block.aligns, _col) + ">" +
+                 _md_inline(block.headers[_col], true) + "</th>");
+        }
+        push(_parts, "<tr>" + join(_head_cells, "") + "</tr>");
+        push(_parts, "</thead>");
+        when len(block.rows) > 0 {
+            push(_parts, "<tbody>");
+            repeat _row in block.rows {
+                _cells <- [];
+                repeat _col2 in (0 to len(_row)) {
+                    push(_cells, "<td" +
+                         _md_align_attr(block.aligns, _col2) + ">" +
+                         _md_inline(_row[_col2], true) + "</td>");
+                }
+                push(_parts, "<tr>" + join(_cells, "") + "</tr>");
+            }
+            push(_parts, "</tbody>");
+        }
+        push(_parts, "</table>");
+        -> join(_parts, "\n");
+    }
+    when block.kind == "rule" { -> "<hr>"; }
+    throw "markdown.to_html: unknown block kind '" + block.kind +
+          "' — blocks come from markdown.parse";
+};
+
+_md_blocks_html(blocks) ==> {
+    _parts <- [];
+    repeat _block in blocks {
+        _html <- _md_block_html(_block);
+        when _html != "" { push(_parts, _html); }
+    }
+    -> join(_parts, "\n");
+};
+
+// to_html(text_or_blocks) -> HTML, blocks joined with newlines,
+// no trailing newline. Empty input gives "".
+to_html(input) ==> _md_blocks_html(_md_blocks_of("to_html", input));
+
+_md_block_text(block) ==> {
+    when block.kind == "heading" or block.kind == "paragraph" {
+        -> _md_inline(block.text, false);
+    }
+    when block.kind == "code" {
+        _text <- block.text;
+        until not ends_with(_text, "\n") {
+            _text <- substr(_text, 0, len(_text) - 1);
+        }
+        -> _text;
+    }
+    when block.kind == "quote" {
+        _inner <- has(block, "blocks")
+            ? _md_blocks_text(block.blocks)
+            : _md_blocks_text(parse(block.text));
+        _lines <- [];
+        repeat _line in split(_inner, "\n") {
+            push(_lines, "> " + _line);
+        }
+        -> join(_lines, "\n");
+    }
+    when block.kind == "list" {
+        _lines2 <- [];
+        _counters <- %{};
+        _counters["0"] <- has(block, "start") ? block.start : 1;
+        repeat _item in block.items {
+            _indent <- "";
+            repeat _level in (0 to _item.level) {
+                _indent <- _indent + "  ";
+            }
+            _key := str(_item.level);
+            when not has(_counters, _key) { _counters[_key] <- 1; }
+            _marker <- block.ordered
+                ? str(_counters[_key]) + ". " : "- ";
+            when block.ordered {
+                _counters[_key] <- _counters[_key] + 1;
+            }
+            _task <- "";
+            when _item.checked != nil {
+                _task <- _item.checked ? "[x] " : "[ ] ";
+            }
+            push(_lines2, _indent + _marker + _task +
+                 _md_inline(_item.text, false));
+        }
+        -> join(_lines2, "\n");
+    }
+    when block.kind == "table" {
+        _lines3 <- [join([_md_inline(_h, false)
+                          repeat _h in block.headers], " | ")];
+        repeat _row in block.rows {
+            push(_lines3, join([_md_inline(_c, false)
+                                repeat _c in _row], " | "));
+        }
+        -> join(_lines3, "\n");
+    }
+    when block.kind == "rule" { -> "---"; }
+    throw "markdown.to_text: unknown block kind '" + block.kind +
+          "' — blocks come from markdown.parse";
+};
+
+_md_blocks_text(blocks) ==> {
+    _parts <- [];
+    repeat _block in blocks {
+        push(_parts, _md_block_text(_block));
+    }
+    -> join(_parts, "\n\n");
+};
+
+// to_text(text_or_blocks) -> plain text: markup stripped, links
+// keep their text, blocks separated by a blank line.
+to_text(input) ==> _md_blocks_text(_md_blocks_of("to_text", input));
+
+// headings(text) -> top-level [%{level, text, slug}] in order.
+// text is plain (markup stripped); slugs match the to_html ids,
+// including -2/-3 suffixes on repeats.
+headings(text) ==> {
+    _md_check_text("headings", text);
+    _out <- [];
+    repeat _block in parse(text) {
+        when _block.kind == "heading" {
+            push(_out, %{level: _block.level,
+                         text: _md_inline(_block.text, false),
+                         slug: _block.slug});
+        }
+    }
+    -> _out;
+};
+
+_md_links_in(s, out) ==> {
+    _i <- 0;
+    until _i >= len(s) {
+        _c := s[_i];
+        when _c == "\\" and _i + 1 < len(s) {
+            _i <- _i + 2;
+        } else when _c == "`" {
+            _next <- index_of(substr(s, _i + 1, len(s) - _i - 1), "`");
+            _i <- _next < 0 ? len(s) : _i + 2 + _next;
+        } else when _c == "!" and _i + 1 < len(s) and
+                    s[_i + 1] == "[" and
+                    _md_parse_link(s, _i + 1) != nil {
+            _link := _md_parse_link(s, _i + 1);
+            push(out, %{text: _md_inline(_link.text, false),
+                        url: trim(_link.url), image: true});
+            _i <- _link.end;
+        } else when _c == "[" and _md_parse_link(s, _i) != nil {
+            _link2 := _md_parse_link(s, _i);
+            push(out, %{text: _md_inline(_link2.text, false),
+                        url: trim(_link2.url), image: false});
+            _i <- _link2.end;
+        } else when _c == "<" and
+                    contains(substr(s, _i, len(s) - _i), ">") {
+            _rest := substr(s, _i, len(s) - _i);
+            _addr := substr(_rest, 1, index_of(_rest, ">") - 1);
+            _href := _md_autolink(_addr);
+            when _href != nil {
+                push(out, %{text: _addr, url: _href, image: false});
+                _i <- _i + index_of(_rest, ">") + 1;
+            } else {
+                _i <- _i + 1;
+            }
+        } else {
+            _i <- _i + 1;
+        }
+    }
+    -> out;
+};
+
+_md_links_blocks(blocks, out) ==> {
+    repeat _block in blocks {
+        when _block.kind == "heading" or
+             _block.kind == "paragraph" {
+            _md_links_in(_block.text, out);
+        } else when _block.kind == "quote" {
+            _md_links_blocks(_block.blocks, out);
+        } else when _block.kind == "list" {
+            repeat _item in _block.items {
+                _md_links_in(_item.text, out);
+            }
+        } else when _block.kind == "table" {
+            repeat _header in _block.headers {
+                _md_links_in(_header, out);
+            }
+            repeat _row in _block.rows {
+                repeat _cell in _row { _md_links_in(_cell, out); }
+            }
+        }
+        // Code blocks are never scanned: a link shape in code is
+        // code, not a link.
+    }
+    -> out;
+};
+
+// links(text) -> [%{text, url, image}] in document order,
+// including images (image: true) and autolinks. Links inside
+// code spans/blocks are not links and are skipped.
+links(text) ==> {
+    _md_check_text("links", text);
+    -> _md_links_blocks(parse(text), []);
+};

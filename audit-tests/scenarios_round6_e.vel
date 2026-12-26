@@ -1,0 +1,315 @@
+// Round 6 worker E scenarios: std/markdown, and the hosted
+// registry client protocol proved against a LOCAL server this
+// file starts itself (127.0.0.1, ephemeral port, temp folders).
+// The server below is a test double implementing the protocol in
+// SPEC (GET /index.txt, GET/PUT /artifacts/<name>-<ver>.zip,
+// POST /publish, bearer token on publish, 409 on conflicting
+// republishes) — it is not a hosted Vela service, and none is
+// claimed to exist. Publish + install round-trip in fresh dirs,
+// wrong-token and conflicting publishes refused, and a corrupted
+// artifact refused by hash before anything is installed.
+//
+// Run from the repo root:  ./vela audit-tests/scenarios_round6_e.vel
+// Success prints:          scenarios_round6_e: <N> checks passed
+import "../std/check.vel" as C;
+import "../std/markdown.vel" as Md;
+import "../std/fs.vel" as Fs;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+
+// --- markdown: blocks and inline, exact HTML ---
+check("md heading and paragraph",
+    Md.to_html("# Hello World\n\nSome **bold**, *calm* and `code`.") ==
+    "<h1 id=\"hello-world\">Hello World</h1>\n" +
+    "<p>Some <strong>bold</strong>, <em>calm</em> and " +
+    "<code>code</code>.</p>");
+check("md strong-em, strike, snake_case literal",
+    Md.inline_html("***both*** ~~gone~~ snake_case_name") ==
+    "<strong><em>both</em></strong> <del>gone</del> snake_case_name");
+check("md raw html escaped, unsafe schemes dropped to text",
+    Md.to_html("Hi <script>alert(1)</script> " +
+               "[click](javascript:alert(1)) " +
+               "![alt](data:image/png;base64,AAAA)") ==
+    "<p>Hi &lt;script&gt;alert(1)&lt;/script&gt; click alt</p>");
+check("md link title and parenthesised url",
+    Md.inline_html("[log](https://example.com/a_(b) \"Ship log\")") ==
+    "<a href=\"https://example.com/a_(b)\" title=\"Ship log\">log</a>");
+check("md autolink and email",
+    Md.inline_html("see <https://example.com/x> or <ada@example.com>") ==
+    "see <a href=\"https://example.com/x\">https://example.com/x</a> " +
+    "or <a href=\"mailto:ada@example.com\">ada@example.com</a>");
+check("md fenced code escapes and names the language",
+    Md.to_html("```vela\nprint(\"<hi>\");\n```") ==
+    "<pre><code class=\"language-vela\">" +
+    "print(&quot;&lt;hi&gt;&quot;);\n</code></pre>");
+check("md unterminated fence is still code",
+    Md.to_html("```\nraw **not bold**") ==
+    "<pre><code>raw **not bold**\n</code></pre>");
+check("md task and nested list",
+    Md.to_html("- [x] done\n- todo\n  - nested") ==
+    "<ul>\n<li><input type=\"checkbox\" disabled checked> done</li>\n" +
+    "<li>todo\n<ul>\n<li>nested</li>\n</ul></li>\n</ul>");
+check("md ordered list keeps its start",
+    Md.to_html("3. three\n4. four") ==
+    "<ol start=\"3\">\n<li>three</li>\n<li>four</li>\n</ol>");
+check("md table alignment",
+    Md.to_html("| A | B |\n|:--|--:|\n| 1 | 2 |") ==
+    "<table>\n<thead>\n<tr>" +
+    "<th style=\"text-align:left\">A</th>" +
+    "<th style=\"text-align:right\">B</th></tr>\n</thead>\n" +
+    "<tbody>\n<tr><td style=\"text-align:left\">1</td>" +
+    "<td style=\"text-align:right\">2</td></tr>\n</tbody>\n</table>");
+check("md table escaped pipe stays in its cell",
+    contains(Md.to_html("| A |\n|---|\n| x \\| y |"), "<td>x | y</td>"));
+check("md blockquote",
+    Md.to_html("> hello **there**") ==
+    "<blockquote>\n<p>hello <strong>there</strong></p>\n</blockquote>");
+check("md setext heading and rule",
+    Md.to_html("Title\n===\n\n---") ==
+    "<h1 id=\"title\">Title</h1>\n<hr>");
+check("md hard break",
+    Md.to_html("one  \ntwo") == "<p>one<br>two</p>");
+check("md heading slugs deduplicate, quotes included",
+    Md.headings("# A\n\n# A\n\n> # A") ==
+        [%{level: 1, text: "A", slug: "a"},
+         %{level: 1, text: "A", slug: "a-2"}] and
+    contains(Md.to_html("# A\n\n# A\n\n> # A"), "id=\"a-3\""));
+check("md slug words and punctuation",
+    Md.slug("Hello, World!") == "hello-world" and
+    Md.slug("**Bold** Moves") == "bold-moves" and
+    Md.slug("!!!") == "section");
+check("md links skip code, keep images and autolinks",
+    Md.links("[a](https://x.example) ` [b](https://no.example) `\n\n" +
+             "![pic](/p.png) <https://y.example>\n\n" +
+             "```\n[c](https://no.example)\n```") ==
+        [%{text: "a", url: "https://x.example", image: false},
+         %{text: "pic", url: "/p.png", image: true},
+         %{text: "https://y.example", url: "https://y.example",
+           image: false}]);
+check("md plain text strips markup",
+    Md.to_text("# Hi **there**\n\n- [x] done [link](https://x.example)") ==
+    "Hi there\n\n- [x] done link");
+check("md parse block kinds",
+    [b.kind repeat b in Md.parse("# T\n\npara\n\n- item\n\n---")] ==
+    ["heading", "paragraph", "list", "rule"]);
+check("md blocks round-trip through to_html",
+    Md.to_html(Md.parse("# T\n\npara")) ==
+    "<h1 id=\"t\">T</h1>\n<p>para</p>");
+check("md bad input throws naming the function",
+    throws(() ==> Md.parse(42)) and
+    throws(() ==> Md.to_html([%{kind: "mystery"}])) and
+    throws(() ==> Md.links(nil)));
+
+// --- hosted registry: local server proof ---
+q(s) ==> "'" + replace(s, "'", "'\\''") + "'";
+vela_bin := canonical_path(script_dir() + "/..") + "/vela";
+tmp := trim(run_argv(["mktemp", "-d"]).stdout);
+check("registry tmp dir", tmp != "" and Fs.is_dir(tmp));
+registry_dir := tmp + "/registry";
+shout_dir := tmp + "/shout";
+demo_dir := tmp + "/demo";
+consumer_dir := tmp + "/consumer";
+fresh_dir := tmp + "/fresh";
+repeat dir in [registry_dir, shout_dir, demo_dir, consumer_dir,
+               fresh_dir] {
+    Fs.make_dir(dir, true);
+}
+write_file(shout_dir + "/vela.toml",
+    "[package]\nname = \"shout\"\nversion = \"1.0.0\"\n\n[dependencies]\n");
+write_file(shout_dir + "/shout.vel",
+    "shout(text) ==> upper(text);\n");
+write_file(demo_dir + "/vela.toml",
+    "[package]\nname = \"demo\"\nversion = \"1.2.0\"\n\n" +
+    "[dependencies]\nshout = \"^1.0.0\"\n");
+demo_source := "import \"shout\" as S;\n" +
+    "greet(name) ==> S.shout(\"hello \" + name);\n";
+write_file(demo_dir + "/demo.vel", demo_source);
+
+server_py := tmp + "/registry_server.py";
+port_file := tmp + "/port.txt";
+token := "round6-secret";
+write_file(server_py, join([
+    "import hashlib, os, sys",
+    "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
+    "root = sys.argv[1]",
+    "port_file = sys.argv[2]",
+    "token = sys.argv[3]",
+    "os.makedirs(os.path.join(root, 'artifacts'), exist_ok=True)",
+    "class Handler(BaseHTTPRequestHandler):",
+    "    def log_message(self, *args):",
+    "        pass",
+    "    def reply(self, code, body=b'', kind='text/plain'):",
+    "        self.send_response(code)",
+    "        self.send_header('Content-Type', kind)",
+    "        self.send_header('Content-Length', str(len(body)))",
+    "        self.end_headers()",
+    "        self.wfile.write(body)",
+    "    def authorized(self):",
+    "        return self.headers.get('Authorization') == 'Bearer ' + token",
+    "    def artifact_path(self):",
+    "        name = self.path[len('/artifacts/'):]",
+    "        if not name or '/' in name or name in ('.', '..'):",
+    "            return None",
+    "        return os.path.join(root, 'artifacts', name)",
+    "    def do_GET(self):",
+    "        if self.path == '/index.txt':",
+    "            p = os.path.join(root, 'index.txt')",
+    "            if not os.path.exists(p):",
+    "                return self.reply(404, b'no index yet')",
+    "            return self.reply(200, open(p, 'rb').read())",
+    "        if self.path.startswith('/artifacts/'):",
+    "            p = self.artifact_path()",
+    "            if p is None or not os.path.exists(p):",
+    "                return self.reply(404, b'no artifact')",
+    "            return self.reply(200, open(p, 'rb').read(), 'application/zip')",
+    "        return self.reply(404, b'not found')",
+    "    def do_PUT(self):",
+    "        if not self.authorized():",
+    "            return self.reply(401, b'bad token')",
+    "        p = self.artifact_path() if self.path.startswith('/artifacts/') else None",
+    "        if p is None:",
+    "            return self.reply(404, b'not found')",
+    "        body = self.rfile.read(int(self.headers.get('Content-Length', '0')))",
+    "        expected = self.headers.get('X-Vela-Sha256', '')",
+    "        actual = 'sha256:' + hashlib.sha256(body).hexdigest()",
+    "        if expected and expected != actual:",
+    "            return self.reply(400, b'hash header mismatch')",
+    "        if os.path.exists(p):",
+    "            if open(p, 'rb').read() != body:",
+    "                return self.reply(409, b'already published with different bytes')",
+    "            return self.reply(200, b'already there')",
+    "        open(p, 'wb').write(body)",
+    "        return self.reply(201, b'stored')",
+    "    def do_POST(self):",
+    "        if not self.authorized():",
+    "            return self.reply(401, b'bad token')",
+    "        if self.path != '/publish':",
+    "            return self.reply(404, b'not found')",
+    "        line = self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode().strip()",
+    "        fields = line.split(' ')",
+    "        if len(fields) != 5:",
+    "            return self.reply(400, b'bad index line')",
+    "        name, version, source, deps, digest = fields",
+    "        if not source.startswith('artifacts/') or '/' in source[len('artifacts/'):]:",
+    "            return self.reply(400, b'bad source')",
+    "        artifact = os.path.join(root, source)",
+    "        if not os.path.exists(artifact):",
+    "            return self.reply(400, b'artifact missing')",
+    "        if 'sha256:' + hashlib.sha256(open(artifact, 'rb').read()).hexdigest() != digest:",
+    "            return self.reply(400, b'hash mismatch')",
+    "        index_path = os.path.join(root, 'index.txt')",
+    "        existing = open(index_path).read().splitlines() if os.path.exists(index_path) else []",
+    "        for old in existing:",
+    "            parts = old.split(' ')",
+    "            if len(parts) >= 2 and parts[0] == name and parts[1] == version:",
+    "                if old == line:",
+    "                    return self.reply(200, b'already recorded')",
+    "                return self.reply(409, b'conflict')",
+    "        with open(index_path, 'a') as f:",
+    "            f.write(line + chr(10))",
+    "        return self.reply(201, b'recorded')",
+    "server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)",
+    "open(port_file, 'w').write(str(server.server_address[1]))",
+    "server.serve_forever()",
+], "\n"));
+started := run_argv(["sh", "-c",
+    "python3 " + q(server_py) + " " + q(registry_dir) + " " +
+    q(port_file) + " " + q(token) + " >" + q(tmp + "/server.log") +
+    " 2>&1 & echo $!"]);
+server_pid := trim(started.stdout);
+defer run("kill " + server_pid + " 2>/dev/null");
+waited <- 0;
+until (file_exists(port_file) and trim(read_file(port_file)) != "") or
+      waited > 100 {
+    sleep(0.05);
+    waited <- waited + 1;
+}
+check("registry server started on loopback",
+    server_pid != "" and file_exists(port_file));
+base := "http://127.0.0.1:" + trim(read_file(port_file));
+pkg(dir, env, args) ==> run(
+    "cd " + q(dir) + " && " + env + " " + q(vela_bin) +
+    " pkg " + args);
+registry_env := "VELA_REGISTRY=" + q(base);
+publish_env := registry_env + " VELA_REGISTRY_TOKEN=" + q(token);
+
+wrong := pkg(shout_dir,
+    registry_env + " VELA_REGISTRY_TOKEN=" + q("wrong-token"),
+    "publish");
+check("registry publish with wrong token refused",
+    wrong.status != 0 and contains(wrong.stdout, "401"));
+published_shout := pkg(shout_dir, publish_env, "publish");
+check("registry publish shout upload",
+    published_shout.status == 0 and
+    contains(published_shout.stdout, "published shout 1.0.0 -> " +
+             base + "/artifacts/shout-1.0.0.zip") and
+    contains(published_shout.stdout, "sha256:"));
+published_demo := pkg(demo_dir, publish_env, "publish");
+check("registry publish demo upload with dependency",
+    published_demo.status == 0 and
+    contains(published_demo.stdout, "published demo 1.2.0"));
+again := pkg(demo_dir, publish_env, "publish");
+check("registry identical republish is idempotent",
+    again.status == 0);
+write_file(demo_dir + "/demo.vel",
+    "greet(name) ==> \"changed \" + name;\n");
+conflict := pkg(demo_dir, publish_env, "publish");
+check("registry conflicting republish refused",
+    conflict.status != 0 and
+    contains(conflict.stdout, "already published with different bytes"));
+write_file(demo_dir + "/demo.vel", demo_source);
+
+found := pkg(consumer_dir, registry_env, "search demo");
+check("registry search fetches the index",
+    found.status == 0 and contains(found.stdout, "demo 1.2.0") and
+    contains(found.stdout, base + "/artifacts/demo-1.2.0.zip"));
+added := pkg(consumer_dir, registry_env, "add 'demo@^1.0.0'");
+check("registry install downloads demo and its dependency",
+    added.status == 0 and
+    file_exists(consumer_dir + "/packages/demo/demo.vel") and
+    file_exists(consumer_dir + "/packages/shout/shout.vel"));
+check("registry install records manifest and lock hash",
+    contains(read_file(consumer_dir + "/vela.toml"),
+             "demo = \"^1.0.0\"") and
+    contains(read_file(consumer_dir + "/vela.lock"), "sha256:") and
+    contains(read_file(consumer_dir + "/vela.lock"),
+             base + "/artifacts/demo-1.2.0.zip"));
+write_file(consumer_dir + "/main.vel",
+    "import \"demo\" as D;\nprint(D.greet(\"world\"));\n");
+ran := run("cd " + q(consumer_dir) + " && " + q(vela_bin) + " main.vel");
+check("registry installed package imports and runs",
+    ran.status == 0 and trim(ran.stdout) == "HELLO WORLD");
+audited := pkg(consumer_dir, registry_env, "audit");
+check("registry audit verifies hosted index and artifacts",
+    audited.status == 0 and contains(audited.stdout, "audit: ok"));
+
+// Corrupt the artifact on the server: a fresh install must be
+// refused by hash, installing nothing and recording nothing.
+run("printf x >> " + q(registry_dir + "/artifacts/demo-1.2.0.zip"));
+refused := pkg(fresh_dir, registry_env, "add 'demo@^1.0.0'");
+check("registry corrupted artifact refused by hash",
+    refused.status != 0 and
+    contains(refused.stdout, "hash mismatch"));
+check("registry corrupted install left nothing behind",
+    not file_exists(fresh_dir + "/packages/demo/demo.vel") and
+    not Fs.is_dir(fresh_dir + "/packages/demo") and
+    not file_exists(fresh_dir + "/vela.toml"));
+bad_audit := pkg(consumer_dir, registry_env, "audit");
+check("registry audit catches the corrupted artifact",
+    bad_audit.status != 0 and
+    contains(bad_audit.stdout, "hash mismatch"));
+
+remote_http := pkg(fresh_dir,
+    "VELA_REGISTRY=" + q("http://example.com/registry"), "search");
+check("registry plain http beyond loopback refused",
+    remote_http.status != 0 and
+    contains(remote_http.stdout, "plain http://"));
+
+run("kill " + server_pid + " 2>/dev/null");
+Fs.remove_tree(tmp);
+print("scenarios_round6_e:", passed, "checks passed");

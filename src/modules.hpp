@@ -1,12 +1,11 @@
 // ---------------------------------------------------------------------------
 // Module loading (after Parser is defined)
 // ---------------------------------------------------------------------------
+// g_exeDir / g_embeddedFiles / g_embeddedMain are inline variables
+// declared in vela.hpp (shared by the main, build and LSP units).
 // Directory containing the vela executable, set in main(). Imports fall
 // back to it last, so the std/ folder that sits beside the binary works
 // from any project folder — no copying std/ or running from the repo root.
-static std::string g_exeDir;
-static std::map<std::string, std::string> g_embeddedFiles;
-static std::string g_embeddedMain;
 
 static bool isRegularFile(const std::string& p) {
     struct stat st;

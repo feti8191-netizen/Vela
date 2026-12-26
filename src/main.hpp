@@ -74,14 +74,18 @@ static int velaMain(int argc, char** argv) {
                 std::cout << "vela pkg — packages (vela.toml + vela.lock, code in packages/)\n"
                              "  vela pkg init [name]                    create vela.toml\n"
                              "  vela pkg add <name> <local-path>        copy a local folder/file into packages/<name>\n"
-                             "  vela pkg add <name>@<constraint>        install from the local registry (VELA_REGISTRY)\n"
+                             "  vela pkg add <name>@<constraint>        install from the registry (VELA_REGISTRY folder or https:// URL)\n"
                              "  vela pkg add <git-url|archive-url> [name]  fetch into packages/<name>\n"
                              "  vela pkg search [term]                  search the registry index\n"
                              "  vela pkg list                           dependencies + installed packages\n"
                              "  vela pkg update [name]                  refresh local/git packages\n"
                              "  vela pkg remove <name>                  remove packages/<name>, its dependency and lock entry\n"
-                             "  vela pkg publish [registry-dir]         pack this project into a registry\n"
+                             "  vela pkg publish [registry-dir|https://registry]  pack this project into a registry\n"
                              "  vela pkg audit [registry-dir]           verify registry, lock and installed trees\n"
+                             "  VELA_REGISTRY=https://host/path         hosted registry (index.txt + artifacts/ over HTTPS;\n"
+                             "                                          plain http:// only for 127.0.0.1/localhost; no central\n"
+                             "                                          Vela registry exists yet — point it at your own server)\n"
+                             "  VELA_REGISTRY_TOKEN=<token>             bearer token sent only when publishing to a hosted registry\n"
                              "  import \"<name>\" as Name;               use an installed package by name\n";
             else if (verb == "check")
                 std::cout << "vela check <file.vel> [--strict] [--checks]\n"
@@ -234,8 +238,9 @@ static int velaMain(int argc, char** argv) {
         if (verb == "pkg") {
             // Packages: fetch code from outside into packages/, like
             // pip/npm do — but there is no central Vela registry yet,
-            // so you give the address (a git repo or a .zip/.tar.gz
-            // file). vela.lock records exactly what was fetched.
+            // so you give the address (a registry folder or https://
+            // registry you run, a git repo, or a .zip/.tar.gz file).
+            // vela.lock records exactly what was fetched.
             std::string sub = argc >= 3 ? argv[2] : "";
             {
                 int maxArgs = -1;
@@ -283,9 +288,33 @@ static int velaMain(int argc, char** argv) {
                 return 1;
             };
             // Remote sources must be authenticated transport: https or
-            // ssh-style git@. Plain http:// is refused (SEC-11).
-            auto insecureSource = [](const std::string& src) {
-                return src.rfind("http://", 0) == 0;
+            // ssh-style git@. Plain http:// is refused (SEC-11) —
+            // except loopback, which never leaves this machine and is
+            // how a local registry server is developed/tested.
+            auto isLoopbackUrl = [](const std::string& url) {
+                size_t scheme = url.find("://");
+                if (scheme == std::string::npos) return false;
+                std::string rest = url.substr(scheme + 3);
+                size_t slash = rest.find('/');
+                std::string authority = slash == std::string::npos
+                    ? rest : rest.substr(0, slash);
+                size_t at = authority.rfind('@');
+                if (at != std::string::npos) authority = authority.substr(at + 1);
+                std::string host = authority;
+                if (!host.empty() && host[0] == '[') {
+                    size_t close = host.find(']');
+                    host = close == std::string::npos ? host
+                                                      : host.substr(1, close - 1);
+                } else {
+                    size_t colon = host.rfind(':');
+                    if (colon != std::string::npos) host = host.substr(0, colon);
+                }
+                for (char& c : host) c = (char)std::tolower((unsigned char)c);
+                return host == "127.0.0.1" || host == "localhost" ||
+                       host == "::1";
+            };
+            auto insecureSource = [&](const std::string& src) {
+                return src.rfind("http://", 0) == 0 && !isLoopbackUrl(src);
             };
             auto lockAppend = [&](const std::string& name,
                                   const std::string& source,
@@ -570,16 +599,249 @@ static int velaMain(int argc, char** argv) {
                 return out;
             };
 
+            // ---- Hosted registry client -------------------------------
+            // The same index.txt + artifacts/<name>-<version>.zip a
+            // local registry folder holds, served over HTTP(S):
+            //   GET  <base>/index.txt                  the index
+            //   GET  <base>/artifacts/<name>-<ver>.zip the artifact
+            //   PUT  <base>/artifacts/<name>-<ver>.zip publish upload
+            //   POST <base>/publish                    one index line
+            // A server must refuse to overwrite a published artifact
+            // or index entry with different bytes (409); identical
+            // republishes are idempotent. The client verifies the
+            // index SHA-256 before extracting anything, and sends
+            // VELA_REGISTRY_TOKEN as a bearer token on publish only.
+            // There is no central Vela registry; <base> is a server
+            // the user runs or trusts. Plain http:// is loopback-only.
+            std::string registryError;
+            int hostedTempCounter = 0;
+            auto hostedBase = [&](const std::string& value,
+                                  std::string& base) -> bool {
+                // True when value is a URL at all; base is the
+                // normalized base, or registryError says why not.
+                if (value.find("://") == std::string::npos) return false;
+                base = value;
+                while (base.size() > 8 && base.back() == '/') base.pop_back();
+                bool https = base.rfind("https://", 0) == 0;
+                bool http = base.rfind("http://", 0) == 0;
+                if (!https && !http) {
+                    registryError = "error: registry address '" + value +
+                        "' must start with https:// (or http://127.0.0.1 "
+                        "for a local server)";
+                    base.clear();
+                    return true;
+                }
+                if (http && !isLoopbackUrl(base)) {
+                    registryError = "error: plain http:// registry '" + value +
+                        "' is refused — use https:// so the index and "
+                        "packages cannot be tampered with (http:// is "
+                        "only allowed for 127.0.0.1/localhost)";
+                    base.clear();
+                    return true;
+                }
+                std::string rest = base.substr(base.find("://") + 3);
+                if (rest.empty() || rest[0] == '/' ||
+                    base.find_first_of(" \t\r\n'\"?#") != std::string::npos ||
+                    rest.find('@') < rest.find('/')) {
+                    registryError = "error: registry address '" + value +
+                        "' is not a plain https://host[/path] address "
+                        "(no user, query or fragment)";
+                    base.clear();
+                    return true;
+                }
+                return true;
+            };
+            // One HTTP request through curl (the same transport the
+            // https archive download already uses; certificates are
+            // verified by curl, redirects are not followed — a
+            // registry answers directly). Returns false only when
+            // the request itself could not run; an HTTP error status
+            // is reported through status/response.
+            std::function<bool(const std::string&, const std::string&,
+                               const std::string&, bool,
+                               const std::vector<std::pair<std::string, std::string>>&,
+                               std::string&, int&, std::string&)>
+            hostedRequest = [&](const std::string& method,
+                                const std::string& url,
+                                const std::string& body, bool hasBody,
+                                const std::vector<std::pair<std::string, std::string>>& headers,
+                                std::string& response, int& status,
+                                std::string& err) -> bool {
+                response.clear();
+                status = 0;
+                err.clear();
+                std::error_code tec;
+                std::filesystem::path tmpDir =
+                    std::filesystem::temp_directory_path(tec);
+                if (tec) tmpDir = ".";
+                std::string stem = (tmpDir / ("vela-pkg-" +
+                    std::to_string((long long)::getpid()) + "-" +
+                    std::to_string(hostedTempCounter++))).string();
+                std::string respPath = stem + ".resp";
+                std::string statusPath = stem + ".status";
+                std::string errPath = stem + ".err";
+                std::string bodyPath = stem + ".body";
+                std::string cfgPath = stem + ".cfg";
+                auto cleanup = [&]() {
+                    std::remove(respPath.c_str());
+                    std::remove(statusPath.c_str());
+                    std::remove(errPath.c_str());
+                    std::remove(bodyPath.c_str());
+                    std::remove(cfgPath.c_str());
+                };
+                if (!headers.empty()) {
+                    // Headers go in a private curl config file, not
+                    // on the command line: a bearer token in argv
+                    // would be visible to every process listing.
+                    std::ofstream cfg(cfgPath, std::ios::binary);
+                    std::error_code pec;
+                    std::filesystem::permissions(
+                        cfgPath,
+                        std::filesystem::perms::owner_read |
+                            std::filesystem::perms::owner_write,
+                        std::filesystem::perm_options::replace, pec);
+                    for (auto& h : headers) {
+                        std::string line = h.first + ": " + h.second;
+                        std::string escaped;
+                        for (char c : line) {
+                            if (c == '\\' || c == '"') escaped += '\\';
+                            escaped += c;
+                        }
+                        cfg << "header = \"" << escaped << "\"\n";
+                    }
+                    cfg.flush();
+                    if (!cfg) {
+                        err = "cannot stage request headers in " + cfgPath;
+                        cleanup();
+                        return false;
+                    }
+                }
+                if (hasBody) {
+                    std::ofstream out(bodyPath, std::ios::binary);
+                    out << body;
+                    out.flush();
+                    if (!out) {
+                        err = "cannot stage the upload in " + bodyPath;
+                        cleanup();
+                        return false;
+                    }
+                }
+                std::string proto = url.rfind("https://", 0) == 0
+                    ? "=https" : "=http";
+                std::string cmd = "curl -sS --max-time 120 "
+                    "--max-filesize 536870912 --proto '" + proto + "' "
+                    "-X " + method + " -o " + shellQuote(respPath) +
+                    " -w '%{http_code}'";
+                if (!headers.empty())
+                    cmd += " -K " + shellQuote(cfgPath);
+                if (hasBody)
+                    cmd += " --data-binary " + shellQuote("@" + bodyPath);
+                cmd += " " + shellQuote(url) + " > " +
+                       shellQuote(statusPath) + " 2> " +
+                       shellQuote(errPath);
+                int rc = runCmd(cmd);
+                std::string statusText, errText;
+                readFile(statusPath, statusText);
+                readFile(errPath, errText);
+                status = std::atoi(statusText.c_str());
+                readFile(respPath, response);
+                cleanup();
+                if (rc != 0 || status == 0) {
+                    err = trimCopy(errText);
+                    if (err.empty())
+                        err = "curl could not reach " + url +
+                              " (hosted registries need curl and network)";
+                    return false;
+                }
+                return true;
+            };
+            auto publishHeaders = [&](const std::string& contentType,
+                                      std::vector<std::pair<std::string, std::string>>& headers,
+                                      std::string& err) -> bool {
+                headers.push_back({"Content-Type", contentType});
+                const char* token = std::getenv("VELA_REGISTRY_TOKEN");
+                if (token && token[0]) {
+                    std::string t = token;
+                    if (t.find_first_of(" \t\r\n") != std::string::npos) {
+                        err = "VELA_REGISTRY_TOKEN contains whitespace — "
+                              "it must be one plain token";
+                        return false;
+                    }
+                    headers.push_back({"Authorization", "Bearer " + t});
+                }
+                return true;
+            };
+
             // Local registry: an index.txt (VELA_REGISTRY dir, else
             // ~/.vela/registry — never a ./registry in the project,
             // which a cloned repo could plant) with lines:
             //   name version source [dep@constraint,dep2@constraint]
-            // source is a local folder or git/https address. This is
-            // the design a hosted registry would serve; no central
-            // registry exists yet and none is faked.
+            // source is a local folder or git/https address. A hosted
+            // registry serves these same bytes over HTTP(S) (above);
+            // no central registry exists yet and none is faked.
             struct RegEntry { std::string name, version, source, deps, hash, dir; };
             auto registryEntries = [&]() {
                 std::vector<RegEntry> out;
+                registryError.clear();
+                // Hosted registry: VELA_REGISTRY is a URL, the index
+                // is fetched, and relative artifact sources resolve
+                // against the base — never against the local disk.
+                if (const char* e = std::getenv("VELA_REGISTRY")) {
+                    std::string base;
+                    if (hostedBase(e, base)) {
+                        if (base.empty()) return out;
+                        std::string index, err;
+                        int status = 0;
+                        if (!hostedRequest("GET", base + "/index.txt", "",
+                                           false,
+                                           {{"Accept", "text/plain"}},
+                                           index, status, err)) {
+                            registryError = "error: fetching the registry "
+                                "index from " + base + "/index.txt failed: " + err;
+                            return out;
+                        }
+                        if (status != 200) {
+                            registryError = "error: registry at " + base +
+                                " answered status " + std::to_string(status) +
+                                " for /index.txt — is that a Vela registry?";
+                            return out;
+                        }
+                        std::string origin = base.substr(
+                            0, base.find('/', base.find("://") + 3));
+                        std::istringstream in(index);
+                        std::string line;
+                        while (std::getline(in, line)) {
+                            if (line.empty() || line[0] == '#') continue;
+                            std::istringstream parts(line);
+                            RegEntry entry;
+                            if (!(parts >> entry.name >> entry.version >>
+                                  entry.source))
+                                continue;
+                            parts >> entry.deps >> entry.hash;
+                            entry.dir = base;
+                            if (entry.source.find("://") == std::string::npos &&
+                                entry.source.rfind("git@", 0) != 0) {
+                                // A relative source must stay under
+                                // the registry base: no ".." climbs.
+                                bool climbs = false;
+                                std::istringstream segs(entry.source);
+                                std::string seg;
+                                while (std::getline(segs, seg, '/'))
+                                    if (seg == "..") climbs = true;
+                                if (climbs) continue;
+                                entry.source = (!entry.source.empty() &&
+                                                entry.source[0] == '/')
+                                    ? origin + entry.source
+                                    : base + "/" + entry.source;
+                            }
+                            out.push_back(entry);
+                        }
+                        if (out.empty())
+                            registryError = "error: registry index at " +
+                                base + "/index.txt lists no packages yet";
+                        return out;
+                    }
+                }
                 std::vector<std::string> dirs;
                 // Only a registry the user named: a ./registry folder
                 // inside a cloned repo must not silently become the
@@ -735,6 +997,12 @@ static int velaMain(int argc, char** argv) {
                     std::cerr << "error: no registry folder — pass one: vela pkg publish <registry-dir> (or set VELA_REGISTRY)\n";
                     return 1;
                 }
+                std::string publishBase;
+                bool hostedPublish = hostedBase(dir, publishBase);
+                if (hostedPublish && publishBase.empty()) {
+                    std::cerr << registryError << "\n";
+                    return 1;
+                }
                 std::string manifest;
                 if (!readFile("vela.toml", manifest)) {
                     std::cerr << "error: no vela.toml here — run: vela pkg init\n";
@@ -806,7 +1074,8 @@ static int velaMain(int argc, char** argv) {
                 std::sort(files.begin(), files.end());
                 std::string zip = vela_archive::zipMake(files);
                 std::string hash = "sha256:" + vela_sha::hex(vela_sha::digest(zip));
-                std::filesystem::create_directories(dir + "/artifacts", ec);
+                if (!hostedPublish)
+                    std::filesystem::create_directories(dir + "/artifacts", ec);
                 std::string artifactName = name + "-" + version + ".zip";
                 std::string artifact = dir + "/artifacts/" + artifactName;
                 std::string existing;
@@ -863,6 +1132,87 @@ static int velaMain(int argc, char** argv) {
                         }
                     }
                 }
+                if (hostedPublish) {
+                    // Upload the artifact first, then record it in
+                    // the index: an interrupted publish can leave an
+                    // unindexed artifact (harmless, retrying is
+                    // idempotent), never an index entry pointing at
+                    // bytes that are not there.
+                    std::string artifactUrl = publishBase + "/artifacts/" +
+                                              artifactName;
+                    std::vector<std::pair<std::string, std::string>> headers;
+                    std::string herr;
+                    if (!publishHeaders("application/zip", headers, herr)) {
+                        std::cerr << "error: " << herr << "\n";
+                        return 1;
+                    }
+                    headers.push_back({"X-Vela-Sha256", hash});
+                    std::string response, err;
+                    int status = 0;
+                    if (!hostedRequest("PUT", artifactUrl, zip, true,
+                                       headers, response, status, err)) {
+                        std::cerr << "error: uploading " << artifactUrl
+                                  << " failed: " << err << "\n";
+                        return 1;
+                    }
+                    if (status == 409) {
+                        std::cerr << "error: " << name << " " << version
+                                  << " is already published with different "
+                                     "bytes — bump the version\n";
+                        return 1;
+                    }
+                    if (status != 200 && status != 201) {
+                        std::cerr << "error: registry at " << publishBase
+                                  << " answered status " << status
+                                  << " uploading " << artifactName;
+                        std::string note = trimCopy(response);
+                        if (!note.empty())
+                            std::cerr << ": " << note.substr(0, 200);
+                        std::cerr << "\n";
+                        return 1;
+                    }
+                    std::string indexLine = name + " " + version +
+                        " artifacts/" + artifactName + " " +
+                        (deps.empty() ? "-" : deps) + " " + hash + "\n";
+                    headers.clear();
+                    if (!publishHeaders("text/plain", headers, herr)) {
+                        std::cerr << "error: " << herr << "\n";
+                        return 1;
+                    }
+                    if (!hostedRequest("POST", publishBase + "/publish",
+                                       indexLine, true, headers,
+                                       response, status, err)) {
+                        std::cerr << "error: recording " << name << " "
+                                  << version << " in the registry index "
+                                     "failed: " << err
+                                  << " (the artifact uploaded; publish "
+                                     "again to finish)\n";
+                        return 1;
+                    }
+                    if (status == 409) {
+                        std::cerr << "error: " << name << " " << version
+                                  << " is already in the registry index "
+                                     "with different bytes — bump the version\n";
+                        return 1;
+                    }
+                    if (status != 200 && status != 201) {
+                        std::cerr << "error: registry at " << publishBase
+                                  << " answered status " << status
+                                  << " recording the index entry";
+                        std::string note = trimCopy(response);
+                        if (!note.empty())
+                            std::cerr << ": " << note.substr(0, 200);
+                        std::cerr << " (the artifact uploaded; publish "
+                                     "again to finish)\n";
+                        return 1;
+                    }
+                    std::cout << "published " << name << " " << version
+                              << " -> " << artifactUrl << "\n  " << hash
+                              << "\n  install it: VELA_REGISTRY="
+                              << publishBase << " vela pkg add " << name
+                              << "@^" << version << "\n";
+                    return 0;
+                }
                 {
                     std::ofstream out(artifact, std::ios::binary);
                     if (!out) {
@@ -894,7 +1244,29 @@ static int velaMain(int argc, char** argv) {
                     problems++;
                 };
                 std::string index;
-                if (!dir.empty() && readFile(dir + "/index.txt", index)) {
+                std::string auditBase;
+                bool hostedAudit = hostedBase(dir, auditBase);
+                bool haveIndex = false;
+                if (hostedAudit && auditBase.empty()) {
+                    problem(registryError);
+                } else if (hostedAudit) {
+                    std::string err;
+                    int status = 0;
+                    if (!hostedRequest("GET", auditBase + "/index.txt", "",
+                                       false, {{"Accept", "text/plain"}},
+                                       index, status, err))
+                        problem("fetching the registry index from " +
+                                auditBase + "/index.txt failed: " + err);
+                    else if (status != 200)
+                        problem("registry at " + auditBase +
+                                " answered status " +
+                                std::to_string(status) + " for /index.txt");
+                    else
+                        haveIndex = true;
+                } else if (!dir.empty()) {
+                    haveIndex = readFile(dir + "/index.txt", index);
+                }
+                if (haveIndex) {
                     std::unordered_set<std::string> seen;
                     std::istringstream in(index);
                     std::string line;
@@ -917,9 +1289,30 @@ static int velaMain(int argc, char** argv) {
                             problem(name + " " + version + " uses plain http:// source");
                         bool isZip = source.size() > 4 &&
                                      source.substr(source.size() - 4) == ".zip";
-                        if (isZip && source.find("://") == std::string::npos) {
+                        if (isZip && (hostedAudit ||
+                                      source.find("://") == std::string::npos)) {
                             std::string bytes;
-                            if (!readFile(source, bytes) &&
+                            if (hostedAudit) {
+                                std::string url = source;
+                                if (source.find("://") == std::string::npos) {
+                                    std::string origin = auditBase.substr(
+                                        0, auditBase.find(
+                                               '/', auditBase.find("://") + 3));
+                                    url = (!source.empty() && source[0] == '/')
+                                        ? origin + source
+                                        : auditBase + "/" + source;
+                                }
+                                std::string err;
+                                int status = 0;
+                                if (insecureSource(url) ||
+                                    !hostedRequest("GET", url, "", false,
+                                                   {}, bytes, status, err) ||
+                                    status != 200) {
+                                    problem(name + " " + version +
+                                            " artifact unreachable: " + url);
+                                    continue;
+                                }
+                            } else if (!readFile(source, bytes) &&
                                 !readFile(dir + "/" + source, bytes)) {
                                 size_t slash = source.find_last_of('/');
                                 std::string base = slash == std::string::npos
@@ -958,7 +1351,7 @@ static int velaMain(int argc, char** argv) {
                                         " zip has no vela.toml matching its index entry");
                         }
                     }
-                } else if (argc >= 4) {
+                } else if (argc >= 4 && !hostedAudit) {
                     problem("no index.txt in registry folder " + dir);
                 }
                 // This project's lock: every entry must be present,
@@ -993,12 +1386,28 @@ static int velaMain(int argc, char** argv) {
                                         name + " to refresh)");
                         }
                         if (revision.rfind("sha256:", 0) == 0 &&
-                            source.find("://") == std::string::npos &&
                             source.size() > 4 &&
-                            source.substr(source.size() - 4) == ".zip") {
+                            source.substr(source.size() - 4) == ".zip" &&
+                            (source.find("://") == std::string::npos ||
+                             source.rfind("https://", 0) == 0 ||
+                             source.rfind("http://", 0) == 0)) {
                             std::string bytes;
                             std::string srcPath = lockDecode(source);
-                            if (!readFile(srcPath, bytes) && !dir.empty())
+                            if (srcPath.rfind("https://", 0) == 0 ||
+                                srcPath.rfind("http://", 0) == 0) {
+                                std::string err;
+                                int status = 0;
+                                if (insecureSource(srcPath) ||
+                                    !hostedRequest("GET", srcPath, "",
+                                                   false, {}, bytes,
+                                                   status, err) ||
+                                    status != 200) {
+                                    problem(name + " archive unreachable: " +
+                                            srcPath);
+                                    bytes.clear();
+                                }
+                            } else if (!readFile(srcPath, bytes) &&
+                                       !dir.empty() && !hostedAudit)
                                 readFile(dir + "/" + srcPath, bytes);
                             if (!bytes.empty() &&
                                 "sha256:" + vela_sha::hex(vela_sha::digest(bytes)) != revision)
@@ -1058,8 +1467,12 @@ static int velaMain(int argc, char** argv) {
             if (sub == "search") {
                 auto entries = registryEntries();
                 if (entries.empty()) {
-                    std::cerr << "error: no registry index found — set VELA_REGISTRY "
-                                 "to a folder holding index.txt (see SPEC)\n";
+                    if (!registryError.empty())
+                        std::cerr << registryError << "\n";
+                    else
+                        std::cerr << "error: no registry index found — set VELA_REGISTRY "
+                                     "to a folder holding index.txt or an https:// "
+                                     "registry address (see SPEC)\n";
                     return 1;
                 }
                 std::string term = argc >= 4 ? argv[3] : "";
@@ -1099,8 +1512,12 @@ static int velaMain(int argc, char** argv) {
                 if (registryForm) {
                     auto entries = registryEntries();
                     if (entries.empty()) {
-                        std::cerr << "error: no registry index found — set VELA_REGISTRY "
-                                     "to a folder holding index.txt (see SPEC)\n";
+                        if (!registryError.empty())
+                            std::cerr << registryError << "\n";
+                        else
+                            std::cerr << "error: no registry index found — set VELA_REGISTRY "
+                                         "to a folder holding index.txt or an https:// "
+                                         "registry address (see SPEC)\n";
                         return 1;
                     }
                     // Solve: collect constraints per name, pick the
@@ -1169,6 +1586,25 @@ static int velaMain(int argc, char** argv) {
                                          "Vela refuses\n";
                             return 1;
                         }
+                        bool hostedEntry =
+                            kv.second.dir.find("://") != std::string::npos;
+                        if (hostedEntry &&
+                            !(kv.second.source.size() > 4 &&
+                              kv.second.source.substr(
+                                  kv.second.source.size() - 4) == ".zip")) {
+                            std::cerr << "error: hosted registry entry for "
+                                      << kv.first << " is not a .zip "
+                                         "artifact — refusing to fetch "
+                                      << kv.second.source << "\n";
+                            return 1;
+                        }
+                        if (hostedEntry && kv.second.hash.empty()) {
+                            std::cerr << "error: hosted registry entry for "
+                                      << kv.first << " " << kv.second.version
+                                      << " has no sha256 in the index — "
+                                         "refusing to install unverified bytes\n";
+                            return 1;
+                        }
                         std::string dest = "packages/" + kv.first;
                         struct stat st2;
                         if (::stat(dest.c_str(), &st2) == 0) {
@@ -1182,12 +1618,33 @@ static int velaMain(int argc, char** argv) {
                         std::string src = kv.second.source;
                         int rc;
                         if (src.size() > 4 && src.substr(src.size() - 4) == ".zip" &&
-                            src.find("://") == std::string::npos) {
+                            (src.find("://") == std::string::npos ||
+                             src.rfind("https://", 0) == 0 ||
+                             src.rfind("http://", 0) == 0)) {
                             // Published artifact: verify the recorded
                             // hash, then extract with the traversal-
-                            // safe archive reader (no unzip/tar).
+                            // safe archive reader (no unzip/tar). The
+                            // hash check runs before dest is created,
+                            // so a corrupted download installs nothing.
                             std::string bytes;
-                            if (!readFile(src, bytes)) {
+                            if (src.rfind("https://", 0) == 0 ||
+                                src.rfind("http://", 0) == 0) {
+                                std::string err;
+                                int status = 0;
+                                if (!hostedRequest("GET", src, "", false,
+                                                   {}, bytes, status, err)) {
+                                    std::cerr << "error: downloading "
+                                              << src << " failed: " << err
+                                              << "\n";
+                                    return 1;
+                                }
+                                if (status != 200) {
+                                    std::cerr << "error: registry answered "
+                                                 "status " << status
+                                              << " for " << src << "\n";
+                                    return 1;
+                                }
+                            } else if (!readFile(src, bytes)) {
                                 std::cerr << "error: artifact missing: " << src << "\n";
                                 return 1;
                             }
@@ -1316,6 +1773,8 @@ static int velaMain(int argc, char** argv) {
                     // commands and are never a package source.
                     bool okScheme =
                         first.rfind("https://", 0) == 0 ||
+                        (first.rfind("http://", 0) == 0 &&
+                         isLoopbackUrl(first)) ||
                         first.rfind("git@", 0) == 0 ||
                         first.rfind("ssh://", 0) == 0 ||
                         first.rfind("file://", 0) == 0 ||
@@ -1364,12 +1823,17 @@ static int velaMain(int argc, char** argv) {
                 std::string revision = "-";
                 if (isArchive) {
                     std::string archive = "packages/" + name + ".download";
-                    // https only over the network; an explicit file://
-                    // archive the user named themselves is local already.
+                    // https only over the network (http only for
+                    // loopback); an explicit file:// archive the user
+                    // named themselves is local already.
+                    bool loopbackHttp =
+                        first.rfind("http://", 0) == 0 && isLoopbackUrl(first);
                     std::string fetch = std::string("curl -fL --proto '") +
                         (first.rfind("file://", 0) == 0 ? "=https,file"
-                                                        : "=https") +
-                        "' --proto-redir '=https' --output " +
+                         : loopbackHttp ? "=http" : "=https") +
+                        "' --proto-redir '" +
+                        (loopbackHttp ? "=http" : "=https") +
+                        "' --output " +
                                         shellQuote(archive) + " " +
                                         shellQuote(first);
                     if (runCmd(fetch) != 0) {
@@ -1599,9 +2063,9 @@ static int velaMain(int argc, char** argv) {
             std::cerr << "error: vela pkg init [name]\n"
                          "       vela pkg add <git-url|archive-url> [name]\n"
                          "       vela pkg add <name> <local-path>\n"
-                         "       vela pkg add <name>@<constraint>  (local registry index)\n"
+                         "       vela pkg add <name>@<constraint>  (registry index: VELA_REGISTRY folder or https:// URL)\n"
                          "       vela pkg search [term] | list | update [name] | remove <name>\n"
-                         "       vela pkg publish [registry-dir] | audit [registry-dir]\n";
+                         "       vela pkg publish [registry-dir|https://registry] | audit [registry-dir|https://registry]\n";
             return 1;
         }
         if (verb == "check") {
@@ -1821,7 +2285,7 @@ static int velaMain(int argc, char** argv) {
         } else if (a == "--tokens") {
             dumpTokens = true;
         } else if (a == "--version" || a == "-V") {
-            std::cout << "Vela 1.7.0\n";
+            std::cout << "Vela 1.8.0\n";
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::cout << "Vela — interpreted programming language\n"

@@ -12,6 +12,9 @@
 // a clear error: they are exactly what makes backtracking explode.
 // Matching is by Unicode code point; positions are character
 // positions, like substr/index_of everywhere else in Vela.
+// \d is Unicode decimal digits (Nd), \s is Unicode whitespace
+// (White_Space), \w is Unicode word characters; ASCII text still
+// tests through a 128-entry fast-path table per character set.
 // ---------------------------------------------------------------------------
 namespace vela_re {
 struct ReError { std::string msg; };
@@ -19,13 +22,31 @@ struct ReError { std::string msg; };
 struct CharSet {
     std::vector<std::pair<int,int>> ranges;
     mutable bool sorted = false;
-    void add(int lo, int hi) { ranges.push_back({lo, hi}); sorted = false; }
+    // ASCII fast path: \d/\w/\s are Unicode sets now, but ASCII text
+    // (the common case) still tests in O(1) once the table is built
+    // on first use, instead of binary-searching the Unicode ranges.
+    mutable bool asciiBuilt = false;
+    mutable bool asciiTable[128] = {};
+    void add(int lo, int hi) {
+        ranges.push_back({lo, hi}); sorted = false; asciiBuilt = false;
+    }
     void addOne(int cp) { add(cp, cp); }
     void unite(const CharSet& o) {
         ranges.insert(ranges.end(), o.ranges.begin(), o.ranges.end());
-        sorted = false;
+        sorted = false; asciiBuilt = false;
     }
     bool test(int cp) const {
+        if (cp >= 0 && cp < 128) {
+            if (!asciiBuilt) {
+                for (int i = 0; i < 128; i++) asciiTable[i] = false;
+                for (auto& r : ranges)
+                    for (int i = std::max(r.first, 0);
+                         i <= std::min(r.second, 127); i++)
+                        asciiTable[i] = true;
+                asciiBuilt = true;
+            }
+            return asciiTable[cp];
+        }
         // \w carries ~800 Unicode ranges; sort+merge once, then
         // binary-search instead of scanning per character.
         if (!sorted) {
@@ -95,7 +116,27 @@ static NodePtr mk(Node::Kind k) { auto n = std::make_shared<Node>(); n->kind = k
 static CharSet classFor(int c) {
     CharSet b;
     switch (c) {
-        case 'd': case 'D': b.add('0','9'); break;
+        case 'd': case 'D': {
+            // Unicode decimal digits (category Nd): Arabic-Indic
+            // ٠-٩, Devanagari, fullwidth, ... are digits, not just
+            // [0-9]. Other numbers (², ½, Roman numerals: No/Nl)
+            // are not \d, matching Unicode-aware regex engines.
+            static const std::pair<int,int> digitRanges[] = {
+        {48,57},{1632,1641},{1776,1785},{1984,1993},{2406,2415},{2534,2543},
+        {2662,2671},{2790,2799},{2918,2927},{3046,3055},{3174,3183},{3302,3311},
+        {3430,3439},{3558,3567},{3664,3673},{3792,3801},{3872,3881},{4160,4169},
+        {4240,4249},{6112,6121},{6160,6169},{6470,6479},{6608,6617},{6784,6793},
+        {6800,6809},{6992,7001},{7088,7097},{7232,7241},{7248,7257},{42528,42537},
+        {43216,43225},{43264,43273},{43472,43481},{43504,43513},{43600,43609},{44016,44025},
+        {65296,65305},{66720,66729},{68912,68921},{69734,69743},{69872,69881},{69942,69951},
+        {70096,70105},{70384,70393},{70736,70745},{70864,70873},{71248,71257},{71360,71369},
+        {71472,71481},{71904,71913},{72016,72025},{72784,72793},{73040,73049},{73120,73129},
+        {73552,73561},{92768,92777},{92864,92873},{93008,93017},{120782,120831},{123200,123209},
+        {123632,123641},{124144,124153},{125264,125273},{130032,130041},
+            };
+            for (auto& r : digitRanges) b.add(r.first, r.second);
+            break;
+        }
         case 'w': case 'W': {
             // Unicode word characters: letters, marks, numbers and
             // connector punctuation (categories L/M/N/Pc, plus ZWJ/
@@ -239,7 +280,21 @@ static CharSet classFor(int c) {
             for (auto& r : wordRanges) b.add(r.first, r.second);
             break;
         }
-        case 's': case 'S': for (int s : {' ','\t','\n','\r','\f','\v'}) b.addOne(s); break;
+        case 's': case 'S': {
+            // Unicode whitespace (the White_Space property, 25 code
+            // points): ASCII space/tab/newline/... plus NBSP, em
+            // space and friends, NEL, line/paragraph separators,
+            // narrow NBSP, medium math space, ideographic space.
+            // Zero-width space (U+200B) is not whitespace.
+            static const int spaces[] = {
+                0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680,
+                0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006,
+                0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F,
+                0x205F, 0x3000,
+            };
+            for (int s : spaces) b.addOne(s);
+            break;
+        }
     }
     if (c=='D'||c=='W'||c=='S') return b.negated();
     return b;

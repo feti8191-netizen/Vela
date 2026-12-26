@@ -5,7 +5,7 @@ static std::vector<std::string> g_sourceLines;
 
 // Plain-language "how to fix" hints for the most common errors, so the
 // output teaches instead of just failing.
-static std::string hintFor(const std::string& msg) {
+std::string hintFor(const std::string& msg) {
     auto has = [&](const char* needle) { return msg.find(needle) != std::string::npos; };
     if (has("cannot open module"))
         return "Check the path spelling. Vela looks beside the importing file, then in the current folder, then in each VELA_PATH folder, then beside the vela program itself (that is how std/... is found from anywhere). The message lists every place searched.";

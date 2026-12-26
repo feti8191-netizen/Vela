@@ -6,7 +6,7 @@
 // the caller of this helper blames whoever wrote the clause — for a
 // `needs` that is false the caller is blamed, for a `needs` that
 // cannot even be evaluated the function that wrote it is.
-static bool evalContractClause(const ContractClause& clause, const EnvPtr& env,
+bool evalContractClause(const ContractClause& clause, const EnvPtr& env,
                                Interpreter& I, std::string& problem) {
     Value v;
     // A clause is never in tail position: a call inside it must
@@ -45,7 +45,7 @@ static bool evalContractClause(const ContractClause& clause, const EnvPtr& env,
 // Throw orig, naming a defer failure alongside it when there is one:
 // the error already in flight is the root cause and wins, but a defer
 // failure must never vanish silently.
-[[noreturn]] static void rethrowWithDefer(std::exception_ptr orig,
+[[noreturn]] void rethrowWithDefer(std::exception_ptr orig,
                                           std::exception_ptr deferError) {
     if (!deferError) std::rethrow_exception(orig);
     std::string extra;
@@ -219,7 +219,7 @@ Value ExprStmt::exec(const EnvPtr& env, Interpreter& I) {
 // Field write shared by the tree-walker and the bytecode VM
 // (record field/type checks, always-invariant rollback, shaped
 // value protection), so both engines behave identically.
-static void fieldSet(Interpreter& I, Value obj, const std::string& field,
+void fieldSet(Interpreter& I, Value obj, const std::string& field,
                      const Value& v, int line, const EnvPtr& env) {
 if (obj.kind != Value::Kind::Map) {
     throw RuntimeError(line, "cannot assign field on type " + typeName(obj));
@@ -784,7 +784,7 @@ Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
 // (redeclaring a function/record/enum/trait), but it must never
 // silently overwrite a variable: `x := 1; x() ==> 2;` used to replace
 // the fixed binding with no error, breaking the := promise.
-static void checkDeclaration(const EnvPtr& env, const std::string& name,
+void checkDeclaration(const EnvPtr& env, const std::string& name,
                              const std::string& kind, int line) {
     if (!env->vars.count(name)) return;
     auto it = env->declKinds.find(name);

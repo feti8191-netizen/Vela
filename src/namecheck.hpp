@@ -14,7 +14,7 @@
 // Redeclaration is exact: `:=` on a name already bound in the same
 // scope always throws at runtime, so it is always reported.
 // ---------------------------------------------------------------------------
-static std::vector<std::pair<int, std::string>>
+std::vector<std::pair<int, std::string>>
 checkNames(const std::vector<StmtPtr>& program) {
     static const std::set<std::string> builtins = [] {
         Interpreter probe;

@@ -27,23 +27,23 @@ struct BigInt {
     int sign = 0; // -1, 0, +1
     std::vector<uint32_t> mag; // little-endian, no trailing zero limbs
 };
-static void bigNormalize(BigInt& b) {
+inline void bigNormalize(BigInt& b) {
     while (!b.mag.empty() && b.mag.back() == 0) b.mag.pop_back();
     if (b.mag.empty()) b.sign = 0;
 }
-static int bigCmpMag(const BigInt& a, const BigInt& b) {
+inline int bigCmpMag(const BigInt& a, const BigInt& b) {
     if (a.mag.size() != b.mag.size()) return a.mag.size() < b.mag.size() ? -1 : 1;
     for (size_t i = a.mag.size(); i-- > 0;)
         if (a.mag[i] != b.mag[i]) return a.mag[i] < b.mag[i] ? -1 : 1;
     return 0;
 }
-static int bigCmp(const BigInt& a, const BigInt& b) {
+inline int bigCmp(const BigInt& a, const BigInt& b) {
     if (a.sign != b.sign) return a.sign < b.sign ? -1 : 1;
     if (a.sign == 0) return 0;
     int c = bigCmpMag(a, b);
     return a.sign > 0 ? c : -c;
 }
-static BigInt bigAddMag(const BigInt& a, const BigInt& b, int sign) {
+inline BigInt bigAddMag(const BigInt& a, const BigInt& b, int sign) {
     BigInt r; r.sign = sign;
     size_t n = std::max(a.mag.size(), b.mag.size());
     r.mag.assign(n + 1, 0);
@@ -58,7 +58,7 @@ static BigInt bigAddMag(const BigInt& a, const BigInt& b, int sign) {
     return r;
 }
 // requires |a| >= |b|
-static BigInt bigSubMag(const BigInt& a, const BigInt& b, int sign) {
+inline BigInt bigSubMag(const BigInt& a, const BigInt& b, int sign) {
     BigInt r; r.sign = sign; r.mag.assign(a.mag.size(), 0);
     int64_t borrow = 0;
     for (size_t i = 0; i < a.mag.size(); i++) {
@@ -70,7 +70,7 @@ static BigInt bigSubMag(const BigInt& a, const BigInt& b, int sign) {
     bigNormalize(r);
     return r;
 }
-static BigInt bigAdd(const BigInt& a, const BigInt& b) {
+inline BigInt bigAdd(const BigInt& a, const BigInt& b) {
     if (a.sign == 0) return b;
     if (b.sign == 0) return a;
     if (a.sign == b.sign) return bigAddMag(a, b, a.sign);
@@ -78,9 +78,9 @@ static BigInt bigAdd(const BigInt& a, const BigInt& b) {
     if (c == 0) return BigInt{};
     return c > 0 ? bigSubMag(a, b, a.sign) : bigSubMag(b, a, b.sign);
 }
-static BigInt bigNeg(BigInt a) { a.sign = -a.sign; return a; }
-static BigInt bigSub(const BigInt& a, const BigInt& b) { return bigAdd(a, bigNeg(b)); }
-static BigInt bigMul(const BigInt& a, const BigInt& b) {
+inline BigInt bigNeg(BigInt a) { a.sign = -a.sign; return a; }
+inline BigInt bigSub(const BigInt& a, const BigInt& b) { return bigAdd(a, bigNeg(b)); }
+inline BigInt bigMul(const BigInt& a, const BigInt& b) {
     if (a.sign == 0 || b.sign == 0) return BigInt{};
     BigInt r; r.sign = a.sign * b.sign;
     r.mag.assign(a.mag.size() + b.mag.size(), 0);
@@ -95,18 +95,18 @@ static BigInt bigMul(const BigInt& a, const BigInt& b) {
     bigNormalize(r);
     return r;
 }
-static size_t bigBitLen(const BigInt& a) {
+inline size_t bigBitLen(const BigInt& a) {
     if (a.mag.empty()) return 0;
     size_t bits = (a.mag.size() - 1) * 32;
     uint32_t top = a.mag.back();
     while (top) { bits++; top >>= 1; }
     return bits;
 }
-static bool bigBit(const BigInt& a, size_t i) {
+inline bool bigBit(const BigInt& a, size_t i) {
     size_t limb = i / 32;
     return limb < a.mag.size() && ((a.mag[limb] >> (i % 32)) & 1u);
 }
-static void bigSetBit(BigInt& a, size_t i) {
+inline void bigSetBit(BigInt& a, size_t i) {
     size_t limb = i / 32;
     if (a.mag.size() <= limb) a.mag.resize(limb + 1, 0);
     a.mag[limb] |= (1u << (i % 32));
@@ -114,7 +114,7 @@ static void bigSetBit(BigInt& a, size_t i) {
 }
 // Quotient/remainder on magnitudes; signs applied by caller
 // (truncation toward zero, remainder takes the dividend's sign).
-static void bigDivModMag(const BigInt& a, const BigInt& b, BigInt& q, BigInt& r) {
+inline void bigDivModMag(const BigInt& a, const BigInt& b, BigInt& q, BigInt& r) {
     q = BigInt{}; r = BigInt{};
     if (bigCmpMag(a, b) < 0) { r = a; r.sign = r.mag.empty() ? 0 : 1; return; }
     BigInt rem; rem.sign = 1;
@@ -138,7 +138,7 @@ static void bigDivModMag(const BigInt& a, const BigInt& b, BigInt& q, BigInt& r)
     if (q.mag.empty()) q.sign = 0; else q.sign = 1;
     r = rem; bigNormalize(r);
 }
-static BigInt bigFromString(const std::string& text, bool& ok) {
+inline BigInt bigFromString(const std::string& text, bool& ok) {
     ok = false;
     size_t i = 0;
     int sign = 1;
@@ -161,7 +161,7 @@ static BigInt bigFromString(const std::string& text, bool& ok) {
     ok = true;
     return r;
 }
-static std::string bigToString(const BigInt& a) {
+inline std::string bigToString(const BigInt& a) {
     if (a.sign == 0) return "0";
     BigInt cur = a; cur.sign = 1;
     std::string out;
@@ -180,7 +180,7 @@ static std::string bigToString(const BigInt& a) {
     }
     return a.sign < 0 ? "-" + out : out;
 }
-static BigInt bigFromDouble(double d, bool& ok) {
+inline BigInt bigFromDouble(double d, bool& ok) {
     ok = false;
     if (!std::isfinite(d) || d != std::floor(d)) return BigInt{};
     if (d == 0) { ok = true; return BigInt{}; }
@@ -196,12 +196,12 @@ static BigInt bigFromDouble(double d, bool& ok) {
     ok = true;
     return r;
 }
-static double bigToDouble(const BigInt& a) {
+inline double bigToDouble(const BigInt& a) {
     double v = 0;
     for (size_t i = a.mag.size(); i-- > 0;) v = v * 4294967296.0 + a.mag[i];
     return a.sign * v;
 }
-static BigInt bigPow(const BigInt& base, long long exp, bool& ok) {
+inline BigInt bigPow(const BigInt& base, long long exp, bool& ok) {
     ok = false;
     if (exp < 0) return BigInt{};
     if (exp > 0 && bigBitLen(base) > 1 &&
@@ -218,7 +218,7 @@ static BigInt bigPow(const BigInt& base, long long exp, bool& ok) {
     return r;
 }
 // Two's-complement bitwise ops at a width wide enough for both signs.
-static BigInt bigBitwise(const BigInt& a, const BigInt& b, char op) {
+inline BigInt bigBitwise(const BigInt& a, const BigInt& b, char op) {
     size_t width = std::max(bigBitLen(a), bigBitLen(b)) + 2;
     auto toTwos = [&](const BigInt& x) {
         std::vector<uint32_t> w((width + 31) / 32, 0);
@@ -253,7 +253,7 @@ static BigInt bigBitwise(const BigInt& a, const BigInt& b, char op) {
     bigNormalize(r);
     return r;
 }
-static BigInt bigShiftLeft(const BigInt& a, long long n) {
+inline BigInt bigShiftLeft(const BigInt& a, long long n) {
     if (a.sign == 0 || n == 0) return a;
     BigInt r; r.sign = a.sign;
     size_t limbs = (size_t)(n / 32);
@@ -267,7 +267,7 @@ static BigInt bigShiftLeft(const BigInt& a, long long n) {
     bigNormalize(r);
     return r;
 }
-static BigInt bigShiftRight(const BigInt& a, long long n) {
+inline BigInt bigShiftRight(const BigInt& a, long long n) {
     // Arithmetic shift (floor for negatives, like Python/Rust >>).
     if (a.sign >= 0) {
         BigInt r; r.sign = a.sign;
@@ -296,12 +296,12 @@ static BigInt bigShiftRight(const BigInt& a, long long n) {
 // prints 1.20). Division rounds half-even to 12 places past the
 // larger operand scale; decimal_round(x, places) rounds explicitly.
 struct DecVal { BigInt coeff; int scale = 0; };
-static BigInt bigPow10(int n) {
+inline BigInt bigPow10(int n) {
     bool ok = false;
     BigInt ten; ten.sign = 1; ten.mag = {10};
     return bigPow(ten, n, ok);
 }
-static DecVal decParse(const std::string& text, bool& ok) {
+inline DecVal decParse(const std::string& text, bool& ok) {
     ok = false;
     std::string t = text;
     size_t b0 = t.find_first_not_of(" \t\r\n");
@@ -336,7 +336,7 @@ static DecVal decParse(const std::string& text, bool& ok) {
     ok = true;
     return DecVal{coeff, scale};
 }
-static std::string decToString(const DecVal& d) {
+inline std::string decToString(const DecVal& d) {
     std::string digits = bigToString(d.coeff);
     bool neg = !digits.empty() && digits[0] == '-';
     if (neg) digits = digits.substr(1);
@@ -347,15 +347,15 @@ static std::string decToString(const DecVal& d) {
                       digits.substr(digits.size() - (size_t)d.scale);
     return (neg ? "-" : "") + out;
 }
-static DecVal decAlign(const DecVal& d, int scale) {
+inline DecVal decAlign(const DecVal& d, int scale) {
     if (d.scale >= scale) return d;
     return DecVal{bigMul(d.coeff, bigPow10(scale - d.scale)), scale};
 }
-static int decCmp(const DecVal& a, const DecVal& b) {
+inline int decCmp(const DecVal& a, const DecVal& b) {
     int sc = std::max(a.scale, b.scale);
     return bigCmp(decAlign(a, sc).coeff, decAlign(b, sc).coeff);
 }
-static DecVal decRound(const DecVal& d, int places) {
+inline DecVal decRound(const DecVal& d, int places) {
     if (places < 0) places = 0;
     if (d.scale <= places) return decAlign(d, places);
     int drop = d.scale - places;
@@ -371,7 +371,7 @@ static DecVal decRound(const DecVal& d, int places) {
     q.sign = q.mag.empty() ? 0 : sign;
     return DecVal{q, places};
 }
-static DecVal decDiv(const DecVal& a, const DecVal& b, bool& ok) {
+inline DecVal decDiv(const DecVal& a, const DecVal& b, bool& ok) {
     ok = false;
     if (b.coeff.sign == 0) return DecVal{};
     int places = std::max(a.scale, b.scale) + 12;
@@ -516,49 +516,49 @@ public:
     std::string toString(bool nested = false) const;
 };
 
-Value Value::Nil() { return Value(); }
-Value Value::Num(double v) { Value x; x.kind = Kind::Num; x.n = v; return x; }
-Value Value::Str(std::string v) { Value x; x.kind = Kind::Str; x.s = std::move(v); return x; }
-Value Value::Bytes(std::string v) { Value x; x.kind = Kind::Bytes; x.s = std::move(v); return x; }
-Value Value::Bool(bool v) { Value x; x.kind = Kind::Bool; x.b = v; return x; }
-Value Value::Arr(std::shared_ptr<std::vector<Value>> v) {
+inline Value Value::Nil() { return Value(); }
+inline Value Value::Num(double v) { Value x; x.kind = Kind::Num; x.n = v; return x; }
+inline Value Value::Str(std::string v) { Value x; x.kind = Kind::Str; x.s = std::move(v); return x; }
+inline Value Value::Bytes(std::string v) { Value x; x.kind = Kind::Bytes; x.s = std::move(v); return x; }
+inline Value Value::Bool(bool v) { Value x; x.kind = Kind::Bool; x.b = v; return x; }
+inline Value Value::Arr(std::shared_ptr<std::vector<Value>> v) {
     Value x; x.kind = Kind::Arr; new (&x.arr) auto(std::move(v)); return x;
 }
-Value Value::Map(std::shared_ptr<std::map<std::string, Value>> v) {
+inline Value Value::Map(std::shared_ptr<std::map<std::string, Value>> v) {
     Value x; x.kind = Kind::Map; new (&x.map) auto(std::move(v)); return x;
 }
-Value Value::Range(double a, double b, bool inc, double step) {
+inline Value Value::Range(double a, double b, bool inc, double step) {
     Value x; x.kind = Kind::Range; x.rangeStart = a; x.rangeEnd = b; x.rangeIncl = inc; x.rangeStep = step == 0 ? 1.0 : step; return x;
 }
-Value Value::Func(std::shared_ptr<Function> f) {
+inline Value Value::Func(std::shared_ptr<Function> f) {
     Value x; x.kind = Kind::Func; new (&x.func) auto(std::move(f)); return x;
 }
-Value Value::Native(std::shared_ptr<NativeFunction> f) {
+inline Value Value::Native(std::shared_ptr<NativeFunction> f) {
     Value x; x.kind = Kind::Native; new (&x.native) auto(std::move(f)); return x;
 }
-Value Value::Tensor(std::shared_ptr<TensorData> t) {
+inline Value Value::Tensor(std::shared_ptr<TensorData> t) {
     Value x; x.kind = Kind::Tensor; new (&x.tensor) auto(std::move(t)); return x;
 }
-Value Value::Big(BigInt v) {
+inline Value Value::Big(BigInt v) {
     Value x; x.kind = Kind::Big;
     new (&x.big) auto(std::make_shared<BigInt>(std::move(v)));
     return x;
 }
-Value Value::Dec(DecVal v) {
+inline Value Value::Dec(DecVal v) {
     Value x; x.kind = Kind::Dec;
     x.decScale = v.scale;
     new (&x.big) auto(std::make_shared<BigInt>(std::move(v.coeff)));
     return x;
 }
-Value Value::Flow(std::shared_ptr<FlowState> f) {
+inline Value Value::Flow(std::shared_ptr<FlowState> f) {
     Value x; x.kind = Kind::Flow; new (&x.flow) auto(std::move(f)); return x;
 }
-static DecVal decOf(const Value& v) { return DecVal{*v.big, v.decScale}; }
-static bool toDecimal(const Value& v, DecVal& out); // defined after numToString
+inline DecVal decOf(const Value& v) { return DecVal{*v.big, v.decScale}; }
+inline bool toDecimal(const Value& v, DecVal& out); // defined after numToString
 
 // Unguessable per-process proof that a set was really constructed as a
 // set: a user map %{"__set": true} must not spoof the set type.
-static const std::string& setToken() {
+inline const std::string& setToken() {
     static std::string tok = [] {
         std::random_device rd;
         uint64_t h = ((uint64_t)rd() << 32) ^ rd();
@@ -568,7 +568,7 @@ static const std::string& setToken() {
     }();
     return tok;
 }
-static bool isSetMap(const Value& v) {
+inline bool isSetMap(const Value& v) {
     if (v.kind != Value::Kind::Map) return false;
     auto it = v.map->find("__set");
     return it != v.map->end() && it->second.kind == Value::Kind::Str &&
@@ -576,8 +576,8 @@ static bool isSetMap(const Value& v) {
 }
 
 // Tensor helpers are defined after numToString (printing) below.
-static std::string tensorShapeText(const std::vector<long long>& shape);
-static std::string tensorToString(const TensorData& t);
+std::string tensorShapeText(const std::vector<long long>& shape);
+std::string tensorToString(const TensorData& t);
 
 struct NativeFunction {
     std::function<Value(std::vector<Value>&)> fn;
@@ -601,7 +601,7 @@ struct NativeFunction {
 // index map is built so module/global scopes stay fast.
 // Bumped by every define()/defineAlias() (not defineFast params):
 // invalidates VarExpr slot caches when scope shape may have changed.
-static long long envDefineGen = 0;
+inline long long envDefineGen = 0;
 struct Vars {
     std::vector<std::pair<std::string, Value>> entries;
     std::unordered_map<std::string, size_t> index;
@@ -840,10 +840,10 @@ struct Env {
 // a cycle. When a function captures an env chain, the chain is
 // registered then (gcRegisterEnvChain) — that is the only way an env
 // becomes reachable from a heap object.
-static EnvPtr makeEnv(EnvPtr p = nullptr) {
+inline EnvPtr makeEnv(EnvPtr p = nullptr) {
     return std::make_shared<Env>(std::move(p));
 }
-static void gcRegisterEnvChain(const EnvPtr& env);
+inline void gcRegisterEnvChain(const EnvPtr& env);
 
 // Reusable env slot for a block / function frame. Allocation was the
 // single biggest cost in loops and recursion. The cached env is only

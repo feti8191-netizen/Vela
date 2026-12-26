@@ -1,0 +1,36 @@
+// Round 6 scenarios D/F: fused VM local-const superinstructions,
+// honest GPU fallback, hostile-input probes.
+import "../std/check.vel" as C;
+passed <- 0;
+check(name, cond) ==> { C.assert_true(cond, "FAILED: " + name); passed <- passed + 1; };
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+
+fib(n) ==> {
+    when n < 2 { -> n; }
+    -> fib(n - 1) + fib(n - 2);
+};
+check("fused cmp + binary fib", fib(20) == 6765);
+calc(n) ==> n * 3 + n / 2 - n % 4;
+check("fused arithmetic", calc(10) == 33);
+word(s) ==> s + "!";
+check("fused string add falls back safely", word("vela") == "vela!");
+same(s) ==> s == "vela";
+check("fused string eq", same("vela") and not same("Vela"));
+boom(n) ==> n / 0;
+check("fused div zero throws", throws(() ==> boom(1)));
+big(n) ==> n > 100;
+check("fused cmp jump", big(101) and not big(100));
+
+info := gpu_info();
+check("gpu info honest shape", type(info) == "map" and
+    (gpu_available() or info["available"] == false));
+check("gpu reason given when absent",
+    gpu_available() or len(info["reason"]) > 0);
+
+check("deep nesting refused not crash", throws(() ==> {
+    deep <- "[";
+    repeat i in (0 to 5000) { deep <- deep + "["; }
+    -> parse_json(deep);
+}));
+check("huge repeat count refused", throws(() ==> repeat_text("x", 100000000000)));
+print("scenarios_round6_d:", passed, "checks passed");

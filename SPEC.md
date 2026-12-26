@@ -2,11 +2,11 @@
 
 Vela is an **interpreted**, dynamically typed language with its own syntax.
 This document is the topical reference for the language as implemented by
-`vela.cpp` + `src/*.hpp` section modules (version `Vela 1.7.0`): lexical structure, values, bindings,
+`vela.cpp` + `src/*.hpp` section modules (version `Vela 1.8.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
 the 262 built-in functions (plus the PI/E/TAU/INF constants), the
-83-module standard library (831 public functions), and known
+84-module standard library (839 public functions), and known
 limits.
 
 Where implementation and this SPEC disagree, that is a bug in one of them.
@@ -744,12 +744,31 @@ conditions. Each condition must answer `true` or `false`.
   The reasoning covers relational clauses (`amount <= balance`),
   `x in (1 through 5)` ranges, named arguments and parameter defaults
   at call sites, linear return forms (`answer == balance - amount`
-  checked against the returned expression), promise intervals of
-  called functions, and contradictory record `always` clauses.
-  Intervals expire after branches, loops, unknown calls, and
-  assignment expressions that may have changed a name, so sound code
-  stays silent. Anything not decidable that way is left to the runtime
-  checks — the static pass never guesses.
+  checked against the returned expression), and promise intervals of
+  called functions and record methods. It also propagates across
+  calls where that is decidable: a `needs` clause passed on through
+  an unguarded straight-line call (`mid(x) ==> inner(x)` where
+  `inner` needs `y > 0` makes `mid(-1)` warn), the narrowing a
+  returned call's `needs`/`promises` give its arguments and result,
+  a `promises answer == x + 1` linear form at the call site, and a
+  return whose callee promises contradict the caller's promises
+  relationally (`answer > x` returned under `promises answer <= x`).
+  Loops contribute invariant ranges: a one-way counter or accumulator
+  keeps its starting bound inside the body (`i <- 0; loop i < 10
+  { ...; i += 1 }` has `i >= 0` there), `repeat` variables carry
+  their bound/step/inclusivity range, literal range/array/set
+  elements carry theirs, and code after a `loop` with no `bail`
+  knows the condition answered false. Records contribute field
+  ranges from their `always` clauses: a construction, field
+  assignment, or field default that provably breaks `always` warns,
+  reading a field uses its guaranteed range at call sites, methods
+  are judged with `self` field ranges, method calls are checked
+  against the method's `needs`, and redundant or contradictory
+  `always` clauses warn. Intervals expire after branches, loops,
+  unknown calls, and assignment expressions that may have changed a
+  name or a record field, so sound code stays silent. Anything not
+  decidable that way is left to the runtime checks — the static pass
+  never guesses.
 
 #### Effects: `touches files, net`
 
@@ -1276,49 +1295,100 @@ borrow "m" as M {
 }
 borrow "c" as C {
     strlen(s: str): int;
+    printf(fmt: str, rest: int32, ratio: num, word: str): int32;
 }
 print(M.sqrt(144), M.pow(2, 10), C.strlen("hello"));
+C.printf("%d %.1f %s\n", 42, 3.5, "typed tail");
 ```
 
 `borrow "name" as Name { signatures }` loads a native shared library
-(`"m"` finds `libm.so`/`libm.so.6`/`libm.dylib`; a name containing `/`,
-`.so`, or `.dylib` is used as a path) and binds `Name` to a namespace of
-callable functions, one per signature. Every parameter needs an explicit
-type; the return type defaults to `void`. At most 8 parameters.
+(`"m"` finds `libm.so`/`libm.so.6`/`libm.dylib`, and on Windows the
+Universal CRT `ucrtbase.dll`; a name containing `/`, `.so`, `.dylib`,
+or `.dll` is used as a path) and binds `Name` to a namespace of
+callable functions, one per signature. Every parameter needs an
+explicit type; the return type defaults to `void`. At most 8 named
+parameters, but a `shape` carries as many fields as it needs, so a
+signature can pass far more than 8 register/stack slots (at most 64
+eightbytes of arguments in total).
 
 | Type | C meaning |
 |------|-----------|
 | `num` | `double` |
-| `int` | signed 64-bit integer (`int64_t` / `long` / `size_t` on 64-bit platforms) — **not** 32-bit C `int`; declaring a C-`int` function as `int` reads the full 64-bit register, so e.g. `strcmp` returning -1 would answer 4294967295. Such functions have no correct signature yet |
+| `int` | signed 64-bit integer (`int64_t` / `long` / `size_t` on 64-bit platforms) — **not** 32-bit C `int`; declare C-`int` functions `int32` |
 | `str` | in: NUL-terminated `const char*` copy (a Vela string holding a NUL throws — declare `bytes`); out: `char*` copied up to its NUL |
-| `bytes` | in: `const unsigned char*` to the buffer plus a trailing NUL (pass `len(data)` as an `int` parameter when C needs the length); out: `unsigned char*` copied up to its NUL |
+| `bytes` | in: `const unsigned char*` to the buffer plus a trailing NUL (pass `len(data)` as an `int` parameter when C needs the length); out: `unsigned char*` copied up to its NUL. The buffer is a copy: C writing through it (like `snprintf` into a `bytes`) does not change your value |
 | `void` | return only; the call answers `nil` |
 | `int32` | C `int` (signed 32-bit), range-checked on the way in and out — a value outside -2147483648..2147483647 throws instead of wrapping |
 | `arr<int>` / `arr<int32>` / `arr<num>` | parameter only: copied into a C array before the call and copied back after, so a C function that writes through the pointer (like `qsort`) updates your list |
-| `shape { quot: int32, rem: int32 }` | a C struct by value, fields `num`/`int`/`int32`, at most 16 bytes; passed as a Vela map, answered as a map. Missing, extra, or wrong-typed fields throw by name |
+| `shape { quot: int32, rem: int32 }` | a C struct by value, leaf fields `num`/`int`/`int32`, at most 128 bytes; passed as a Vela map, answered as a map. Missing, extra, or wrong-typed fields throw by name |
 | `fn(*int, *int): int32` | a callback: C calls your Vela function during the borrowed call. `*int`/`*int32`/`*num` mean C passes an address and your function receives the value (the `qsort` compare shape); plain `num`/`int`/`int32`/`str`/`bytes` parameters and `num`/`int`/`int32`/`void` returns also work. At most 4 callback parameters |
 
-There is no pointer type in Vela: no address can be named, stored, or
-done arithmetic on, and a returned `str`/`bytes` is a copy — the C side
-keeps ownership and Vela never frees a borrowed pointer (a null return
-throws plainly). No variadic functions and no out-parameters beyond the
+**Variadic functions.** A parameter named `rest` starts the `...`
+tail: it and every parameter after it declare one tail argument
+each, with its exact type, as in the `printf` signature above
+(`"%d %.1f %s"`). `rest` is a reserved parameter name in borrow
+signatures and needs at least one fixed parameter before it. A call
+passes the fixed parameters plus any prefix of the declared tail —
+omitting trailing tail arguments is fine, passing more than
+declared throws, because Vela will not guess a tail argument's C
+type. A second tail shape for the same function goes in another
+borrow block under another name. Tail arguments are `num`, `int`,
+`int32`, `str`, `bytes`, or `shape { ... }`; `arr<...>` and
+callbacks in the tail are named errors. Named arguments fill the
+declared tail exactly; the prefix form is positional. Format
+specifiers are the platform C library's: an `int` tail argument is
+`%lld` everywhere (`%ld` only where C `long` is 64-bit), an `int32`
+is `%d`, a `num` is `%f`.
+
+**Nested and larger shapes.** Field paths join with `__`:
+`shape { origin__x: int, origin__y: int, tags__0: int32,
+tags__1: int32 }` is the Vela map `%{origin: %{x: ..., y: ...},
+tags: [..., ...]}` and lays out exactly like the C struct
+`{ struct { long x, y; } origin; int tags[2]; }`, nested trailing
+padding and array stride included. List places run from 0 with no
+gaps and every place holds the same fields and types, like a C
+array; a name that is both a leaf and a nested map/list, a list
+mixed with a map, and shapes over 128 bytes are named errors at
+borrow time. Shapes travel by the real platform rules: on System V
+x86-64 a shape of at most 16 bytes rides in registers (the whole
+shape goes on the stack if either register class is full), a larger
+shape goes on the stack, and a larger return comes back through a
+hidden pointer — glibc's `mallinfo2` answering its 80-byte struct
+and `fopencookie` taking its 32-byte struct are the proof cases. On
+Windows x64 a shape of at most 8 bytes rides in a general register
+as raw bits and anything larger is passed by reference to a copy
+that lives for the call, returns likewise through a hidden pointer.
+
+There is no pointer type in Vela: no address can be named, stored,
+or done arithmetic on, and a returned `str`/`bytes` is a copy — the
+C side keeps ownership and Vela never frees a borrowed pointer (a
+null return throws plainly). No out-parameters beyond the
 `arr<...>` copy-back. A callback lives only for the duration of the
-borrowed call, on the calling thread: if C stores it and calls later,
-or calls from another thread, it answers a default (0) instead of
-running Vela code on a dead frame. If your callback throws, the error
-cannot unwind through C, so it is kept and re-thrown to you once the
-borrowed call returns; later callback invocations in that call answer
-0 without running your code. Shapes over 16 bytes, text/bytes/list/
-nested-shape fields, and text/bytes callback returns are named errors,
-not silent misreads. Mixed integer/`num` two-slot shapes need the
-x86-64 register rules; elsewhere they throw a named platform limit. Arguments are checked against the signature before the
-call (wrong count/type throws naming the signature); named arguments
-work by parameter name. A missing library throws listing every name
-tried; a missing function throws naming it. The library stays loaded
-for the life of the process. A wrong signature is still the caller's
+borrowed call, on the calling thread: if C stores it and calls
+later, or calls from another thread, it answers a default (0)
+instead of running Vela code on a dead frame. If your callback
+throws, the error cannot unwind through C, so it is kept and
+re-thrown to you once the borrowed call returns; later callback
+invocations in that call answer 0 without running your code.
+Text/bytes/list/callback shape leaves and text/bytes callback
+returns are named errors, not silent misreads. Arguments are
+checked against the signature before the call (wrong count/type
+throws naming the signature and the fix); named arguments work by
+parameter name. A missing library throws listing every name tried;
+a missing function throws naming it. The library stays loaded for
+the life of the process. A wrong signature is still the caller's
 fault, exactly as in C — `borrow` is explicit trust in a native
-library, so only borrow libraries and signatures checked against their
-headers. Not available in a Windows build (no `dlopen` there yet).
+library, so only borrow libraries and signatures checked against
+their headers.
+
+Platform reach: variadic tails, shapes over 16 bytes, and
+signatures over 8 slots need the x86-64 calling rules (System V or
+Windows) and throw a named platform limit elsewhere, where borrow
+still carries fixed signatures of at most 8 slots with shapes up to
+16 bytes (mixed integer/`num` two-slot shapes are x86-64 only
+there too). Windows borrow needs the 64-bit MinGW build
+(`LoadLibraryA`/`GetProcAddress`, `"c"`/`"m"` mapping to the
+Universal CRT); other Windows builds refuse `borrow` by name.
 
 ## 10. Errors
 
@@ -1435,7 +1505,7 @@ Full signatures are in §13.9.
 ./vela --vm file.vel        bytecode VM on (the default; §12.3)
 ./vela --no-vm file.vel     tree-walk only (VELA_VM=0 does the same)
 ./vela --vm-stats file.vel  print VM compile/fallback counts after running
-./vela --version            (also -V) prints "Vela 1.7.0"
+./vela --version            (also -V) prints "Vela 1.8.0"
 ./vela --help               (also -h)
 ```
 
@@ -1612,8 +1682,13 @@ All indexes/lengths are in characters (§2.3).
 Regex matches by Unicode code point; positions are character positions. Supported: literals,
 `.`, `^`, `$`, classes, `\d\w\s` (and negations), groups `(...)`.
 `\w`/`\W` are Unicode word characters (letters, marks, numbers, and
-connector punctuation, so `café` and `中文abc` are words); `\d` and
-`\s` are ASCII-only.
+connector punctuation, so `café` and `中文abc` are words); `\d`/`\D`
+are Unicode decimal digits (category Nd — Arabic-Indic `٠١٢٣`,
+Devanagari, and fullwidth digits match, while other numbers such as
+`²` and `½` do not), and `\s`/`\S` are Unicode whitespace (the
+White_Space property — no-break space, em space, ideographic space,
+and the line/paragraph separators match; zero-width space does not).
+The same classes work inside `[...]`.
 `(?:...)`, alternation, `* + ? {m,n}` with lazy forms. Backreferences
 and lookaround are rejected with a clear error — they are what makes
 backtracking engines hang.
@@ -1786,7 +1861,7 @@ beside each group; signatures may change with the wrapper.
 | `archive_zip archive_list archive_read archive_extract gzip_bytes gunzip_bytes` | `std/archive.vel` |
 | `parallel_together` | `std/parallel.vel` |
 
-## 14. Standard library (83 modules, 831 public functions)
+## 14. Standard library (84 modules, 839 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`, or by
@@ -1826,7 +1901,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 831 exported names are exactly the public functions.
+leaked). The 839 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
@@ -1914,6 +1989,7 @@ leaked). The 831 exported names are exactly the public functions.
 | `std/image.vel` | `make from_rows to_rows get set grayscale invert flip_h flip_v rotate90 crop resize brightness contrast threshold blur histogram average_color to_ppm to_pgm to_bmp parse read write` | Raster images as `%{width, height, pixels}` ([r,g,b] 0..255 row-major); PPM P6/P3, PGM P5/P2 (maxval to 65535 scaled) and uncompressed 24/32-bit BMP read, written by extension; `set` mutates, transforms return new images; paletted/compressed BMP and truncated files throw |
 | `std/cron.vel` | `parse is_valid matches next_after next_n describe` | Cron expressions (5 fields or @daily-style nicknames; lists, ranges, steps, JAN/MON names) in UTC epoch seconds; classic dom/dow either-matches rule; `next_after` searches five years then throws on impossible dates |
 | `std/i18n.vel` | `locales language_of direction plural_category format_number format_percent ordinal list_format catalog has_translation translate` | Locales for 24 languages (regional tags fall back to language, unsupported throws): CLDR plural categories, locale number/percent formats (incl. Arabic-Indic digits, Indian grouping), ordinals, list joining, and message catalogs with plural forms, {name} interpolation and en fallback |
+| `std/markdown.vel` | `parse to_html to_text headings links slug escape_html inline_html` | Markdown subset to HTML/plain text/outline/links: ATX+setext headings with deduplicated slug ids, emphasis/strike/code spans, fenced code, links/images/autolinks, nested blockquotes, bullet/ordered/task lists, aligned tables, rules, hard breaks. Raw HTML is escaped, never passed through, and `javascript:`/`data:`/`vbscript:`/`file:` addresses render as text only; reference links/footnotes/HTML blocks read as ordinary text |
 
 **The exact-width padding rule** (shared by `text.pad_left`/
 `text.pad_right`, `str.pad`/`str.pad_end`, and `fmt.num_pad`): a fill
@@ -1958,7 +2034,8 @@ character and truncate fractional widths, §13.4.)
   highest satisfying version wins, conflicts are errors. Package
   names are validated as single path components everywhere (typed,
   registry index, dependencies, `vela.lock`); plain `http://`
-  sources are refused, archive downloads are https-only and their
+  sources are refused beyond loopback, archive downloads are
+  https-only (loopback http excepted) and their
   SHA-256 is recorded in `vela.lock`, and a `./registry` folder in
   the project is never picked up automatically.
   `vela pkg publish [registry-dir]` packs the project's
@@ -1982,9 +2059,44 @@ character and truncate fractional widths, §13.4.)
   `import "<name>"` (entry point `<name>.vel`, else `main.vel`),
   `pkg list`, `pkg update`, `pkg remove` and `pkg audit` all see the
   same package; audit fails if a file under `packages/` was modified
-  after install. This local folder is
-  the whole registry protocol — a hosted registry would serve the
-  same index and artifacts; none exists yet and none is faked.
+  after install.
+- **Hosted registry client**: `VELA_REGISTRY` may instead be an
+  `https://host[/path]` base address (plain `http://` only for
+  `127.0.0.1`/`localhost`, for local development), and
+  `vela pkg publish https://host/path` uploads there. The protocol
+  serves the same bytes as a local registry folder:
+  `GET <base>/index.txt` (the same index lines; artifact sources
+  are registry-relative `artifacts/<name>-<version>.zip` or absolute
+  https URLs, and a relative source may not climb out of the base
+  with `..`), `GET <base>/artifacts/<name>-<version>.zip`,
+  `PUT <base>/artifacts/<name>-<version>.zip` (the deterministic
+  zip, with an `X-Vela-Sha256: sha256:...` header), then
+  `POST <base>/publish` with one index line as `text/plain`.
+  Publishing sends `VELA_REGISTRY_TOKEN`, when set, as an
+  `Authorization: Bearer` token on the two publish requests only —
+  never on index/artifact reads. A conforming server must refuse
+  (`409`) to overwrite a published artifact or index entry with
+  different bytes, verify the uploaded artifact's hash before
+  recording its index line, and treat an identical republish as
+  idempotent (`200`); the client uploads the artifact before
+  recording the index line, so an interrupted publish leaves at
+  most an unindexed artifact and retrying finishes it. Installing
+  from a hosted registry requires the `sha256:` field in the index
+  (a missing hash is refused, never installed unverified), verifies
+  it after download and **before** creating `packages/<name>` — a
+  corrupted artifact installs and records nothing — and refuses
+  hosted entries that are not `.zip` artifacts. `vela pkg search`,
+  `add name@constraint` (including the dependency closure) and
+  `audit` all work against the hosted index/artifacts; audit
+  re-downloads and hash-checks them. Redirects are not followed (a
+  registry answers directly), certificates are verified, and the
+  transport is `curl`, as for https archive downloads. **No central
+  Vela registry exists** and none is faked: the base address is a
+  server the user runs or trusts, proved in
+  `audit-tests/scenarios_round6_e.vel` against a local test server
+  on `127.0.0.1` (publish/install round-trip in fresh folders,
+  wrong-token and conflicting publishes refused, corrupted artifact
+  refused by hash).
 
 
 ## 14A. Expansion wave 1 (comprehensions, defaults, literals, everyday std)
@@ -2024,7 +2136,7 @@ binary numbers (underscores may separate digits: `0xFF_FF`,
 `std/money.vel` beside the program, in the working directory, or
 beside the executable. Path imports keep working unchanged.
 
-**Everyday std modules** (83 modules, 831 public functions):
+**Everyday std modules** (84 modules, 839 public functions):
 `money` (exact decimal amount + currency; mixing currencies
 throws, plain fractional amounts are refused), `duration`
 (`parse("1h30m")`, arithmetic, `format`), `validate`
@@ -2055,7 +2167,7 @@ the broken behaviour.
 | Bitwise | Whole numbers in signed 64-bit range; shifts 0..62; `<<` rejects negative base and overflow; `>>` arithmetic (§4.2) |
 | Strings | UTF-8 by code point for `len`/index/slice/`chars`/`substr`/`reverse`/iteration; invalid bytes are single characters; identifiers ASCII only; case mapping limited to ASCII/Latin-1/Greek/Cyrillic (§7.3) |
 | Canvas | 1..8192 per side, one global canvas, BMP/PPM export (§11) |
-| Regex | Linear-time Thompson NFA (no backtracking hang), Unicode code points, character positions; no backreferences/lookaround |
+| Regex | Linear-time Thompson NFA (no backtracking hang), Unicode code points and `\d`/`\w`/`\s` classes, character positions; no backreferences/lookaround |
 | Random | `random()` in [0, 1), seeded from OS entropy, no seed API |
 | Time | Built-in `now()` is milliseconds since the epoch; std/time `now_sec()` is true seconds; `cpu_time()` is process seconds |
 | Memory | No language-level limit; `mem_usage()` reports RSS |
@@ -2065,7 +2177,7 @@ the broken behaviour.
 | Networking | `std/net.vel` sockets are blocking with explicit millisecond timeouts (0 = wait forever, except `ready` where 0 peeks); one `recv` is one stream chunk, not a message (`recv_line` for line protocols); websocket messages are capped at 16 MB; `wss://` needs system OpenSSL and verifies chain + hostname; a blocked task blocks cooperative siblings, so poll with `ready` when juggling sockets |
 | Effects | `touches` tracks only `files` and `net`; undeclared functions are unchecked; the static check sees what is resolvable at definition time and the runtime backstop refuses the rest when it actually runs (§6.6) |
 | Supervision | `std/supervise.vel` counts restarts over the whole run (no time window) and cannot interrupt a hung worker — give network work its own timeouts |
-| Borrow (FFI) | Explicit signatures only, at most 8 parameters, types `num`/`int`(64-bit)/`str`/`bytes`/`void`; no pointers, variadics, structs, callbacks, or out-parameters; C-`int` (32-bit) functions have no correct signature yet; Windows build has no `borrow` (§9.1) |
+| Borrow (FFI) | Explicit signatures only, at most 8 named parameters (64 eightbytes with shapes), no pointer values or out-parameters beyond `arr<...>` copy-back; variadic tails, shapes over 16 bytes and over-8-slot signatures are x86-64 only, Windows borrow needs the 64-bit MinGW build (§9.1) |
 
 Known defects in the current implementation:
 

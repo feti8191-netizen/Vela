@@ -34,7 +34,7 @@ Value VarExpr::eval(const EnvPtr& env, Interpreter&) {
 // the parent. A tensor row is a copy, so mutating the child alone was
 // a silent no-op; writing the child back into the parent fixes it
 // (lists/maps share storage, so write-back is harmless there).
-static void assignIndexTarget(IndexExpr* ie, const EnvPtr& env, Interpreter& I,
+void assignIndexTarget(IndexExpr* ie, const EnvPtr& env, Interpreter& I,
                               const Value& v, int line) {
     std::vector<IndexExpr*> chain;
     Expr* root = ie;
@@ -59,7 +59,7 @@ static void assignIndexTarget(IndexExpr* ie, const EnvPtr& env, Interpreter& I,
 // `impl Plus for Record`. Same-record only, result must be that record.
 // No other operator overloads exist: == is always structural equality,
 // and a plain plus() method without impl Plus is never called by +.
-static bool evalPlus(Interpreter& I, const Value& a, const Value& b, int line, Value& out) {
+bool evalPlus(Interpreter& I, const Value& a, const Value& b, int line, Value& out) {
     if (a.kind != Value::Kind::Map) return false;
     auto tok = a.map->find("__record_token");
     if (tok == a.map->end() || tok->second.kind != Value::Kind::Str) return false;
@@ -183,7 +183,7 @@ Value BinaryExpr::eval(const EnvPtr& env, Interpreter& I) {
     return applyBinaryCode(opCode, op, l, r, line);
 }
 
-static Value applyUnary(const std::string& op, const Value& v, int line) {
+Value applyUnary(const std::string& op, const Value& v, int line) {
     if (op == "-") {
         if (v.kind == Value::Kind::Big) return Value::Big(bigNeg(*v.big));
         if (v.kind == Value::Kind::Dec) return Value::Dec(DecVal{bigNeg(*v.big), v.decScale});
@@ -256,7 +256,7 @@ Value MustExpr::eval(const EnvPtr& env, Interpreter& I) {
     throw ReturnSignal{r};
 }
 
-static void syncModuleMap(Value& obj, Interpreter& I);
+void syncModuleMap(Value& obj, Interpreter& I);
 void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut,
                        const Value* pipeValue) {
     if (!simpleChecked) {
@@ -501,7 +501,7 @@ Value CallExpr::eval(const EnvPtr& env, Interpreter& I) {
 // Namespace maps are live views: refresh public entries from the
 // module env before reading, so module variables changed after import
 // are seen (selective/bare imports use Env aliases for the same job).
-static void syncModuleMap(Value& obj, Interpreter& I) {
+void syncModuleMap(Value& obj, Interpreter& I) {
     if (obj.kind != Value::Kind::Map) return;
     auto mit = obj.map->find("__module");
     if (mit == obj.map->end() || mit->second.kind != Value::Kind::Str) return;
@@ -515,13 +515,13 @@ static void syncModuleMap(Value& obj, Interpreter& I) {
         (*obj.map)[kv.first] = kv.second;
     }
 }
-static bool isInternalKey(const std::string& k) {
+bool isInternalKey(const std::string& k) {
     return k == "__set" || k == "__record" || k == "__record_id" ||
            k == "__record_token" || k == "__tag" || k == "__enum" ||
            k == "__module" || k == "__channel" || k == "__sqlite" ||
            k == "__enum_token";
 }
-static bool isShapedMap(const Value& v) {
+bool isShapedMap(const Value& v) {
     if (v.kind != Value::Kind::Map) return false;
     if (isSetMap(v)) return true;
     for (const char* k : {"__record","__tag","__enum","__module","__channel","__sqlite"})
@@ -590,7 +590,7 @@ static bool moduleMember(const Value& obj, const std::string& name,
     return true;
 }
 
-static Value indexGetModule(Interpreter& I, Value obj, const Value& idx, int line) {
+Value indexGetModule(Interpreter& I, Value obj, const Value& idx, int line) {
     if (idx.kind == Value::Kind::Str) {
         Value member;
         if (moduleMember(obj, idx.s, I, member, line)) return member;
@@ -607,7 +607,7 @@ Value IndexExpr::eval(const EnvPtr& env, Interpreter& I) {
 
 // Field read shared by the tree-walker and the bytecode VM, so both
 // engines give identical answers and identical errors.
-static Value fieldGet(Interpreter& I, Value obj, const std::string& field,
+Value fieldGet(Interpreter& I, Value obj, const std::string& field,
                       bool optional, int line) {
     {
         Value member;
@@ -1194,7 +1194,7 @@ static bool parseFormatSpec(const std::string& spec, FormatSpec& out, std::strin
     return true;
 }
 
-static bool validFormatSpec(const std::string& spec, std::string& err) {
+bool validFormatSpec(const std::string& spec, std::string& err) {
     FormatSpec fs;
     return parseFormatSpec(spec, fs, err);
 }
@@ -1255,7 +1255,7 @@ static std::string bigInBase(const BigInt& v, int base, bool upper) {
     return digits;
 }
 
-static std::string formatWithSpec(const Value& v, const std::string& specText, int line) {
+std::string formatWithSpec(const Value& v, const std::string& specText, int line) {
     FormatSpec fs;
     std::string err;
     if (!parseFormatSpec(specText, fs, err))
@@ -1521,13 +1521,13 @@ static void patternBindNames(const Pattern& p, std::vector<std::string>& out) {
     for (const auto& e : p.elems) patternBindNames(e, out);
     for (const auto& e : p.mapEntries) patternBindNames(e.second, out);
 }
-static bool patternIsCatchAll(const Pattern& p) {
+bool patternIsCatchAll(const Pattern& p) {
     if (p.kind == Pattern::PKind::Wildcard || p.kind == Pattern::PKind::Binding) return true;
     if (p.kind == Pattern::PKind::Or)
         for (const auto& e : p.elems) if (patternIsCatchAll(e)) return true;
     return false;
 }
-static bool patternCoversVariant(const Pattern& p, const std::string& tag, size_t arity) {
+bool patternCoversVariant(const Pattern& p, const std::string& tag, size_t arity) {
     if (p.kind == Pattern::PKind::Or) {
         for (const auto& e : p.elems) if (patternCoversVariant(e, tag, arity)) return true;
         return false;
@@ -1570,7 +1570,7 @@ static bool patternHasBool(const Pattern& p) {
     }
     return p.kind == Pattern::PKind::Literal && p.literal.kind == Value::Kind::Bool;
 }
-static std::string describePattern(const Pattern& p) {
+std::string describePattern(const Pattern& p) {
     switch (p.kind) {
         case Pattern::PKind::Wildcard: return "_";
         case Pattern::PKind::Binding: return p.bind;
@@ -1624,7 +1624,7 @@ static std::string describePattern(const Pattern& p) {
 }
 // Empty string = exhaustive (or not an enum/bool match we can judge).
 // A guarded arm never counts toward coverage: its guard may fail.
-static std::string matchExhaustivenessError(const std::vector<MatchArm>& arms,
+std::string matchExhaustivenessError(const std::vector<MatchArm>& arms,
                                             const EnvPtr& env, const Value* subject,
                                             bool condStyle) {
     if (condStyle) return "";

@@ -14,7 +14,7 @@ itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
 training neural nets.
 
-Version **1.7.0** means the language below is implemented and exercised by
+Version **1.8.0** means the language below is implemented and exercised by
 the examples; it does not mean a frozen spec or a package ecosystem — see
 [Honest limits](#honest-limits) and [ROADMAP.md](ROADMAP.md).
 
@@ -329,7 +329,7 @@ physics simulation loop choosing actions.
 | `./vela file.vel [args...]` | Run a program; `args()` returns the extra arguments as an array of strings |
 | `./vela file.vel -- [args...]` | Same, but arguments may start with `-` (without `--`, `--help` / `--version` / `--tokens` anywhere are taken by Vela itself, not passed to your program) |
 | `./vela --tokens file.vel` | Dump lexer tokens (`line<TAB>lexeme`) — a debugging aid |
-| `./vela --version` (or `-V`) | Print version (`Vela 1.7.0`) |
+| `./vela --version` (or `-V`) | Print version (`Vela 1.8.0`) |
 | `./vela --help` (or `-h`) | Print help |
 
 Exit code is `0` on success and `1` on any error (syntax error, runtime
@@ -387,14 +387,14 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 83 modules in `std/`, written in Vela — 831 public functions (table below) |
+| Standard library | 84 modules in `std/`, written in Vela — 839 public functions (table below) |
 | AI | Native tensors + `std/ai.vel` (169 functions): autograd, MLP/CNN (stride/padding/dilation)/embedding/attention/transformer/tiny-GPT/RNN/GRU/LSTM, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, int8 quantized export, schedulers/clipping/metrics |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
-### Standard library — all 83 modules
+### Standard library — all 84 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively. 831 public functions in total;
+import single functions selectively. 839 public functions in total;
 each module file opens with a header that is the detailed contract
 for its functions. The shared rule: **bad input throws a message
 naming the function** — wrong types, negative/fractional counts, and
@@ -490,10 +490,11 @@ stored value. Most functions return new values; the mutating ones
 | `image` | Raster images: PPM/PGM/BMP read/write, grayscale/flip/rotate/crop/resize/blur/histogram |
 | `cron` | Cron schedules: parse/match/next run/describe, names, steps, @daily nicknames (UTC) |
 | `i18n` | Locales: CLDR plurals, number/percent formats, ordinals, message catalogs with fallback |
+| `markdown` | Markdown subset to safe HTML/plain text, headings, links, slugs |
 
 ## Examples
 
-`examples/` holds 123 `.vel` files: 122 numbered programs plus
+`examples/` holds 125 `.vel` files: 124 numbered programs plus
 `utils_mod.vel`, a helper module used by the module examples. Numbering
 runs 01–65 for language and standard library (there are no 66–69),
 70–80 for visual art, 81–93 for tensors/AI, 94–102 for the
@@ -504,7 +505,7 @@ traits, contracts/check blocks, and destructuring defaults/format/peek,
 111 flows, 113 `must`/richer types, 114 bytes/`borrow` FFI, 115 net,
 116 `touches` effects, 117 supervise, 118 archive/gzip, 119 frame/chart,
 120 yaml/toml, 121 parallel, 122 static contract warnings,
-123 wav audio, 124 image files, 125 cron schedules, 126 i18n
+123 wav audio, 124 image files, 125 cron schedules, 126 i18n, 128 ffi deeper, 129 markdown
 messages, and 127 borrow callbacks/shapes (there is no 112). Highlights:
 
 - `01_hello.vel` — first program · `02_bindings.vel` — `:=` vs `<-`
@@ -519,7 +520,7 @@ messages, and 127 borrow callbacks/shapes (there is no 112). Highlights:
   `85_ai_digits.vel` — train real neural nets (XOR, moons, regression,
   noisy digit pictures)
 
-All 122 numbered examples currently pass. The broad self-check is:
+All 124 numbered examples currently pass. The broad self-check is:
 
 ```bash
 ./vela examples/45_full_language_audit.vel   # prints FULL_AUDIT_OK
@@ -532,7 +533,7 @@ root so `std/...` imports resolve:
 
 ```bash
 ./vela audit-tests/audit_suite.vel            # regression checks in numbered sections
-./vela audit-tests/std_all.vel                # behaviour checks, all 83 std modules
+./vela audit-tests/std_all.vel                # behaviour checks, all 84 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
@@ -737,9 +738,9 @@ verifies real certificates, and editors can use `vela lsp`
 | `explain.md` | Narrative explanation of behavior |
 | `SPEC.md` | Behavior specification (working draft) |
 | `ROADMAP.md` | Status and direction |
-| `examples/` | 122 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–127 tools/apps/exact numbers/everyday std/contracts/flows/must/archive/frame/chart/yaml/toml/parallel/wav/image/cron/i18n/borrow-callbacks, plus a helper module) |
+| `examples/` | 124 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–129 tools/apps/exact numbers/everyday std/contracts/flows/must/archive/frame/chart/yaml/toml/parallel/wav/image/cron/i18n/borrow-callbacks, plus a helper module) |
 | `projects/` | Runnable apps: web-demo (website), sail-focus + counter-app (window), notes-cli (terminal), story-ai (tiny GPT) |
-| `std/` | 83 standard-library modules written in Vela (831 public functions) |
+| `std/` | 83 standard-library modules written in Vela (839 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |

@@ -41,7 +41,7 @@ static uint32_t get32(const std::string& s, size_t at) {
 // A safe archive member name: relative, '/'-separated, no empty, "."
 // or ".." components (a trailing slash marks a directory), no
 // backslash, drive letter, NUL or control characters.
-static bool safeName(const std::string& name, std::string& why) {
+bool safeName(const std::string& name, std::string& why) {
     if (name.empty()) { why = "empty name"; return false; }
     if (name.size() > 4096) { why = "name too long"; return false; }
     if (name[0] == '/') { why = "absolute path"; return false; }
@@ -257,14 +257,14 @@ static std::string deflateStored(const std::string& data) {
     } while (at < data.size());
     return out;
 }
-static std::string gzipMake(const std::string& data) {
+std::string gzipMake(const std::string& data) {
     std::string out = std::string("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 10);
     out += deflateStored(data);
     put32(out, crc32(data));
     put32(out, (uint32_t)(data.size() & 0xFFFFFFFFu));
     return out;
 }
-static bool gzipRead(const std::string& data, size_t maxOut,
+bool gzipRead(const std::string& data, size_t maxOut,
                      std::string& out, std::string& err) {
     out.clear();
     size_t at = 0;
@@ -306,15 +306,9 @@ static bool gzipRead(const std::string& data, size_t maxOut,
 }
 
 // ---- ZIP -------------------------------------------------------------
-struct ZipEntry {
-    std::string name;
-    uint16_t method = 0, flags = 0;
-    uint32_t crc = 0, compSize = 0, size = 0, localAt = 0, extAttrs = 0;
-    bool isDir() const { return !name.empty() && name.back() == '/'; }
-};
+// ZipEntry and kMaxTotal are declared in vela.hpp (callers need them).
 static const size_t kMaxEntries = 10000;
-static const size_t kMaxTotal = (size_t)512 * 1024 * 1024;
-static bool zipParse(const std::string& data, std::vector<ZipEntry>& entries,
+bool zipParse(const std::string& data, std::vector<ZipEntry>& entries,
                      std::string& err) {
     entries.clear();
     if (data.size() < 22) { err = "too small to be a zip archive"; return false; }
@@ -387,7 +381,7 @@ static bool zipParse(const std::string& data, std::vector<ZipEntry>& entries,
     }
     return true;
 }
-static bool zipEntryData(const std::string& data, const ZipEntry& e,
+bool zipEntryData(const std::string& data, const ZipEntry& e,
                          std::string& out, std::string& err) {
     size_t p = e.localAt;
     if (p + 30 > data.size() || get32(data, p) != 0x04034b50u) {
@@ -422,7 +416,7 @@ static bool zipEntryData(const std::string& data, const ZipEntry& e,
     }
     return true;
 }
-static std::string zipMake(const std::vector<std::pair<std::string, std::string>>& files) {
+std::string zipMake(const std::vector<std::pair<std::string, std::string>>& files) {
     std::string out, central;
     for (auto& f : files) {
         uint32_t crc = crc32(f.second);

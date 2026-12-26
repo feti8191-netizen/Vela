@@ -4,6 +4,26 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## v1.8.0 — 2026-12-26
+
+- **Separate translation units**: unity build split into 14 TUs
+  (`src/vela.hpp` shared declarations, inline shared state, object
+  build with header deps); incremental rebuilds touch one unit.
+- **FFI deeper** (example 128): variadic `rest` tails, nested/array
+  shapes to 128 bytes, exact x86-64 SysV/Win64 ABI dispatch,
+  Windows `LoadLibrary` borrow shim (compile-guarded, unproven on
+  Windows hardware).
+- **Unicode regex**: `\d` is Unicode Nd, `\s` is Unicode White_Space.
+- **Contract checker deeper**: loop invariants, record field ranges,
+  transitive needs/promises propagation in `vela check`.
+- **Hosted registry client**: `VELA_REGISTRY` https index/artifacts,
+  mandatory sha256, publish protocol proven against a local server;
+  no central registry is claimed.
+- **std/markdown** (84 modules, 839 public functions, example 129;
+  124 numbered examples).
+- **VM fused local-const superinstructions**: fib 0.138s -> 0.117s,
+  tail 0.078s -> 0.069s (best-of-3, same machine).
+
 ## v1.7.0 — 2026-12-26
 
 - **borrow callbacks + shapes + int32** (example 127): `fn(*int, *int):

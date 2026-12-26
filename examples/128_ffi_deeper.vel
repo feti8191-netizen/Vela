@@ -1,0 +1,80 @@
+// Borrow deeper — variadic C functions, nested and array shapes,
+// and structs larger than two registers.
+// Run from the repo root: ./vela examples/128_ffi_deeper.vel
+//
+// A parameter named `rest` starts the "..." tail of a variadic C
+// function. It and every parameter after it declare one tail
+// argument with its exact type, so printf's "%d %.1f %s" is
+// written out in the signature instead of guessed at the call.
+// A call may pass a prefix of the declared tail; a longer tail is
+// another borrow block for the same function.
+borrow "c" as C {
+    printf(fmt: str, rest: int32, ratio: num, word: str): int32;
+    snprintf(buf: bytes, size: int, fmt: str, rest: int32,
+             ratio: num, word: str): int32;
+    ldiv(numer: int, denom: int): shape { pair__0: int, pair__1: int };
+}
+borrow "m" as M {
+    cabs(z: shape { part__re: num, part__im: num }): num;
+    cpow(z: shape { re: num, im: num },
+         w: shape { re: num, im: num }): shape { re: num, im: num };
+}
+
+written := C.printf("borrowed printf: %d %.1f %s\n", 42, 3.5, "typed tail");
+print("printf wrote", written, "characters");
+print("a prefix of the tail is fine:");
+C.printf("just %d\n", 7);
+
+buf := bytes"........................................";
+length := C.snprintf(buf, 40, "%d|%.2f|%s", 42, 3.5, "hi");
+print("snprintf would write", length, "characters");
+
+// Nested structs and arrays inside a struct join the field path
+// with __: part__re is the re field of the nested part map, and
+// pair__0 / pair__1 are the two places of the pair list. The
+// layout, padding included, is the C struct's layout.
+print("cabs of 3+4i, nested shape:", M.cabs(%{part: %{re: 3, im: 4}}));
+print("(1+i) squared, complex shape out:",
+      M.cpow(%{re: 1, im: 1}, %{re: 2, im: 0}));
+print("ldiv as a list shape:", C.ldiv(10000000000, 3));
+
+// Shapes are not limited to two registers. On Linux, glibc's
+// mallinfo2 answers an 80-byte struct and fopencookie takes a
+// 32-byte struct of function pointers (all zero here: a stream
+// with no operations, opened and closed again).
+when platform() == "linux" {
+    borrow "c" as Glibc {
+        mallinfo2(): shape { arena: int, ordblks: int, smblks: int,
+            hblks: int, hblkhd: int, usmblks: int, fsmblks: int,
+            uordblks: int, fordblks: int, keepcost: int};
+        fopencookie(cookie: int, mode: str,
+            funcs: shape { io__read: int, io__write: int,
+                           io__seek: int, io__close: int}): int;
+        fclose(stream: int): int32;
+    }
+    info := Glibc.mallinfo2();
+    print("mallinfo2 arena bytes:", info.arena,
+          "in use:", info.uordblks, "free:", info.fordblks);
+    stream := Glibc.fopencookie(0, "r",
+        %{io: %{read: 0, write: 0, seek: 0, close: 0}});
+    print("fopencookie stream opened:", stream != 0,
+          "closed cleanly:", Glibc.fclose(stream) == 0);
+}
+
+// What Vela cannot pass safely, it refuses by name — at borrow
+// time for the signature, at call time for the arguments.
+try {
+    C.printf("%d %d %d %d", 1, 2, 3, 4);
+} catch e {
+    print(e);
+}
+try {
+    borrow "c" as Bad { printf(fmt: str, rest: arr<int>): int32; }
+} catch e {
+    print(e);
+}
+try {
+    print(M.cabs(%{part: %{re: 3}}));
+} catch e {
+    print(e);
+}

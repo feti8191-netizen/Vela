@@ -8,16 +8,16 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 
 ## Status snapshot (2026-12-26)
 
-- Version **1.7.0** (`./vela --version`). "1.x" means the language in the
+- Version **1.8.0** (`./vela --version`). "1.x" means the language in the
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
-- **122/122 numbered examples pass** (01–65 language/std, 70–80 art,
-  81–93 tensors/AI, 94–127 tools/apps/exact numbers/everyday std/set/flows/must
+- **122/124 numbered examples pass** (01–65 language/std, 70–80 art,
+  81–93 tensors/AI, 94–129 tools/apps/exact numbers/everyday std/set/flows/must
   snapshots/contracts/checks/bytes/net/touches/supervise/archive/frame/
   chart/yaml/toml/parallel, plus a helper module; no 66–69, no 112), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **83 standard-library modules** in `std/` — 831 public functions,
+- **83 standard-library modules** in `std/` — 839 public functions,
   each module header documenting its contract (bad input throws a
   named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.
@@ -27,7 +27,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   regression gate is committed in `audit-tests/` with documented run
   commands (README Tests section), or simply `make test`:
   `audit_suite.vel` (regression checks in numbered sections),
-  `std_all.vel` (behaviour checks over all 83 std modules), twelve
+  `std_all.vel` (behaviour checks over all 84 std modules), twelve
   `scenarios_*.vel` suites plus `vm_suite.vel` of whole small programs with exact
   expected outputs, `tools_test.sh` (formatter/build/package CLI
   behaviour in temp folders), and `vela fmt --check` over the
@@ -79,7 +79,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   executable (so `std/` works from any project folder).
 - **Builtins** — collections, strings (UTF-8 aware), math, JSON, regex,
   hex/base64, files, environment, and process execution (`run(...)`).
-- **Standard library** — 83 modules in `std/`, including web, gui,
+- **Standard library** — 84 modules in `std/`, including web, gui,
   term, csv, date,
   hash, url, log, cli, test, stream, fs, regex, net, supervise,
   archive, frame, chart, yaml, toml, parallel, and http

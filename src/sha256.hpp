@@ -3,7 +3,7 @@
 // ---------------------------------------------------------------------------
 namespace vela_sha {
 static inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
-static std::string digest(const std::string& data) {
+std::string digest(const std::string& data) {
     static const uint32_t K[64] = {
         0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
         0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -46,13 +46,13 @@ static std::string digest(const std::string& data) {
         for (int j = 3; j >= 0; j--) out += (char)((h[i] >> (j * 8)) & 0xff);
     return out;
 }
-static std::string hex(const std::string& raw) {
+std::string hex(const std::string& raw) {
     static const char* H = "0123456789abcdef";
     std::string out;
     for (unsigned char c : raw) { out += H[c >> 4]; out += H[c & 15]; }
     return out;
 }
-static std::string hmac(const std::string& key, const std::string& data) {
+std::string hmac(const std::string& key, const std::string& data) {
     std::string k = key.size() > 64 ? digest(key) : key;
     k.resize(64, 0);
     std::string ipad, opad;

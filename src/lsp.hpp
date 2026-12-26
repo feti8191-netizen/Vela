@@ -252,7 +252,7 @@ static std::vector<std::pair<std::string, int>> lspDeclaredNames(
     return out;
 }
 
-static int runLsp() {
+int runLsp() {
     std::map<std::string, std::string> docs; // uri -> text
     bool shutdown = false;
 
@@ -393,7 +393,7 @@ static int runLsp() {
             caps.set("hoverProvider", LspJson::boolean(true));
             LspJson serverInfo = LspJson::object();
             serverInfo.set("name", LspJson::str("vela lsp"));
-            serverInfo.set("version", LspJson::str("1.7.0"));
+            serverInfo.set("version", LspJson::str("1.8.0"));
             LspJson result = LspJson::object();
             result.set("capabilities", caps);
             result.set("serverInfo", serverInfo);

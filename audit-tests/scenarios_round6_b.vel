@@ -1,0 +1,259 @@
+// Round 6 B scenarios: borrow variadic tails (rest:), larger and
+// nested/array shapes, and hostile signatures refused cleanly.
+// Proof calls are real libc/libm functions. mallinfo2,
+// fopencookie, mmap and open-with-mode are glibc/Linux shapes and
+// run only there; the rest is portable C.
+import "../std/check.vel" as C;
+passed <- 0;
+check(name, cond) ==> { C.assert_true(cond, "FAILED: " + name); passed <- passed + 1; };
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+error_of(f) ==> { try { f(); } catch e { -> str(e); } -> ""; };
+
+// --- variadic: printf family, each tail argument typed ---
+borrow "c" as LibC {
+    snprintf(buf: bytes, size: int, fmt: str, rest: int32,
+             ratio: num, word: str, big: int, letter: int32): int32;
+    printf(fmt: str, rest: int32, ratio: num, word: str): int32;
+    div(numer: int32, denom: int32): shape { quot: int32, rem: int32 };
+    ldiv(numer: int, denom: int): shape { pair__0: int, pair__1: int };
+    qsort(base: arr<int32>, count: int, size: int,
+          compare: fn(*int32, *int32): int32): void;
+    signal(signum: int32, handler: fn(int32): void): int;
+    fclose(stream: int): int32;
+}
+buf := bytes"........................................................";
+check("variadic snprintf mixed tail",
+    LibC.snprintf(buf, 64, "%d|%.2f|%s|%lld|%c", 42, 3.5, "hi",
+                  1234567890123, 65) == 26);
+check("variadic snprintf prefix of tail",
+    LibC.snprintf(buf, 64, "%d|%.2f", -7, 0.25) == 7);
+check("variadic snprintf zero tail",
+    LibC.snprintf(buf, 64, "hello") == 5);
+check("variadic printf return count",
+    LibC.printf("ffi printf %d %.1f %s\n", 7, 2.5, "ok") == 20);
+check("variadic printf zero tail", LibC.printf("ffi printf plain\n") == 17);
+check("variadic too many tail throws", throws(() ==>
+    LibC.printf("%d %d %d %d", 1, 2, 3, 4)));
+check("variadic too many tail explains rest",
+    contains(error_of(() ==> LibC.printf("%d %d %d %d", 1, 2, 3, 4)),
+             "rest"));
+check("variadic too few fixed throws", throws(() ==> LibC.printf()));
+check("variadic wrong tail type throws", throws(() ==>
+    LibC.printf("%d", "not a number")));
+check("variadic int32 tail range throws", throws(() ==>
+    LibC.printf("%d", 3000000000)));
+check("variadic named call needs declared tail", throws(() ==>
+    LibC.printf(fmt := "%d\n")));
+
+// A second borrow block holds a second tail shape for one function:
+// nine %lld values through shape tails, past the GP registers and
+// onto the stack, checked by exact formatted length.
+borrow "c" as Wide {
+    snprintf(buf: bytes, size: int, fmt: str,
+             rest: shape { a: int, b: int },
+             second: shape { c: int, d: int },
+             third: shape { e: int, f: int },
+             fourth: shape { g: int, h: int },
+             last: int): int32;
+}
+check("variadic shape tails past registers onto stack",
+    Wide.snprintf(buf, 64, "%lld|%lld|%lld|%lld|%lld|%lld|%lld|%lld|%lld",
+                  %{a: 1, b: 22}, %{c: 333, d: 4444},
+                  %{e: 55555, f: 666666}, %{g: 7777777, h: 88888888},
+                  9) == 45);
+
+// Mixed integer/double shape in the tail, both orders.
+borrow "c" as Mixed {
+    snprintf(buf: bytes, size: int, fmt: str,
+             rest: shape { count: int, ratio: num }): int32;
+}
+borrow "c" as Mixed2 {
+    snprintf(buf: bytes, size: int, fmt: str,
+             rest: shape { ratio: num, count: int }): int32;
+}
+check("variadic mixed shape tail int then num",
+    Mixed.snprintf(buf, 64, "%lld %.1f", %{count: 123, ratio: 4.5}) == 7);
+check("variadic mixed shape tail num then int",
+    Mixed2.snprintf(buf, 64, "%.1f %lld", %{ratio: 4.5, count: 123}) == 7);
+
+// Nine doubles overflow the vector registers onto the stack, and
+// a mixed shape whose register class is full goes to the stack
+// whole, never half in registers.
+borrow "c" as Doubles {
+    snprintf(buf: bytes, size: int, fmt: str,
+             rest: shape { a: num, b: num },
+             second: shape { c: num, d: num },
+             third: shape { e: num, f: num },
+             fourth: shape { g: num, h: num },
+             last: num): int32;
+}
+check("variadic doubles past vector registers onto stack",
+    Doubles.snprintf(buf, 64,
+        "%.0f|%.0f|%.0f|%.0f|%.0f|%.0f|%.0f|%.0f|%.0f",
+        %{a: 1, b: 2}, %{c: 3, d: 4}, %{e: 5, f: 6},
+        %{g: 7, h: 8}, 9) == 17);
+borrow "c" as Full {
+    snprintf(buf: bytes, size: int, fmt: str, rest: int, a: int,
+             b: int, mixed: shape { count: int, ratio: num }): int32;
+}
+check("mixed shape to stack whole when registers full",
+    Full.snprintf(buf, 64, "%lld|%lld|%lld|%lld|%.1f", 1, 22, 333,
+                  %{count: 4444, ratio: 5.5}) == 17);
+
+// bytes in the tail is a C char* buffer, like str.
+borrow "c" as BytesTail {
+    snprintf(buf: bytes, size: int, fmt: str, rest: bytes): int32;
+}
+check("variadic bytes tail",
+    BytesTail.snprintf(buf, 64, "[%s]", bytes"raw") == 5);
+
+// --- shapes: nested maps, lists, complex numbers ---
+borrow "m" as LibM {
+    cabs(z: shape { part__re: num, part__im: num }): num;
+    cpow(z: shape { re: num, im: num },
+         w: shape { re: num, im: num }): shape { re: num, im: num };
+    cexp(z: shape { v__0: num, v__1: num }): shape { v__0: num, v__1: num };
+}
+check("nested shape param", LibM.cabs(%{part: %{re: 3, im: 4}}) == 5);
+powered := LibM.cpow(%{re: 1, im: 1}, %{re: 2, im: 0});
+check("complex shape in and out",
+    powered.im == 2 and powered.re > -0.001 and powered.re < 0.001);
+turned := LibM.cexp(%{v: [0, 3.141592653589793]});
+check("array shape in and out",
+    turned.v[0] == -1 and turned.v[1] > -0.001 and turned.v[1] < 0.001);
+check("shape return small", LibC.div(17, 5) == %{quot: 3, rem: 2});
+check("array shape return", LibC.ldiv(10000000000, 3) == %{pair: [3333333333, 1]});
+check("nested shape missing field throws", throws(() ==>
+    LibM.cabs(%{part: %{re: 3}})));
+check("nested shape extra field throws", throws(() ==>
+    LibM.cabs(%{part: %{re: 3, im: 4, extra: 1}})));
+check("array shape wrong length throws", throws(() ==>
+    LibM.cexp(%{v: [0]})));
+check("array shape map instead of list throws", throws(() ==>
+    LibM.cexp(%{v: %{re: 0, im: 1}})));
+check("nested shape wrong leaf type throws", throws(() ==>
+    LibM.cabs(%{part: %{re: "3", im: 4}})));
+
+// Callbacks still work through the dispatcher, and a stored
+// callback (a signal handler C keeps) becomes a harmless no-op
+// after the call: registering it must not run Vela code.
+nums <- [5, 2, 9, 1];
+LibC.qsort(nums, len(nums), 4, (a, b) ==> a - b);
+check("callback qsort int32", nums == [1, 2, 5, 9]);
+check("stored callback registers as no-op",
+    LibC.signal(10, (sig) ==> { print("must not run"); }) != -1);
+
+// --- glibc/Linux: large shapes and open's variadic mode ---
+when platform() == "linux" {
+    borrow "c" as Glibc {
+        mallinfo2(): shape { arena: int, ordblks: int, smblks: int,
+            hblks: int, hblkhd: int, usmblks: int, fsmblks: int,
+            uordblks: int, fordblks: int, keepcost: int};
+        fopencookie(cookie: int, mode: str,
+            funcs: shape { io__read: int, io__write: int,
+                           io__seek: int, io__close: int}): int;
+        open(path: str, flags: int32, rest: int32): int32;
+        write(fd: int32, data: bytes, count: int): int;
+        close(fd: int32): int32;
+        unlink(path: str): int32;
+        mmap(addr: shape { addr: int, len: int },
+             how: shape { prot: int, flags: int },
+             file: shape { fd: int, offset: int }): int;
+        munmap(addr: int, len: int): int32;
+    }
+    info := Glibc.mallinfo2();
+    check("80-byte shape return arena", info.arena > 0);
+    check("80-byte shape return used", info.uordblks > 0);
+    check("80-byte shape return sums",
+        info.arena >= info.uordblks and info.fordblks >= 0 and
+        info.keepcost >= 0 and info.ordblks >= 0);
+    stream := Glibc.fopencookie(0, "r",
+        %{io: %{read: 0, write: 0, seek: 0, close: 0}});
+    check("32-byte nested shape param", stream != 0);
+    check("fopencookie stream closes", LibC.fclose(stream) == 0);
+    // open(path, O_WRONLY|O_CREAT|O_TRUNC, 0644): the mode is the
+    // variadic tail argument, read by C only because O_CREAT is set.
+    fd := Glibc.open("audit-ffi-tmp.txt", 577, 420);
+    check("variadic open with mode", fd >= 0);
+    check("write through borrowed fd", Glibc.write(fd, bytes"hello", 5) == 5);
+    check("close borrowed fd", Glibc.close(fd) == 0);
+    check("variadic open wrote the file",
+        read_file("audit-ffi-tmp.txt") == "hello");
+    check("unlink borrowed path", Glibc.unlink("audit-ffi-tmp.txt") == 0);
+    // Six GP slots carried by three shape parameters.
+    page := Glibc.mmap(%{addr: 0, len: 4096}, %{prot: 3, flags: 34},
+                       %{fd: -1, offset: 0});
+    check("mmap through shape parameters", page != 0 and page != -1);
+    check("munmap borrowed page", Glibc.munmap(page, 4096) == 0);
+}
+
+// --- hostile signatures refused at borrow time, by name ---
+check("rest first refused", contains(error_of(() ==> {
+    borrow "c" as X { printf(rest: int32): int32; }
+}), "fixed parameter"));
+check("arr in rest tail refused", contains(error_of(() ==> {
+    borrow "c" as X { printf(fmt: str, rest: arr<int>): int32; }
+}), "rest tail"));
+check("callback in rest tail refused", contains(error_of(() ==> {
+    borrow "c" as X { printf(fmt: str, rest: fn(int): int32): int32; }
+}), "rest tail"));
+check("shape over 128 bytes refused", contains(error_of(() ==> {
+    borrow "c" as X {
+        labs(z: shape { a: int, b: int, c: int, d: int, e: int,
+                        f: int, g: int, h: int, i: int, j: int,
+                        k: int, l: int, m: int, n: int, o: int,
+                        p: int, q: int}): int;
+    }
+}), "128 bytes"));
+check("leaf and nested same name refused", contains(error_of(() ==> {
+    borrow "m" as X {
+        cabs(z: shape { part: num, part__re: num }): num;
+    }
+}), "leaf"));
+check("list gap refused", contains(error_of(() ==> {
+    borrow "m" as X {
+        cabs(z: shape { v__0: num, v__2: num }): num;
+    }
+}), "missing place 1"));
+check("list and map mixed refused", contains(error_of(() ==> {
+    borrow "m" as X {
+        cabs(z: shape { v__0: num, v__re: num }): num;
+    }
+}), "one kind"));
+check("list places unlike refused", contains(error_of(() ==> {
+    borrow "m" as X {
+        cabs(z: shape { v__0: int32, v__1: num }): num;
+    }
+}), "same fields and types"));
+check("empty path part refused", contains(error_of(() ==> {
+    borrow "m" as X {
+        cabs(z: shape { part____re: num, part__im: num }): num;
+    }
+}), "empty"));
+check("too many argument eightbytes refused",
+    contains(error_of(() ==> {
+        borrow "c" as X {
+            labs(a: shape { f0: int, f1: int, f2: int, f3: int,
+                            f4: int, f5: int, f6: int, f7: int,
+                            f8: int, f9: int, f10: int, f11: int,
+                            f12: int, f13: int, f14: int, f15: int},
+                 b: shape { f0: int, f1: int, f2: int, f3: int,
+                            f4: int, f5: int, f6: int, f7: int,
+                            f8: int, f9: int, f10: int, f11: int,
+                            f12: int, f13: int, f14: int, f15: int},
+                 c: shape { f0: int, f1: int, f2: int, f3: int,
+                            f4: int, f5: int, f6: int, f7: int,
+                            f8: int, f9: int, f10: int, f11: int,
+                            f12: int, f13: int, f14: int, f15: int},
+                 d: shape { f0: int, f1: int, f2: int, f3: int,
+                            f4: int, f5: int, f6: int, f7: int,
+                            f8: int, f9: int, f10: int, f11: int,
+                            f12: int, f13: int, f14: int, f15: int},
+                 e: shape { f0: int, f1: int, f2: int, f3: int,
+                            f4: int, f5: int, f6: int, f7: int,
+                            f8: int, f9: int, f10: int, f11: int,
+                            f12: int, f13: int, f14: int, f15: int}): int;
+    }
+}), "eightbytes"));
+
+print("scenarios_round6_b:", passed, "checks passed");

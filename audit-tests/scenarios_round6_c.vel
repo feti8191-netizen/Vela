@@ -1,0 +1,189 @@
+// Round 6 worker C scenarios: Unicode regex \d/\s (with \w
+// verified), and the deeper `vela check` contract reasoning —
+// loop invariants, record field ranges / `always`, and
+// needs/promises propagation across calls. The check probes are
+// written to /tmp and judged with `./vela check` (run this file
+// from the repo root, like the other scenario files); the rest
+// runs as ordinary sound code.
+import "../std/check.vel" as C;
+import "../std/regex.vel" as Re;
+passed <- 0;
+check(name, cond) ==> { C.assert_true(cond, "FAILED: " + name); passed <- passed + 1; };
+
+// --- regex \d is Unicode decimal digits (Nd) ---
+check("digit arabic-indic", Re.matches("^\\d+$", "١٢٣٤٥"));
+check("digit extended arabic-indic", Re.matches("^\\d+$", "۱۲۳"));
+check("digit devanagari", Re.matches("^\\d+$", "१२३"));
+check("digit fullwidth", Re.matches("^\\d+$", "１２３"));
+check("digit mixed scripts", Re.matches("^\\d+$", "a1٢३") == false);
+check("digit mixed ok", Re.matches("^\\d+$", "1٢३４"));
+check("digit class", Re.matches("^[\\d]+$", "٤٥٦"));
+check("digit negated class rejects", not Re.matches("^[^\\d]+$", "٤"));
+check("non-digit superscript", not Re.matches("^\\d$", "²"));
+check("non-digit fraction", not Re.matches("^\\d$", "½"));
+check("capital D arabic", Re.matches("^\\D+$", "abc"));
+check("capital D rejects arabic digit", not Re.matches("^\\D+$", "١"));
+check("digit groups positions",
+    Re.groups("(\\d+)", "x١٢y") == ["١٢", "١٢"]);
+check("digit find_all", Re.find_all("\\d+", "a١٢b34c") == ["١٢", "34"]);
+
+// --- regex \s is Unicode whitespace (White_Space) ---
+check("space nbsp", Re.matches("^\\s$", "\u00a0"));
+check("space em space", Re.matches("^\\s$", "\u2003"));
+check("space ideographic", Re.matches("^\\s$", "\u3000"));
+check("space narrow nbsp", Re.matches("^\\s$", "\u202f"));
+check("space line separator", Re.matches("^\\s$", "\u2028"));
+check("space nel", Re.matches("^\\s$", "\u0085"));
+check("space class", Re.matches("^[\\s]+$", " \u00a0\u2003\t"));
+check("space run", Re.matches("^a\\s+b$", "a\u00a0\u2003b"));
+check("zero-width space is not space",
+    not Re.matches("^\\s$", "\u200b"));
+check("capital S nbsp", not Re.matches("^\\S$", "\u00a0"));
+check("capital S letter", Re.matches("^\\S+$", "café"));
+check("split unicode space",
+    Re.split("\\s+", "a\u00a0b\u2003c") == ["a", "b", "c"]);
+check("replace unicode space",
+    Re.replace("\\s", "a\u00a0b", "-") == "a-b");
+
+// --- regex \w stays Unicode word characters ---
+check("word accented", Re.matches("^\\w+$", "café"));
+check("word diaeresis", Re.matches("^\\w+$", "naïve2"));
+check("word arabic", Re.matches("^\\w+$", "سلام"));
+check("word arabic digit is word", Re.matches("^\\w+$", "عدد١٢٣"));
+check("word rejects nbsp", not Re.matches("^\\w+$", "a\u00a0b"));
+check("ascii still fast-path correct",
+    Re.matches("^[\\d\\w\\s]+$", "abc 123 _"));
+
+// --- sound contract code runs (and must stay warning-free) ---
+pos(x) needs x >= 0 ==> x;
+total <- 0;
+repeat k from 1 through 5 { total += k; }
+check("accumulator runtime", total == 15 and pos(total) == 15);
+record Account {
+    balance: num,
+    always balance >= 0,
+    spend(amount) needs amount > 0 promises answer >= 0 ==> {
+        self.balance <- self.balance - amount;
+        -> self.balance;
+    },
+}
+ada := new Account{balance: 100};
+check("method runtime", ada.spend(40) == 60);
+inner(y) needs y > 0 promises answer > y ==> y + 1;
+mid(x) ==> inner(x);
+check("propagation runtime", mid(1) == 2);
+
+// --- vela check probes ---
+count_warnings(text) ==> len(split(text, "warning:")) - 1;
+run_check(path, source) ==> {
+    write_file(path, source);
+    result := run_argv(["./vela", "check", path]);
+    remove_file(path);
+    -> result;
+};
+
+bad := run_check("/tmp/vela_round6_c_bad.vel", "
+pos(x) needs x >= 0 ==> x;
+neg(x) needs x < 0 ==> x;
+i <- 0;
+loop i < 10 { print(neg(i)); i += 1; }
+j <- 0;
+loop j < 10 { j += 1; }
+print(neg(j));
+total <- 0;
+repeat k from 1 through 5 {
+    total += k;
+    print(neg(total));
+    print(neg(k));
+}
+repeat x in [10, 20] { print(neg(x)); }
+record Account {
+    balance: num,
+    always balance >= 0,
+    spend(amount) needs amount > 0 ==> amount,
+}
+a := new Account{balance: -5};
+b := new Account{balance: 5};
+print(neg(b.balance));
+b.balance <- -1;
+print(b.spend(-1));
+inner(y) needs y > 0 ==> y;
+mid(x) ==> inner(x);
+print(mid(-1));
+inc(x) promises answer > x ==> x + 1;
+bad_return(x) promises answer <= x ==> inc(x);
+guarded(v) needs v > 0 ==> v;
+use(v) ==> { guarded(v); -> neg(v); };
+record Wallet { cents: num := -1, always cents >= 0 }
+record Range2 { lo: num, hi: num, always lo >= 0, always lo >= -1 }
+");
+check("check bad probe exits 0", bad.status == 0);
+check("check loop counter invariant",
+    contains(bad.stderr, "provably breaks its needs clause"));
+check("check construction always",
+    contains(bad.stderr,
+        "this new Account{...} provably breaks record 'Account' always"));
+check("check field assignment always",
+    contains(bad.stderr, "this assignment to 'b.balance' provably breaks"));
+check("check method needs",
+    contains(bad.stderr, "this call to 'Account.spend' provably breaks"));
+check("check transitive needs",
+    contains(bad.stderr,
+        "this call to 'mid' provably breaks a needs clause it passes on to 'inner'"));
+check("check relational promises",
+    contains(bad.stderr,
+        "this return in 'bad_return' cannot satisfy its promises"));
+check("check defaults always",
+    contains(bad.stderr, "field defaults provably breaks"));
+check("check redundant always",
+    contains(bad.stderr, "always clause is always true"));
+// loop i, post-loop j, accumulator total, repeat k, foreach x,
+// construction, field read, field assignment, method needs,
+// transitive mid, relational return, after-call use, defaults,
+// redundant always = 14 warnings, no duplicates, none missing.
+check("check bad probe warning count",
+    count_warnings(bad.stderr) == 14);
+
+sound := run_check("/tmp/vela_round6_c_sound.vel", "
+pos(x) needs x >= 0 ==> x;
+neg(x) needs x < 0 ==> x;
+i <- 0;
+loop i < 10 { print(pos(i)); i += 1; }
+j <- 0;
+loop j < 10 { j += 1; when j > 3 { bail; } }
+print(neg(j - 10));
+total <- 0;
+repeat k from 1 through 5 { total += k; print(pos(total)); }
+repeat x in [10, 20] { print(pos(x)); }
+countdown <- 10;
+loop countdown > 0 { print(pos(countdown)); countdown -= 1; }
+record Account {
+    balance: num,
+    always balance >= 0,
+    spend(amount) needs amount > 0 promises answer >= 0 ==> {
+        self.balance <- self.balance - amount;
+        -> self.balance;
+    },
+}
+a := new Account{balance: 50};
+print(pos(a.balance));
+print(a.spend(10));
+a.balance <- 5;
+print(pos(a.balance));
+inner(y) needs y > 0 ==> y;
+guarded_mid(x) ==> { when x > 0 { -> inner(x); } -> 0; };
+print(guarded_mid(-1));
+try_mid(x) ==> { try { -> inner(x); } catch e { -> 0; } };
+print(try_mid(-1));
+inc(x) promises answer > x ==> x + 1;
+good_return(x) promises answer > x ==> inc(x);
+use(v) ==> { when v > 0 { print(inner(v)); } -> v; };
+print(use(-2));
+record Wallet { cents: num := 0, always cents >= 0 }
+w := new Wallet{};
+print(pos(w.cents));
+");
+check("check sound probe exits 0", sound.status == 0);
+check("check sound probe silent", count_warnings(sound.stderr) == 0);
+
+print("scenarios_round6_c:", passed, "checks passed");

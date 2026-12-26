@@ -256,7 +256,7 @@ static std::string formatLineSpacing(const std::string& t) {
 }
 // Replace a #! first line with a blank line (line numbers preserved),
 // so lexer-based tools accept shebang scripts like the runner does.
-static std::string stripShebangLine(const std::string& src) {
+std::string stripShebangLine(const std::string& src) {
     if (src.rfind("#!", 0) != 0) return src;
     size_t nl = src.find('\n');
     return nl == std::string::npos ? std::string() : "\n" + src.substr(nl + 1);
@@ -408,7 +408,7 @@ static std::string formatSourceUnchecked(const std::string& src) {
 // stream (types, lexemes, string contents, number values) must be
 // identical before and after. If it is not — or either side fails
 // to lex — return the source untouched rather than corrupt it.
-static std::string formatSource(const std::string& src) {
+std::string formatSource(const std::string& src) {
     std::string formatted = formatSourceUnchecked(src);
     if (formatted == src) return src;
     try {

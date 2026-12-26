@@ -16,7 +16,7 @@
 // what happened and how to fix it — never a silent CPU fake.
 // ---------------------------------------------------------------------------
 
-static std::string tensorShapeText(const std::vector<long long>& shape) {
+std::string tensorShapeText(const std::vector<long long>& shape) {
     std::string out = "[";
     for (size_t i = 0; i < shape.size(); i++) {
         if (i) out += ", ";
@@ -25,21 +25,21 @@ static std::string tensorShapeText(const std::vector<long long>& shape) {
     return out + "]";
 }
 
-static long long tensorNumel(const std::vector<long long>& shape) {
+long long tensorNumel(const std::vector<long long>& shape) {
     long long n = 1;
     for (long long d : shape) n *= d;
     return shape.empty() ? 1 : n;
 }
 
-static std::vector<long long> tensorStrides(const std::vector<long long>& shape) {
+std::vector<long long> tensorStrides(const std::vector<long long>& shape) {
     std::vector<long long> st(shape.size(), 1);
     for (long long i = static_cast<long long>(shape.size()) - 2; i >= 0; i--)
         st[static_cast<size_t>(i)] = st[static_cast<size_t>(i) + 1] * shape[static_cast<size_t>(i) + 1];
     return st;
 }
 
-static Value makeTensor(std::vector<long long> shape, std::vector<double> data,
-                        const std::string& device = "cpu") {
+Value makeTensor(std::vector<long long> shape, std::vector<double> data,
+                        const std::string& device) { // default "cpu" is in vela.hpp
     auto t = std::make_shared<TensorData>();
     t->shape = std::move(shape);
     t->data = std::move(data);
@@ -47,7 +47,7 @@ static Value makeTensor(std::vector<long long> shape, std::vector<double> data,
     return Value::Tensor(t);
 }
 
-static Value snapshotValue(const Value& root) {
+Value snapshotValue(const Value& root) {
     if (root.kind != Value::Kind::Arr && root.kind != Value::Kind::Map &&
         root.kind != Value::Kind::Tensor)
         return root; // scalars, strings, ranges, functions: already values
@@ -96,7 +96,7 @@ static Value snapshotValue(const Value& root) {
     return out;
 }
 
-static std::string tensorToString(const TensorData& t) {
+std::string tensorToString(const TensorData& t) {
     long long total = tensorNumel(t.shape);
     if (total > 64 || t.shape.size() > 3) {
         return "tensor(shape=" + tensorShapeText(t.shape) +
@@ -123,31 +123,23 @@ static std::string tensorToString(const TensorData& t) {
 // --- OpenCL GPU backend (dlopen, zero build dependencies) -----------------
 namespace vela_gpu {
 
-struct Info {
-    bool available = false;
-    std::string backend = "cpu";
-    std::string name;
-    std::string vendor;
-    bool fp64 = false;
-    long long maxWorkGroup = 0;
-    std::string reason;
-};
+// Info is declared in vela.hpp (builtins reports GPU status).
 
 #if defined(VELA_NO_GPU) || defined(_WIN32)
 // Windows-native Vela does not build yet (POSIX only, ROADMAP item 11),
 // so there is no LoadLibrary path to test; say so plainly.
-inline Info& info() {
+Info& info() {
     static Info i;
     i.reason = "this Vela was built without the GPU backend (VELA_NO_GPU) or for a platform without one yet";
     return i;
 }
-inline bool tryInit() { return false; }
+bool tryInit() { return false; }
 inline bool binary(const std::string&, const TensorData&, const TensorData&,
                    const std::vector<long long>&, std::vector<double>&) { return false; }
 inline bool unary(int, const TensorData&, std::vector<double>&) { return false; }
 inline bool matmul(const TensorData&, const TensorData&, long long, long long, long long,
                    std::vector<double>&) { return false; }
-inline bool transpose2d(const TensorData&, std::vector<double>&) { return false; }
+bool transpose2d(const TensorData&, std::vector<double>&) { return false; }
 inline bool reduceSum(const TensorData&, long long, const std::vector<long long>&,
                       std::vector<double>&) { return false; }
 
@@ -188,7 +180,7 @@ struct Runtime {
 };
 
 inline Runtime& rt() { static Runtime r; return r; }
-inline Info& info() { return rt().info; }
+Info& info() { return rt().info; }
 
 inline const char* kernelSource(bool fp64) {
     static const std::string src64 =
@@ -322,7 +314,7 @@ inline std::string deviceString(Handle dev, cl_uint what) {
     return std::string(buf);
 }
 
-inline bool tryInit() {
+bool tryInit() {
     Runtime& r = rt();
     if (r.tried) return r.info.available;
     r.tried = true;
@@ -530,7 +522,7 @@ inline bool matmul(const TensorData& a, const TensorData& b,
     return true;
 }
 
-inline bool transpose2d(const TensorData& a, std::vector<double>& out) {
+bool transpose2d(const TensorData& a, std::vector<double>& out) {
     if (!tryInit() || a.shape.size() != 2) return false;
     int rows = static_cast<int>(a.shape[0]), cols = static_cast<int>(a.shape[1]);
     GpuRun g;
@@ -565,7 +557,7 @@ inline bool reduceSum(const TensorData& a, long long axis,
 #endif
 } // namespace vela_gpu
 
-static void requireDevice(const std::string& device, int line) {
+void requireDevice(const std::string& device, int line) {
     if (device == "cpu") return;
     if (device == "gpu") {
         if (vela_gpu::tryInit()) return;
@@ -581,14 +573,14 @@ static void requireDevice(const std::string& device, int line) {
                              "\" — devices are \"cpu\" and \"gpu\"");
 }
 
-static const TensorData& needTensor(const Value& v, const char* what, int line) {
+const TensorData& needTensor(const Value& v, const char* what, int line) {
     if (v.kind != Value::Kind::Tensor)
         throw RuntimeError(line, std::string(what) + " expects a tensor, got " + typeName(v) +
                                      " — make one with tensor([...])");
     return *v.tensor;
 }
 
-static std::vector<long long> broadcastShape(const std::vector<long long>& a,
+std::vector<long long> broadcastShape(const std::vector<long long>& a,
                                              const std::vector<long long>& b,
                                              const std::string& op, int line) {
     size_t nd = std::max(a.size(), b.size());
@@ -627,7 +619,7 @@ static double applyScalarOp(const std::string& op, double x, double y) {
     return std::pow(x, y);         // **
 }
 
-static Value tensorBinary(const std::string& op, const Value& a, const Value& b, int line) {
+Value tensorBinary(const std::string& op, const Value& a, const Value& b, int line) {
     // One side may be a plain number (scalar broadcast).
     TensorData scalarA, scalarB;
     const TensorData* ta = nullptr;
@@ -711,7 +703,7 @@ static Value tensorBinary(const std::string& op, const Value& a, const Value& b,
     return makeTensor(oshape, std::move(out), device);
 }
 
-static Value tensorUnary(const TensorData& t, int gpuCode,
+Value tensorUnary(const TensorData& t, int gpuCode,
                          const std::function<double(double)>& fn) {
     std::vector<double> out(t.data.size());
     if (t.device == "gpu") {
@@ -723,7 +715,7 @@ static Value tensorUnary(const TensorData& t, int gpuCode,
     return makeTensor(t.shape, std::move(out), t.device);
 }
 
-static Value tensorMatmul(const Value& av, const Value& bv, int line) {
+Value tensorMatmul(const Value& av, const Value& bv, int line) {
     const TensorData& a = needTensor(av, "matmul", line);
     const TensorData& b = needTensor(bv, "matmul", line);
     if (a.device != b.device)
@@ -801,7 +793,7 @@ static Value tensorMatmul(const Value& av, const Value& bv, int line) {
     return makeTensor(finalShape, std::move(out), a.device);
 }
 
-static long long normalizeAxis(long long axis, size_t ndim, const std::string& what, int line) {
+long long normalizeAxis(long long axis, size_t ndim, const std::string& what, int line) {
     long long ax = axis < 0 ? axis + static_cast<long long>(ndim) : axis;
     if (ax < 0 || ax >= static_cast<long long>(ndim))
         throw RuntimeError(line, what + " axis " + std::to_string(axis) +
@@ -812,7 +804,7 @@ static long long normalizeAxis(long long axis, size_t ndim, const std::string& w
     return ax;
 }
 
-static Value tensorReduce(const TensorData& t, long long axis, bool keepDim,
+Value tensorReduce(const TensorData& t, long long axis, bool keepDim,
                           bool mean, int line) {
     if (t.shape.empty()) {
         if (axis != 0 && axis != -1)
@@ -858,7 +850,7 @@ static Value tensorReduce(const TensorData& t, long long axis, bool keepDim,
     return makeTensor(oshape, std::move(out), t.device);
 }
 
-static Value tensorFromValue(const Value& v, const std::string& device, int line) {
+Value tensorFromValue(const Value& v, const std::string& device, int line) {
     requireDevice(device, line);
     if (v.kind == Value::Kind::Tensor) {
         if (v.tensor->device == device) return v;
@@ -893,7 +885,7 @@ static Value tensorFromValue(const Value& v, const std::string& device, int line
     return makeTensor(shape, std::move(data), device);
 }
 
-static Value tensorToList(const TensorData& t) {
+Value tensorToList(const TensorData& t) {
     std::function<Value(size_t, long long)> build = [&](size_t dim, long long offset) -> Value {
         if (dim == t.shape.size()) return Value::Num(t.data[static_cast<size_t>(offset)]);
         long long stride = 1;
@@ -907,7 +899,7 @@ static Value tensorToList(const TensorData& t) {
     return build(0, 0);
 }
 
-static std::vector<long long> parseShapeArg(const Value& v, const std::string& what, int line) {
+std::vector<long long> parseShapeArg(const Value& v, const std::string& what, int line) {
     std::vector<long long> shape;
     auto one = [&](const Value& x) {
         long long entry = 0;
@@ -940,8 +932,8 @@ static std::vector<long long> parseShapeArg(const Value& v, const std::string& w
     return shape;
 }
 
-static Value applyBinary(const std::string& op, const Value& a, const Value& b, int line);
-static Value applyBinaryCode(int code, const std::string& op, const Value& a, const Value& b, int line) {
+Value applyBinary(const std::string& op, const Value& a, const Value& b, int line);
+Value applyBinaryCode(int code, const std::string& op, const Value& a, const Value& b, int line) {
     if (a.kind == Value::Kind::Num && b.kind == Value::Kind::Num) {
         double x = a.n, y = b.n;
         switch (code) {
@@ -966,7 +958,7 @@ static Value applyBinaryCode(int code, const std::string& op, const Value& a, co
     }
     return applyBinary(op, a, b, line);
 }
-static Value applyBinary(const std::string& op, const Value& a, const Value& b, int line) {
+Value applyBinary(const std::string& op, const Value& a, const Value& b, int line) {
     // Numeric fast path: the common case pays no dispatch cascade.
     if (a.kind == Value::Kind::Num && b.kind == Value::Kind::Num &&
         op.size() <= 2) {
@@ -1283,7 +1275,7 @@ static Value applyBinary(const std::string& op, const Value& a, const Value& b, 
     throw RuntimeError(line, "unknown operator '" + op + "'");
 }
 
-static Value indexGet(const Value& obj, const Value& idx, int line) {
+Value indexGet(const Value& obj, const Value& idx, int line) {
     if (obj.kind == Value::Kind::Flow)
         throw RuntimeError(line,
             "a flow cannot be indexed — pull values with repeat, "
@@ -1355,7 +1347,7 @@ static Value indexGet(const Value& obj, const Value& idx, int line) {
     throw TypeMismatchError(line, "cannot index value of type " + typeName(obj));
 }
 
-static void indexSet(Value& obj, const Value& idx, const Value& val, int line) {
+void indexSet(Value& obj, const Value& idx, const Value& val, int line) {
     if (obj.kind == Value::Kind::Tensor) {
         TensorData& t = *obj.tensor;
         if (t.shape.empty())

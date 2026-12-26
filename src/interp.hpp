@@ -243,12 +243,12 @@ struct Interpreter {
 };
 
 // Bytecode VM entry points (defined after Interpreter::run).
-static bool vmCompileFunction(Interpreter& I, const std::shared_ptr<Function>& fn);
-static Value vmCallFast(Interpreter& I, const std::shared_ptr<Function>& fn,
+bool vmCompileFunction(Interpreter& I, const std::shared_ptr<Function>& fn);
+Value vmCallFast(Interpreter& I, const std::shared_ptr<Function>& fn,
                         std::vector<Value>& args, int line);
-static Value vmRunBody(Interpreter& I, const std::shared_ptr<Function>& fn,
+Value vmRunBody(Interpreter& I, const std::shared_ptr<Function>& fn,
                        const std::vector<Value>& paramValues);
-static bool vmRunTopLevel(Interpreter& I, const std::vector<StmtPtr>& program);
+bool vmRunTopLevel(Interpreter& I, const std::vector<StmtPtr>& program);
 
 // One live flow instance. The body thread and the pulling thread hand
 // control back and forth through `resume`; `state` is only touched
@@ -280,25 +280,25 @@ struct FlowState {
 };
 // The flow whose body is running on this thread, if any. `give` is
 // only legal directly in that body: same funcDepth, not in a defer.
-static thread_local FlowState* g_currentFlow = nullptr;
-static thread_local int g_flowNest = 0;
+inline thread_local FlowState* g_currentFlow = nullptr;
+inline thread_local int g_flowNest = 0;
 
-static thread_local Interpreter* g_activeInterp = nullptr;
-static std::vector<std::string> g_programArgs;
-static std::string g_scriptDir = ".";  // folder of the main program
-static bool g_profile = false;
-static bool g_runChecks = false; // vela test / check --checks / --checks
-static bool g_debug = false;
-static int g_vmMode = -1; // -1 unset (env/default), 0 off, 1 on
-static bool g_vmStats = false;
-static std::unordered_set<int> g_debugBreaks;
+inline thread_local Interpreter* g_activeInterp = nullptr;
+inline std::vector<std::string> g_programArgs;
+inline std::string g_scriptDir = ".";  // folder of the main program
+inline bool g_profile = false;
+inline bool g_runChecks = false; // vela test / check --checks / --checks
+inline bool g_debug = false;
+inline int g_vmMode = -1; // -1 unset (env/default), 0 off, 1 on
+inline bool g_vmStats = false;
+inline std::unordered_set<int> g_debugBreaks;
 struct DebugQuit {};
 
 
 // ---------------------------------------------------------------------------
 // Value helpers
 // ---------------------------------------------------------------------------
-static std::string numToString(double v) {
+inline std::string numToString(double v) {
     if (std::isnan(v)) return "nan";
     if (std::isinf(v)) return v > 0 ? "inf" : "-inf";
     char buf[64];
@@ -323,7 +323,7 @@ static std::string numToString(double v) {
     return std::string(buf, r.ptr);
 }
 
-static bool toDecimal(const Value& v, DecVal& out) {
+inline bool toDecimal(const Value& v, DecVal& out) {
     if (v.kind == Value::Kind::Dec) { out = decOf(v); return true; }
     if (v.kind == Value::Kind::Big) { out = DecVal{*v.big, 0}; return true; }
     if (v.kind == Value::Kind::Num && std::isfinite(v.n)) {
@@ -339,18 +339,18 @@ static bool toDecimal(const Value& v, DecVal& out) {
 // bigint or decimal works too — exactness is preserved where the
 // operation is exact (abs/floor/min/...), and only genuinely
 // approximate operations (sin/log/sqrt/...) convert to double.
-static bool isNumeric(const Value& v) {
+inline bool isNumeric(const Value& v) {
     return v.kind == Value::Kind::Num || v.kind == Value::Kind::Big ||
            v.kind == Value::Kind::Dec;
 }
-static double numericToDouble(const Value& v) {
+inline double numericToDouble(const Value& v) {
     if (v.kind == Value::Kind::Num) return v.n;
     if (v.kind == Value::Kind::Big) return bigToDouble(*v.big);
     return std::strtod(decToString(decOf(v)).c_str(), nullptr);
 }
 // Exact comparison across num/bigint/decimal. Caller handles nan
 // (toDecimal rejects non-finite nums, so inf compares by double).
-static int numericCmp(const Value& a, const Value& b) {
+inline int numericCmp(const Value& a, const Value& b) {
     DecVal x, y;
     if (toDecimal(a, x) && toDecimal(b, y)) return decCmp(x, y);
     double dx = numericToDouble(a), dy = numericToDouble(b);
@@ -359,7 +359,7 @@ static int numericCmp(const Value& a, const Value& b) {
 // Whole-number value clamped to +-4e18 (so bounds checks, not casts,
 // decide). Returns false when the value has a fractional part or is
 // non-finite; exact kinds are checked exactly, never via double.
-static bool numericWholeClamped(const Value& v, long long& out) {
+inline bool numericWholeClamped(const Value& v, long long& out) {
     const long long LIM = 4000000000000000000LL;
     if (v.kind == Value::Kind::Num) {
         if (!std::isfinite(v.n) || v.n != std::floor(v.n)) return false;
@@ -397,7 +397,7 @@ static bool numericWholeClamped(const Value& v, long long& out) {
 }
 // floor/ceil/round (half away from zero, like round() on nums) for a
 // decimal, staying decimal at scale 0 — money never detours via double.
-static DecVal decToWhole(const DecVal& d, const std::string& mode) {
+inline DecVal decToWhole(const DecVal& d, const std::string& mode) {
     if (d.scale == 0) return d;
     BigInt mag = d.coeff; int sg = mag.sign; mag.sign = mag.sign ? 1 : 0;
     BigInt q, r;
@@ -413,7 +413,7 @@ static DecVal decToWhole(const DecVal& d, const std::string& mode) {
     q.sign = q.mag.empty() ? 0 : sg;
     return DecVal{q, 0};
 }
-static std::string quoteString(const std::string& s) {
+inline std::string quoteString(const std::string& s) {
     std::string r = "\"";
     for (char c : s) {
         switch (c) {
@@ -432,7 +432,7 @@ static std::string quoteString(const std::string& s) {
 // bytes printing: bytes"hi\x00\xff" — printable ASCII as itself,
 // the usual escapes, everything else as \xNN, so printing bytes can
 // never emit invalid UTF-8 or hide a NUL.
-static std::string quoteBytes(const std::string& s) {
+inline std::string quoteBytes(const std::string& s) {
     std::string r = "bytes\"";
     static const char* H = "0123456789abcdef";
     for (unsigned char c : s) {
@@ -452,7 +452,7 @@ static std::string quoteBytes(const std::string& s) {
 }
 // Strict UTF-8 check for to_text: overlong forms, surrogates, and
 // code points past U+10FFFF are rejected, with the bad byte named.
-static bool validUtf8(const std::string& s, size_t& badAt) {
+inline bool validUtf8(const std::string& s, size_t& badAt) {
     size_t i = 0;
     while (i < s.size()) {
         unsigned char c = static_cast<unsigned char>(s[i]);
@@ -475,14 +475,14 @@ static bool validUtf8(const std::string& s, size_t& badAt) {
     }
     return true;
 }
-static std::string bytesToHex(const std::string& in) {
+inline std::string bytesToHex(const std::string& in) {
     static const char* H = "0123456789abcdef";
     std::string out;
     out.reserve(in.size() * 2);
     for (unsigned char c : in) { out += H[c >> 4]; out += H[c & 0xF]; }
     return out;
 }
-static std::string bytesToBase64(const std::string& in) {
+inline std::string bytesToBase64(const std::string& in) {
     static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
     unsigned val = 0; int valb = -6;
@@ -496,7 +496,7 @@ static std::string bytesToBase64(const std::string& in) {
 }
 // Shared decoders for the bytes builtins. `what` names the caller in
 // errors ("bytes_from_hex"). Throw RuntimeError with plain wording.
-static std::string hexToBytesRaw(const std::string& in, const char* what) {
+inline std::string hexToBytesRaw(const std::string& in, const char* what) {
     std::string digits;
     for (size_t i = 0; i < in.size(); i++) {
         char c = in[i];
@@ -525,7 +525,7 @@ static std::string hexToBytesRaw(const std::string& in, const char* what) {
     }
     return out;
 }
-static std::string base64ToBytesRaw(const std::string& in, const char* what) {
+inline std::string base64ToBytesRaw(const std::string& in, const char* what) {
     auto val = [](char c) -> int {
         if (c >= 'A' && c <= 'Z') return c - 'A';
         if (c >= 'a' && c <= 'z') return c - 'a' + 26;
@@ -563,7 +563,7 @@ static std::string base64ToBytesRaw(const std::string& in, const char* what) {
 // UTF-8 code-point helpers: Vela strings are UTF-8 text (SPEC section 1),
 // so len/index/slice/chars count characters, not bytes. Invalid bytes are
 // treated as single characters so malformed input never crashes or splits.
-static std::vector<std::string> utf8Chars(const std::string& s) {
+inline std::vector<std::string> utf8Chars(const std::string& s) {
     std::vector<std::string> out;
     size_t i = 0;
     while (i < s.size()) {
@@ -585,7 +585,7 @@ static std::vector<std::string> utf8Chars(const std::string& s) {
     }
     return out;
 }
-static size_t utf8Len(const std::string& s) { return utf8Chars(s).size(); }
+inline size_t utf8Len(const std::string& s) { return utf8Chars(s).size(); }
 
 // Simple (one-character) Unicode case mapping for upper/lower: ASCII,
 // Latin-1, Greek and Cyrillic. std::toupper only handled ASCII bytes, so
@@ -593,7 +593,7 @@ static size_t utf8Len(const std::string& s) { return utf8Chars(s).size(); }
 // Characters whose case change is not one-to-one get their full
 // Unicode mapping: ß -> SS, İ -> i + combining dot above, ligatures
 // ﬀ -> FF and friends (S10).
-static uint32_t utf8Decode(const std::string& ch) {
+inline uint32_t utf8Decode(const std::string& ch) {
     const unsigned char* u = reinterpret_cast<const unsigned char*>(ch.data());
     if (ch.size() == 1) return u[0];
     if (ch.size() == 2) return ((u[0] & 0x1F) << 6) | (u[1] & 0x3F);
@@ -601,7 +601,7 @@ static uint32_t utf8Decode(const std::string& ch) {
     if (ch.size() == 4) return ((u[0] & 0x07) << 18) | ((u[1] & 0x3F) << 12) | ((u[2] & 0x3F) << 6) | (u[3] & 0x3F);
     return 0xFFFFFFFFu;
 }
-static std::string utf8Encode(uint32_t cp) {
+inline std::string utf8Encode(uint32_t cp) {
     std::string r;
     if (cp < 0x80) r += static_cast<char>(cp);
     else if (cp < 0x800) {
@@ -619,7 +619,7 @@ static std::string utf8Encode(uint32_t cp) {
     }
     return r;
 }
-static uint32_t caseMapCodePoint(uint32_t cp, bool toUpper) {
+inline uint32_t caseMapCodePoint(uint32_t cp, bool toUpper) {
     if (toUpper) {
         if (cp >= 'a' && cp <= 'z') return cp - 32;
         if ((cp >= 0xE0 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFE)) return cp - 32; // à-ö, ø-þ
@@ -661,7 +661,7 @@ static uint32_t caseMapCodePoint(uint32_t cp, bool toUpper) {
         default: return cp;
     }
 }
-static std::string caseMapString(const std::string& s, bool toUpper) {
+inline std::string caseMapString(const std::string& s, bool toUpper) {
     std::string out;
     for (const std::string& ch : utf8Chars(s)) {
         uint32_t cp = utf8Decode(ch);
@@ -689,7 +689,7 @@ static std::string caseMapString(const std::string& s, bool toUpper) {
 // Printing walks values with an explicit stack, not C++ recursion:
 // a value nested 100000 deep (a <- [a] in a loop) used to segfault the
 // interpreter when printed. Cycle markers ([...] / %{...}) are unchanged.
-static std::string valueToString(const Value& root, bool nested) {
+inline std::string valueToString(const Value& root, bool nested) {
     struct Item {
         bool isLit;
         std::string lit;
@@ -847,7 +847,7 @@ static std::string valueToString(const Value& root, bool nested) {
     }
     return result;
 }
-std::string Value::toString(bool nested) const {
+inline std::string Value::toString(bool nested) const {
     // Scalar fast path: string "+" calls toString on both sides, and
     // routing every call through the container walker below made
     // s <- s + "x" in a loop 2.5x slower.
@@ -867,7 +867,7 @@ std::string Value::toString(bool nested) const {
 // already being compared, so deeply nested values compare correctly
 // (the old depth-200 guard silently answered false past 200 levels)
 // and two separately built cyclic values with the same shape are equal.
-static bool valuesEqual(const Value& a0, const Value& b0) {
+inline bool valuesEqual(const Value& a0, const Value& b0) {
     std::vector<std::pair<Value, Value>> work;
     work.emplace_back(a0, b0);
     std::unordered_set<const void*> seenPairs; // hashed pair of container ptrs
@@ -969,7 +969,7 @@ static bool valuesEqual(const Value& a0, const Value& b0) {
     return true;
 }
 
-static bool truthy(const Value& v) {
+inline bool truthy(const Value& v) {
     switch (v.kind) {
         case Value::Kind::Nil:  return false;
         case Value::Kind::Bool: return v.b;
@@ -990,7 +990,7 @@ static bool truthy(const Value& v) {
     }
 }
 
-static std::string typeName(const Value& v) {
+inline std::string typeName(const Value& v) {
     switch (v.kind) {
         case Value::Kind::Nil:  return "nil";
         case Value::Kind::Num:  return "num";
@@ -1025,7 +1025,7 @@ static std::string typeName(const Value& v) {
 // Identity key for set membership / unique(): type-tagged so values that
 // print the same but are different types stay different members
 // (1 vs "1", nil vs "nil", true vs "true"). Nested strings are quoted.
-static std::string setKey(const Value& v, int depth = 0) {
+inline std::string setKey(const Value& v, int depth = 0) {
     // Exact encoding: numbers by their bit pattern, not by their
     // 15-significant-digit printed form — 1.000000000000010 and
     // 1.000000000000011 print alike but are different numbers, and a
@@ -1155,13 +1155,13 @@ static std::string setKey(const Value& v, int depth = 0) {
 // xs <- [1, 2]; s := #{xs}; push(xs, 3); printed #{[1, 2, 3]} while
 // [1, 2, 3] in s was false and [1, 2] in s was true. Defined after
 // makeTensor below; iterative and cycle-aware like printing/==.
-static Value snapshotValue(const Value& v);
+Value snapshotValue(const Value& v);
 
 // How many values a range yields. Iteration is count-based
 // (start + k*step) everywhere, so spread / repeat / len always agree
 // and a step smaller than the float spacing at huge magnitudes
 // (1e18 through 1e18) terminates instead of looping forever.
-static double rangeCount(double s, double e, double st, bool incl) {
+inline double rangeCount(double s, double e, double st, bool incl) {
     if (st == 0) st = 1.0;
     double span = st > 0 ? (e - s) / st : (s - e) / (-st);
     if (!(span > 0)) return (incl && s == e) ? 1 : 0;
@@ -1171,7 +1171,7 @@ static double rangeCount(double s, double e, double st, bool incl) {
     return std::ceil(span - 1e-9);
 }
 
-static bool matchesSimpleType(const Value& v, const std::string& type,
+inline bool matchesSimpleType(const Value& v, const std::string& type,
                               const EnvPtr& env, Interpreter& I) {
     if (type.empty() || type == "any") return true;
     bool ok = false;
@@ -1353,7 +1353,7 @@ struct TypeTextParser {
 
 // On a mismatch, `detail` says where: "element 1: expected num, got
 // str", "key \"age\": expected num, got str", or a plain expected/got.
-static bool matchesTypeNode(const Value& v, const TypeNode& n,
+inline bool matchesTypeNode(const Value& v, const TypeNode& n,
                             const EnvPtr& env, Interpreter& I,
                             std::string& detail) {
     switch (n.kind) {
@@ -1451,16 +1451,16 @@ struct AnnotationGuard {
     std::string elemType;
     std::weak_ptr<Env> env;
 };
-static std::unordered_map<const void*, std::vector<AnnotationGuard>>&
+inline std::unordered_map<const void*, std::vector<AnnotationGuard>>&
 annotationGuards() {
     static std::unordered_map<const void*, std::vector<AnnotationGuard>> g;
     return g;
 }
-static std::mutex& annotationGuardMutex() {
+inline std::mutex& annotationGuardMutex() {
     static std::mutex m;
     return m;
 }
-static void registerAnnotationGuard(const Value& v, const TypeNode& n,
+inline void registerAnnotationGuard(const Value& v, const TypeNode& n,
                                     const EnvPtr& env, Interpreter& I) {
     switch (n.kind) {
         case TypeNode::Kind::Optional:
@@ -1515,7 +1515,7 @@ static void registerAnnotationGuard(const Value& v, const TypeNode& n,
     }
 }
 // Refuse a mutation that would break a remembered annotation.
-static void checkAnnotationMutation(const Value& container,
+inline void checkAnnotationMutation(const Value& container,
                                     const Value& elem, int line,
                                     const char* what) {
     const void* ptr = container.kind == Value::Kind::Arr
@@ -1547,7 +1547,7 @@ static void checkAnnotationMutation(const Value& container,
     }
 }
 
-static void checkType(const Value& v, const std::string& type, int line,
+inline void checkType(const Value& v, const std::string& type, int line,
                       const EnvPtr& env, Interpreter& I, bool isReturn = false) {
     if (type.empty() || type == "any") return;
     bool rich = type.find_first_of("<>?|") != std::string::npos;
@@ -1574,7 +1574,7 @@ static void checkType(const Value& v, const std::string& type, int line,
 
 // Truncating whole value (slice bounds/steps truncate fractions for
 // nums today; exact kinds follow the same rule, checked exactly).
-static bool numericTruncClamped(const Value& v, long long& out) {
+inline bool numericTruncClamped(const Value& v, long long& out) {
     if (v.kind == Value::Kind::Dec) {
         DecVal d = decOf(v);
         if (d.scale == 0) return numericWholeClamped(v, out);
@@ -1596,7 +1596,7 @@ static bool numericTruncClamped(const Value& v, long long& out) {
 
 // Index from any numeric kind: xs[1n] and xs[1.0d] mean xs[1]; a
 // fractional decimal/bigint index errors exactly like a fractional num.
-static long long indexValue(const Value& idx, int line, const std::string& what) {
+inline long long indexValue(const Value& idx, int line, const std::string& what) {
     if (!isNumeric(idx))
         throw RuntimeError(line, what + " index must be a number");
     long long i = 0;
@@ -1611,7 +1611,7 @@ static long long indexValue(const Value& idx, int line, const std::string& what)
 // Bitwise operands must be whole numbers in 64-bit range. Casting a
 // fraction (5.5 & 3) or a huge/infinite double straight to long long
 // silently truncated or was undefined behaviour.
-static long long toBitwiseInt(double d, int line, const std::string& op) {
+inline long long toBitwiseInt(double d, int line, const std::string& op) {
     if (!std::isfinite(d) || d != std::floor(d))
         throw TypeMismatchError(line, "operator '" + op + "' needs whole numbers (got " +
                                      numToString(d) + ") — round it first with floor(...), ceil(...) or round(...)");

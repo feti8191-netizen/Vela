@@ -5,7 +5,7 @@
 // the copy finds the bundle in its own tail and runs the program —
 // no Vela install, no std/ folder, works from any folder.
 // ---------------------------------------------------------------------------
-static std::string readWholeFile(const std::string& path, bool& ok) {
+std::string readWholeFile(const std::string& path, bool& ok) {
     std::ifstream in(path, std::ios::binary);
     if (!in) { ok = false; return ""; }
     std::stringstream ss; ss << in.rdbuf();

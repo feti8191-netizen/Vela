@@ -1,0 +1,96 @@
+// Round 6 scenarios A: separate translation units. The interpreter
+// is no longer one unity build, so state that used to be shared by
+// being in one file must now be shared across units on purpose:
+// the set token, the cycle-collector registry, annotation guards,
+// the env define generation behind the variable cache, and the
+// program arguments. Each check below crosses at least two units
+// (builtins / eval / exec / vm / tensor / archive / sha / parser);
+// a per-unit copy of any of that state fails here, not silently.
+import "../std/check.vel" as C;
+passed <- 0;
+check(name, cond) ==> { C.assert_true(cond, "FAILED: " + name); passed <- passed + 1; };
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+
+// --- set token: made by builtins/eval, recognised everywhere ---
+s := #{1, 2, 3};
+check("set literal is a set", type(s) == "set");
+check("set has members", set_has(s, 2) and not set_has(s, 9));
+set_add(s, 4);
+check("set_add then has", set_has(s, 4) and len(s) == 4);
+check("set union across units", set_union(s, #{4, 5}) == #{1, 2, 3, 4, 5});
+check("spoofed set map is not a set",
+    type(%{__set: true}) == "map" and not set_has(%{__set: true}, 1));
+check("set copy is still a set", set_union(s, #{}) == s);
+
+// --- cycle collector registry: cycles made in exec/eval, swept ---
+live <- %{name: "live"};
+live["self"] <- live;
+repeat i in (0 to 20000) {
+    node <- %{n: i};
+    node["self"] <- node;
+    node["peer"] <- %{back: node};
+}
+collected := gc_collect();
+check("gc collects cycles across units",
+    collected > 0 or gc_stats().collected > 0);
+check("gc keeps live cycle", live.self.name == "live");
+counter() ==> { n <- 0; -> () ==> { n <- n + 1; -> n; }; };
+keep := counter();
+repeat i in (0 to 10000) { drop := counter(); drop(); }
+gc_collect();
+check("gc keeps live closure", keep() == 1 and keep() == 2);
+
+// --- annotation guards: registered in exec, enforced in eval/vm ---
+xs: arr<num> := [1, 2];
+push(xs, 3);
+check("annotated push ok", xs == [1, 2, 3]);
+check("annotated push wrong type throws", throws(() ==> push(xs, "s")));
+alias := xs;
+check("annotated alias index throws", throws(() ==> { alias[0] <- "s"; }));
+guarded(v: arr<str>) ==> throws(() ==> push(v, 1));
+check("annotated param guard", guarded(["a"]));
+
+// --- variable cache vs new definitions (env define generation) ---
+shadow <- 1;
+read_shadow() ==> shadow;
+check("cached read before redefine", read_shadow() == 1);
+repeat i in (0 to 100) { fresh_name := i; }
+shadow <- 2;
+check("cached read after assign", read_shadow() == 2);
+check("loop definitions do not leak", throws(() ==> fresh_name));
+
+// --- tensor unit through eval operators and builtins ---
+a := tensor([[1, 2], [3, 4]]);
+b := tensor([[5, 6], [7, 8]]);
+check("matmul across units", a @ b == tensor([[19, 22], [43, 50]]));
+check("tensor broadcast", a + tensor([10, 20]) == tensor([[11, 22], [13, 24]]));
+check("tensor unary minus", -a == tensor([[-1, -2], [-3, -4]]));
+check("tensor index row", a[1] == tensor([3, 4]));
+check("tensor shape text", contains(str(a), "tensor"));
+
+// --- archive + sha units through builtins ---
+check("sha256 known answer", sha256("abc") ==
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+check("hmac known answer", hmac_sha256("key", "The quick brown fox jumps over the lazy dog") ==
+    "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+check("gzip roundtrip", gunzip_bytes(gzip_bytes("vela units")) == bytes"vela units");
+
+// --- format specs: validated by parser, rendered by eval ---
+pi := 3.14159;
+check("format spec renders", "pi ${pi:.2f}" == "pi 3.14");
+big_num := 1234567;
+check("format spec grouping", "big ${big_num:,}" == "big 1,234,567");
+
+// --- match: parser diagnostics helpers agree with eval ---
+describe(v) ==> match v {
+    0 => "zero",
+    _ => "other",
+};
+check("match literal arm", describe(0) == "zero");
+check("match catch-all arm", describe(7) == "other");
+
+// --- regex + parallel stay inside builtins, still work ---
+check("regex still linear-time engine", re_match("^(a+)+$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab") == false);
+check("regex matches", re_match("^\\w+$", "vela6"));
+
+print("scenarios_round6_a:", passed, "checks passed");

@@ -1,0 +1,44 @@
+// Markdown notes: one document becomes a web page, plain text,
+// an outline and a link list — raw HTML and unsafe link schemes
+// are neutralised on the way.
+// Run from the repo root: ./vela examples/129_markdown_notes.vel
+import "std/markdown.vel" as Md;
+
+doc := "# Sailing Notes\n" +
+    "\n" +
+    "Wind from the **north**, sea *calm*. " +
+    "See [the log](https://example.com/log \"Ship log\") " +
+    "and <https://example.com/weather>.\n" +
+    "\n" +
+    "## Checklist\n" +
+    "\n" +
+    "- [x] Raise the sail\n" +
+    "- [ ] Check the `rope` and ~~old~~ new charts\n" +
+    "  - nested: spare batteries\n" +
+    "\n" +
+    "| Day | Wind |\n" +
+    "|:----|-----:|\n" +
+    "| Mon | 12 kn |\n" +
+    "| Tue | 8 kn |\n" +
+    "\n" +
+    "> A smooth sea never made a skilled sailor.\n" +
+    "\n" +
+    "```vela\n" +
+    "print(\"set sail\");\n" +
+    "```\n" +
+    "\n" +
+    "Not trusted: <script>alert(1)</script> and " +
+    "[click](javascript:alert(1)) stay harmless.\n";
+
+print(Md.to_html(doc));
+print("--- outline ---");
+repeat heading in Md.headings(doc) {
+    print(heading.level, heading.text, "#" + heading.slug);
+}
+print("--- links ---");
+repeat link in Md.links(doc) {
+    print(link.text, "->", link.url);
+}
+print("--- plain ---");
+print(Md.to_text("## Checklist\n\n- [x] Raise the **sail**"));
+print("slug:", Md.slug("Hello, World!"));

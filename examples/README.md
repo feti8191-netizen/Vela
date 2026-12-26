@@ -1,6 +1,6 @@
 # Vela examples
 
-123 `.vel` files: 122 numbered examples (`01`–`65`, `70`–`127`; there are
+125 `.vel` files: 124 numbered examples (`01`–`65`, `70`–`129`; there are
 no `66`–`69` and no `112`) plus `utils_mod.vel`, the helper module imported by
 `21_modules.vel`.
 
@@ -149,7 +149,7 @@ These write `.bmp` files into the current directory.
 | [92_ai_tiny_gpt.vel](92_ai_tiny_gpt.vel) | Tiny GPT (attention/transformer) learns and generates text |
 | [93_ai_training_tools.vel](93_ai_training_tools.vel) | Stratified split, loader, scheduler, clipping, metrics, freeze, transform |
 
-## Tools and exact numbers (94–127)
+## Tools and exact numbers (94–129)
 
 | File | Shows |
 |------|-------|
@@ -186,3 +186,5 @@ These write `.bmp` files into the current directory.
 | [125_cron_schedules.vel](125_cron_schedules.vel) | Cron schedules: parse, match, next run |
 | [126_i18n_messages.vel](126_i18n_messages.vel) | Locales, plurals, message catalogs |
 | [127_borrow_callbacks_shapes.vel](127_borrow_callbacks_shapes.vel) | FFI callbacks and C shapes by value (`borrow`) |
+| [128_ffi_deeper.vel](128_ffi_deeper.vel) | Variadic borrow tails, nested/array C shapes |
+| [129_markdown_notes.vel](129_markdown_notes.vel) | Markdown notes to safe HTML with std/markdown |

@@ -1,13 +1,7 @@
 // ---------------------------------------------------------------------------
 // Interpreter implementation
 // ---------------------------------------------------------------------------
-namespace {
-struct DepthGuard {
-    int& d;
-    explicit DepthGuard(int& d) : d(d) { ++d; }
-    ~DepthGuard() { --d; }
-};
-} // namespace
+// DepthGuard is declared in vela.hpp (the VM unit uses it too).
 
 // ---------------------------------------------------------------------------
 // Effects: `touches files, net` / `touches nothing`
