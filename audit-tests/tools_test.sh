@@ -546,4 +546,22 @@ assert "431" in request(big), "giant header was not refused with 431"
 proc.wait(timeout=20)
 WEBEOF
 
+# Nightly 2026-12-28: REPL continuation covers every bracket kind
+# and trailing operators, not just braces — a list/call/map/set split
+# across lines, or an expression ending in an operator, waits for the
+# rest instead of running half-typed. Brackets inside strings and
+# comments do not count.
+printf 'x := [1,\n2];\nprint(x);\nprint(max(1,\n9));\nm := %%{"a":\n1};\nprint(m);\ns := #{1,\n2};\nprint(s);\ny := 40 +\n2;\nprint(y);\nprint("[{(");\nprint("done"); // ]} in a comment\n' \
+    | "$VELA" >repl2.out 2>repl2.err
+grep -q '\[1, 2\]' repl2.out || fail "repl multiline list failed"
+grep -qx 'vela> ...> 9' repl2.out || fail "repl multiline call failed"
+grep -q '%{"a": 1}' repl2.out || fail "repl multiline map failed"
+grep -q '#{1, 2}' repl2.out || fail "repl multiline set failed"
+grep -qx 'vela> ...> vela> 42' repl2.out || fail "repl trailing-operator continuation failed"
+grep -q 'done' repl2.out || fail "repl brackets in string/comment miscounted"
+grep -qi 'error' repl2.err && fail "repl multiline gave an error: $(cat repl2.err)" || true
+# Input ending mid-entry surfaces the error instead of vanishing.
+printf 'z := [1,\n' | "$VELA" >repl3.out 2>repl3.err
+grep -qi 'syntax error' repl3.err || fail "repl EOF mid-entry vanished silently"
+
 echo "tools_test: all checks passed"

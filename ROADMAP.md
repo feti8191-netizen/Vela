@@ -149,7 +149,7 @@ checkable, and the examples staying green is a condition of every item.
    listed in the README/TUTORIAL; no undocumented module surface.
    (Largely met by the 2026-12-21 std lock-in: scenario suites cover
    every public function in real programs, and README/TUTORIAL/SPEC
-   list all 831. The standing part is keeping new functions to the
+   list all 848. The standing part is keeping new functions to the
    same bar.)
 7. **Import ergonomics.** Done 2026-12-22: resolution is importing
    file's folder → working directory → `VELA_PATH` → beside the `vela`
@@ -202,7 +202,7 @@ checkable, and the examples staying green is a condition of every item.
 | Debugger / profiler | Profiler + CLI debugger shipped 2026-12-23 (`vela debug --break N`, step/next/locals/stack; main file) |
 | Concurrency — async, channels, threads | Cooperative tasks, channels and timer event loop (`after`/`every`/`run_loop`) shipped 2026-12-23; no preemptive parallel threads yet (shared interpreter state makes them unsafe today) |
 | HTTPS / TLS | Shipped 2026-12-23 (cert-verified HTTPS + downloads with progress/resume/sha256) |
-| FFI to native libraries | Shipped: `borrow "m" as M { sqrt(x: num): num; }` with explicit num/int(64-bit)/str/bytes/void signatures, at most 8 params; no pointers/variadics/structs/callbacks; C-int functions and Windows pending (SPEC §9.1) |
+| FFI to native libraries | Shipped: `borrow "m" as M { sqrt(x: num): num; }` with explicit signatures, variadic `rest` tails, callbacks, and nested/array shapes to 128 bytes (SPEC §9.1); Windows runtime proof pending |
 | Full formal SPEC for every edge | In progress as a draft (`SPEC.md`); see Near item 5 |
 
 ## Source layout — section modules (QA-03, external audit 2026-12-25)
@@ -217,14 +217,10 @@ section modules under `src/` — `common`, `lexer`, `values`, `ast`,
 dependency order. Concatenating the modules reproduces the old file
 byte for byte apart from the header comment, and the full gate ran
 green before and after, so the split itself changed no behaviour.
-Honest limit: this is a unity build (one translation unit), not yet
-separate `.cpp` translation units — most helpers have internal
-linkage (`static`, anonymous namespaces) and declarations are
-order-dependent, so a multi-TU split needs a declaration/header
-pass first. That is the remaining QA-03 step, to be done the same
-way: move-only, gate green before and after. One `g++` command
-still builds Vela anywhere, and `vela build` still copies the
-single executable.
+The remaining QA-03 step landed 2026-12-26 (v1.8.0): separate
+`.cpp` translation units sharing declarations through `src/vela.hpp`,
+built in parallel by `make -j` with header dependencies. `vela build`
+still copies the single executable.
 
 ## Honest limits (today)
 

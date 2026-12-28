@@ -399,6 +399,57 @@ static int runSourceOn(Interpreter& I, const std::string& src) {
 }
 
 
+// Is this REPL input unfinished — an open bracket of any kind, an
+// unterminated string/comment, or a trailing operator still waiting
+// for its right-hand side? Decided by the real lexer, so brackets
+// inside strings and comments never count (the old hand-rolled scan
+// only counted braces, so a list or call split across lines was run
+// half-typed and errored). Any other lex error is NOT incomplete:
+// the input runs and the parser reports it properly.
+static bool replIncomplete(const std::string& pending) {
+    std::vector<Token> toks;
+    try {
+        toks = Lexer(pending).scan();
+    } catch (const ParseError& e) {
+        return std::string(e.what()).find("unterminated") != std::string::npos;
+    }
+    int depth = 0;
+    const Token* last = nullptr;
+    for (const Token& t : toks) {
+        switch (t.type) {
+            case Tok::LParen: case Tok::LBracket: case Tok::LBrace:
+            case Tok::MapOpen: case Tok::SetOpen:
+                depth++;
+                break;
+            case Tok::RParen: case Tok::RBracket: case Tok::RBrace:
+                depth--;
+                break;
+            default:
+                break;
+        }
+        if (t.type != Tok::Eof) last = &t;
+    }
+    if (depth > 0) return true;
+    if (!last) return false;
+    switch (last->type) {
+        case Tok::Plus: case Tok::Minus: case Tok::Star: case Tok::Slash:
+        case Tok::Percent: case Tok::StarStar: case Tok::At:
+        case Tok::Amp: case Tok::Pipe: case Tok::Caret:
+        case Tok::Shl: case Tok::Shr: case Tok::EqEq: case Tok::BangEq:
+        case Tok::Lt: case Tok::LtEq: case Tok::Gt: case Tok::GtEq:
+        case Tok::AndAnd: case Tok::OrOr: case Tok::NullCoal:
+        case Tok::PlusEq: case Tok::MinusEq: case Tok::StarEq:
+        case Tok::SlashEq: case Tok::PercentEq:
+        case Tok::Define: case Tok::Bind: case Tok::ReturnArrow:
+        case Tok::DefineFunc: case Tok::FatArrow: case Tok::PipeOp:
+        case Tok::Question: case Tok::Dot: case Tok::OptDot:
+        case Tok::Comma:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void repl() {
     std::cout << "Vela REPL. Type .help for commands, 'exit' to leave.\n";
     Interpreter I;
@@ -408,7 +459,13 @@ static void repl() {
     std::string line;
     while (true) {
         std::cout << (pending.empty() ? "vela> " : "...> ") << std::flush;
-        if (!std::getline(std::cin, line)) break;
+        if (!std::getline(std::cin, line)) {
+            // Input ended mid-entry: run what is pending so the
+            // unfinished construct errors visibly instead of vanishing.
+            if (pending.find_first_not_of(" \t\r\n") != std::string::npos)
+                runSourceOn(I, pending);
+            break;
+        }
         if (pending.empty()) {
             if (line == "exit" || line == "quit") break;
             if (line == ".help" || line == ":help") {
@@ -455,21 +512,7 @@ static void repl() {
         pending += line;
         pending += '\n';
 
-        int braces = 0;
-        bool inStr = false;
-        bool esc = false;
-        for (char c : pending) {
-            if (inStr) {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') inStr = false;
-            } else {
-                if (c == '"') inStr = true;
-                else if (c == '{') braces++;
-                else if (c == '}') braces--;
-            }
-        }
-        if (braces > 0 || inStr) continue;
+        if (replIncomplete(pending)) continue;
 
         {
             std::string src = pending;

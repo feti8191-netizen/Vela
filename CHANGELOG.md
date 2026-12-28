@@ -4,6 +4,18 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## Unreleased — 2026-12-28 nightly
+
+- **REPL continuation covers every bracket**: a list, call, map or
+  set split across lines — or an expression ending in an operator —
+  now waits for the rest (`...>` prompt) instead of running
+  half-typed and erroring; only `{` blocks continued before.
+  Brackets inside strings and comments never count (the real lexer
+  decides), and input ending mid-entry surfaces the error instead of
+  vanishing silently. Pinned in `audit-tests/tools_test.sh`.
+- ROADMAP/README stale lines corrected (848 std functions, separate
+  translation units since v1.8.0, current FFI surface).
+
 ## v1.10.0 — 2026-12-28
 
 - **Real-world report round**: raw strings no longer interpolate;

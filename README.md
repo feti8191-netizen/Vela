@@ -734,7 +734,7 @@ verifies real certificates, and editors can use `vela lsp`
 
 | Path | Role |
 |------|------|
-| `vela.cpp` + `src/*.hpp` | The interpreter: `vela.cpp` includes the section modules in `src/` (lexer, values, AST, interp, tensor, eval, exec, FFI, VM, art, regex, archive, parallel, builtins, parser, modules, CLI, formatter, build, namecheck, LSP, contracts, main) in dependency order — one translation unit (unity build) |
+| `vela.cpp` + `src/` | The interpreter: `vela.cpp` (entry/CLI) plus section modules in `src/` (lexer, values, AST, interp, tensor, eval, exec, FFI, VM, art, regex, archive, parallel, builtins, parser, modules, CLI, formatter, build, namecheck, LSP, contracts, main), built as separate translation units sharing `src/vela.hpp` |
 | `Makefile` | `make` builds `./vela`; `make test` runs the regression gate; `make clean` removes it |
 | `README.md` | This front door |
 | `TUTORIAL.md` | Step-by-step language tutorial |
