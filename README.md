@@ -14,7 +14,7 @@ itself, a built-in drawing system that saves pictures as BMP/PPM files,
 and native tensors with an AI library (`std/ai.vel`) for building and
 training neural nets.
 
-Version **1.9.0** means the language below is implemented and exercised by
+Version **1.10.0** means the language below is implemented and exercised by
 the examples; it does not mean a frozen spec or a package ecosystem — see
 [Honest limits](#honest-limits) and [ROADMAP.md](ROADMAP.md).
 
@@ -329,7 +329,7 @@ physics simulation loop choosing actions.
 | `./vela file.vel [args...]` | Run a program; `args()` returns the extra arguments as an array of strings |
 | `./vela file.vel -- [args...]` | Same, but arguments may start with `-` (without `--`, `--help` / `--version` / `--tokens` anywhere are taken by Vela itself, not passed to your program) |
 | `./vela --tokens file.vel` | Dump lexer tokens (`line<TAB>lexeme`) — a debugging aid |
-| `./vela --version` (or `-V`) | Print version (`Vela 1.9.0`) |
+| `./vela --version` (or `-V`) | Print version (`Vela 1.10.0`) |
 | `./vela --help` (or `-h`) | Print help |
 
 Exit code is `0` on success and `1` on any error (syntax error, runtime
@@ -387,14 +387,14 @@ lines.
 | Operators | arithmetic, `**`, comparison, `and` / `or` / `not`, `in`, `is`, ternary `? :`, `??`, `?.`, bitwise, string `+` |
 | Modules | `import "path" as Name`, selective `import { f } from "path"`, bare `import "path"`, caching, circular-import detection |
 | Builtins | console/input (`print`, `say`, `ask`, `readline`), conversion (`type`, `str`, `num`, `try_num`, `bool`), math + `PI`/`E`/`TAU`, strings, collections (`map`, `filter`, `reduce`, `sorted`, …), sets, files, JSON (`json_parse`, `json_stringify`), regex (`re_match`, `re_find_all`, `re_replace`), encoding (hex/base64), OS (`args`, `getenv`, `run`, `cwd`, `sleep`, `now`), art |
-| Standard library | 86 modules in `std/`, written in Vela — 847 public functions (table below) |
+| Standard library | 86 modules in `std/`, written in Vela — 848 public functions (table below) |
 | AI | Native tensors + `std/ai.vel` (169 functions): autograd, MLP/CNN (stride/padding/dilation)/embedding/attention/transformer/tiny-GPT/RNN/GRU/LSTM, own-data loaders (CSV/JSON/JSONL/TXT/images), checkpoints save/load/resume, int8 quantized export, schedulers/clipping/metrics |
 | Art | `draw W by H { … }` / `canvas`, shapes, gradients, `noise`, `save_art` → BMP/PPM |
 
 ### Standard library — all 86 modules
 
 Import with `import "std/<name>.vel" as X;` and call `X.function(...)`, or
-import single functions selectively. 847 public functions in total;
+import single functions selectively. 848 public functions in total;
 each module file opens with a header that is the detailed contract
 for its functions. The shared rule: **bad input throws a message
 naming the function** — wrong types, negative/fractional counts, and
@@ -433,7 +433,7 @@ stored value. Most functions return new values; the mutating ones
 | `list` | List helpers: `head`/`head_or`, `last`/`last_or`, take/drop, uniq, flatten, chunks, … |
 | `log` | Leveled logging with timestamps and sinks (stderr/file/function) |
 | `logic` | Boolean helpers over lists: `all_true`, `any_true`, `none_true`, `if_then` |
-| `map` | Map get/put/merge/pick/omit/`invert` (invert throws on duplicate values), … |
+| `map` | Map get/put/remove/merge/pick/omit/`invert` (invert throws on duplicate values), … |
 | `math` | `clamp`, `lerp`, `in_range`, `even`, `odd`, `round_to`, … (reversed bounds throw) |
 | `memo` | Tiny key/value memo maps, with `size` |
 | `pair` | Two-element pairs |
@@ -743,7 +743,7 @@ verifies real certificates, and editors can use `vela lsp`
 | `ROADMAP.md` | Status and direction |
 | `examples/` | 128 numbered example programs (01–65 language/std, 70–80 art, 81–93 AI, 94–133 tools/apps/exact numbers/everyday std/contracts/flows/must/archive/frame/chart/yaml/toml/parallel/wav/image/cron/i18n/borrow-callbacks/registry/docs/coverage/harbour-ledger, plus a helper module) |
 | `projects/` | Runnable apps: web-demo (website), sail-focus + counter-app (window), notes-cli (terminal), story-ai (tiny GPT), registry-server (reference package registry in Vela), docs-site + coverage (tool shells) |
-| `std/` | 86 standard-library modules written in Vela (847 public functions) |
+| `std/` | 86 standard-library modules written in Vela (848 public functions) |
 | `audit-tests/` | Regression suites: audit checks, std behaviour checks, and scenario programs (see Tests above) |
 | `Vela.png` | Project logo |
 | `LICENSE` | Apache License 2.0 |

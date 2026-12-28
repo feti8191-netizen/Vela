@@ -8,9 +8,11 @@
 // whole function, with identical semantics. Exotic sub-expressions
 // (match, comprehensions, slices, record construction, `is`, peek,
 // destructuring gets) compile to a tree-walk opcode that evaluates
-// that subtree with the frame's locals materialized into an Env and
-// synced back afterwards, so a hot loop around a match still runs
-// on the VM. Statements with no VM form (defer, give, check,
+// that subtree with only the locals/upvalues it actually references
+// materialized into an Env and synced back afterwards, so a hot
+// loop around a match still runs on the VM and a function with many
+// locals does not pay to copy all of them per exotic operation.
+// Statements with no VM form (defer, give, check,
 // record/enum/trait/impl declarations, import, draw, borrow) make
 // the enclosing function fall back; at the main program's top level
 // they run as tree-walk statements in the global env.
@@ -57,11 +59,12 @@ enum VmOp {
     VM_ASSIGN_OP_LOCAL_VAR, VM_ASSIGN_OP_LOCAL_CONST,
     VM_ASSIGN_OP_GLOBAL_VAR, VM_ASSIGN_OP_GLOBAL_CONST,
     VM_ASSIGN_OP_LOCAL_GLOBAL, VM_ASSIGN_OP_GLOBAL_LOCAL,
-    VM_BINARY_LOCAL_CONST, VM_CMP_LOCAL_CONST_JUMP_FALSE
+    VM_BINARY_LOCAL_CONST, VM_CMP_LOCAL_CONST_JUMP_FALSE,
+    VM_THROW_BIND_ERROR
 };
 
 struct VmInstr {
-    int op = 0, a = 0, b = 0, c = 0, line = 1;
+    int op = 0, a = 0, b = 0, c = 0, line = 1, col = 0;
 };
 
 struct VmChunk;
@@ -153,6 +156,7 @@ struct VmScan {
     bool hasLambda = false;
     bool hasReturn = false;   // return not inside a nested function
     bool hasExoticStmt = false;
+    bool unknown = false;     // node shape the scan does not walk
     std::unordered_set<std::string> refs;  // variable reads / assign targets
     std::unordered_set<std::string> bound; // names bound anywhere inside
 };
@@ -166,6 +170,8 @@ static void vmScanStmt(Stmt* s, VmScan& sc, bool inLambda) {
     } else if (auto x = dynamic_cast<BindStmt*>(s)) {
         if (auto ve = dynamic_cast<VarExpr*>(x->target.get())) sc.bound.insert(ve->name);
         else vmScanExpr(x->target.get(), sc, inLambda);
+        if (!x->type.empty())
+            sc.refs.insert(x->type.substr(0, x->type.find('.')));
         vmScanExpr(x->value.get(), sc, inLambda);
     } else if (auto x = dynamic_cast<IfStmt*>(s)) {
         vmScanExpr(x->cond.get(), sc, inLambda);
@@ -264,11 +270,28 @@ static void vmScanExpr(Expr* e, VmScan& sc, bool inLambda) {
     } else if (auto x = dynamic_cast<MatchExpr*>(e)) {
         vmScanExpr(x->subject.get(), sc, inLambda);
         for (auto& arm : x->arms) {
+            // Pattern bindings and the enum name in a variant pattern
+            // are resolved in the materialized env; record them so
+            // filtering tree vars cannot drop a shadowed local the
+            // arm body assigns to, or a local namespace/enum name.
+            std::function<void(const Pattern&)> scanPat =
+                [&](const Pattern& pat) {
+                    if (!pat.bind.empty()) sc.bound.insert(pat.bind);
+                    if (!pat.rest.empty()) sc.bound.insert(pat.rest);
+                    if (!pat.enumTag.empty())
+                        sc.refs.insert(pat.enumTag.substr(
+                            0, pat.enumTag.find('.')));
+                    for (auto& el : pat.elems) scanPat(el);
+                    for (auto& me : pat.mapEntries) scanPat(me.second);
+                };
+            scanPat(arm.pat);
             vmScanExpr(arm.guard.get(), sc, inLambda);
             vmScanExpr(arm.body.get(), sc, inLambda);
             if (arm.blockBody) vmScanStmt(arm.blockBody.get(), sc, inLambda);
         }
     } else if (auto x = dynamic_cast<IsExpr*>(e)) {
+        // `x is T.Point` / `x is Color` resolve T/Color in scope.
+        sc.refs.insert(x->typeName.substr(0, x->typeName.find('.')));
         vmScanExpr(x->operand.get(), sc, inLambda);
     } else if (auto x = dynamic_cast<ArrayExpr*>(e)) {
         for (auto& el : x->elems) vmScanExpr(el.expr.get(), sc, inLambda);
@@ -307,8 +330,12 @@ static void vmScanExpr(Expr* e, VmScan& sc, bool inLambda) {
         vmScanExpr(x->thenE.get(), sc, inLambda);
         vmScanExpr(x->elseE.get(), sc, inLambda);
     } else if (auto x = dynamic_cast<RecordConstructExpr*>(e)) {
+        if (!x->qualifier.empty()) sc.refs.insert(x->qualifier);
+        sc.refs.insert(x->typeName);
         for (auto& f : x->fields) vmScanExpr(f.second.get(), sc, inLambda);
         for (auto& sp : x->spreads) vmScanExpr(sp.get(), sc, inLambda);
+    } else if (!dynamic_cast<LiteralExpr*>(e)) {
+        sc.unknown = true;
     }
     // LiteralExpr: nothing
 }
@@ -401,8 +428,16 @@ struct VmCompiler {
 
     explicit VmCompiler(Interpreter& i) : I(i) {}
 
+    int emitCol = 0; // column of the node being compiled (ColGuard)
+    struct ColGuard {
+        VmCompiler& c; int prev;
+        ColGuard(VmCompiler& cc, int col) : c(cc), prev(cc.emitCol) {
+            if (col > 0) c.emitCol = col;
+        }
+        ~ColGuard() { c.emitCol = prev; }
+    };
     int emit(int op, int a, int b, int c, int line) {
-        chunk->code.push_back({op, a, b, c, line});
+        chunk->code.push_back({op, a, b, c, line, emitCol});
         return (int)chunk->code.size() - 1;
     }
     int emit(int op, int line) { return emit(op, 0, 0, 0, line); }
@@ -497,17 +532,33 @@ struct VmCompiler {
         return {2, -1, false, false};
     }
 
-    std::vector<VmTreeVar> treeVars() {
+    // Locals/upvalues a tree-walk subtree can observe: only names it
+    // references or binds. Materializing every local made an `is`,
+    // slice, match or named-arg call in a many-local function cost
+    // O(locals) per operation (env entries + const set + sync-back),
+    // slower than the tree-walker it was accelerating. A subtree
+    // cannot observe an unreferenced local: it has no lambda (that
+    // bails the whole function), no dynamic name lookup, and every
+    // name it can read, assign, or resolve as a type/namespace is
+    // collected by vmScanExpr/vmScanStmt into refs/bound. When the
+    // scan meets a shape it does not walk, fall back to all vars.
+    std::vector<VmTreeVar> treeVars(const VmScan* only = nullptr) {
         std::vector<VmTreeVar> out;
         std::unordered_set<std::string> seen;
+        auto wanted = [&](const std::string& name) {
+            return !only || only->unknown || only->refs.count(name) ||
+                   only->bound.count(name);
+        };
         for (int i = (int)locals.size() - 1; i >= 0; i--) {
             const Local& l = locals[i];
-            if (l.isGlobal || seen.count(l.name)) continue;
+            if (l.isGlobal || seen.count(l.name) || !wanted(l.name))
+                continue;
             seen.insert(l.name);
             out.push_back({l.name, 0, l.slot, l.isConst, l.dynamic});
         }
         for (size_t i = 0; i < upvalues.size(); i++) {
-            if (seen.count(upvalues[i].name)) continue;
+            if (seen.count(upvalues[i].name) ||
+                !wanted(upvalues[i].name)) continue;
             seen.insert(upvalues[i].name);
             out.push_back({upvalues[i].name, 1, (int)i,
                            upvalues[i].isConst, upvalues[i].dynamic});
@@ -523,7 +574,7 @@ struct VmCompiler {
         }
         VmTreeExpr te;
         te.expr = e;
-        te.vars = treeVars();
+        te.vars = treeVars(&sc);
         chunk->trees.push_back(std::move(te));
         chunk->hasTree = true;
         // Tail position flows into match arms and whole call/pipe
@@ -544,7 +595,7 @@ struct VmCompiler {
         }
         VmChunk::TreeStmtLocal tsl;
         tsl.stmt = st;
-        tsl.vars = treeVars();
+        tsl.vars = treeVars(&sc);
         chunk->treeStmtsLocal.push_back(std::move(tsl));
         chunk->hasTree = true;
         emit(VM_TREE_STMT_LOCAL, (int)chunk->treeStmtsLocal.size() - 1, 0, 0, line);
@@ -600,14 +651,14 @@ struct VmCompiler {
         (void)bop;
     }
     // Stack: rhs. `x <- x + rhs` append-or-add, no result pushed.
-    void emitAppend(const Res& r, const std::string& name, int line) {
+    void emitAppend(const Res& r, const std::string& name, int line, int opCol = 0) {
         if (r.kind == 0 && r.dynamic)
-            emit(VM_APPEND_DYNAMIC_LOCAL, r.idx, addName(name), 0, line);
-        else if (r.kind == 0) emit(VM_APPEND_LOCAL, r.idx, 0, 0, line);
+            emit(VM_APPEND_DYNAMIC_LOCAL, r.idx, addName(name), opCol, line);
+        else if (r.kind == 0) emit(VM_APPEND_LOCAL, r.idx, 0, opCol, line);
         else if (r.kind == 1 && r.dynamic)
-            emit(VM_APPEND_DYNAMIC_UPVALUE, r.idx, addName(name), 0, line);
-        else if (r.kind == 1) emit(VM_APPEND_UPVALUE, r.idx, 0, 0, line);
-        else emit(VM_APPEND_GLOBAL, addName(name), 0, 0, line);
+            emit(VM_APPEND_DYNAMIC_UPVALUE, r.idx, addName(name), opCol, line);
+        else if (r.kind == 1) emit(VM_APPEND_UPVALUE, r.idx, 0, opCol, line);
+        else emit(VM_APPEND_GLOBAL, addName(name), 0, opCol, line);
     }
 
     bool compileFunctionBody(const std::vector<Param>& params,
@@ -760,6 +811,7 @@ bool VmCompiler::compileCall(CallExpr* e, bool tail, int pipeTemp) {
 }
 
 int VmCompiler::compileCondJumpFalse(Expr* e, int line) {
+    ColGuard colGuard(*this, e->col);
     if (auto x = dynamic_cast<BinaryExpr*>(e)) {
         if (x->opCode == OP_LT || x->opCode == OP_LE || x->opCode == OP_GT ||
             x->opCode == OP_GE || x->opCode == OP_EQ || x->opCode == OP_NE) {
@@ -789,6 +841,7 @@ void VmCompiler::patchCondJump(int at, int target) {
 
 bool VmCompiler::compileExpr(Expr* e, bool tail, bool noResult) {
     if (failed) return false;
+    ColGuard colGuard(*this, e->col);
     if (auto x = dynamic_cast<LiteralExpr*>(e)) {
         emit(VM_CONST, addConst(x->value), 0, 0, x->line);
         return true;
@@ -803,7 +856,14 @@ bool VmCompiler::compileExpr(Expr* e, bool tail, bool noResult) {
         if (auto ve = dynamic_cast<VarExpr*>(x->target.get())) {
             Res r = resolve(ve->name);
             if (failed) return false;
-            if (r.kind <= 1 && r.isConst) { failed = true; return false; }
+            if (r.kind <= 1 && r.isConst) {
+                // `x := 1; x += 2;` is a runtime error when reached,
+                // not a reason to tree-walk the whole function (the
+                // branch may never run). The tree-walker checks the
+                // binding before evaluating the rhs; mirror that.
+                emit(VM_THROW_BIND_ERROR, addName(ve->name), 1, 0, x->line);
+                return true;
+            }
             if (r.kind >= 1 && r.dynamic && x->bopCode == OP_OTHER) {
                 failed = true; return false;
             }
@@ -1097,6 +1157,7 @@ bool VmCompiler::compileExpr(Expr* e, bool tail, bool noResult) {
 
 bool VmCompiler::compileStmt(Stmt* s, bool directTop) {
     if (failed) return false;
+    ColGuard colGuard(*this, s->col);
     if (auto x = dynamic_cast<BlockStmt*>(s)) return compileBlock(x);
     if (auto x = dynamic_cast<ExprStmt*>(s)) {
         if (dynamic_cast<AssignExpr*>(x->expr.get())) {
@@ -1117,15 +1178,17 @@ bool VmCompiler::compileStmt(Stmt* s, bool directTop) {
                             if (lv->name == ve0->name && vmPureExpr(be->right.get())) {
                                 Res r = resolve(ve0->name);
                                 if (failed) return false;
-                                if (r.kind <= 1 && r.isConst) { failed = true; return false; }
-                                if (r.kind == 2) {
+                                if (r.kind <= 1 && r.isConst) {
+                                    // General bind below evaluates the
+                                    // rhs, then throws the const error.
+                                } else if (r.kind == 2) {
                                     // Unknown name: the tree-walker's
                                     // fast path needs an existing owner;
                                     // without one it errors on the read.
                                     // Dynamic bind below handles both.
                                 } else {
                                     if (!compileExpr(be->right.get())) return false;
-                                    emitAppend(r, ve0->name, x->line);
+                                    emitAppend(r, ve0->name, x->line, be->col);
                                     return true;
                                 }
                             }
@@ -1145,7 +1208,20 @@ bool VmCompiler::compileStmt(Stmt* s, bool directTop) {
                         locals.push_back({ve->name, -1, true, false, true, false, 0});
                     return true;
                 }
-                if (localInCurrentScope(ve->name)) { failed = true; return false; }
+                if (localInCurrentScope(ve->name)) {
+                    // Redeclaring with := in one scope errors when
+                    // reached (after rhs + type check, as in
+                    // BindStmt::exec); it must not push the whole
+                    // function off the VM.
+                    Local* existing = findLocal(ve->name);
+                    if (!compileExpr(x->value.get())) return false;
+                    if (!x->type.empty() && x->type != "any")
+                        emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
+                    emit(VM_THROW_BIND_ERROR, addName(ve->name),
+                         (existing && existing->isConst) ? 2 : 5, 0,
+                         x->line);
+                    return true;
+                }
                 if (!compileExpr(x->value.get())) return false;
                 if (!x->type.empty() && x->type != "any")
                     emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
@@ -1157,7 +1233,17 @@ bool VmCompiler::compileStmt(Stmt* s, bool directTop) {
             // `<-`
             Res r = resolve(ve->name);
             if (failed) return false;
-            if (r.kind <= 1 && r.isConst) { failed = true; return false; }
+            if (r.kind <= 1 && r.isConst) {
+                // `x := 1; x <- 2;` errors when reached (rhs and type
+                // check first, as in BindStmt::exec), but mixing :=
+                // declarations with a later <- in a branch that may
+                // not run must not tree-walk the whole function.
+                if (!compileExpr(x->value.get())) return false;
+                if (!x->type.empty() && x->type != "any")
+                    emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
+                emit(VM_THROW_BIND_ERROR, addName(ve->name), 0, 0, x->line);
+                return true;
+            }
             if (!compileExpr(x->value.get())) return false;
             if (!x->type.empty() && x->type != "any")
                 emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
@@ -1176,7 +1262,13 @@ bool VmCompiler::compileStmt(Stmt* s, bool directTop) {
             return true;
         }
         if (auto ie = dynamic_cast<IndexExpr*>(x->target.get())) {
-            if (x->op == ":=") { failed = true; return false; }
+            if (x->op == ":=") {
+                if (!compileExpr(x->value.get())) return false;
+                if (!x->type.empty() && x->type != "any")
+                    emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
+                emit(VM_THROW_BIND_ERROR, addName(""), 3, 0, x->line);
+                return true;
+            }
             std::vector<IndexExpr*> chain;
             Expr* root = ie;
             while (auto cur = dynamic_cast<IndexExpr*>(root)) {
@@ -1194,7 +1286,13 @@ bool VmCompiler::compileStmt(Stmt* s, bool directTop) {
             return true;
         }
         if (auto fe = dynamic_cast<FieldExpr*>(x->target.get())) {
-            if (x->op == ":=") { failed = true; return false; }
+            if (x->op == ":=") {
+                if (!compileExpr(x->value.get())) return false;
+                if (!x->type.empty() && x->type != "any")
+                    emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
+                emit(VM_THROW_BIND_ERROR, addName(""), 4, 0, x->line);
+                return true;
+            }
             if (!compileExpr(x->value.get())) return false;
             if (!x->type.empty() && x->type != "any")
                 emit(VM_CHECK_TYPE, addName(x->type), 0, 0, x->line);
@@ -1270,7 +1368,6 @@ bool VmCompiler::compileStmt(Stmt* s, bool directTop) {
         VmForeachSpec spec;
         spec.stateIdx = chunk->numIterStates++;
         spec.stmt = s;
-        spec.vars = treeVars();
         beginScope();
         if (!x->destructure.empty()) {
             for (auto& d : x->destructure) {
@@ -1616,7 +1713,9 @@ static void vmGlobalCheckAssign(VmFrame& fr, int nameIdx, int line) {
         throw RuntimeError(line, "undefined variable '" + name +
             "' — create it first with := (fixed) or <- (changeable)");
     if (hit.isConst)
-        throw RuntimeError(line, "cannot assign to immutable variable '" + name + "'");
+        throw RuntimeError(line, hit.owner && !hit.owner->parent
+            ? builtinNameError(name)
+            : "cannot assign to immutable variable '" + name + "'");
 }
 static void vmGlobalStore(VmFrame& fr, int nameIdx, const Value& v,
                           int bindKind, int line) {
@@ -1631,10 +1730,13 @@ static void vmGlobalStore(VmFrame& fr, int nameIdx, const Value& v,
             return;
         }
         if (hit.isConst)
-            throw RuntimeError(line, "cannot change '" + name +
-                "' — it was created with := (immutable). "
-                "Use <- when you first create it if it needs to change. "
-                "Example: score <- 0; score <- score + 1;  (not score := 0)");
+            throw RuntimeError(line,
+                hit.owner && !hit.owner->parent
+                    ? builtinNameError(name)
+                    : "cannot change '" + name +
+                      "' — it was created with := (immutable). "
+                      "Use <- when you first create it if it needs to change. "
+                      "Example: score <- 0; score <- score + 1;  (not score := 0)");
         hit.owner->vars.entries[hit.idx].second = v;
         return;
     }
@@ -1793,7 +1895,7 @@ static Value vmApplyBinary(Interpreter& I, int code, const std::string& op,
 // quadratic the in-place append exists to avoid (round-3 profile).
 static Value vmAssignOpRef(Interpreter& I, Value& slot, const Value& rhs,
                            int bopCode, const std::string& bop, int line,
-                           bool wantResult = true) {
+                           bool wantResult = true, int opCol = 0) {
     if (slot.kind == Value::Kind::Num && rhs.kind == Value::Kind::Num) {
         double x = slot.n, y = rhs.n;
         switch (bopCode) {
@@ -1813,8 +1915,10 @@ static Value vmAssignOpRef(Interpreter& I, Value& slot, const Value& rhs,
     if (bopCode == OP_ADD && slot.kind == Value::Kind::Str &&
         rhs.kind == Value::Kind::Str) {
         slot.s += rhs.s;
+        slot.noteStrAppended();
         goto done;
     }
+    if (opCol > 0) g_errCol = opCol;
     slot = vmApplyBinary(I, bopCode, bop, slot, rhs, line);
 done:
     return wantResult ? slot : Value::Nil();
@@ -1826,7 +1930,7 @@ done:
 // the append is not plain text+text, compute slot+rhs first (it
 // throws, or runs impl Plus), then check alias/const, then store.
 static void vmAppendGlobal(Interpreter& I, VmFrame& fr, int nameIdx,
-                           const Value& rhs, int line) {
+                           const Value& rhs, int line, int opCol = 0, int stmtCol = 0) {
     const std::string& name = fr.chunk->names[nameIdx];
     VmGlobalHit hit = vmGlobalLookup(fr, nameIdx);
     if (!hit.found)
@@ -1838,17 +1942,23 @@ static void vmAppendGlobal(Interpreter& I, VmFrame& fr, int nameIdx,
             throw RuntimeError(line, "cannot change '" + name +
                 "' — it is an imported name (fixed binding); change it inside its module");
         if (hit.isConst)
-            throw RuntimeError(line, "cannot change '" + name +
-                "' — it was created with := (immutable). "
-                "Use <- when you first create it if it needs to change. "
-                "Example: score <- 0; score <- score + 1;  (not score := 0)");
+            throw RuntimeError(line,
+                hit.owner && !hit.owner->parent
+                    ? builtinNameError(name)
+                    : "cannot change '" + name +
+                      "' — it was created with := (immutable). "
+                      "Use <- when you first create it if it needs to change. "
+                      "Example: score <- 0; score <- score + 1;  (not score := 0)");
     };
     if (slot.kind == Value::Kind::Str && rhs.kind == Value::Kind::Str) {
         checkBinding();
         slot.s += rhs.s;
+        slot.noteStrAppended();
         return;
     }
+    if (opCol > 0) g_errCol = opCol;
     Value result = vmApplyBinary(I, OP_ADD, "+", slot, rhs, line);
+    if (stmtCol > 0) g_errCol = stmtCol;
     checkBinding();
     slot = result;
 }
@@ -2127,6 +2237,11 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
         try {
             while (ip < chunk->code.size()) {
                 const VmInstr& in = chunk->code[ip++];
+                // Publish the instruction's position as the error
+                // context (tree-walk guards do the same per node).
+                if (g_errLine != in.line || g_errCol != in.col) {
+                    g_errLine = in.line; g_errCol = in.col;
+                }
                 switch (in.op) {
                 case VM_CONST: fr.stack.push_back(chunk->consts[in.a]); break;
                 case VM_NIL: fr.stack.push_back(Value::Nil()); break;
@@ -2205,12 +2320,21 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                     if (hit.isAlias)
                         throw RuntimeError(in.line, "cannot change '" + name +
                             "' — it is an imported name (fixed binding); change it inside its module");
-                    if (hit.found) {
+                    if (hit.found && hit.isConst &&
+                        hit.owner == I.builtins.get() && I.funcDepth > 0) {
+                        // Mutable local shadow of a builtin (see
+                        // BindStmt in exec.hpp): define the local,
+                        // leave the builtin untouched.
+                        fr.defineLocal(in.a, v);
+                    } else if (hit.found) {
                         if (hit.isConst)
-                            throw RuntimeError(in.line, "cannot change '" + name +
-                                "' — it was created with := (immutable). "
-                                "Use <- when you first create it if it needs to change. "
-                                "Example: score <- 0; score <- score + 1;  (not score := 0)");
+                            throw RuntimeError(in.line,
+                                hit.owner && !hit.owner->parent
+                                    ? builtinNameError(name)
+                                    : "cannot change '" + name +
+                                      "' — it was created with := (immutable). "
+                                      "Use <- when you first create it if it needs to change. "
+                                      "Example: score <- 0; score <- score + 1;  (not score := 0)");
                         hit.owner->vars.entries[hit.idx].second = v;
                         fr.active[in.a] = 0;
                         if (fr.cells[in.a]) fr.cells[in.a]->active = false;
@@ -2370,35 +2494,35 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                 }
                 case VM_APPEND_LOCAL: {
                     Value rhs = pop();
-                    vmAssignOpRef(I, fr.localRef(in.a), rhs, OP_ADD, "+", in.line, false);
+                    vmAssignOpRef(I, fr.localRef(in.a), rhs, OP_ADD, "+", in.line, false, in.c);
                     break;
                 }
                 case VM_APPEND_UPVALUE: {
                     Value rhs = pop();
-                    vmAssignOpRef(I, fr.upvalues[in.a]->v, rhs, OP_ADD, "+", in.line, false);
+                    vmAssignOpRef(I, fr.upvalues[in.a]->v, rhs, OP_ADD, "+", in.line, false, in.c);
                     break;
                 }
                 case VM_APPEND_DYNAMIC_LOCAL: {
                     Value rhs = pop();
                     if (fr.dynamicActiveLocal(in.a)) {
-                        vmAssignOpRef(I, fr.localRef(in.a), rhs, OP_ADD, "+", in.line, false);
+                        vmAssignOpRef(I, fr.localRef(in.a), rhs, OP_ADD, "+", in.line, false, in.c);
                     } else {
-                        vmAppendGlobal(I, fr, in.b, rhs, in.line);
+                        vmAppendGlobal(I, fr, in.b, rhs, in.line, in.c, in.col);
                     }
                     break;
                 }
                 case VM_APPEND_DYNAMIC_UPVALUE: {
                     Value rhs = pop();
                     if (fr.upvalues[in.a]->active) {
-                        vmAssignOpRef(I, fr.upvalues[in.a]->v, rhs, OP_ADD, "+", in.line, false);
+                        vmAssignOpRef(I, fr.upvalues[in.a]->v, rhs, OP_ADD, "+", in.line, false, in.c);
                     } else {
-                        vmAppendGlobal(I, fr, in.b, rhs, in.line);
+                        vmAppendGlobal(I, fr, in.b, rhs, in.line, in.c, in.col);
                     }
                     break;
                 }
                 case VM_APPEND_GLOBAL: {
                     Value rhs = pop();
-                    vmAppendGlobal(I, fr, in.a, rhs, in.line);
+                    vmAppendGlobal(I, fr, in.a, rhs, in.line, in.c, in.col);
                     break;
                 }
                 case VM_BINARY_LOCAL_CONST: {
@@ -2485,7 +2609,7 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                     // copy instead of allocating a fresh Value chain.
                     if (a.kind == Value::Kind::Str &&
                         b.kind == Value::Kind::Str) {
-                        if (in.a == OP_ADD) { a.s += b.s; break; }
+                        if (in.a == OP_ADD) { a.s += b.s; a.noteStrAppended(); break; }
                         if (in.a == OP_EQ) { a = Value::Bool(a.s == b.s); break; }
                         if (in.a == OP_NE) { a = Value::Bool(a.s != b.s); break; }
                     }
@@ -2533,7 +2657,7 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                         I.funcDepth == g_currentFlow->giveFuncDepth;
                     if (in.op == VM_TAIL_CALL &&
                         callee.kind == Value::Kind::Func &&
-                        I.tryDepth == 0 && !inFlowBody && !chunk->isTop) {
+                        I.tryDepth == savedTryDepth && !inFlowBody && !chunk->isTop) {
                         I.tailPending = true;
                         I.tailCallee = callee;
                         I.tailArgs = std::move(args);
@@ -2583,7 +2707,7 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                         I.funcDepth == g_currentFlow->giveFuncDepth;
                     if (in.op == VM_TAIL_METHOD_CALL &&
                         callee.kind == Value::Kind::Func &&
-                        I.tryDepth == 0 && !inFlowBody && !chunk->isTop) {
+                        I.tryDepth == savedTryDepth && !inFlowBody && !chunk->isTop) {
                         I.tailPending = true;
                         I.tailCallee = callee;
                         I.tailArgs = std::move(args);
@@ -2615,7 +2739,8 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                     EnvPtr env = vmMaterialize(fr, te.vars, included);
                     bool inFlowBody = g_currentFlow &&
                         I.funcDepth == g_currentFlow->giveFuncDepth;
-                    I.tailArmed = in.b != 0 && I.tryDepth == 0 && !inFlowBody;
+                    I.tailArmed = in.b != 0 &&
+                        I.tryDepth == savedTryDepth && !inFlowBody;
                     Value v;
                     try {
                         v = te.expr->eval(env, I);
@@ -2823,6 +2948,7 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                 }
                 case VM_SET_ADD: {
                     Value v = pop();
+                    checkSetMember(v, in.line);
                     (*fr.stack.back().map)[setKey(v)] = snapshotValue(v);
                     break;
                 }
@@ -2913,9 +3039,39 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                     }
                     break;
                 }
+                case VM_THROW_BIND_ERROR: {
+                    const std::string& name = chunk->names[in.a];
+                    if (in.b == 1)
+                        throw RuntimeError(in.line,
+                            "cannot assign to immutable variable '" +
+                            name + "'");
+                    if (in.b == 2 || in.b == 5)
+                        throw RuntimeError(in.line,
+                            "cannot use := on '" + name +
+                            "' again — name already exists in this scope" +
+                            (in.b == 2 ? " as immutable" : "") +
+                            ". Rule: := creates a name once (fixed). "
+                            "To change a value, create it with <- then "
+                            "update with <-. Example: count <- 0; "
+                            "count <- count + 1;");
+                    if (in.b == 3)
+                        throw RuntimeError(in.line,
+                            "':=' cannot be used for index targets "
+                            "(use '<-')");
+                    if (in.b == 4)
+                        throw RuntimeError(in.line,
+                            "':=' cannot be used for field targets "
+                            "(use '<-')");
+                    throw RuntimeError(in.line,
+                        "cannot change '" + name +
+                        "' — it was created with := (immutable). "
+                        "Use <- when you first create it if it needs "
+                        "to change. Example: score <- 0; "
+                        "score <- score + 1;  (not score := 0)");
+                }
                 case VM_THROW_ERROR: {
                     Value v = pop();
-                    throw ErrorSignal{v, in.line};
+                    throw ErrorSignal{v, in.line, in.col};
                 }
                 case VM_ASSERT_FAIL: {
                     Value v = pop();
@@ -3115,6 +3271,7 @@ Value vmCallFast(Interpreter& I, const std::shared_ptr<Function>& fn,
         }
         ~NoMustReset() { Interpreter::noMustDepth = saved; }
     } noMustReset;
+    Interpreter::TryBaseGuard tryBaseGuard;
     I.funcDepth++;
     Value result = Value::Nil();
     auto clearTail = [&]() {

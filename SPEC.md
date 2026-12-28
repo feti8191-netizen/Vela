@@ -2,11 +2,11 @@
 
 Vela is an **interpreted**, dynamically typed language with its own syntax.
 This document is the topical reference for the language as implemented by
-`vela.cpp` + `src/*.hpp` section modules (version `Vela 1.9.0`): lexical structure, values, bindings,
+`vela.cpp` + `src/*.hpp` section modules (version `Vela 1.10.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
 the 262 built-in functions (plus the PI/E/TAU/INF constants), the
-86-module standard library (847 public functions), and known
+86-module standard library (848 public functions), and known
 limits.
 
 Where implementation and this SPEC disagree, that is a bug in one of them.
@@ -66,7 +66,20 @@ each means something special only in the one place it is expected
 a record field named `always`, and a variable named `must` all keep
 working. Note `for` is
 reserved but is **not** a loop; it appears only in `impl T for P` (§8.4),
-so `for i in xs { }` is a parse error.
+so `for i in xs { }` is a parse error. Using a reserved word as a
+name is a parse error that says so and suggests a rename —
+`from := 1;` reports "'from' is a reserved word in Vela and cannot
+be used as a name — rename it, e.g. 'from_value'". A map key may
+still spell one as text: `%{"from": 1}` read with `m["from"]`.
+
+Built-in names (`print`, `len`, `log`, `exp`, `INF`, `rgb`, …) are
+pre-bound and fixed, but they are not reserved: `log := [];` shadows
+one fixed in the current scope and a parameter named `log` is an
+ordinary changeable parameter, and inside a function
+`log <- [];` creates a changeable local that shadows it. Only at
+top level does `log <- [];` fail: that is a runtime error naming
+it as a built-in name and listing the rename / `:=` shadow /
+parameter options.
 
 ### 1.4 Number literals
 
@@ -190,7 +203,12 @@ Prebound immutable constants: `PI`, `E`, `TAU`, `INF`.
 Strings are UTF-8 text. `len`, indexing, slices, `chars`, `substr`,
 `reverse`, and `repeat c in s` count **characters** (code points), not
 bytes: `len("héllo")` is 5 and `"héllo"[1]` is `é`. Invalid UTF-8 bytes
-are treated as single characters. String ordering is bytewise UTF-8 order,
+are treated as single characters, and `ord` on such a character answers
+its byte value (0–255) instead of throwing, so `ord(s[i])` works for
+every `i` in any string. Indexing, `substr` and slices into a large
+string are O(1) per character after a one-time scan (a lazy byte-offset
+cache shared by copies of the string), so a character-indexed pass is
+linear, not quadratic. String ordering is bytewise UTF-8 order,
 so `"é" < "z"` is false. Case mapping is limited; see §7.3 and §15.
 
 **Bytes** are the raw-data counterpart of strings: an immutable sequence
@@ -240,7 +258,9 @@ Used by `when`, `unless`, `loop`, `until`, `!`/`not`, `and`/`&&`,
   inclusive flag, and step). Functions and natives compare by identity:
   `print == print` is true.
 - Equality never crosses kinds: `1 == true`, `nil == false`, and
-  `"" == false` are all false. `nan != nan`.
+  `"" == false` are all false. `nan != nan` — and because set
+  membership is defined by equality, a value containing `nan`
+  cannot be a set member (§7.4).
 - Ordering `< <= > >=` is defined for number–number, string–string, and
   bytes–bytes only; anything else throws. Comparisons do not chain:
   `1 < 2 < 3` parses left-associatively and then throws because `true < 3`
@@ -313,9 +333,15 @@ count += 10;   // compound assignment, §4.3
 - `{ ... }` is a statement and creates a child scope. `:=` in an inner
   block shadows outer names, including built-ins (`{ len := 5; }` is
   legal).
-- Built-ins and `PI`/`E`/`TAU`/`INF` are immutable globals: at top level
-  `len := 5;` and `len <- 5;` throw; they can only be shadowed in an inner
-  scope.
+- Built-ins and `PI`/`E`/`TAU`/`INF` are immutable globals. At top level
+  `len <- 5;` throws (it would silently replace the built-in for every
+  later function), while `len := 5;` and a declaration named `len`
+  shadow it for that module only. Inside a function, `log <- [];`
+  creates a **changeable local** that shadows the built-in for the
+  rest of that scope — the built-in itself is untouched and visible
+  again outside the function, and a user global of the same name
+  keeps the usual assignment rules. A parameter named like a built-in
+  is a changeable local already.
 - `x <- e` where the only enclosing `x` is `:=` throws; where no `x`
   exists, the new binding dies with the block.
 - Function, record, enum, and trait declarations and plain imports
@@ -486,11 +512,12 @@ assignment the right-hand side evaluates before the target index.
   assignment creates or updates keys. Record/enum/set fields are
   dot-access only: `p["x"]` throws, so indexing cannot bypass field/type
   checks (§8).
-- Slices `xs[a:b:c]` clamp to bounds, accept negative bounds and a negative
-  step, and **truncate** fractional bounds/step (`[1, 2, 3][0.9:2.9]`
-  works; `[::0.5]` errors as step 0). Slice assignment `a[1:3] <- [9];`
-  splices and can grow or shrink the array; a step in slice assignment is
-  silently ignored (`a[::2] <- [9, 9];` replaces the whole array).
+- Slices `xs[a:b:c]` clamp to bounds and accept negative bounds and a
+  negative step; bounds/step must be whole numbers — a fraction
+  throws, like every whole-number argument (§13), and step 0 throws.
+  Slice assignment `a[1:3] <- [9];` splices and can grow or shrink
+  the array; a stepped slice assignment writes each stepped slot
+  (`a[::2] <- [9, 9];` on `[1, 2, 3, 4]` gives `[9, 2, 9, 4]`).
 - Spread `...` in an array literal takes arrays and ranges only; spreading
   a string, set, or map throws. Range spread respects step and direction:
   `[...(0 to 10 by 2)]` is `[0, 2, 4, 6, 8]` and
@@ -694,13 +721,24 @@ The default maximum call depth is **2000 user-function calls**; native
 calls do not count, but each `map`/`filter` callback does. **Tail calls
 reuse the frame**: `-> f(args);` as a function's last act (including
 mutual recursion and expression bodies) runs in constant stack and does
-not count against the limit. Defers run as each tail frame leaves;
-inside `try`, tail calls are not taken, so `catch` still sees errors. Exceeding it is
+not count against the limit. Defers run as each tail frame leaves.
+A tail call directly inside a `try` in the same function is not
+taken, so that `catch` still sees errors from the call; a `try` in
+an outer frame does not disable tail calls in deeper frames — the
+outer frame stays on the stack under the trampoline, its `catch`
+still receives errors, and the deeper tail recursion still runs in
+constant stack (so wrapping a tail-recursive call in `try` to catch
+the depth limit no longer causes the depth limit). Exceeding it is
 a catchable runtime error ("maximum call depth exceeded (limit 2000)")
 with a bounded stack print. `set_max_depth(n)` changes the limit at
-runtime, clamped to a minimum of 8 (`set_max_depth(5)` yields limit 8; it
-cannot disable the limit), truncates fractions, and returns the clamped
-value. `call_depth()` reports the current depth.
+runtime, clamped between 8 and 4000 (`set_max_depth(5)` yields limit 8,
+`set_max_depth(5000)` yields 4000; it cannot disable the limit), and
+returns the clamped value actually in force. The argument must be a
+whole number — a fraction throws, like every whole-number argument
+(§13). `call_depth()` reports the current user-function call depth:
+0 at top level, 1 inside one user function; native functions do not
+count, user callbacks passed to them do, and a tail call reuses
+its caller's frame so it does not raise the count.
 
 ### 6.6 Contracts: `needs` and `promises`
 
@@ -778,7 +816,10 @@ the same position as contract clauses:
 ```vela
 save_note(path, text) touches files ==> write_file(path, text);
 ask(url) touches net ==> Http.get(url);
-both(url, path) touches files, net needs url != "" ==> { ... };
+both(url, path) touches files, net needs url != "" ==> {
+    write_file(path, url);
+    -> path;
+};
 double(x) touches nothing ==> x * 2;
 ```
 
@@ -902,6 +943,13 @@ print(seen);                        // [10, 11, 12, 13]
   `contains(flow, x)`, and `json_stringify(flow)` throw naming the
   consuming alternative (`len([...flow])`, …). Equality is identity.
   Flows are truthy.
+- **Cost.** Each pull hands control between the consumer and the
+  flow body, so a flow value costs more than a plain loop iteration
+  (measured roughly 1–3 µs per value for a trivial body on the
+  development machine, versus well under 0.1 µs for a loop step;
+  earlier builds paid ~20–120 µs per value in thread wake-ups).
+  Flows are for laziness and streaming boundaries; keep plain loops
+  inside hot code.
 - Limits: at most 1024 flows running (started, not finished) at once
   and 256 flows deep in a pull chain (flows pulling flows); exceeding
   either is a catchable runtime error, not a crash. `spawn_task`,
@@ -985,10 +1033,20 @@ and friends return new arrays (§13). Array `+` array throws; use `concat`.
 `%{name: "Ada", "age": 36}` — bare keys become strings. Read with `m.name`
 or `m["name"]`; a missing key reads as `nil` (and `m?.name` also gives
 `nil`). Assign with `m["name"] <- v;` or `m.name <- v;` (index assignment
-creates keys). Keys iterate and print in sorted order. `keys(m)`,
-`values(m)`, and `has(m, k)` work on maps; on a set, `keys`/`values`
-give its members (copies, §7.4), never the internal encoding, and
-internal marker keys on records/enums stay hidden.
+creates keys). Keys are always text — a numeric key (`m[1]`,
+`%{1: "a"}`) throws — so numeric-looking keys are strings and sort
+as text: `keys(%{"1": a, "10": b, "2": c})` is `["1", "10", "2"]`,
+and JSON keeps them as string keys in that order. Keys iterate and
+print in sorted (text) order. `keys(m)`, `values(m)`, and
+`has(m, k)` work on maps; on a set, `keys`/`values` give its
+members (copies, §7.4), never the internal encoding, and internal
+marker keys on records/enums stay hidden. `map_delete(m, "key")`
+removes a key **in place** (aliases see it) and returns `true` when
+a key was removed, `false` when it was not there; on a set it
+throws pointing at `set_remove`, and on records/enums/modules/
+handles it throws because their shape is fixed. `std/map`
+`remove(m, key)` is the same operation; `omit` is the copying
+version.
 
 ### 7.3 Strings
 
@@ -999,8 +1057,13 @@ ASCII, Latin-1, Greek, and Cyrillic letters (including `ÿ`→`Ÿ`, `ς`→`Σ`,
 `ё`→`Ё`, Greek tonos, Ukrainian `є/і/ї/ґ`, and `ẞ`→`ß` on lower).
 Characters whose case change is not one-to-one (`ß`, `İ`) are left
 unchanged, and so is everything outside those ranges (Latin Extended
-`ǆ`/`ı`, ligatures `ﬀ`). Mapping is locale-independent
-(`upper("i")` is `I`). Full string built-ins are in §13.4.
+`ǆ`/`ı`, ligatures `ﬀ`), so `upper`/`lower` never change a string's
+character count. Invalid UTF-8 bytes pass through byte-for-byte, never
+reinterpreted as code points. Mapping is locale-independent
+(`upper("i")` is `I`). `trim` strips Unicode whitespace (the
+White_Space property, the same set regex `\s` matches — no-break space,
+ideographic space, line/paragraph separators; zero-width space is not
+whitespace and is kept). Full string built-ins are in §13.4.
 
 ### 7.4 Sets
 
@@ -1018,7 +1081,13 @@ set**; `set_has(s, v)` tests membership; `union`/`intersect`/`difference`
 (aliases `set_union`/`set_intersect`/`set_difference`) return new sets.
 Sets have a fixed shape: a set cannot gain fields; change it only with
 `set_add`/`set_remove`; an empty set is falsy (§2.4) and `len(s)` is
-the member count.
+the member count. A value containing `nan` — itself, or nested in a
+list/map/tensor/range — cannot be a member: `nan != nan`, so
+membership could never agree with `==`, and `#{nan}`, `set(nan)`, and
+`set_add(s, nan)` throw (like `group_by` rejecting `nan` keys).
+Testing for it still answers plainly: `set_has(s, nan)`, `nan in s`,
+and `contains(s, nan)` are `false`, and `unique` keeps every `nan`
+(each is unequal to the next).
 
 ### 7.5 Ranges
 
@@ -1233,8 +1302,11 @@ Match honesty rules:
 - A map pattern key that is absent does not match (a present `nil` does).
 - An enum pattern with the wrong payload count simply does not match
   (a later arm with the right count can still win); an unknown enum or
-  variant name in a pattern is a runtime error, because it is always a
-  typo. Enum constructors bind named arguments by name
+  variant name in a pattern — unit variant (`E.Z`) included, nested
+  and in or-patterns too — is a runtime error, because it is always a
+  typo, and `vela check` reports it when the enum is declared earlier
+  in the file. A quoted `"E.Z"` is a plain string pattern, not an enum
+  pattern, and never errors this way. Enum constructors bind named arguments by name
   (`Rect(h := 4, w := 3)`), and unknown/duplicate names throw.
 - A name bound twice in one pattern must match the same value both times
   (`[a, a]` matches `[1, 1]`, not `[1, 2]`). Every or-pattern alternative
@@ -1422,17 +1494,21 @@ An uncaught error prints to stderr and the process exits 1:
 Runtime error on line 1
 
     1 |     x := undefined_name + 1;
-      |     ^
+      |          ^
 
-  What happened: undefined variable 'undefined_name'
-  How to fix:    ...
+  What happened: undefined variable 'undefined_name' — create it first with := (fixed) or <- (changeable)
+  How to fix:    Check the spelling, or create the name first:  x := value;  (fixed)  or  x <- value;  (changeable).
 ```
 
 - Header: `Syntax error`, `Runtime error`, or `Your program threw an
   error`, with the line number when known.
-- The source line, then a caret. **Known limit:** the caret always points
-  at the first non-whitespace character of the line, not at the exact
-  error column (tokens carry no column; a tab indent points one space in).
+- The source line, then a caret under the failing expression: the
+  undefined name, the operator whose operands are wrong, the callee
+  of a failing call, the reserved word, and so on — in the tree-walker
+  and the bytecode VM alike. When no exact column is known the caret
+  falls back to the first non-whitespace character. Tabs expand to
+  spaces so the caret stays aligned, and a line over 160 characters
+  is shown as a window around the caret.
 - `What happened:` with the specific cause (including operand types for
   operator errors).
 - `How to fix:` **when a hint matches the message** — hints cover indexing,
@@ -1505,7 +1581,7 @@ Full signatures are in §13.9.
 ./vela --vm file.vel        bytecode VM on (the default; §12.3)
 ./vela --no-vm file.vel     tree-walk only (VELA_VM=0 does the same)
 ./vela --vm-stats file.vel  print VM compile/fallback counts after running
-./vela --version            (also -V) prints "Vela 1.9.0"
+./vela --version            (also -V) prints "Vela 1.10.0"
 ./vela --help               (also -h)
 ```
 
@@ -1555,9 +1631,14 @@ operators, `repeat`/`until` loops with `bail`/`skip`, `try`/`catch`,
 Exotic sub-expressions — `match`, comprehensions, slices, `is`,
 `peek`, record construction, destructuring defaults, named/spread
 call arguments — compile to a tree-walk step for that subtree with
-the frame's locals materialized and synced back, so surrounding VM
-code keeps its speed. Slice assignment likewise runs as one
-tree-walk statement step with locals synced back. Statements with
+only the locals/upvalues that subtree references materialized and
+synced back, so surrounding VM code keeps its speed even in a
+function with many locals. Slice assignment likewise runs as one
+tree-walk statement step with referenced locals synced back.
+Assigning to a `:=` (immutable) local with `<-` or an assignment
+operator, or redeclaring it with `:=` in the same scope, is a
+runtime error when that statement is reached; its presence in a
+branch does not push the whole function off the VM. Statements with
 no VM form (`defer`, `give`, `check`, record/enum/trait/impl
 declarations, `import`, `draw`, `borrow`) make the enclosing
 function fall back; as direct statements at the main program's top
@@ -1574,15 +1655,22 @@ VM and tree-walk output over an examples subset, generated programs,
 and `audit-tests/vm_suite.vel`. There is no user-visible bytecode
 file format; compilation happens in memory on first call.
 
-## 13. Built-in functions (199)
+## 13. Built-in functions
 
-All 192 natives, plus the constants `PI`, `E`, `TAU`, `INF`, are immutable
-globals. Natives validate their own arguments; arity checking is
-per-function and inconsistent — extra arguments to some zero-argument
-natives (e.g. `now(1)`, `args(1)`) and to `json_stringify` are silently
-ignored rather than errors. Named-argument names are ignored for natives
-(§6.2). Unless noted, a wrong type/arity throws a runtime error naming the
-expectation.
+All natives, plus the constants `PI`, `E`, `TAU`, `INF`, are immutable
+globals. Natives validate their own arguments. A non-variadic native
+rejects extra arguments (`now(1)`, `args(1)`, `json_stringify(1, 2)`
+all throw); only documented variadic signatures (`print`, `set`,
+`concat`, `spawn_task`, …) take any count. An argument that names a
+count, size, width, index, axis, or seed must be a **whole number**:
+a fraction throws instead of silently truncating — indexing, slices,
+`chunks`/`windows` size, `pad_*` width, `gcd`/`lcm`/`is_prime`,
+`substr`, tensor axes, `set_seed`, and `set_max_depth` all follow
+this one rule (round explicitly with `floor`/`round` first).
+Continuous quantities stay fractional where they are meaningful
+(sleep seconds, range bounds/step); art coordinates rasterize
+(§11). Named arguments to natives throw (§6.2). Unless noted, a
+wrong type/arity throws a runtime error naming the expectation.
 
 ### 13.1 Core, IO, and program
 
@@ -1638,9 +1726,9 @@ tensor shapes/elements, and timer/`substr`/`chunks`/`windows` sizes.
 |-----------|-----------|
 | `pow(a, b)` | `a ** b` |
 | `atan2(y, x)` | Two-argument arctangent |
-| `min(a, b)` / `max(a, b)` | Exactly 2 numbers (any kind, compared exactly, winning kind kept); `nan` propagates by position |
-| `gcd(a, b)` / `lcm(a, b)` | Truncate fractional plain args (`gcd(4.5, 1.5)` is 1); whole exact kinds stay exact (`gcd(12n, 18n)` is `6n`) |
-| `is_prime(n)` | Truncates (`is_prime(2.5)` is true); accepts exact kinds; over 10^12 throws instead of hanging |
+| `min(a, b, ...)` / `max(a, b, ...)` / `min(xs)` / `max(xs)` | Numbers (any kind, compared exactly, winning kind kept): two or more arguments, one argument, or one list of them — `max(3, 9, 4)` and `max([3, 9, 4])` are both 9. A `nan` anywhere propagates; `max([])` and `max()` throw (std/stats `max_of` returns `nil` for an empty list, and also orders text) |
+| `gcd(a, b)` / `lcm(a, b)` | Whole numbers only — a fractional argument throws (`gcd(4.5, 1.5)` errors); whole exact kinds stay exact (`gcd(12n, 18n)` is `6n`) |
+| `is_prime(n)` | Whole numbers only — `is_prime(2.5)` throws; accepts exact kinds; over 10^12 throws instead of hanging |
 | `random()` | Uniform in [0, 1); seeded from OS entropy, no seed API; extra args throw |
 
 ### 13.4 Strings
@@ -1652,15 +1740,15 @@ All indexes/lengths are in characters (§2.3).
 | `upper(s)` / `to_upper(s)`, `lower(s)` / `to_lower(s)` | Limited case mapping (§7.3) |
 | `split(s, sep)` | Empty separator splits into characters; `split("", ",")` is `[""]` |
 | `join(xs, sep)` | Elements stringified |
-| `substr(s, start, len)` | Character-based, clamps; negative start counts from the end; fractional length truncates |
+| `substr(s, start, len)` | Character-based, clamps; negative start counts from the end; start/length must be whole — a fraction throws |
 | `find(s, sub)` | Character index of first match, or -1 |
 | `index_of(s, sub)` / `index_of(xs, v)` | Character index, or array index by deep equality; -1 if absent |
 | `contains(x, v)` | Array membership, substring, map key, set membership, range membership, or tensor element — agrees with `in` |
 | `starts_with(s, prefix)` / `ends_with(s, suffix)` | Bool |
 | `replace(s, from, to)` | Empty `from` is a no-op |
-| `trim(s)` | Strip surrounding whitespace |
+| `trim(s)` | Strip surrounding Unicode whitespace (White_Space, like regex `\s`; §7.3) |
 | `chars(s)` | Array of one-character strings |
-| `pad_left(s, width[, fill])` / `pad_right(s, width[, fill])` | Character width (fraction truncates); multi-char fill is truncated |
+| `pad_left(s, width[, fill])` / `pad_right(s, width[, fill])` | Character width (must be whole — a fraction throws); only the fill's first character is used; fill must be non-empty text |
 | `re_match(pattern, text)` | Linear-time regex **search** (not full match); bool. No pattern can hang: the engine is a Thompson NFA, not backtracking |
 | `re_find(pattern, text)` | `%{text, start, end, groups}` or `nil` (character positions) |
 | `re_groups(pattern, text)` | `[whole, g1, ...]` or `nil`; unmatched groups are `nil` |
@@ -1671,7 +1759,7 @@ All indexes/lengths are in characters (§2.3).
 | `bytes_hex(data)` / `bytes_from_hex(s)` / `bytes_base64(data)` / `bytes_from_base64(s)` | Hex/base64 for raw bytes, no UTF-8 rule |
 | `base64_encode(s_or_bytes)` / `base64_decode(s)` | Base64 both ways; decode throws naming the bad character and answers text (use `bytes_from_base64` for raw bytes) |
 | `hex_encode(s_or_bytes)` | Lowercase hex of the bytes |
-| `chr(n)` / `ord(s)` | Code point <-> one-character string (UTF-8) |
+| `chr(n)` / `ord(s)` | Code point <-> one-character string (UTF-8); `ord` on an invalid UTF-8 byte answers the byte value (§2.3) |
 | `sha256(s_or_bytes)` / `hmac_sha256(key, msg)` / `pbkdf2_sha256(pw, salt, rounds)` | Hex digests (text or bytes); PBKDF2 for password storage |
 | `random_bytes(n)` / `uuid()` | OS-random hex / version-4 UUID |
 | `run_argv(argv[, input[, timeout_ms]])` | Subprocess without a shell: `%{status, stdout, stderr, timed_out}` |
@@ -1700,6 +1788,7 @@ backtracking engines hang.
 | `push(xs, v)` | Mutates `xs`; returns `nil` |
 | `pop(xs)` | Removes/returns last element; throws on empty |
 | `keys(m)` / `values(m)` / `has(m, k)` | Map only; internal marker keys on sets/records/enums are hidden |
+| `map_delete(m, k)` | Removes `k` from `m` in place; `true` if a key was removed, `false` if absent; throws on sets (use `set_remove`) and fixed-shape values (§7.2) |
 | `sum(xs)` | Sum of numbers; `xs` may be an array or a flow (§6.7) |
 | `map(xs, f)` / `filter(xs, f)` | New array; callback gets one argument; `xs` may be a flow |
 | `reduce(xs, f, init)` | Callback gets accumulator and item; `xs` may be a flow |
@@ -1711,7 +1800,7 @@ backtracking engines hang.
 | `flatten(xs)` | One level only |
 | `unique(xs)` | Typed de-duplication; first occurrence wins |
 | `concat(...)` | Concatenate arrays; non-array arguments are wrapped (`concat("a", "b")` is `["a", "b"]`) |
-| `chunks(xs, n)` / `windows(xs, n)` | Fractional `n` truncates |
+| `chunks(xs, n)` / `windows(xs, n)` | `n` must be a whole number > 0; fractional `n` throws |
 | `partition(xs, f)` | `[matching, rest]` |
 | `group_by(xs, f)` | Map keyed by typed label of the callback result (`"num:1"`, `"str:1"`, `"bool:true"`, `"nil:"`, `"bigint:…"`, `"decimal:…"`, like std/bag), so `1` and `"1"` never collide; a list/map/set/function key throws |
 | `range(end)` / `range(start, end)` / `range(start, end, step)` | Range value, exclusive end (§7.5) |
@@ -1720,9 +1809,9 @@ backtracking engines hang.
 
 | Signature | Behaviour |
 |-----------|-----------|
-| `set(...)` | Build a set from its arguments |
-| `set_has(s, v)` | Typed membership |
-| `set_add(s, v)` / `set_remove(s, v)` | Mutate in place and return the set |
+| `set(...)` | Build a set from its arguments; a value containing `nan` throws (§7.4) |
+| `set_has(s, v)` | Typed membership; `false` for `nan` |
+| `set_add(s, v)` / `set_remove(s, v)` | Mutate in place and return the set; adding a value containing `nan` throws |
 | `union(a, b)` / `set_union(a, b)` | New set |
 | `intersect(a, b)` / `set_intersect(a, b)` | New set |
 | `difference(a, b)` / `set_difference(a, b)` | New set |
@@ -1731,12 +1820,14 @@ backtracking engines hang.
 
 | Signature | Behaviour |
 |-----------|-----------|
-| `json_stringify(v)` | JSON text; extra arguments silently ignored (no pretty-print option) |
+| `json_stringify(v)` | JSON text; exactly one value — extra arguments throw (no pretty-print option) |
 | `json_parse(s)` | Parse JSON; duplicate object keys throw, naming the key |
 
 A set encodes as a JSON array of its members, a record as an object of its
-fields (methods skipped), plain map keys are kept as-is. Functions,
-ranges, enum values, `nan`, and `inf` have no JSON form and throw instead
+fields (methods skipped), plain map keys are kept as-is. A
+payload-less enum variant encodes as its name (`"ShapeE.Dot"`); an
+enum value with a payload throws. Functions, ranges, `nan`, and
+`inf` have no JSON form and throw instead
 of silently becoming `null`; a cycle throws. `json_parse` rejects invalid
 escapes and lone surrogates. Both directions reject nesting deeper than
 200.
@@ -1745,8 +1836,8 @@ escapes and lone surrogates. Both directions reject nesting deeper than
 
 | Signature | Behaviour |
 |-----------|-----------|
-| `call_depth()` | Current user-function call depth |
-| `set_max_depth(n)` | Set the recursion limit, clamped to ≥ 8; returns the clamped value (§6.5) |
+| `call_depth()` | Current user-function call depth: 0 at top level, 1 inside one user function; natives don't count, callbacks do |
+| `set_max_depth(n)` | Set the recursion limit, clamped to 8..4000; `n` must be whole; returns the clamped value (§6.5) |
 | `mem_usage()` | Resident memory in bytes (via /proc) |
 | `cpu_time()` | Process CPU seconds |
 | `stack_trace()` | Current call stack |
@@ -1861,7 +1952,7 @@ beside each group; signatures may change with the wrapper.
 | `archive_zip archive_list archive_read archive_extract gzip_bytes gunzip_bytes` | `std/archive.vel` |
 | `parallel_together` | `std/parallel.vel` |
 
-## 14. Standard library (86 modules, 847 public functions)
+## 14. Standard library (86 modules, 848 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`, or by
@@ -1901,7 +1992,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 847 exported names are exactly the public functions.
+leaked). The 848 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
@@ -1938,7 +2029,7 @@ leaked). The 847 exported names are exactly the public functions.
 | `std/json.vel` | `parse stringify stringify_pretty` | `stringify_pretty(v, indent := "  ")` is the indented form for files humans read; empty maps/lists stay `{}`/`[]`. All three validate and throw named errors: bad JSON, trailing junk, and values with no JSON form (function/range/enum/nan/inf/cycle) never become silent `null` |
 | `std/list.vel` | `head head_or tail last last_or sum_list map_list filter_list uniq flat len_list is_empty take drop rev sorted_list chunks zip_lists` | Nothing mutates; returned lists are new (items shared). `head`/`last` answer `nil` when empty — `head_or`/`last_or` take a fallback. `take`/`drop` **throw** on negative or fractional counts. Own `chunks` implementation; shadows the built-in inside the module |
 | `std/logic.vel` | `all_true any_true none_true if_then` | Truthiness per element; empty list: `all_true`/`none_true` true, `any_true` false. `if_then` arguments evaluate eagerly — it is not a conditional |
-| `std/map.vel` | `get put key_list value_list size_map has_key merge map_values pick omit invert` | `put` mutates; everything else returns new maps. See below |
+| `std/map.vel` | `get put remove key_list value_list size_map has_key merge map_values pick omit invert` | `put`/`remove` mutate; everything else returns new maps. See below |
 | `std/math.vel` | `clamp abs_num sign minmax lerp in_range even odd round_to` | `clamp`/`in_range` **throw** on reversed bounds (`lo > hi`) instead of swapping or answering false; `even`/`odd` throw on fractional numbers. `round_to(x, places := 0)` rounds halves away from zero; negative/fractional `places` throws. `sign` shadows the built-in inside the module |
 | `std/memo.vel` | `empty has_key get set get_or size` | Plain map cache; `set`/`get_or` mutate. A stored `nil` counts as present; if the compute function throws, nothing is cached. No size limit or eviction |
 | `std/pair.vel` | `of first second swap` | A pair is a plain two-item list; `first`/`second`/`swap` throw on anything that is not exactly two items. `swap` returns a new pair |
@@ -2000,11 +2091,14 @@ the missing width, so a padded result is always exactly `width`
 characters when padding was needed — `pad_left("7", 5, "ab")` is
 `"abab7"`, never an overshoot. An empty or `nil` fill, and a
 negative, fractional, or non-number width, throw. (The built-in
-`pad_left`/`pad_right` differ: they keep only the fill's first
-character and truncate fractional widths, §13.4.)
+`pad_left`/`pad_right` differ only in fill handling: they keep
+only the fill's first character; fractional widths throw there
+too, §13.4.)
 
 `std/map.vel` helpers in detail:
 
+- `remove(m, key)` — delete `key` in place, `true`/`false` for
+  removed/absent (the `map_delete` built-in, §7.2).
 - `merge(a, b)` — new map, `b` wins on shared keys, inputs unchanged.
 - `map_values(m, f)` — new map, `f` applied to every value.
 - `pick(m, wanted)` / `omit(m, unwanted)` — new map with only / without
@@ -2020,7 +2114,12 @@ character and truncate fractional widths, §13.4.)
 - **Decimal**: `12.30d` literal / `decimal("19.99")`; exact
   coefficient+scale, scale preserved in printing, `decimal_round`
   half-even, division half-even to 12 places past operand scale;
-  negative whole powers are exact reciprocals (`2d ** -2` is `0.25`).
+  negative whole powers are reciprocals, exact whenever the
+  reciprocal terminates at whatever scale it needs (`2d ** -2` is
+  `0.25`, `2d ** -50` writes out all 50 places — never a silent
+  `0`); a non-terminating reciprocal (`3d ** -50`) is divided with
+  enough places for 12 significant digits however small it is, and
+  a power needing over a million places errors plainly.
   Mixing with plain numbers converts the number by its printed form;
   mixing with bigint is exact. `type(x)` is `"decimal"`.
 - **Debugger**: `vela debug file.vel --break N` (repeatable);
@@ -2134,7 +2233,8 @@ throws. Shorthand `new Point{x, y}` and `%{x, y}` take values from
 scope names of the same name.
 
 **Literals.** `raw"C:\path"` is a string with literal backslashes —
-no escapes, no interpolation. `0xFF` and `0b1010` are hex and
+no escapes, no interpolation: `raw"${x}"` is the four characters
+`${x}`, even when `x` is undefined. `0xFF` and `0b1010` are hex and
 binary numbers (underscores may separate digits: `0xFF_FF`,
 `1_000_000`, `1_000.5`); a trailing `n` makes them exact bigints
 (`0x10n`). A bad digit in a hex/binary literal is a parse error.
@@ -2143,7 +2243,7 @@ binary numbers (underscores may separate digits: `0xFF_FF`,
 `std/money.vel` beside the program, in the working directory, or
 beside the executable. Path imports keep working unchanged.
 
-**Everyday std modules** (86 modules, 847 public functions):
+**Everyday std modules** (86 modules, 848 public functions):
 `money` (exact decimal amount + currency; mixing currencies
 throws, plain fractional amounts are refused), `duration`
 (`parse("1h30m")`, arithmetic, `format`), `validate`
@@ -2165,14 +2265,14 @@ the broken behaviour.
 
 | Limit | Value / behaviour |
 |-------|-------------------|
-| Call depth | 2000 user-function frames by default; `set_max_depth(n)` sets it, clamped to ≥ 8, fractions truncated; natives don't count, callbacks do; exceeding it is a catchable runtime error (§6.5) |
+| Call depth | 2000 user-function frames by default; `set_max_depth(n)` sets it, clamped to 8..4000, `n` must be whole; `call_depth()` is 0 at top level; natives don't count, callbacks do; exceeding it is a catchable runtime error (§6.5) |
 | Web server (`http_serve`) | Header block ≤ 64 KiB (431 past it), request body ≤ 16 MiB (413), one 10 s deadline per request (408), at most 128 concurrent clients, `Connection: close` on every response; chunked request bodies are refused with 501 |
 | Parser nesting | Extremely deep nesting (thousands of parentheses/brackets/blocks) is a clean parse error ("code is nested too deeply"), never a crash; exact thresholds are implementation detail |
 | Value nesting | Printing and `==`/`!=` are iterative with no depth limit (100000-deep values work; cyclic values print with `[...]` / `%{...}` and compare by shape) |
-| JSON depth | `json_stringify`/`json_parse` reject nesting deeper than 200 (this is also how cycles surface) |
+| JSON depth | `json_stringify`/`json_parse` reject nesting deeper than 200 (this is also how cycles surface). Depth is the only bound: a shared sub-value is written out in full at every place it appears, so output size follows the expanded value, not the number of distinct objects |
 | Numbers | Plain numbers are IEEE-754 doubles; `123n` bigint and `12.30d` decimal are exact at any size (§2.2) |
 | Bitwise | Whole numbers in signed 64-bit range; shifts 0..62; `<<` rejects negative base and overflow; `>>` arithmetic (§4.2) |
-| Strings | UTF-8 by code point for `len`/index/slice/`chars`/`substr`/`reverse`/iteration; invalid bytes are single characters; identifiers ASCII only; case mapping limited to ASCII/Latin-1/Greek/Cyrillic (§7.3) |
+| Strings | UTF-8 by code point for `len`/index/slice/`chars`/`substr`/`reverse`/iteration; invalid bytes are single characters (`ord` answers the byte, case mapping preserves them); indexing/`substr`/slice are O(1) per character on large strings after a one-time lazy offset scan; identifiers ASCII only; case mapping one-to-one, limited to ASCII/Latin-1/Greek/Cyrillic (§7.3); `trim` strips Unicode White_Space |
 | Canvas | 1..8192 per side, one global canvas, BMP/PPM export (§11) |
 | Regex | Linear-time Thompson NFA (no backtracking hang), Unicode code points and `\d`/`\w`/`\s` classes, character positions; no backreferences/lookaround |
 | Random | `random()` in [0, 1), seeded from OS entropy, no seed API |
@@ -2191,7 +2291,6 @@ Known defects in the current implementation:
 | Defect | Current behaviour |
 |--------|-------------------|
 | Forged marker shapes | Not forgeable: markers carry unforgeable tokens, so a hand-written or JSON-parsed `%{__set: true}` stays a plain map (§8.2). Avoid `__`-prefixed keys anyway — they are reserved |
-| Error caret | Always at the first non-whitespace character of the line, not the error column (§10.2) |
 | Module error lines | Module load errors name the module and line; module-function errors show the call-site line plus the module file/line in the message, but the source snippet shown is still the main file's (§9, §10.2) |
 | Duplicate declarations | Redeclaring a function/record/enum/trait in the same scope replaces it (the REPL relies on this); duplicate fields/variants/methods inside one declaration throw. A declaration cannot overwrite a `:=`/`<-` variable in the same scope — that errors. After a record is redeclared, old instances fail `is` against the new shape (§8.1) |
-| Fractional truncation | Indexing, slices, `chunks`/`windows` size, `pad_*` width, `gcd`/`lcm`/`is_prime`, and `substr` all throw on fractions; art coordinates still truncate (§4.5, §13) |
+| Fractional arguments | One rule (§13): whole-number arguments throw on fractions everywhere — indexing, slices, `chunks`/`windows`, `pad_*`, `gcd`/`lcm`/`is_prime`, `substr`, axes, `set_seed`, `set_max_depth`. Art coordinates rasterize (§11) |

@@ -1,0 +1,164 @@
+// Round 7 worker E scenarios: collections performance paths and
+// limits — keys/values/len on big maps, flatten/concat/chunks/zip,
+// split/reverse/chars over UTF-8 (including invalid bytes),
+// json_stringify at depth and with escapes, numeric-looking map
+// keys (text, sorted as text), and map_delete, the in-place key
+// removal that did not exist before (omit rebuilt the whole map
+// and broke aliasing).
+//
+// Run from repo root: ./vela audit-tests/scenarios_round7_e.vel
+// Expected final line: scenarios_round7_e: all <n> checks passed
+
+import "../std/check.vel" as C;
+import "../std/map.vel" as Map;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+eq(name, got, want) ==> {
+    C.assert_eq(got, want, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> {
+    try { f(); } catch e { -> true; }
+    -> false;
+};
+
+// ---- map_delete: in place, aliasing, honest bool ----
+user <- %{name: "Ada", age: 36, city: "Paris"};
+alias := user;
+eq("delete existing returns true", map_delete(user, "age"), true);
+check("delete is in place (alias sees it)", not has(alias, "age"));
+eq("delete missing returns false", map_delete(user, "age"), false);
+eq("delete never-present returns false", map_delete(user, "nope"), false);
+eq("remaining keys", keys(user), ["city", "name"]);
+eq("len after delete", len(user), 2);
+user.age <- 37;
+eq("re-adding after delete works", user.age, 37);
+eq("delete empty-string key", map_delete(%{"": 1, a: 2}, ""), true);
+check("delete wrong arg count throws", throws(() ==> map_delete(user)));
+check("delete non-map throws", throws(() ==> map_delete([1], "a")));
+check("delete numeric key throws (keys are text)",
+      throws(() ==> map_delete(user, 1)));
+check("delete on a set throws, pointing at set_remove",
+      throws(() ==> map_delete(#{1, 2}, "1")));
+record PointE { x: num, y: num }
+pt := new PointE{x: 1, y: 2};
+check("delete on a record throws (fixed shape)",
+      throws(() ==> map_delete(pt, "x")));
+eq("record untouched after refused delete", pt.x, 1);
+enum ShapeE { Dot, Box(w)}
+check("delete on an enum value throws",
+      throws(() ==> map_delete(ShapeE.Box(3), "w")));
+// A forged marker map is a plain map, but shaped-map rules already
+// treat __tag presence as shaped everywhere (len/keys hide digit
+// keys); map_delete refuses rather than corrupt that encoding.
+check("delete on __tag-carrying map throws",
+      throws(() ==> map_delete(%{__tag: "x", a: 1}, "a")));
+// std/map wrapper: remove mutates like put, returns the bool.
+m2 <- %{a: 1, b: 2};
+eq("Map.remove returns true", Map.remove(m2, "a"), true);
+eq("Map.remove mutated in place", keys(m2), ["b"]);
+eq("Map.remove missing returns false", Map.remove(m2, "a"), false);
+check("Map.remove non-map throws", throws(() ==> Map.remove([1], "a")));
+check("Map.remove non-text key throws", throws(() ==> Map.remove(m2, 1)));
+
+// ---- numeric-looking keys are text, sorted as text ----
+nums <- %{"1": "a", "10": "b", "2": "c", "01": "d"};
+eq("numeric keys sort as text", keys(nums), ["01", "1", "10", "2"]);
+eq("values line up with keys", values(nums), ["d", "a", "b", "c"]);
+eq("json keeps numeric keys as strings, text order",
+   json_stringify(nums), "{\"01\":\"d\",\"1\":\"a\",\"10\":\"b\",\"2\":\"c\"}");
+check("numeric literal key throws", throws(() ==> %{1: "a"}));
+check("numeric index assign throws", throws(() ==> { t <- %{}; t[1] <- "a"; }));
+
+// ---- keys/values/len correctness at size, sets, enums ----
+big <- %{};
+repeat i in 0 to 5000 { big["k" + str(i)] <- i; }
+eq("big keys count", len(keys(big)), 5000);
+eq("big values count", len(values(big)), 5000);
+eq("big len", len(big), 5000);
+check("keys sorted", keys(big)[0] == "k0" and keys(big)[4999] == "k999");
+s := #{3, 1, 2, "1"};
+eq("set keys are members", len(keys(s)), 4);
+eq("set values are members", len(values(s)), 4);
+eq("set len excludes marker", len(s), 4);
+eq("enum payload len counts fields once", len(ShapeE.Box(3)), 1);
+
+// ---- flatten/concat/chunks/zip/enumerate/windows ----
+eq("flatten one level", flatten([[1, [2]], [], 3, [4, 5]]),
+   [1, [2], 3, 4, 5]);
+eq("flatten empty", flatten([]), []);
+eq("concat arrays and scalars", concat([1, 2], 3, [4], []), [1, 2, 3, 4]);
+eq("concat nothing", concat(), []);
+eq("chunks exact", chunks([1, 2, 3, 4], 2), [[1, 2], [3, 4]]);
+eq("chunks ragged tail", chunks([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+eq("chunks bigger than list", chunks([1], 10), [[1]]);
+eq("chunks empty", chunks([], 3), []);
+check("chunks zero throws", throws(() ==> chunks([1], 0)));
+check("chunks fractional throws", throws(() ==> chunks([1], 1.5)));
+eq("zip truncates", zip([1, 2, 3], ["a"]), [[1, "a"]]);
+eq("zip empty", zip([], [1]), []);
+eq("enumerate", enumerate(["a", "b"]), [[0, "a"], [1, "b"]]);
+eq("windows", windows([1, 2, 3, 4], 3), [[1, 2, 3], [2, 3, 4]]);
+eq("windows too big", windows([1], 5), []);
+eq("unique keeps first, typed", unique([1, "1", 1, 2, "1"]), [1, "1", 2]);
+// Inputs are not mutated by the copying builders.
+src := [[1], [2]];
+flatten(src);
+concat(src, [3]);
+chunks(src, 1);
+eq("builders leave inputs alone", src, [[1], [2]]);
+
+// ---- split/reverse/chars/join over UTF-8 and invalid bytes ----
+eq("split empty sep is chars", split("héllo", ""), ["h", "é", "l", "l", "o"]);
+eq("split keeps empty pieces", split("a,,b,", ","), ["a", "", "b", ""]);
+eq("split no match", split("abc", "x"), ["abc"]);
+eq("split empty string", split("", ","), [""]);
+eq("split empty by empty", split("", ""), []);
+eq("chars emoji", chars("a😀b"), ["a", "😀", "b"]);
+eq("reverse string by character", reverse("héllo😀"), "😀olléh");
+eq("reverse empty", reverse(""), "");
+eq("reverse array still works", reverse([1, 2, 3]), [3, 2, 1]);
+eq("join strings", join(["a", "bé", "c"], "-"), "a-bé-c");
+eq("join numbers", join([1, 2, 3], ","), "1,2,3");
+eq("join empty", join([], ","), "");
+// Invalid UTF-8 bytes are single characters and never crash/split.
+_bad_path := "/tmp/vela-round7e-invalid.bin";
+write_bytes(_bad_path, bytes([65, 255, 66, 195]));
+bad := read_file(_bad_path);
+eq("len counts invalid bytes singly", len(bad), 4);
+eq("chars of invalid bytes", len(chars(bad)), 4);
+eq("reverse of invalid bytes round-trips", reverse(reverse(bad)), bad);
+eq("split empty sep over invalid bytes", len(split(bad, "")), 4);
+
+// ---- json_stringify: escapes, depth, cycles, shapes ----
+eq("json escapes", json_stringify("a\"b\\c\nd\te"),
+   "\"a\\\"b\\\\c\\nd\\te\"");
+eq("json control char", json_stringify(chr(1)), "\"\\u0001\"");
+eq("json invalid bytes become replacement chars",
+   json_stringify(bad), "\"A" + chr(65533) + "B" + chr(65533) + "\"");
+eq("json nested", json_stringify(%{a: [1, true, nil, "x"]}),
+   "{\"a\":[1,true,null,\"x\"]}");
+eq("json set is array", len(json_parse(json_stringify(#{1, 2}))), 2);
+eq("json record is object", json_stringify(pt), "{\"x\":1,\"y\":2}");
+eq("json payload-less enum is its name", json_stringify(ShapeE.Dot), "\"ShapeE.Dot\"");
+check("json enum with payload throws",
+      throws(() ==> json_stringify(ShapeE.Box(3))));
+check("json nan throws", throws(() ==> json_stringify(0 / 0)));
+deep <- [1];
+repeat i in 0 to 150 { deep <- [deep, "pad"]; }
+check("json depth 150 ok", len(json_stringify(deep)) > 1000);
+too_deep <- [1];
+repeat i in 0 to 250 { too_deep <- [too_deep]; }
+check("json depth over 200 throws", throws(() ==> json_stringify(too_deep)));
+cyc <- [];
+push(cyc, cyc);
+check("json cycle throws, not hangs", throws(() ==> json_stringify(cyc)));
+wide <- [];
+repeat i in 0 to 2000 { push(wide, %{n: i, s: "item" + str(i)}); }
+eq("json wide round-trips", len(json_parse(json_stringify(wide))), 2000);
+
+print("scenarios_round7_e: all", passed, "checks passed");

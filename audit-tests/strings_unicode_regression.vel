@@ -1,0 +1,140 @@
+// =====================================================================
+// Strings/unicode regression — LANGUAGE_REPORT section 5.1 items
+// 1, 2, 3, 10, 11 and the section 4.3 indexing cliff.
+//
+//   1. raw"..." must not interpolate "${...}".
+//   2. upper/lower are one-to-one: ß, İ and ligatures stay unchanged
+//      and the character count never changes (SPEC section 7.3).
+//   3. Case mapping must never corrupt invalid UTF-8 bytes.
+//  10. ord() on a one-character invalid UTF-8 string answers the
+//      byte value instead of throwing.
+//  11. trim() strips Unicode whitespace, not only ASCII.
+//  4.3 s[i]/substr on a large string use a lazy offset cache, so a
+//      full indexed pass is linear; correctness after appends and
+//      through aliases is pinned here (timing is measured by hand,
+//      not asserted, so this file stays deterministic).
+//
+// Run from the repository root, both engines:
+//   ./vela audit-tests/strings_unicode_regression.vel
+//   ./vela --no-vm audit-tests/strings_unicode_regression.vel
+// =====================================================================
+import "../std/check.vel" as C;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> {
+    try { f(); } catch e { -> true; }
+    -> false;
+};
+
+// ---- 1. raw strings: no escapes, no interpolation -------------------
+x <- 5;
+check("raw does not interpolate", raw"${x}" == chr(36) + "{x}");
+check("raw undefined name is literal text",
+      raw"${undefined_name}" == chr(36) + "{undefined_name}");
+check("raw backslashes are literal",
+      raw"C:\path\${x}" == "C:\\path\\" + chr(36) + "{x}");
+check("plain string still interpolates", "${x}" == "5");
+check("raw length counts literal chars", len(raw"${x}") == 4);
+
+// ---- 2. Case mapping is one-to-one ----------------------------------
+check("upper ß unchanged", upper("ß") == "ß" and len(upper("ß")) == 1);
+check("lower İ unchanged", lower("İ") == "İ" and len(lower("İ")) == 1);
+check("upper ligature unchanged", upper("ﬀ") == "ﬀ");
+check("upper long s unchanged (Latin Extended)", upper("ſ") == "ſ");
+check("upper ǆ unchanged", upper("ǆ") == "ǆ");
+check("lower ı unchanged", lower("ı") == "ı");
+check("upper i is I (locale-independent)", upper("i") == "I");
+check("lower ẞ is ß", lower("ẞ") == "ß");
+check("ÿ and Ÿ map to each other",
+      upper("ÿ") == "Ÿ" and lower("Ÿ") == "ÿ");
+check("latin-1 still maps", upper("héllo") == "HÉLLO");
+check("greek still maps", upper("αβγς") == "ΑΒΓΣ");
+check("cyrillic still maps", lower("ПРИВЕТ") == "привет");
+check("case mapping keeps character count",
+      len(upper("aßİﬀz")) == 5 and len(lower("AßİﬀZ")) == 5);
+
+// ---- 3 + 10. Invalid UTF-8: preserved by case, readable by ord ------
+// A string holding raw invalid bytes, the way read_file delivers one.
+_bad_path := "/tmp/vela-strings-unicode-regression.bin";
+write_bytes(_bad_path, bytes([65, 255, 66, 195]));
+bad := read_file(_bad_path);
+check("invalid bytes are single characters", len(bad) == 4);
+check("upper preserves invalid bytes",
+      bytes(upper(bad)) == bytes([65, 255, 66, 195]));
+check("lower preserves invalid bytes",
+      bytes(lower(bad)) == bytes([97, 255, 98, 195]));
+check("ord of invalid byte is the byte", ord(bad[1]) == 255);
+check("ord of truncated lead byte is the byte", ord(bad[3]) == 195);
+check("ord of ascii", ord("A") == 65);
+check("ord of é", ord("é") == 233);
+check("ord of empty throws", throws(() ==> ord("")));
+// Overlong and surrogate encodings are invalid too: never rewritten.
+write_bytes(_bad_path, bytes([192, 128, 237, 160, 128, 97]));
+_bad2 := read_file(_bad_path);
+check("upper preserves overlong/surrogate bytes",
+      bytes(upper(_bad2)) == bytes([192, 128, 237, 160, 128, 65]));
+check("ord of overlong lead is the byte", ord(_bad2[0]) == 192);
+remove_file(_bad_path);
+
+// ---- 11. trim strips Unicode whitespace -----------------------------
+check("trim NBSP and ideographic space",
+      trim("\u00a0 x \u3000") == "x");
+check("trim em space and line separator",
+      trim("\u2003\u2028x\u2029\u2003") == "x");
+check("trim next-line and ogham space mark",
+      trim("\u0085\u1680x\u205f") == "x");
+check("trim ascii still works", trim(" \t\r\n x \n") == "x");
+check("trim all-whitespace is empty", trim("\u00a0\u3000 ") == "");
+check("trim keeps zero-width space (not White_Space)",
+      trim("\u200bx\u200b") == "\u200bx\u200b");
+check("trim keeps inner whitespace", trim(" a b ") == "a b");
+
+// ---- 4.3 Indexed access on large strings (offset cache) -------------
+// Built by appends, so the cache must survive noteStrAppended paths.
+big <- "";
+repeat i in 0 to 8000 { big <- big + "é"; }
+check("large string length", len(big) == 8000);
+check("large string last index", big[7999] == "é" and big[-1] == "é");
+check("large string substr at end", substr(big, 7998, 10) == "éé");
+check("large string substr negative start", substr(big, -2, 2) == "éé");
+check("large string slice at end", big[7990:] == "éééééééééé");
+check("index out of bounds still throws",
+      throws(() ==> big[8000]) and throws(() ==> big[-8001]));
+
+// Patterned text: every position must answer its own character, in
+// both directions, after the cache has been built by earlier reads.
+pat <- "";
+repeat i in 0 to 3000 { pat <- pat + "abé"; }
+_ok <- true;
+repeat i in 0 to 9000 {
+    _want := i % 3 == 0 ? "a" : i % 3 == 1 ? "b" : "é";
+    when pat[i] != _want or substr(pat, i, 1) != _want { _ok <- false; }
+}
+check("indexed pass over patterned text", _ok);
+check("reverse slice of large string",
+      substr(pat[::-1], 0, 3) == "éba");
+
+// Appending after the cache is built must not serve stale offsets,
+// and an alias taken before the append keeps the old text.
+grow <- "";
+repeat i in 0 to 500 { grow <- grow + "a"; }
+check("prime the cache", grow[499] == "a");
+alias := grow;
+grow <- grow + "z";
+check("appended tail is indexable", grow[500] == "z" and len(grow) == 501);
+check("alias keeps old text and length",
+      len(alias) == 500 and alias[499] == "a");
+grow += "y";
+check("compound append tail is indexable",
+      grow[501] == "y" and len(grow) == 502 and alias[499] == "a");
+
+// Small strings (no cache) keep exact character semantics.
+check("small string index/substr/slice",
+      "héllo"[1] == "é" and substr("héllo", 1, 2) == "él" and
+      "héllo"[::-1] == "olléh");
+
+print("strings_unicode_regression:", passed, "checks passed");

@@ -1224,7 +1224,7 @@ inline CallResult dispatch(void* fn, const std::vector<AbiItem>& items,
 #endif
 } // namespace vela_ffi
 
-Value BorrowStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value BorrowStmt::execImpl(const EnvPtr& env, Interpreter& I) {
 #if defined(_WIN32) && !defined(VELA_FFI_WIN64)
     (void)env; (void)I;
     throw RuntimeError(line,
@@ -1581,7 +1581,7 @@ Value BorrowStmt::exec(const EnvPtr& env, Interpreter& I) {
 #endif
 }
 
-Value ImportStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value ImportStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     EnvPtr mod = I.loadModule(path, line);
     if (!names.empty()) {
         // import { a, b } from "x.vel"
@@ -1612,7 +1612,7 @@ Value ImportStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value RecordConstructExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value RecordConstructExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     std::shared_ptr<RecordType> rt;
     if (!qualifier.empty()) {
         Value* ns = env->lookup(qualifier);

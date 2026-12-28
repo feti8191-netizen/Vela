@@ -48,8 +48,12 @@ std::string hintFor(const std::string& msg) {
         return "Vela types are num, str, bool, arr, map, set, range, fn, nil — or a record/enum name you declared. type(x) shows a value's type.";
     if (has("json_stringify:") || has("json:"))
         return "JSON can hold nil, bool, finite numbers, strings, arrays and maps. Convert sets/records are handled; functions, ranges, enum values, nan and inf must be replaced with plain data first.";
-    if ((has("min expects") || has("max expects")) && has("numbers"))
-        return "min(a, b) and max(a, b) take exactly two numbers. For a whole list use the std/stats helpers or fold with reduce.";
+    if (has("is a reserved word"))
+        return "Reserved words (when, from, to, by, match, ...) name Vela's own syntax, so they cannot name your values. Add a suffix: from_value, match_count.";
+    if (has("built-in name (pre-bound"))
+        return "Built-in names are fixed at top level. Rename yours, shadow it with :=, take it as a parameter, or create it inside a function, where <- makes a changeable local with that name.";
+    if (has("min expects") || has("max expects") || has("of an empty list"))
+        return "min/max take numbers: max(a, b), max(a, b, c), or one list max([a, b, c]). For text or an empty-list nil, use std/stats min_of/max_of.";
     if (has("sorted cannot order nan"))
         return "Filter nan out first (x == x is false only for nan), or pass a compare function that decides where nan goes.";
     if (has("sorted compare function"))
@@ -121,7 +125,7 @@ std::string hintFor(const std::string& msg) {
     return "";
 }
 
-static void reportError(const std::string& kind, int line, const std::string& msg) {
+static void reportError(const std::string& kind, int line, const std::string& msg, int col = 0) {
     bool isParse = kind.find("parse") != std::string::npos;
     std::cerr << "\n  " << (isParse ? "Syntax error" : (kind == "thrown error" ? "Your program threw an error" : "Runtime error"));
     bool lineInFile = line > 0 && line <= static_cast<int>(g_sourceLines.size());
@@ -150,27 +154,88 @@ static void reportError(const std::string& kind, int line, const std::string& ms
             }
             shown = clean;
         }
-        bool truncated = false;
-        if (shown.size() > 160) {
-            auto cut = [](const std::string& t, size_t n, bool fromEnd) {
-                if (!fromEnd) {
-                    size_t k = n;
-                    while (k > 0 && ((unsigned char)t[k] & 0xC0) == 0x80) k--;
-                    return t.substr(0, k);
+        // Caret column: the failing expression's byte column when
+        // known, else the first non-whitespace character. Tabs in
+        // the shown line expand to spaces so the caret lines up.
+        auto displayWidth = [](const std::string& t, size_t bytes) {
+            size_t w = 0;
+            for (size_t i = 0; i < bytes && i < t.size();) {
+                unsigned char c = (unsigned char)t[i];
+                if (c == '\t') { w += 8 - (w % 8); i++; }
+                else if (c < 0x80) { w++; i++; }
+                else { // one column per code point (wide glyphs aside)
+                    size_t len = (c & 0xE0) == 0xC0 ? 2
+                                 : (c & 0xF0) == 0xE0 ? 3
+                                 : (c & 0xF8) == 0xF0 ? 4 : 1;
+                    w++; i += len;
                 }
-                size_t k = t.size() - n;
-                while (k < t.size() && ((unsigned char)t[k] & 0xC0) == 0x80) k++;
-                return t.substr(k);
-            };
-            shown = cut(shown, 100, false) + " ... " + cut(shown, 40, true);
-            truncated = true;
+            }
+            return w;
+        };
+        auto expandTabs = [&](const std::string& t) {
+            std::string out;
+            size_t w = 0;
+            for (size_t i = 0; i < t.size();) {
+                if (t[i] == '\t') {
+                    size_t n = 8 - (w % 8);
+                    out += std::string(n, ' '); w += n; i++;
+                } else {
+                    size_t before = w;
+                    w = displayWidth(t.substr(0, i + 1), i + 1);
+                    if (w == before) w = before + 1;
+                    out += t[i]; i++;
+                }
+            }
+            return out;
+        };
+        size_t caretByte = 0;
+        bool haveCaret = true;
+        if (col > 0) caretByte = std::min<size_t>(
+            static_cast<size_t>(col - 1), shown.size());
+        else {
+            while (caretByte < srcLine.size() &&
+                   (srcLine[caretByte] == ' ' || srcLine[caretByte] == '\t'))
+                caretByte++;
+            if (caretByte > shown.size()) caretByte = shown.size();
         }
-        std::cerr << "    " << line << " | " << shown << "\n";
-        if (!truncated) {
-            size_t col = 0;
-            while (col < srcLine.size() && (srcLine[col] == ' ' || srcLine[col] == '\t')) col++;
+        size_t windowStart = 0;
+        std::string prefix;
+        if (shown.size() > 160) {
+            if (col > 0) {
+                // Window around the failing spot, caret included.
+                windowStart = caretByte > 60 ? caretByte - 60 : 0;
+                while (windowStart > 0 &&
+                       ((unsigned char)shown[windowStart] & 0xC0) == 0x80)
+                    windowStart--;
+                size_t windowEnd = std::min(shown.size(), windowStart + 140);
+                while (windowEnd < shown.size() &&
+                       ((unsigned char)shown[windowEnd] & 0xC0) == 0x80)
+                    windowEnd++;
+                if (windowStart > 0) prefix = "... ";
+                shown = prefix + shown.substr(windowStart,
+                                              windowEnd - windowStart) +
+                        (windowEnd < shown.size() ? " ..." : "");
+            } else {
+                auto cut = [](const std::string& t, size_t n, bool fromEnd) {
+                    if (!fromEnd) {
+                        size_t k = n;
+                        while (k > 0 && ((unsigned char)t[k] & 0xC0) == 0x80) k--;
+                        return t.substr(0, k);
+                    }
+                    size_t k = t.size() - n;
+                    while (k < t.size() && ((unsigned char)t[k] & 0xC0) == 0x80) k++;
+                    return t.substr(k);
+                };
+                shown = cut(shown, 100, false) + " ... " + cut(shown, 40, true);
+                haveCaret = false;
+            }
+        }
+        std::cerr << "    " << line << " | " << expandTabs(shown) << "\n";
+        if (haveCaret) {
+            size_t caretCol = displayWidth(
+                shown, prefix.size() + caretByte - windowStart);
             std::cerr << "    " << std::string(std::to_string(line).size(), ' ')
-                      << " | " << std::string(col, ' ') << "^";
+                      << " | " << std::string(caretCol, ' ') << "^";
         }
         std::cerr << "\n\n";
     }
@@ -294,12 +359,12 @@ int runSource(const std::string& src, bool replMode, const std::string& baseDir,
         g_activeInterp = nullptr;
         return 0;
     } catch (const ParseError& e) {
-        reportError("parse error", e.line, e.what());
+        reportError("parse error", e.line, e.what(), e.col);
     } catch (const RuntimeError& e) {
-        reportError("runtime error", e.line, e.what());
+        reportError("runtime error", e.line, e.what(), e.col);
         printProfile();
     } catch (const ErrorSignal& e) {
-        reportError("thrown error", e.line, e.value.toString(false));
+        reportError("thrown error", e.line, e.value.toString(false), e.col);
         printProfile();
     } catch (const std::exception& e) {
         reportError("error", 0, e.what());
@@ -322,11 +387,11 @@ static int runSourceOn(Interpreter& I, const std::string& src) {
         }
         return 0;
     } catch (const ParseError& e) {
-        reportError("parse error", e.line, e.what());
+        reportError("parse error", e.line, e.what(), e.col);
     } catch (const RuntimeError& e) {
-        reportError("runtime error", e.line, e.what());
+        reportError("runtime error", e.line, e.what(), e.col);
     } catch (const ErrorSignal& e) {
-        reportError("thrown error", e.line, e.value.toString(false));
+        reportError("thrown error", e.line, e.value.toString(false), e.col);
     } catch (const std::exception& e) {
         reportError("error", 0, e.what());
     }

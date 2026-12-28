@@ -53,8 +53,9 @@ nan_value := (-1) ** 0.5;
 check("nan is not equal to itself", nan_value != nan_value);
 check("sorted refuses nan instead of guessing an order",
       throws(() ==> sorted([3, nan_value, 1])));
-check("nan set membership is consistent",
-      len(#{nan_value, nan_value}) == 1 and nan_value in #{nan_value});
+check("nan set membership is consistent with equality",
+      throws(() ==> #{nan_value, nan_value}) and
+      not (nan_value in #{1}));
 check("bitwise refuses fractions", throws(() ==> 5.5 & 3));
 check("shift past 62 throws", throws(() ==> 1 << 63));
 

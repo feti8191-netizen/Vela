@@ -3,7 +3,9 @@
 // ---------------------------------------------------------------------------
 class Parser {
 public:
-    explicit Parser(std::vector<Token> t) : toks(std::move(t)) {}
+    explicit Parser(std::vector<Token> t) : toks(std::move(t)) {
+        if (!toks.empty()) { g_errLine = toks[0].line; g_errCol = toks[0].col; }
+    }
     // Static match diagnostics for `vela check`: (line, message).
     // Collected while parsing; running a program ignores them.
     std::vector<std::pair<int, std::string>> checkDiagnostics;
@@ -58,15 +60,29 @@ private:
     }
 
     bool check(Tok t) const { return peek().type == t; }
-    bool match(Tok t) { if (check(t)) { pos++; return true; } return false; }
+    // Keep the error context on the current token, so a ParseError
+    // thrown with only a line still gets this token's column.
+    void syncErrPos() { g_errLine = peek().line; g_errCol = peek().col; }
+    bool match(Tok t) {
+        if (check(t)) { pos++; syncErrPos(); return true; }
+        return false;
+    }
 
     Token advance() {
         Token t = peek();
         if (pos < toks.size()) pos++;
+        syncErrPos();
         return t;
     }
 
     int prevLine() const { return pos > 0 ? toks[pos - 1].line : 1; }
+    int prevCol() const { return pos > 0 ? toks[pos - 1].col : 0; }
+    // Stamp a freshly built node with its starting column.
+    template <typename T>
+    std::shared_ptr<T> at(std::shared_ptr<T> node, int col) {
+        if (node && col > 0) node->col = col;
+        return node;
+    }
 
     // Rebuild readable source text for a token range — peek(expr)
     // prints the expression as written (spacing normalized).
@@ -75,8 +91,14 @@ private:
         for (size_t i = begin; i < end && i < toks.size(); i++) {
             const Token& t = toks[i];
             std::string text;
-            if (t.type == Tok::String) text = t.bytes ? quoteBytes(t.str) : quoteString(t.str);
+            if (t.type == Tok::String)
+                text = t.bytes ? quoteBytes(t.str)
+                       : t.raw ? "raw\"" + t.str + "\""
+                               : quoteString(t.str);
             else if (t.type == Tok::Number) text = t.lexeme + (t.big ? "n" : t.dec ? "d" : "");
+            else if (t.lexeme == "and") text = "&&";
+            else if (t.lexeme == "or") text = "||";
+            else if (t.lexeme == "not") text = "!";
             else text = t.lexeme;
             if (!out.empty()) {
                 const Token& prev = toks[i - 1];
@@ -117,7 +139,17 @@ private:
     }
 
     Token expect(Tok t, const std::string& msg) {
-        if (!check(t)) throw ParseError(peek().line, msg);
+        if (!check(t)) {
+            // A reserved word where a name belongs gets the real
+            // reason, not a generic "expected a name".
+            if (t == Tok::Ident) {
+                std::string word = reservedWord(peek());
+                if (!word.empty())
+                    throw ParseError(peek().line, reservedNameError(word),
+                                     peek().col);
+            }
+            throw ParseError(peek().line, msg, peek().col);
+        }
         return advance();
     }
 
@@ -305,6 +337,7 @@ private:
 
     std::shared_ptr<BlockStmt> block() {
         int l = peek().line;
+        int lc = peek().col;
         expect(Tok::LBrace, "expected '{' to start a block — example: when cond { ... }");
         std::vector<StmtPtr> stmts;
         while (!check(Tok::RBrace) && !check(Tok::Eof)) {
@@ -312,12 +345,24 @@ private:
             stmts.push_back(statement());
         }
         expect(Tok::RBrace, "expected '}' to close the block — every { needs a matching }");
-        return std::make_shared<BlockStmt>(std::move(stmts), l);
+        auto blk = std::make_shared<BlockStmt>(std::move(stmts), l);
+        blk->col = lc;
+        return blk;
     }
 
     StmtPtr statement() {
         DepthGuard guard(stmtDepth, 512, peek().line);
-        return statementInner();
+        Token start = peek();
+        // `from := 1;` / `match <- x;`: a reserved word being bound
+        // as a name — say so, instead of parsing it as its keyword
+        // form and failing somewhere confusing.
+        std::string word = reservedWord(start);
+        if (!word.empty() &&
+            (peek(1).type == Tok::Define || peek(1).type == Tok::Bind))
+            throw ParseError(start.line, reservedNameError(word), start.col);
+        StmtPtr stmt = statementInner();
+        if (stmt && stmt->col == 0) stmt->col = start.col;
+        return stmt;
     }
 
     StmtPtr statementInner() {
@@ -515,6 +560,10 @@ private:
             expect(Tok::Catch, "expected 'catch' after try block");
             std::string errVar;
             if (check(Tok::Ident)) errVar = advance().lexeme;
+            else if (!reservedWord(peek()).empty())
+                throw ParseError(peek().line,
+                                 reservedNameError(reservedWord(peek())),
+                                 peek().col);
             auto cb = block();
             return std::make_shared<TryCatchStmt>(tb, errVar, cb, l);
         }
@@ -1372,9 +1421,9 @@ private:
             Token op = advance();
             ExprPtr v = assignment();
             if (!dynamic_cast<VarExpr*>(e.get()) && !dynamic_cast<IndexExpr*>(e.get())) {
-                throw ParseError(op.line, "invalid assignment target");
+                throw ParseError(op.line, "invalid assignment target", op.col);
             }
-            return std::make_shared<AssignExpr>(e, op.lexeme, v, op.line);
+            return at(std::make_shared<AssignExpr>(e, op.lexeme, v, e->line), e->col);
         }
         return e;
     }
@@ -1383,11 +1432,10 @@ private:
         DepthGuard guard(exprDepth, 2048, peek().line);
         ExprPtr c = nullCoal();
         if (match(Tok::Question)) {
-            int l = prevLine();
             ExprPtr t = expression();
             expect(Tok::Colon, "expected ':' in ternary expression");
             ExprPtr e = ternary();
-            return std::make_shared<TernaryExpr>(c, t, e, l);
+            return at(std::make_shared<TernaryExpr>(c, t, e, c->line), c->col);
         }
         return c;
     }
@@ -1398,8 +1446,9 @@ private:
         while (match(Tok::NullCoal)) {
             checkChain(chain, peek().line);
             int l = prevLine();
+            int lc = prevCol();
             ExprPtr r = rangeOp();
-            e = std::make_shared<BinaryExpr>("??", e, r, l);
+            e = at(std::make_shared<BinaryExpr>("??", e, r, l), lc);
         }
         return e;
     }
@@ -1412,7 +1461,7 @@ private:
             ExprPtr r = logicOr();
             ExprPtr st = nullptr;
             if (match(Tok::By)) st = logicOr();
-            return std::make_shared<RangeExpr>(e, r, inc, st, e->line);
+            return at(std::make_shared<RangeExpr>(e, r, inc, st, e->line), e->col);
         }
         return e;
     }
@@ -1423,8 +1472,9 @@ private:
         while (match(Tok::OrOr)) {
             checkChain(chain, peek().line);
             int l = prevLine();
+            int lc = prevCol();
             ExprPtr r = logicAnd();
-            e = std::make_shared<BinaryExpr>("||", e, r, l);
+            e = at(std::make_shared<BinaryExpr>("||", e, r, l), lc);
         }
         return e;
     }
@@ -1435,8 +1485,9 @@ private:
         while (match(Tok::AndAnd)) {
             checkChain(chain, peek().line);
             int l = prevLine();
+            int lc = prevCol();
             ExprPtr r = bitOr();
-            e = std::make_shared<BinaryExpr>("&&", e, r, l);
+            e = at(std::make_shared<BinaryExpr>("&&", e, r, l), lc);
         }
         return e;
     }
@@ -1447,8 +1498,9 @@ private:
         while (match(Tok::Pipe)) {
             checkChain(chain, peek().line);
             int l = prevLine();
+            int lc = prevCol();
             ExprPtr r = bitXor();
-            e = std::make_shared<BinaryExpr>("|", e, r, l);
+            e = at(std::make_shared<BinaryExpr>("|", e, r, l), lc);
         }
         return e;
     }
@@ -1459,8 +1511,9 @@ private:
         while (match(Tok::Caret)) {
             checkChain(chain, peek().line);
             int l = prevLine();
+            int lc = prevCol();
             ExprPtr r = bitAnd();
-            e = std::make_shared<BinaryExpr>("^", e, r, l);
+            e = at(std::make_shared<BinaryExpr>("^", e, r, l), lc);
         }
         return e;
     }
@@ -1471,8 +1524,9 @@ private:
         while (match(Tok::Amp)) {
             checkChain(chain, peek().line);
             int l = prevLine();
+            int lc = prevCol();
             ExprPtr r = equality();
-            e = std::make_shared<BinaryExpr>("&", e, r, l);
+            e = at(std::make_shared<BinaryExpr>("&", e, r, l), lc);
         }
         return e;
     }
@@ -1484,7 +1538,7 @@ private:
             checkChain(chain, peek().line);
             Token op = advance();
             ExprPtr r = pipeOp();
-            e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);
+            e = at(std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line), op.col);
         }
         return e;
     }
@@ -1499,6 +1553,7 @@ private:
             advance();
             checkChain(chain, peek().line);
             int l = prevLine();
+            int lc = prevCol();
             ExprPtr r = comparison();
             // x |> peek and x |> peek("label") are the debug form:
             // the piped value is peeked, then flows on unchanged.
@@ -1506,6 +1561,7 @@ private:
                 auto pk = std::make_shared<PeekExpr>(
                     std::vector<CallArg>{}, tokenText(leftStart, leftEnd), l);
                 pk->pipeValue = e;
+                pk->col = lc;
                 e = pk;
             } else if (auto pk = dynamic_cast<PeekExpr*>(r.get())) {
                 pk->pipeValue = e;
@@ -1513,7 +1569,7 @@ private:
                 pk->line = l;
                 e = r;
             } else {
-                e = std::make_shared<PipeExpr>(e, r, l);
+                e = at(std::make_shared<PipeExpr>(e, r, l), lc);
             }
         }
         return e;
@@ -1526,7 +1582,7 @@ private:
             checkChain(chain, peek().line);
             Token op = advance();
             ExprPtr r = isLevel();
-            e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);
+            e = at(std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line), op.col);
         }
         // membership: 3 in nums, "a" in "cat", 3 in 1 through 5.
         // The right side may be a range written without parentheses
@@ -1534,6 +1590,7 @@ private:
         // error while claiming ranges were allowed).
         if (match(Tok::In)) {
             int ln = prevLine();
+            int lnc = prevCol();
             ExprPtr r = isLevel();
             if (check(Tok::To) || check(Tok::Through)) {
                 bool inc = check(Tok::Through);
@@ -1541,9 +1598,9 @@ private:
                 ExprPtr hi = isLevel();
                 ExprPtr st = nullptr;
                 if (match(Tok::By)) st = isLevel();
-                r = std::make_shared<RangeExpr>(r, hi, inc, st, r->line);
+                r = at(std::make_shared<RangeExpr>(r, hi, inc, st, r->line), r->col);
             }
-            e = std::make_shared<BinaryExpr>("in", e, r, ln);
+            e = at(std::make_shared<BinaryExpr>("in", e, r, ln), lnc);
         }
         return e;
     }
@@ -1553,6 +1610,7 @@ private:
         while (match(Tok::Is)) {
             std::string tn;
             int ln = peek().line;
+            int lnc = peek().col;
             if (check(Tok::Ident)) {
                 tn = advance().lexeme;
                 if (tn == "empty") {
@@ -1576,7 +1634,7 @@ private:
                 throw ParseError(peek().line,
                     "expected type or 'empty' after 'is' — example: x is num, x is empty, x is not empty");
             }
-            e = std::make_shared<IsExpr>(e, tn, ln);
+            e = at(std::make_shared<IsExpr>(e, tn, ln), lnc);
         }
         return e;
     }
@@ -1588,7 +1646,7 @@ private:
             checkChain(chain, peek().line);
             Token op = advance();
             ExprPtr r = additive();
-            e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);
+            e = at(std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line), op.col);
         }
         return e;
     }
@@ -1600,7 +1658,7 @@ private:
             checkChain(chain, peek().line);
             Token op = advance();
             ExprPtr r = multiplicative();
-            e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);
+            e = at(std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line), op.col);
         }
         return e;
     }
@@ -1612,7 +1670,7 @@ private:
             checkChain(chain, peek().line);
             Token op = advance();
             ExprPtr r = unary();
-            e = std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line);
+            e = at(std::make_shared<BinaryExpr>(op.lexeme, e, r, op.line), op.col);
         }
         return e;
     }
@@ -1622,7 +1680,11 @@ private:
         if (check(Tok::Minus) || check(Tok::Bang) || check(Tok::Tilde)) {
             Token op = advance();
             ExprPtr e = unary();
-            return std::make_shared<UnaryExpr>(op.lexeme, e, op.line);
+            // 'not' lexes as Bang but keeps its word as lexeme
+            // (reservedWord); the operator itself is '!'.
+            return at(std::make_shared<UnaryExpr>(
+                          op.type == Tok::Bang ? "!" : op.lexeme, e, op.line),
+                      op.col);
         }
         // must expr — Result propagation. Contextual, like needs /
         // always: only `must` directly before a value-starting token
@@ -1637,10 +1699,11 @@ private:
                 next == Tok::MapOpen || next == Tok::SetOpen ||
                 next == Tok::String || next == Tok::Number ||
                 next == Tok::True || next == Tok::False || next == Tok::Nil) {
-                int l = advance().line;
+                Token mustTok = advance();
+                int l = mustTok.line;
                 // must must f() unwraps a double-wrapped result.
                 ExprPtr operand = peekIdent("must") ? unary() : postfix();
-                return std::make_shared<MustExpr>(operand, l);
+                return at(std::make_shared<MustExpr>(operand, l), mustTok.col);
             }
         }
         return power();
@@ -1650,8 +1713,9 @@ private:
         ExprPtr e = postfix();
         if (match(Tok::StarStar)) {
             int l = prevLine();
+            int lc = prevCol();
             ExprPtr r = unary();
-            return std::make_shared<BinaryExpr>("**", e, r, l);
+            return at(std::make_shared<BinaryExpr>("**", e, r, l), lc);
         }
         return e;
     }
@@ -1660,7 +1724,7 @@ private:
         ExprPtr e = primary();
         while (true) {
             if (check(Tok::LBracket)) {
-                int l = advance().line;
+                advance();
                 if (check(Tok::Colon)) {
                     // [:end] or [:end:step] or [::step]
                     advance();
@@ -1671,7 +1735,7 @@ private:
                         if (!check(Tok::RBracket)) stepE = expression();
                     }
                     expect(Tok::RBracket, "expected ']' after slice");
-                    e = std::make_shared<SliceExpr>(e, nullptr, endE, stepE, l);
+                    e = at(std::make_shared<SliceExpr>(e, nullptr, endE, stepE, e->line), e->col);
                 } else {
                     ExprPtr idx = expression();
                     if (match(Tok::Colon)) {
@@ -1682,34 +1746,34 @@ private:
                             if (!check(Tok::RBracket)) stepE = expression();
                         }
                         expect(Tok::RBracket, "expected ']' after slice");
-                        e = std::make_shared<SliceExpr>(e, idx, endE, stepE, l);
+                        e = at(std::make_shared<SliceExpr>(e, idx, endE, stepE, e->line), e->col);
                     } else {
                         expect(Tok::RBracket, "expected ']' after index");
-                        e = std::make_shared<IndexExpr>(e, idx, l);
+                        e = at(std::make_shared<IndexExpr>(e, idx, e->line), e->col);
                     }
                 }
             } else if (check(Tok::Dot)) {
-                int l = advance().line;
+                advance();
                 // `next` is the skip keyword, but after a dot it is a
                 // field name: flow.next() pulls one value.
                 if (check(Tok::Skip) && peek().lexeme == "next") {
                     advance();
-                    e = std::make_shared<FieldExpr>(e, "next", false, l);
+                    e = at(std::make_shared<FieldExpr>(e, "next", false, e->line), e->col);
                 } else {
                     Token name = expect(Tok::Ident, "expected field name after '.'");
-                    e = std::make_shared<FieldExpr>(e, name.lexeme, false, l);
+                    e = at(std::make_shared<FieldExpr>(e, name.lexeme, false, e->line), e->col);
                 }
             } else if (check(Tok::OptDot)) {
-                int l = advance().line;
+                advance();
                 if (check(Tok::Skip) && peek().lexeme == "next") {
                     advance();
-                    e = std::make_shared<FieldExpr>(e, "next", true, l);
+                    e = at(std::make_shared<FieldExpr>(e, "next", true, e->line), e->col);
                 } else {
                     Token name = expect(Tok::Ident, "expected field name after '?.'");
-                    e = std::make_shared<FieldExpr>(e, name.lexeme, true, l);
+                    e = at(std::make_shared<FieldExpr>(e, name.lexeme, true, e->line), e->col);
                 }
             } else if (check(Tok::LParen)) {
-                int l = advance().line;
+                advance();
                 std::vector<CallArg> args;
                 std::vector<std::string> argTexts;
                 if (!check(Tok::RParen)) {
@@ -1738,10 +1802,11 @@ private:
                 }
                 expect(Tok::RParen, "expected ')' after arguments");
                 if (auto ve = dynamic_cast<VarExpr*>(e.get()); ve && ve->name == "peek") {
-                    e = std::make_shared<PeekExpr>(
-                        std::move(args), argTexts.empty() ? "" : argTexts[0], l);
+                    e = at(std::make_shared<PeekExpr>(
+                        std::move(args), argTexts.empty() ? "" : argTexts[0],
+                        e->line), e->col);
                 } else {
-                    e = std::make_shared<CallExpr>(e, std::move(args), l);
+                    e = at(std::make_shared<CallExpr>(e, std::move(args), e->line), e->col);
                 }
             } else {
                 break;
@@ -1757,22 +1822,24 @@ private:
                 bool ok = false;
                 DecVal dv = decParse(t.lexeme, ok);
                 if (!ok) throw ParseError(t.line, "decimal literal is too large");
-                return std::make_shared<LiteralExpr>(Value::Dec(dv), t.line);
+                return at(std::make_shared<LiteralExpr>(Value::Dec(dv), t.line), t.col);
             }
             if (t.big) {
                 bool ok = false;
                 BigInt bv = bigFromString(t.lexeme, ok);
                 if (!ok) throw ParseError(t.line, "bigint literal is too large (over 100000 digits)");
-                return std::make_shared<LiteralExpr>(Value::Big(std::move(bv)), t.line);
+                return at(std::make_shared<LiteralExpr>(Value::Big(std::move(bv)), t.line), t.col);
             }
-            return std::make_shared<LiteralExpr>(Value::Num(t.num), t.line);
+            return at(std::make_shared<LiteralExpr>(Value::Num(t.num), t.line), t.col);
         }
         if (check(Tok::String)) {
             Token t = advance();
             if (t.bytes)
-                return std::make_shared<LiteralExpr>(Value::Bytes(t.str), t.line);
-            if (t.str.find("${") == std::string::npos) {
-                return std::make_shared<LiteralExpr>(Value::Str(t.str), t.line);
+                return at(std::make_shared<LiteralExpr>(Value::Bytes(t.str), t.line), t.col);
+            // raw"..." is literal text: "${...}" inside it is just
+            // characters, never interpolation (SPEC section 14A).
+            if (t.raw || t.str.find("${") == std::string::npos) {
+                return at(std::make_shared<LiteralExpr>(Value::Str(t.str), t.line), t.col);
             }
             // String interpolation: "text ${expr} more"
             std::vector<InterpPart> parts;
@@ -1894,23 +1961,29 @@ private:
                 }
             }
             if (!current.empty()) parts.push_back({true, current, nullptr, ""});
-            return std::make_shared<StringInterpExpr>(std::move(parts), t.line);
+            return at(std::make_shared<StringInterpExpr>(std::move(parts), t.line), t.col);
         }
         if (check(Tok::True)) {
-            int l = advance().line;
-            return std::make_shared<LiteralExpr>(Value::Bool(true), l);
+            Token t = advance();
+            return at(std::make_shared<LiteralExpr>(Value::Bool(true), t.line), t.col);
         }
         if (check(Tok::False)) {
-            int l = advance().line;
-            return std::make_shared<LiteralExpr>(Value::Bool(false), l);
+            Token t = advance();
+            return at(std::make_shared<LiteralExpr>(Value::Bool(false), t.line), t.col);
         }
         if (check(Tok::Nil)) {
-            int l = advance().line;
-            return std::make_shared<LiteralExpr>(Value::Nil(), l);
+            Token t = advance();
+            return at(std::make_shared<LiteralExpr>(Value::Nil(), t.line), t.col);
         }
-        if (check(Tok::Match)) { advance(); return matchExpr(); }
+        if (check(Tok::Match)) {
+            Token mt = advance();
+            ExprPtr m = matchExpr();
+            if (m->col == 0) m->col = mt.col;
+            return m;
+        }
         if (check(Tok::New)) {
-            int l = advance().line;
+            Token newTok = advance();
+            int l = newTok.line;
             Token tname = expect(Tok::Ident, "expected type name after 'new'");
             std::string qualifier;
             if (match(Tok::Dot)) {
@@ -1931,7 +2004,7 @@ private:
                     } else {
                         // Shorthand: new Point{x, y} takes x and y from scope.
                         fields.push_back({fname.lexeme,
-                            std::make_shared<VarExpr>(fname.lexeme, fname.line)});
+                            at(std::make_shared<VarExpr>(fname.lexeme, fname.line), fname.col)});
                     }
                 }
                 if (!match(Tok::Comma)) break;
@@ -1940,21 +2013,27 @@ private:
             auto rc = std::make_shared<RecordConstructExpr>(tname.lexeme, std::move(fields), l);
             rc->spreads = std::move(spreads);
             rc->qualifier = qualifier;
+            rc->col = newTok.col;
             return rc;
         }
         if (check(Tok::Ident)) {
             Token t = advance();
-            return std::make_shared<VarExpr>(t.lexeme, t.line);
+            return at(std::make_shared<VarExpr>(t.lexeme, t.line), t.col);
         }
         if (check(Tok::LParen)) return parenOrLambda();
         if (check(Tok::LBracket)) return arrayLiteral();
         if (check(Tok::MapOpen)) return mapLiteral();
         if (check(Tok::SetOpen)) return setLiteral();
         {
+            std::string word = reservedWord(peek());
+            if (!word.empty())
+                throw ParseError(peek().line, reservedNameError(word),
+                                 peek().col);
             std::string got = "end of input";
             if (!check(Tok::Eof)) got = "'" + peek().lexeme + "'";
             throw ParseError(peek().line,
-                "expected a value here (number, string, name, call, [...], %{...}) but got " + got);
+                "expected a value here (number, string, name, call, [...], %{...}) but got " + got,
+                peek().col);
         }
     }
 
@@ -1974,6 +2053,7 @@ private:
 
     ExprPtr setLiteral() {
         int l = peek().line;
+        int lc = peek().col;
         expect(Tok::SetOpen, "expected '#{'");
         std::vector<ArrayExpr::Elem> elems;
         if (!check(Tok::RBrace)) {
@@ -1981,7 +2061,7 @@ private:
             if (check(Tok::Repeat)) {
                 auto clauses = compClauses();
                 expect(Tok::RBrace, "expected '}' after set comprehension");
-                return std::make_shared<CompExpr>(2, nullptr, first, std::move(clauses), l);
+                return at(std::make_shared<CompExpr>(2, nullptr, first, std::move(clauses), l), lc);
             }
             elems.push_back({first, false});
             while (match(Tok::Comma) && !check(Tok::RBrace))
@@ -1990,12 +2070,13 @@ private:
         expect(Tok::RBrace, "expected '}' to close the block — every { needs a matching }");
         std::vector<ExprPtr> args;
         for (auto& e : elems) args.push_back(e.expr);
-        return std::make_shared<SetLiteralExpr>(std::move(args), l);
+        return at(std::make_shared<SetLiteralExpr>(std::move(args), l), lc);
     }
 
     ExprPtr parenOrLambda() {
         size_t save = pos;
         int l = peek().line;
+        int lc = peek().col;
 
         if (check(Tok::LParen)) {
             advance();
@@ -2072,7 +2153,7 @@ private:
                         stmts.push_back(std::make_shared<ReturnStmt>(exprBody, l));
                         blk = std::make_shared<BlockStmt>(std::move(stmts), l);
                     }
-                    auto lam = std::make_shared<LambdaExpr>(std::move(ps), blk, rt, l);
+                    auto lam = at(std::make_shared<LambdaExpr>(std::move(ps), blk, rt, l), lc);
                     lam->needs = std::move(needs);
                     lam->promises = std::move(promises);
                     lam->touchesDeclared = touchesDeclared;
@@ -2090,7 +2171,7 @@ private:
         if (check(Tok::RParen)) {
             advance();
             // empty tuple ()
-            return std::make_shared<ArrayExpr>(std::vector<ArrayExpr::Elem>{}, l, true);
+            return at(std::make_shared<ArrayExpr>(std::vector<ArrayExpr::Elem>{}, l, true), lc);
         }
         ExprPtr e = expression();
         if (match(Tok::Comma)) {
@@ -2103,7 +2184,7 @@ private:
                 } while (match(Tok::Comma) && !check(Tok::RParen));
             }
             expect(Tok::RParen, "expected ')' after tuple");
-            return std::make_shared<ArrayExpr>(std::move(elems), l, true);
+            return at(std::make_shared<ArrayExpr>(std::move(elems), l, true), lc);
         }
         expect(Tok::RParen, "expected ')'");
         return e;
@@ -2111,6 +2192,7 @@ private:
 
     ExprPtr arrayLiteral() {
         int l = peek().line;
+        int lc = peek().col;
         expect(Tok::LBracket, "expected '['");
         std::vector<ArrayExpr::Elem> elems;
         if (!check(Tok::RBracket)) {
@@ -2120,7 +2202,7 @@ private:
             if (!spread && check(Tok::Repeat)) {
                 auto clauses = compClauses();
                 expect(Tok::RBracket, "expected ']' after list comprehension");
-                return std::make_shared<CompExpr>(0, nullptr, first, std::move(clauses), l);
+                return at(std::make_shared<CompExpr>(0, nullptr, first, std::move(clauses), l), lc);
             }
             elems.push_back({first, spread});
             while (match(Tok::Comma) && !check(Tok::RBracket)) {
@@ -2130,11 +2212,12 @@ private:
             }
         }
         expect(Tok::RBracket, "expected ']'");
-        return std::make_shared<ArrayExpr>(std::move(elems), l);
+        return at(std::make_shared<ArrayExpr>(std::move(elems), l), lc);
     }
 
     ExprPtr mapLiteral() {
         int l = peek().line;
+        int lc = peek().col;
         expect(Tok::MapOpen, "expected '%{'");
         std::vector<MapExpr::Entry> entries;
         if (!check(Tok::RBrace)) {
@@ -2151,13 +2234,13 @@ private:
                     (toks[pos + 1].type == Tok::Comma || toks[pos + 1].type == Tok::RBrace)) {
                     // Shorthand: %{x, y} means %{x: x, y: y}.
                     Token id = advance();
-                    key = std::make_shared<LiteralExpr>(Value::Str(id.lexeme), id.line);
+                    key = at(std::make_shared<LiteralExpr>(Value::Str(id.lexeme), id.line), id.col);
                     return MapExpr::Entry{key,
-                        std::make_shared<VarExpr>(id.lexeme, id.line), false};
+                        at(std::make_shared<VarExpr>(id.lexeme, id.line), id.col), false};
                 }
                 if (check(Tok::Ident) && pos + 1 < toks.size() && toks[pos + 1].type == Tok::Colon) {
                     Token id = advance();
-                    key = std::make_shared<LiteralExpr>(Value::Str(id.lexeme), id.line);
+                    key = at(std::make_shared<LiteralExpr>(Value::Str(id.lexeme), id.line), id.col);
                 } else {
                     key = expression();
                 }
@@ -2169,8 +2252,8 @@ private:
             if (!first.spread && check(Tok::Repeat)) {
                 auto clauses = compClauses();
                 expect(Tok::RBrace, "expected '}' after map comprehension");
-                return std::make_shared<CompExpr>(1, first.key, first.value,
-                                                  std::move(clauses), l);
+                return at(std::make_shared<CompExpr>(1, first.key, first.value,
+                                                  std::move(clauses), l), lc);
             }
             entries.push_back(first);
             while (match(Tok::Comma) && !check(Tok::RBrace))
@@ -2193,11 +2276,12 @@ private:
             }
         }
         expect(Tok::RBrace, "expected '}' to close the block — every { needs a matching }");
-        return std::make_shared<MapExpr>(std::move(entries), l);
+        return at(std::make_shared<MapExpr>(std::move(entries), l), lc);
     }
 
     ExprPtr matchExpr() {
         int l = prevLine();
+        int lc = prevCol();
         ExprPtr subject;
         bool condStyle = false;
         // Subjectless match { cond => ..., _ => ... }  (like Lisp cond)
@@ -2237,7 +2321,7 @@ private:
         }
         expect(Tok::RBrace, "expected '}' after match arms");
         analyzeMatchArms(arms, l, condStyle);
-        return std::make_shared<MatchExpr>(subject, std::move(arms), l, condStyle);
+        return at(std::make_shared<MatchExpr>(subject, std::move(arms), l, condStyle), lc);
     }
 
     // Static match diagnostics for `vela check`: unreachable arms and,
@@ -2255,6 +2339,39 @@ private:
                 }
                 env->enumDecls.push_back({ke.first, info});
             }
+            // Unknown variant of an enum declared earlier in this
+            // file: always a typo, so `vela check` reports it (the
+            // runtime validates every pattern, including enums this
+            // file cannot see: imported or declared later).
+            std::function<void(const Pattern&)> checkVariant =
+                [&](const Pattern& p) {
+                    if (!p.enumTag.empty()) {
+                        size_t dot = p.enumTag.find('.');
+                        std::string ename = p.enumTag.substr(0, dot);
+                        std::string vname = dot == std::string::npos
+                            ? "" : p.enumTag.substr(dot + 1);
+                        for (const auto& ke : knownEnums) {
+                            if (ke.first != ename) continue;
+                            bool known = false;
+                            std::string variants;
+                            for (const auto& v : ke.second) {
+                                if (v.first == vname) known = true;
+                                if (!variants.empty()) variants += ", ";
+                                variants += v.first;
+                            }
+                            if (!known)
+                                checkDiagnostics.push_back({p.line,
+                                    "error: enum '" + ename +
+                                    "' has no variant '" + vname +
+                                    "' in match pattern (variants: " +
+                                    variants + ")"});
+                            break;
+                        }
+                    }
+                    for (const auto& e : p.elems) checkVariant(e);
+                    for (const auto& me : p.mapEntries) checkVariant(me.second);
+                };
+            for (const auto& arm : arms) checkVariant(arm.pat);
             std::string missing = matchExhaustivenessError(arms, env, nullptr, false);
             if (!missing.empty())
                 checkDiagnostics.push_back({matchLine, "error: " + missing});
@@ -2460,6 +2577,11 @@ private:
                 }
                 p.kind = Pattern::PKind::Literal;
                 p.literal = Value::Str(tag);
+                // Remember this was written Color.Red, not the quoted
+                // string "Color.Red": only the unquoted form names an
+                // enum variant, so only it is validated (a typo'd
+                // variant must error, a plain string must not).
+                p.enumTag = tag;
                 return p;
             }
             if (t.lexeme == "_") { p.kind = Pattern::PKind::Wildcard; return p; }
@@ -2491,7 +2613,11 @@ private:
                 std::string key;
                 if (check(Tok::String)) key = advance().str;
                 else if (check(Tok::Ident)) key = advance().lexeme;
-                else throw ParseError(peek().line, "map pattern key must be string or ident");
+                else if (!reservedWord(peek()).empty())
+                    throw ParseError(peek().line,
+                                     reservedNameError(reservedWord(peek())),
+                                     peek().col);
+                else throw ParseError(peek().line, "map pattern key must be string or ident", peek().col);
                 expect(Tok::Colon, "expected ':' in map pattern");
                 p.mapEntries.push_back({key, parsePattern()});
                 if (!match(Tok::Comma)) break;
@@ -2499,7 +2625,11 @@ private:
             expect(Tok::RBrace, "expected '}' in map pattern");
             return p;
         }
-        throw ParseError(peek().line, "expected pattern");
+        if (!reservedWord(peek()).empty())
+            throw ParseError(peek().line,
+                             reservedNameError(reservedWord(peek())),
+                             peek().col);
+        throw ParseError(peek().line, "expected pattern", peek().col);
     }
 };
 

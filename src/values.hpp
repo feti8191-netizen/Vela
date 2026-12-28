@@ -371,10 +371,12 @@ inline DecVal decRound(const DecVal& d, int places) {
     q.sign = q.mag.empty() ? 0 : sign;
     return DecVal{q, places};
 }
-inline DecVal decDiv(const DecVal& a, const DecVal& b, bool& ok) {
+// Division rounded half-even to `places` decimal places (at least
+// the operands' own scale is kept, trailing zeros past it trimmed).
+inline DecVal decDivPlaces(const DecVal& a, const DecVal& b, int places,
+                           bool& ok) {
     ok = false;
     if (b.coeff.sign == 0) return DecVal{};
-    int places = std::max(a.scale, b.scale) + 12;
     // coeff = a.coeff * 10^(b.scale+places) / (b.coeff * 10^a.scale)
     DecVal num{bigMul(a.coeff, bigPow10(b.scale + places)), 0};
     DecVal den{bigMul(b.coeff, bigPow10(a.scale)), 0};
@@ -403,6 +405,78 @@ inline DecVal decDiv(const DecVal& a, const DecVal& b, bool& ok) {
     }
     return out;
 }
+inline DecVal decDiv(const DecVal& a, const DecVal& b, bool& ok) {
+    return decDivPlaces(a, b, std::max(a.scale, b.scale) + 12, ok);
+}
+
+// Reciprocal of a decimal, for negative whole powers: 1 / (C / 10^S)
+// is 10^S / C. That has a finite decimal form exactly when C, with
+// every factor 2 and 5 removed, is 1 — then the answer is exact at
+// whatever scale it needs (2d ** -50 is 8.88...e-16 written out,
+// never the 0 the 12-place division scale used to round it to).
+// Returns 1 and fills `out` when exact, 0 when the reciprocal does
+// not terminate (caller divides with enough places instead), and
+// -1 when the exact scale would pass `scaleCap` (caller errors
+// plainly rather than printing a rounded-to-zero lie).
+inline int decReciprocalExact(const DecVal& r, DecVal& out, int scaleCap) {
+    if (r.coeff.sign == 0) return 0;
+    BigInt m = r.coeff;
+    int sign = m.sign;
+    m.sign = 1;
+    auto strip = [&m](uint32_t f) {
+        long long n = 0;
+        BigInt d; d.sign = 1; d.mag = {f};
+        while (true) {
+            BigInt q, rem;
+            bigDivModMag(m, d, q, rem);
+            if (rem.sign != 0) break;
+            m = q;
+            n++;
+        }
+        return n;
+    };
+    long long a = strip(2); // C = 2^a * 5^b * m, m coprime to 10
+    long long b = strip(5);
+    bool one = m.mag.size() == 1 && m.mag[0] == 1;
+    if (!one) return 0;
+    long long S = r.scale;
+    long long p = a > S ? a - S : 0; // denominator 2^p * 5^q after
+    long long q = b > S ? b - S : 0; // cancelling 10^S against C
+    long long scale = std::max(p, q);
+    if (scale > scaleCap) return -1;
+    // coeff = 2^(S-a if positive) * 5^(S-b if positive)
+    //         * 2^(scale-p) * 5^(scale-q), at `scale` places.
+    bool ok = false;
+    BigInt two; two.sign = 1; two.mag = {2};
+    BigInt five; five.sign = 1; five.mag = {5};
+    BigInt coeff = bigMul(bigPow(two, (S > a ? S - a : 0) + (scale - p), ok),
+                          bigPow(five, (S > b ? S - b : 0) + (scale - q), ok));
+    if (!ok) return -1;
+    coeff.sign = coeff.mag.empty() ? 0 : sign;
+    out = DecVal{coeff, static_cast<int>(scale)};
+    return 1;
+}
+
+// Lazy character-index cache for a large string: byte offset of every
+// character (plus a sentinel at the end), built on the first indexed
+// access (s[i], substr, slice) and then O(1) per access. Without it a
+// character-indexed pass over UTF-8 text is O(n^2) — each s[i] rescans
+// from the start. The cache object is created (empty) with the string
+// and SHARED by every copy of the Value, so filling it through one
+// copy (the temporary an index expression evaluates) is visible to the
+// variable the copy came from; attaching it lazily to a copy would be
+// lost on the next access. Strings are immutable values, so a filled
+// cache can never go stale for the text it was built from — the one
+// in-place mutation, `s += ...` on a slot, detaches via
+// noteStrAppended() below. Small strings get no cache: scanning at
+// most kStrCacheMinBytes is already trivial, and they are created
+// constantly.
+struct StrIndexCache {
+    std::mutex mu;
+    std::vector<uint32_t> offsets; // charCount+1 entries once built
+    bool built = false;
+};
+inline constexpr size_t kStrCacheMinBytes = 64;
 
 struct Value {
     enum class Kind { Nil, Num, Str, Bytes, Bool, Arr, Map, Range, Func, Native, Tensor, Big, Dec, Flow };
@@ -411,6 +485,9 @@ struct Value {
     double n = 0.0;
     bool b = false;
     std::string s;
+    // Kind::Str only, and only for strings of kStrCacheMinBytes or
+    // more (see StrIndexCache). Null for everything else.
+    std::shared_ptr<StrIndexCache> strCache;
     // Only one heap payload is ever live, chosen by kind. Overlaying
     // them halves Value's size (it was ~160 bytes with six separate
     // shared_ptrs, copied on every eval/return/argument).
@@ -451,6 +528,7 @@ private:
             case Kind::Flow: flow.~shared_ptr(); break;
             default: break;
         }
+        strCache.reset();
         kind = Kind::Nil;
     }
     void copyScalars(const Value& o) {
@@ -459,6 +537,8 @@ private:
         // every number was a measurable slice of VM loop time.
         if (kind == Kind::Str || kind == Kind::Bytes) s = o.s;
         else s.clear();
+        // Copies of a string share its index cache (see StrIndexCache).
+        strCache = kind == Kind::Str ? o.strCache : nullptr;
         rangeStart = o.rangeStart; rangeEnd = o.rangeEnd;
         rangeStep = o.rangeStep; rangeIncl = o.rangeIncl;
         decScale = o.decScale;
@@ -480,6 +560,8 @@ private:
         kind = o.kind; n = o.n; b = o.b;
         if (kind == Kind::Str || kind == Kind::Bytes) s = std::move(o.s);
         else s.clear();
+        strCache = kind == Kind::Str ? std::move(o.strCache) : nullptr;
+        o.strCache.reset();
         rangeStart = o.rangeStart; rangeEnd = o.rangeEnd;
         rangeStep = o.rangeStep; rangeIncl = o.rangeIncl;
         decScale = o.decScale;
@@ -514,11 +596,48 @@ public:
 
     bool isNil() const { return kind == Kind::Nil; }
     std::string toString(bool nested = false) const;
+
+    // Call after appending to s in place (`slot.s += rhs.s`, the
+    // amortized text-building fast path). The old cache describes the
+    // old, shorter text, and other copies of that text may still hold
+    // it, so this Value must not keep using it. An unbuilt cache nobody
+    // else shares is still valid (it builds from whatever s holds when
+    // first indexed), so the common build-in-a-loop case allocates
+    // nothing; a built or shared cache is replaced with a fresh empty
+    // one so the grown string stays indexable in O(1) after one scan.
+    void noteStrAppended() {
+        if (kind != Kind::Str) return;
+        if (!strCache) {
+            if (s.size() >= kStrCacheMinBytes &&
+                s.size() <= 0xFFFFFFFFu)
+                strCache = std::make_shared<StrIndexCache>();
+            return;
+        }
+        bool built;
+        {
+            std::lock_guard<std::mutex> lock(strCache->mu);
+            built = strCache->built;
+            if (built && strCache.use_count() == 1) {
+                // Sole owner: recycle the object for the grown text.
+                strCache->offsets.clear();
+                strCache->built = false;
+                return;
+            }
+        }
+        if (built || strCache.use_count() > 1)
+            strCache = std::make_shared<StrIndexCache>();
+        // Unbuilt and unshared: keep it; it has recorded nothing yet.
+    }
 };
 
 inline Value Value::Nil() { return Value(); }
 inline Value Value::Num(double v) { Value x; x.kind = Kind::Num; x.n = v; return x; }
-inline Value Value::Str(std::string v) { Value x; x.kind = Kind::Str; x.s = std::move(v); return x; }
+inline Value Value::Str(std::string v) {
+    Value x; x.kind = Kind::Str; x.s = std::move(v);
+    if (x.s.size() >= kStrCacheMinBytes && x.s.size() <= 0xFFFFFFFFu)
+        x.strCache = std::make_shared<StrIndexCache>();
+    return x;
+}
 inline Value Value::Bytes(std::string v) { Value x; x.kind = Kind::Bytes; x.s = std::move(v); return x; }
 inline Value Value::Bool(bool v) { Value x; x.kind = Kind::Bool; x.b = v; return x; }
 inline Value Value::Arr(std::shared_ptr<std::vector<Value>> v) {

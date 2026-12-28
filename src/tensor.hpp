@@ -1047,12 +1047,30 @@ Value applyBinary(const std::string& op, const Value& a, const Value& b, int lin
             for (long long i = 0; i < times; i++)
                 r = DecVal{bigMul(r.coeff, x.coeff), r.scale + x.scale};
             if (yd < 0) {
-                // 2d ** -2 is exactly 0.25: reciprocal via the same
-                // division rule as /, never a double detour.
+                // Negative whole powers are reciprocals, never a
+                // double detour and never a silent 0: exact when
+                // the reciprocal terminates (2d ** -50 writes out
+                // all 50 places), otherwise divided with enough
+                // places for 12 significant digits however small
+                // the answer is (3d ** -50 is 1.39...e-24, not 0).
                 if (x.coeff.sign == 0)
                     throw RuntimeError(line, "0 to a negative power is division by zero — guard the base first, e.g.  when x != 0 { ... }");
+                DecVal inv;
+                int exact = decReciprocalExact(r, inv, 1000000);
+                if (exact > 0) return Value::Dec(inv);
+                if (exact < 0)
+                    throw RuntimeError(line, "decimal negative power needs over a million decimal places to write exactly — use num(x) ** num(y) for an approximate answer");
+                // Non-terminating: places past the leading zeros,
+                // so the result always carries significant digits.
+                long long digits = (long long)bigToString(r.coeff).size() -
+                                   (r.coeff.sign < 0 ? 1 : 0);
+                long long places = std::max((long long)r.scale + 12,
+                                            digits - r.scale + 11);
+                if (places > 1000000)
+                    throw RuntimeError(line, "decimal negative power is too small to write with a million decimal places — use num(x) ** num(y) for an approximate answer");
                 bool ok = false;
-                DecVal inv = decDiv(DecVal{BigInt{1, {1}}, 0}, r, ok);
+                inv = decDivPlaces(DecVal{BigInt{1, {1}}, 0}, r,
+                                   static_cast<int>(places), ok);
                 if (!ok) throw RuntimeError(line, "division by zero");
                 return Value::Dec(inv);
             }
@@ -1308,11 +1326,13 @@ Value indexGet(const Value& obj, const Value& idx, int line) {
     }
     if (obj.kind == Value::Kind::Str) {
         long long i = indexValue(idx, line, "string");
-        auto chars = utf8Chars(obj.s);
-        long long n = static_cast<long long>(chars.size());
+        // Lazy offset cache: first index into a large string scans it
+        // once, every later s[i] is O(1) (a full indexed pass used to
+        // be O(n^2), rescanning and rebuilding all characters per i).
+        long long n = static_cast<long long>(utf8CharCount(obj, true));
         if (i < 0) i += n;
         if (i < 0 || i >= n) throw RuntimeError(line, "string index out of bounds");
-        return Value::Str(chars[static_cast<size_t>(i)]);
+        return Value::Str(utf8CharAt(obj, static_cast<size_t>(i)));
     }
     if (obj.kind == Value::Kind::Bytes) {
         long long i = indexValue(idx, line, "bytes");

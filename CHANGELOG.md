@@ -4,6 +4,23 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## v1.10.0 — 2026-12-28
+
+- **Real-world report round**: raw strings no longer interpolate;
+  Unicode case mapping is one-to-one and never corrupts invalid
+  UTF-8; `ord`/`trim` Unicode-correct; string indexing O(1) via
+  lazy offset cache (~70x on 8k indexed pass); unknown enum
+  variants in `match` error; decimal negative powers exact;
+  fractional whole-number arguments consistently throw;
+  `set_max_depth` cap 4000 documented; `call_depth()` 0 at top;
+  NaN rejected from sets; `map_delete` added (848 functions);
+  mutable locals may shadow builtins inside functions; extra
+  arguments rejected; flow pulls ~15x faster; VM materializes
+  only referenced locals; outer `try` no longer disables tail
+  calls; error caret at failing expression; SPEC examples run
+  as tests; reserved-name errors helpful; `min`/`max` variadic;
+  collections/JSON performance improved.
+
 ## v1.9.0 — 2026-12-28
 
 - **std/docs + std/coverage** (86 modules, 847 public functions;

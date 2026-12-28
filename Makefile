@@ -29,6 +29,8 @@ test: $(TARGET)
 	./vela audit-tests/std_all.vel
 	./vela audit-tests/scenarios_core.vel
 	./vela audit-tests/scenarios_text.vel
+	./vela audit-tests/strings_unicode_regression.vel
+	./vela --no-vm audit-tests/strings_unicode_regression.vel
 	./vela audit-tests/scenarios_collections.vel
 	./vela audit-tests/scenarios_math.vel
 	./vela audit-tests/scenarios_system.vel
@@ -48,9 +50,14 @@ test: $(TARGET)
 	./vela audit-tests/scenarios_round5_e.vel
 	./vela audit-tests/scenarios_registry_docs_coverage.vel
 	./vela audit-tests/scenarios_round7_d.vel
+	./vela audit-tests/scenarios_round7_e.vel
+	./vela audit-tests/scenarios_round8_b.vel
+	./vela --no-vm audit-tests/scenarios_round8_b.vel
 	sh audit-tests/tools_test.sh
 	sh audit-tests/vm_test.sh
 	python3 audit-tests/docs_check.py
+	python3 audit-tests/spec_examples_test.py
+	python3 audit-tests/error_report_test.py
 	./vela fmt --check std/*.vel examples/*.vel projects/*/*.vel
 
 

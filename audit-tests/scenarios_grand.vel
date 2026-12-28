@@ -255,10 +255,10 @@ remove_file("/tmp/vela-grand-quant.vela-model");
 // --- adversarial sweep regressions ----------------------------------
 check("json float round-trips exactly",
       json_parse(json_stringify(1/3)) == 1/3);
-check("nan set equality agrees with membership",
-      #{sqrt(-1)} == #{sqrt(-1)} and set_has(#{sqrt(-1)}, sqrt(-1)));
+check("nan cannot be a set member, membership answers false",
+      throws(() ==> #{sqrt(-1)}) and not set_has(#{1}, sqrt(-1)));
 check("set_max_depth clamps to stack-safe max",
-      set_max_depth(1000000) == 2000 and set_max_depth(2000) == 2000);
+      set_max_depth(1000000) == 4000 and set_max_depth(2000) == 2000);
 check("set_max_depth rejects nan", throws(() ==> set_max_depth(sqrt(-1))));
 grand_fail() ==> { throw "deferfail"; };
 grand_f() ==> { defer grand_fail(); throw "orig"; };

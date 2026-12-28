@@ -15,7 +15,7 @@ struct PendingPromise {
 struct TailCallSignal { Value callee; std::vector<Value> args; int line = 0; std::vector<std::pair<std::string, EnvPtr>> returnTypes; std::vector<PendingPromise> promises; };
 struct BreakSignal    {};
 struct ContinueSignal {};
-struct ErrorSignal    { Value value; int line = 0; };
+struct ErrorSignal    { Value value; int line = 0; int col = 0; };
 // Closing a suspended flow unwinds its body with this signal: blocks
 // run their plain + when-done defers (a clean early end), and user
 // try/catch cannot catch it, so cleanup cannot be skipped or a value
@@ -27,14 +27,23 @@ struct FlowCloseSignal {};
 // ---------------------------------------------------------------------------
 struct Expr {
     int line = 1;
+    int col = 0; // 1-based byte column where this expression starts
+                 // (for BinaryExpr: the operator); 0 = unknown
     virtual ~Expr() = default;
-    virtual Value eval(const EnvPtr& env, Interpreter& I) = 0;
+    // Non-virtual wrapper: publish this node's position as the error
+    // context while it evaluates, so errors thrown by helpers and
+    // builtins under it carry this column (see g_errLine/g_errCol).
+    Value eval(const EnvPtr& env, Interpreter& I) {
+        ErrPosGuard guard(line, col);
+        return evalImpl(env, I);
+    }
+    virtual Value evalImpl(const EnvPtr& env, Interpreter& I) = 0;
 };
 
 struct LiteralExpr : Expr {
     Value value;
     LiteralExpr(Value v, int l) : value(std::move(v)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // Binary operator codes: comparing op strings on every eval was a
@@ -73,7 +82,7 @@ struct VarExpr : Expr {
     size_t cacheIdx = 0;
     long long cacheGen = -1;
     VarExpr(std::string n, int l) : name(std::move(n)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct AssignExpr : Expr {
@@ -90,7 +99,7 @@ struct AssignExpr : Expr {
         : target(std::move(t)), op(std::move(o)),
           bop(op.substr(0, op.size() - 1)), bopCode(opCodeOf(bop)),
           value(std::move(v)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct BinaryExpr : Expr {
@@ -99,7 +108,7 @@ struct BinaryExpr : Expr {
     ExprPtr left, right;
     BinaryExpr(std::string o, ExprPtr l, ExprPtr r, int ln)
         : op(std::move(o)), opCode(opCodeOf(op)), left(std::move(l)), right(std::move(r)) { line = ln; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct UnaryExpr : Expr {
@@ -107,7 +116,7 @@ struct UnaryExpr : Expr {
     ExprPtr operand;
     UnaryExpr(std::string o, ExprPtr e, int l)
         : op(std::move(o)), operand(std::move(e)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // must expr — Result propagation: unwrap an ok result, or return the
@@ -117,7 +126,7 @@ struct UnaryExpr : Expr {
 struct MustExpr : Expr {
     ExprPtr operand;
     MustExpr(ExprPtr e, int l) : operand(std::move(e)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct CallArg {
@@ -136,7 +145,7 @@ struct CallExpr : Expr {
         line = l;
         for (auto& e : a) args.push_back({"", std::move(e), false});
     }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
     bool simpleCall = false; // no named args, no spreads (set in eval once)
     bool simpleChecked = false;
     void prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std::vector<Value>& argsOut,
@@ -147,7 +156,7 @@ struct IndexExpr : Expr {
     ExprPtr object, index;
     IndexExpr(ExprPtr o, ExprPtr i, int l)
         : object(std::move(o)), index(std::move(i)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct FieldExpr : Expr {
@@ -156,14 +165,14 @@ struct FieldExpr : Expr {
     bool optional;
     FieldExpr(ExprPtr o, std::string f, bool opt, int l)
         : object(std::move(o)), field(std::move(f)), optional(opt) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct SliceExpr : Expr {
     ExprPtr object, start, end, step;
     SliceExpr(ExprPtr o, ExprPtr s, ExprPtr e, ExprPtr st, int l)
         : object(std::move(o)), start(std::move(s)), end(std::move(e)), step(std::move(st)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct InterpPart {
@@ -181,7 +190,7 @@ bool validFormatSpec(const std::string& spec, std::string& err);
 struct StringInterpExpr : Expr {
     std::vector<InterpPart> parts;
     StringInterpExpr(std::vector<InterpPart> p, int l) : parts(std::move(p)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct RangeExpr : Expr {
@@ -189,13 +198,13 @@ struct RangeExpr : Expr {
     bool inclusive;
     RangeExpr(ExprPtr s, ExprPtr e, bool inc, ExprPtr st, int l)
         : start(std::move(s)), end(std::move(e)), step(std::move(st)), inclusive(inc) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct PipeExpr : Expr {
     ExprPtr left, right;
     PipeExpr(ExprPtr l, ExprPtr r, int ln) : left(std::move(l)), right(std::move(r)) { line = ln; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // Pattern matching
@@ -209,7 +218,8 @@ struct Pattern {
     std::vector<Pattern> elems;
     std::string rest; // for [x, ...rest]
     std::vector<std::pair<std::string, Pattern>> mapEntries;
-    std::string enumTag; // "Shape.Circle" for EnumData
+    std::string enumTag; // "Shape.Circle": EnumData, or a unit-variant
+                         // Literal (quoted "Shape.Circle" leaves it empty)
     double rangeLo = 0, rangeHi = 0;
     bool rangeInclusive = true;
     int line = 1;
@@ -231,7 +241,7 @@ struct MatchExpr : Expr {
     bool condStyle = false; // subjectless match { cond => ... }
     MatchExpr(ExprPtr s, std::vector<MatchArm> a, int l, bool cond = false)
         : subject(std::move(s)), arms(std::move(a)), condStyle(cond) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct IsExpr : Expr {
@@ -239,7 +249,7 @@ struct IsExpr : Expr {
     std::string typeName;
     IsExpr(ExprPtr o, std::string t, int l)
         : operand(std::move(o)), typeName(std::move(t)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct ArrayExpr : Expr {
@@ -248,7 +258,7 @@ struct ArrayExpr : Expr {
     bool isTuple = false;
     ArrayExpr(std::vector<Elem> e, int l, bool tup = false)
         : elems(std::move(e)), isTuple(tup) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct MapExpr : Expr {
@@ -259,7 +269,7 @@ struct MapExpr : Expr {
     };
     std::vector<Entry> entries;
     MapExpr(std::vector<Entry> e, int l) : entries(std::move(e)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // One destructured slot with a default: [a, b := 0] := xs and
@@ -276,7 +286,7 @@ struct DestructureGetExpr : Expr {
         : object(std::move(o)), isMap(false), index(i), fallback(std::move(f)) { line = l; }
     DestructureGetExpr(ExprPtr o, std::string k, ExprPtr f, int l)
         : object(std::move(o)), isMap(true), key(std::move(k)), fallback(std::move(f)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // peek(expr) / peek(expr, "label") / expr |> peek / expr |> peek("label").
@@ -289,7 +299,7 @@ struct PeekExpr : Expr {
     std::string text;          // source text of the value expression
     PeekExpr(std::vector<CallArg> a, std::string t, int l)
         : args(std::move(a)), text(std::move(t)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // #{1, 2} is its own node, not a call to the name `set` — a user
@@ -297,7 +307,7 @@ struct PeekExpr : Expr {
 struct SetLiteralExpr : Expr {
     std::vector<ExprPtr> elems;
     SetLiteralExpr(std::vector<ExprPtr> e, int l) : elems(std::move(e)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // Comprehension in Vela words:
@@ -318,7 +328,7 @@ struct CompExpr : Expr {
     CompExpr(int k, ExprPtr key, ExprPtr val, std::vector<CompClause> cl, int l)
         : kind(k), keyExpr(std::move(key)), valueExpr(std::move(val)),
           clauses(std::move(cl)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct LambdaExpr : Expr {
@@ -332,14 +342,14 @@ struct LambdaExpr : Expr {
     LambdaExpr(std::vector<Param> p,
                std::shared_ptr<BlockStmt> b, std::string rt, int l)
         : params(std::move(p)), body(std::move(b)), returnType(std::move(rt)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct TernaryExpr : Expr {
     ExprPtr cond, thenE, elseE;
     TernaryExpr(ExprPtr c, ExprPtr t, ExprPtr e, int l)
         : cond(std::move(c)), thenE(std::move(t)), elseE(std::move(e)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // ---------------------------------------------------------------------------
@@ -347,21 +357,26 @@ struct TernaryExpr : Expr {
 // ---------------------------------------------------------------------------
 struct Stmt {
     int line = 1;
+    int col = 0; // 1-based byte column where this statement starts
     virtual ~Stmt() = default;
-    virtual Value exec(const EnvPtr& env, Interpreter& I) = 0;
+    Value exec(const EnvPtr& env, Interpreter& I) {
+        ErrPosGuard guard(line, col);
+        return execImpl(env, I);
+    }
+    virtual Value execImpl(const EnvPtr& env, Interpreter& I) = 0;
 };
 
 struct BlockStmt : Stmt {
     std::vector<StmtPtr> stmts;
     CachedEnv envCache;
     BlockStmt(std::vector<StmtPtr> s, int l) : stmts(std::move(s)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct ExprStmt : Stmt {
     ExprPtr expr;
     ExprStmt(ExprPtr e, int l) : expr(std::move(e)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct BindStmt : Stmt {
@@ -371,7 +386,7 @@ struct BindStmt : Stmt {
     ExprPtr value;
     BindStmt(ExprPtr t, std::string ty, std::string o, ExprPtr v, int l)
         : target(std::move(t)), type(std::move(ty)), op(std::move(o)), value(std::move(v)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct IfStmt : Stmt {
@@ -380,7 +395,7 @@ struct IfStmt : Stmt {
     StmtPtr elseB;
     IfStmt(ExprPtr c, std::shared_ptr<BlockStmt> t, StmtPtr e, int l)
         : cond(std::move(c)), thenB(std::move(t)), elseB(std::move(e)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct WhileStmt : Stmt {
@@ -388,7 +403,7 @@ struct WhileStmt : Stmt {
     std::shared_ptr<BlockStmt> body;
     WhileStmt(ExprPtr c, std::shared_ptr<BlockStmt> b, int l)
         : cond(std::move(c)), body(std::move(b)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct DrawStmt : Stmt {
@@ -397,7 +412,7 @@ struct DrawStmt : Stmt {
     std::shared_ptr<BlockStmt> body;
     DrawStmt(ExprPtr w, ExprPtr h, std::shared_ptr<BlockStmt> b, int l)
         : width(std::move(w)), height(std::move(h)), body(std::move(b)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct ForRangeStmt : Stmt {
@@ -409,7 +424,7 @@ struct ForRangeStmt : Stmt {
                  std::shared_ptr<BlockStmt> b, int l, ExprPtr st = nullptr)
         : var(std::move(v)), start(std::move(s)), end(std::move(e)),
           step(std::move(st)), inclusive(inc), body(std::move(b)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct ForEachStmt : Stmt {
@@ -421,7 +436,7 @@ struct ForEachStmt : Stmt {
         : var(std::move(v)), iterable(std::move(it)), body(std::move(b)) { line = l; }
     ForEachStmt(std::vector<std::string> d, ExprPtr it, std::shared_ptr<BlockStmt> b, int l)
         : destructure(std::move(d)), iterable(std::move(it)), body(std::move(b)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct FuncDeclStmt : Stmt {
@@ -438,7 +453,7 @@ struct FuncDeclStmt : Stmt {
                  std::string rt, std::shared_ptr<BlockStmt> b, int l)
         : name(std::move(n)), params(std::move(p)),
           returnType(std::move(rt)), body(std::move(b)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // give expr; — hand one value to whoever is pulling this flow and
@@ -447,37 +462,37 @@ struct FuncDeclStmt : Stmt {
 struct GiveStmt : Stmt {
     ExprPtr value;
     GiveStmt(ExprPtr v, int l) : value(std::move(v)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct ReturnStmt : Stmt {
     ExprPtr value;
     ReturnStmt(ExprPtr v, int l) : value(std::move(v)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct BreakStmt : Stmt {
     explicit BreakStmt(int l) { line = l; }
-    Value exec(const EnvPtr&, Interpreter&) override;
+    Value execImpl(const EnvPtr&, Interpreter&) override;
 };
 
 struct ContinueStmt : Stmt {
     explicit ContinueStmt(int l) { line = l; }
-    Value exec(const EnvPtr&, Interpreter&) override;
+    Value execImpl(const EnvPtr&, Interpreter&) override;
 };
 
 struct AssertStmt : Stmt {
     ExprPtr cond;
     ExprPtr message;
     AssertStmt(ExprPtr c, ExprPtr m, int l) : cond(std::move(c)), message(std::move(m)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct DeferStmt : Stmt {
     StmtPtr body;
     int kind = 0; // 0 = always, 1 = when done, 2 = when failed
     DeferStmt(StmtPtr b, int l, int k = 0) : body(std::move(b)), kind(k) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // check "name" { ... } — a test block living beside the code it
@@ -488,13 +503,13 @@ struct CheckStmt : Stmt {
     std::shared_ptr<BlockStmt> body;
     CheckStmt(std::string n, std::shared_ptr<BlockStmt> b, int l)
         : name(std::move(n)), body(std::move(b)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct ThrowStmt : Stmt {
     ExprPtr value;
     ThrowStmt(ExprPtr v, int l) : value(std::move(v)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct TryCatchStmt : Stmt {
@@ -503,7 +518,7 @@ struct TryCatchStmt : Stmt {
     std::shared_ptr<BlockStmt> catchBlock;
     TryCatchStmt(std::shared_ptr<BlockStmt> tb, std::string cv, std::shared_ptr<BlockStmt> cb, int l)
         : tryBlock(std::move(tb)), catchVar(std::move(cv)), catchBlock(std::move(cb)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct RecordDeclStmt : Stmt {
@@ -515,7 +530,7 @@ struct RecordDeclStmt : Stmt {
     std::vector<std::shared_ptr<Function>> methods;
     RecordDeclStmt(std::string n, std::vector<std::pair<std::string, std::string>> f, int l)
         : name(std::move(n)), fields(std::move(f)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct EnumVariantDecl {
@@ -528,7 +543,7 @@ struct EnumDeclStmt : Stmt {
     std::vector<EnumVariantDecl> variants;
     EnumDeclStmt(std::string n, std::vector<EnumVariantDecl> v, int l)
         : name(std::move(n)), variants(std::move(v)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct TraitDeclStmt : Stmt {
@@ -536,7 +551,7 @@ struct TraitDeclStmt : Stmt {
     std::vector<TraitMethodSig> methods;
     TraitDeclStmt(std::string n, std::vector<TraitMethodSig> m, int l)
         : name(std::move(n)), methods(std::move(m)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct ImplStmt : Stmt {
@@ -545,7 +560,7 @@ struct ImplStmt : Stmt {
     std::vector<std::shared_ptr<Function>> methods;
     ImplStmt(std::string tr, std::string ty, std::vector<std::shared_ptr<Function>> m, int l)
         : traitName(std::move(tr)), typeName(std::move(ty)), methods(std::move(m)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 
@@ -556,7 +571,7 @@ struct ImportStmt : Stmt {
     ImportStmt(std::string p, std::string a, int l) : path(std::move(p)), asName(std::move(a)) { line = l; }
     ImportStmt(std::string p, std::vector<std::string> n, int l)
         : path(std::move(p)), names(std::move(n)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // borrow "m" as M { sqrt(x: num): num; } — FFI: call functions in a
@@ -577,7 +592,7 @@ struct BorrowStmt : Stmt {
     std::vector<FfiSig> sigs;
     BorrowStmt(std::string lib, std::string as, std::vector<FfiSig> s, int l)
         : library(std::move(lib)), asName(std::move(as)), sigs(std::move(s)) { line = l; }
-    Value exec(const EnvPtr& env, Interpreter& I) override;
+    Value execImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 struct RecordConstructExpr : Expr {
@@ -587,7 +602,7 @@ struct RecordConstructExpr : Expr {
     std::vector<ExprPtr> spreads; // new User{...ada, role: "admin"}
     RecordConstructExpr(std::string t, std::vector<std::pair<std::string, ExprPtr>> f, int l)
         : typeName(std::move(t)), fields(std::move(f)) { line = l; }
-    Value eval(const EnvPtr& env, Interpreter& I) override;
+    Value evalImpl(const EnvPtr& env, Interpreter& I) override;
 };
 
 // ---------------------------------------------------------------------------

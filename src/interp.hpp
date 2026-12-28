@@ -1,6 +1,62 @@
 // ---------------------------------------------------------------------------
 // Interpreter
 // ---------------------------------------------------------------------------
+#include <atomic>
+#include <system_error>
+
+// A thread with the same 256 MB stack the main interpreter runs on
+// (src/main.hpp). Flow and task bodies execute Vela on their own
+// threads; on a default 8 MB stack, recursion near the call-depth
+// limit segfaulted before the depth guard could throw — the guard,
+// not the OS, must decide. Virtual reservation only: untouched
+// pages cost nothing, so many parked flows/tasks stay cheap.
+struct BigStackThread {
+    bool started = false;
+    bool joinedFlag = false;
+#if defined(__unix__) || defined(__APPLE__)
+    pthread_t th{};
+#else
+    std::thread th;
+#endif
+    BigStackThread() = default;
+    BigStackThread(const BigStackThread&) = delete;
+    BigStackThread& operator=(const BigStackThread&) = delete;
+    bool joinable() const { return started && !joinedFlag; }
+    void join() {
+        if (!joinable()) return;
+#if defined(__unix__) || defined(__APPLE__)
+        pthread_join(th, nullptr);
+#else
+        th.join();
+#endif
+        joinedFlag = true;
+    }
+    template <typename F>
+    void start(F&& fn) {
+#if defined(__unix__) || defined(__APPLE__)
+        auto box = std::make_unique<std::function<void()>>(
+            std::forward<F>(fn));
+        pthread_attr_t attr;
+        bool attrOk = pthread_attr_init(&attr) == 0 &&
+                      pthread_attr_setstacksize(&attr, 256u << 20) == 0;
+        auto run = [](void* p) -> void* {
+            std::unique_ptr<std::function<void()>> f(
+                static_cast<std::function<void()>*>(p));
+            (*f)();
+            return nullptr;
+        };
+        int rc = pthread_create(&th, attrOk ? &attr : nullptr, run,
+                                box.get());
+        if (attrOk) pthread_attr_destroy(&attr);
+        if (rc != 0) throw std::system_error(rc, std::generic_category(),
+                                             "thread creation failed");
+        box.release();
+#else
+        th = std::thread(std::forward<F>(fn));
+#endif
+        started = true;
+    }
+};
 struct Interpreter {
     // Builtins live in their own env. The main program's globals and each
     // imported module's env are children of `builtins` — never of each
@@ -16,7 +72,21 @@ struct Interpreter {
     int gcLiveToken = ++gcLiveInterpreters;
     inline static thread_local int depth = 0;
     int maxDepth = 2000;
-    inline static thread_local int tryDepth = 0;   // >0 inside try: tail calls must not skip catch
+    inline static thread_local int tryDepth = 0;   // tries active on this thread
+    // tryDepth at entry to each user-function frame. A tail call is
+    // only unsafe when it would unwind past a try in its OWN frame
+    // (tryDepth > base): a try in an outer frame stays on the stack
+    // under the trampoline and still catches, so deeper tail
+    // recursion keeps constant stack even under an outer try.
+    inline static thread_local int tryBaseCurrent = 0;
+    struct TryBaseGuard {
+        int prev;
+        TryBaseGuard() : prev(tryBaseCurrent) {
+            tryBaseCurrent = tryDepth;
+        }
+        ~TryBaseGuard() { tryBaseCurrent = prev; }
+    };
+    static int tryBase() { return tryBaseCurrent; }
     inline static thread_local int noMustDepth = 0; // >0 in contract clauses / declaration defaults: must has no function to return from there
     inline static thread_local int funcDepth = 0;  // >0 inside a user function body
     std::mt19937_64 rng;
@@ -113,7 +183,7 @@ struct Interpreter {
     struct TaskState {
         Value fn; std::vector<Value> args; Value result;
         std::string error; bool done = false; bool blocked = false;
-        std::thread th;
+        BigStackThread th;
     };
     std::vector<std::shared_ptr<TaskState>> tasks;
     std::shared_ptr<std::mutex> taskMutex = std::make_shared<std::mutex>();
@@ -340,6 +410,12 @@ struct FlowState {
     enum class State { Fresh, Suspended, Running, Done, Closed, Failed };
     std::mutex m;
     std::condition_variable cv;
+    // Whose turn it is to execute Vela: 1 = flow body, 0 = consumer.
+    // The mutex/cv state below stays authoritative; this atomic is
+    // only a spin-then-park fast path for the hand-off (see
+    // flowSpinWait), so a pull/give pair that finds the other side
+    // already waiting never pays two futex wake-ups per value.
+    std::atomic<int> turn{0};
     State state = State::Fresh;
     bool resume = false;        // consumer -> body: run to next give/end
     bool closeRequested = false;
@@ -353,7 +429,7 @@ struct FlowState {
     int callLine = 1;
     int nestDepth = 0;          // flows pulling flows (thread-chain cap)
     int giveFuncDepth = -1;     // funcDepth of the body frame itself
-    std::thread th;
+    BigStackThread th;
     bool joined = false;
     Interpreter::FlowContext ctx; // this flow's swapped-out interp state
     bool ctxValid = false;
@@ -361,6 +437,24 @@ struct FlowState {
         return (fn && !fn->name.empty()) ? fn->name : std::string("<flow>");
     }
 };
+// Spin briefly for the other side of a flow hand-off, then let the
+// caller park on the condition variable. The work between two
+// hand-offs is usually a few VM instructions, so on a multi-core
+// host the partner flips `turn` while this side spins and neither
+// pays a futex wake-up (parking immediately cost ~20-120us per
+// value; spinning brings a trivial flow to ~3us per value). The
+// spin is bounded and yield-free — yielding per value caused a
+// scheduling storm — after which the caller parks exactly as
+// before, so a flow body doing slow work, or a consumer doing
+// heavy work per value, wastes at most this bounded spin.
+inline void flowSpinWait(const std::atomic<int>& turn, int want) {
+    for (int i = 0; i < 256; i++) {
+        if (turn.load(std::memory_order_acquire) == want) return;
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
 // The flow whose body is running on this thread, if any. `give` is
 // only legal directly in that body: same funcDepth, not in a defer.
 inline thread_local FlowState* g_currentFlow = nullptr;
@@ -646,36 +740,132 @@ inline std::string base64ToBytesRaw(const std::string& in, const char* what) {
 // UTF-8 code-point helpers: Vela strings are UTF-8 text (SPEC section 1),
 // so len/index/slice/chars count characters, not bytes. Invalid bytes are
 // treated as single characters so malformed input never crashes or splits.
+// This is the one definition of "character" for the whole interpreter:
+// a well-formed lead byte plus its continuation bytes, or any other
+// single byte (stray continuation, truncated sequence, 0xF8-0xFF).
+inline size_t utf8CharLenAt(const std::string& s, size_t i) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t len = 1;
+    if ((c & 0xE0) == 0xC0) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    if (len > 1) {
+        if (i + len > s.size()) return 1;
+        for (size_t k = 1; k < len; k++)
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80)
+                return 1;
+    }
+    return len;
+}
+// Short alias used by the string builtins' offset walks.
+inline size_t utf8Step(const std::string& s, size_t i) {
+    return utf8CharLenAt(s, i);
+}
 inline std::vector<std::string> utf8Chars(const std::string& s) {
     std::vector<std::string> out;
-    size_t i = 0;
-    while (i < s.size()) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        size_t len = 1;
-        if ((c & 0xE0) == 0xC0) len = 2;
-        else if ((c & 0xF0) == 0xE0) len = 3;
-        else if ((c & 0xF8) == 0xF0) len = 4;
-        if (len > 1) {
-            if (i + len > s.size()) len = 1;
-            else {
-                for (size_t k = 1; k < len; k++) {
-                    if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) { len = 1; break; }
-                }
-            }
-        }
+    for (size_t i = 0; i < s.size();) {
+        size_t len = utf8CharLenAt(s, i);
         out.push_back(s.substr(i, len));
         i += len;
     }
     return out;
 }
-inline size_t utf8Len(const std::string& s) { return utf8Chars(s).size(); }
+// Character count by scanning, with no per-character allocation
+// (utf8Chars(s).size() built a vector of strings just to count them).
+inline size_t utf8Len(const std::string& s) {
+    size_t n = 0;
+    for (size_t i = 0; i < s.size(); i += utf8CharLenAt(s, i)) n++;
+    return n;
+}
+
+// --- Lazy offset cache access (see StrIndexCache in values.hpp) -----
+// Builds v's cache on first use. Returns false when v has no cache
+// (small string) or the text is too large for 32-bit offsets; callers
+// then scan, which is bounded or vanishingly rare respectively.
+// The caller must hold cache->mu while reading offsets; building under
+// the same lock keeps concurrent indexing of one shared string safe.
+inline bool utf8CacheBuildLocked(const Value& v) {
+    if (!v.strCache || v.s.size() > 0xFFFFFFFFu) return false;
+    StrIndexCache& cache = *v.strCache;
+    if (!cache.built) {
+        cache.offsets.clear();
+        cache.offsets.reserve(v.s.size() + 1);
+        for (size_t i = 0; i < v.s.size(); i += utf8CharLenAt(v.s, i))
+            cache.offsets.push_back(static_cast<uint32_t>(i));
+        cache.offsets.push_back(static_cast<uint32_t>(v.s.size()));
+        cache.built = true;
+    }
+    return true;
+}
+// Character count of a string Value. With buildCache, a large string
+// pays one O(n) scan and every later count/index/substr is O(1);
+// without it (len), an already-built cache is used but a one-off len
+// never allocates an offset table it may not need again.
+inline size_t utf8CharCount(const Value& v, bool buildCache) {
+    if (v.strCache && v.s.size() <= 0xFFFFFFFFu) {
+        std::lock_guard<std::mutex> lock(v.strCache->mu);
+        if (v.strCache->built || (buildCache && utf8CacheBuildLocked(v)))
+            return v.strCache->offsets.size() - 1;
+    }
+    return utf8Len(v.s);
+}
+// The i-th character (i must be in range). O(1) once the cache is
+// built; the scan fallback only runs for small strings.
+inline std::string utf8CharAt(const Value& v, size_t i) {
+    if (v.strCache) {
+        std::lock_guard<std::mutex> lock(v.strCache->mu);
+        if (utf8CacheBuildLocked(v)) {
+            size_t begin = v.strCache->offsets[i];
+            size_t end = v.strCache->offsets[i + 1];
+            return v.s.substr(begin, end - begin);
+        }
+    }
+    size_t pos = 0;
+    for (size_t k = 0; k < i; k++) pos += utf8CharLenAt(v.s, pos);
+    return v.s.substr(pos, utf8CharLenAt(v.s, pos));
+}
+// Characters [start, start+len), already clamped by the caller.
+inline std::string utf8SubstrChars(const Value& v, size_t start,
+                                   size_t len) {
+    if (len == 0) return std::string();
+    if (v.strCache) {
+        std::lock_guard<std::mutex> lock(v.strCache->mu);
+        if (utf8CacheBuildLocked(v)) {
+            size_t begin = v.strCache->offsets[start];
+            size_t end = v.strCache->offsets[start + len];
+            return v.s.substr(begin, end - begin);
+        }
+    }
+    size_t pos = 0;
+    for (size_t k = 0; k < start; k++) pos += utf8CharLenAt(v.s, pos);
+    size_t begin = pos;
+    for (size_t k = 0; k < len; k++) pos += utf8CharLenAt(v.s, pos);
+    return v.s.substr(begin, pos - begin);
+}
+// A copy of the offset table (charCount+1 entries), for slice steps
+// that visit characters out of order. Copying is O(n), the same order
+// as the slice result itself.
+inline std::vector<size_t> utf8Offsets(const Value& v) {
+    if (v.strCache) {
+        std::lock_guard<std::mutex> lock(v.strCache->mu);
+        if (utf8CacheBuildLocked(v))
+            return std::vector<size_t>(v.strCache->offsets.begin(),
+                                       v.strCache->offsets.end());
+    }
+    std::vector<size_t> out;
+    for (size_t i = 0; i < v.s.size(); i += utf8CharLenAt(v.s, i))
+        out.push_back(i);
+    out.push_back(v.s.size());
+    return out;
+}
 
 // Simple (one-character) Unicode case mapping for upper/lower: ASCII,
 // Latin-1, Greek and Cyrillic. std::toupper only handled ASCII bytes, so
 // upper("héllo") kept the é small and Cyrillic/Greek never changed.
-// Characters whose case change is not one-to-one get their full
-// Unicode mapping: ß -> SS, İ -> i + combining dot above, ligatures
-// ﬀ -> FF and friends (S10).
+// SPEC section 7.3: a character whose case change is not one-to-one
+// (ß, İ, ligatures) is left UNCHANGED, so upper/lower never change a
+// string's character count, and invalid UTF-8 bytes pass through
+// byte-for-byte instead of being reinterpreted as code points.
 inline uint32_t utf8Decode(const std::string& ch) {
     const unsigned char* u = reinterpret_cast<const unsigned char*>(ch.data());
     if (ch.size() == 1) return u[0];
@@ -744,28 +934,73 @@ inline uint32_t caseMapCodePoint(uint32_t cp, bool toUpper) {
         default: return cp;
     }
 }
+// Strictly decode the character starting at byte i: true only for a
+// well-formed UTF-8 encoding of a real code point (no overlong forms,
+// no surrogates, nothing past U+10FFFF, no truncation). On false the
+// character is one invalid byte (SPEC section 2.3) and cp is that byte.
+inline bool utf8DecodeStrictAt(const std::string& s, size_t i,
+                               uint32_t& cp, size_t& len) {
+    size_t badAt = 0;
+    len = utf8CharLenAt(s, i);
+    std::string ch = s.substr(i, len);
+    if (!validUtf8(ch, badAt)) {
+        cp = static_cast<unsigned char>(s[i]);
+        len = 1;
+        return false;
+    }
+    cp = utf8Decode(ch);
+    return true;
+}
 inline std::string caseMapString(const std::string& s, bool toUpper) {
     std::string out;
-    for (const std::string& ch : utf8Chars(s)) {
-        uint32_t cp = utf8Decode(ch);
-        if (cp == 0xFFFFFFFFu) { out += ch; continue; } // invalid byte: pass through
-        // Full (multi-character) mappings first.
-        if (toUpper) {
-            if (cp == 0xDF) { out += "SS"; continue; }        // ß
-            if (cp == 0x17F) { out += "S"; continue; }        // ſ
-            if (cp == 0xFB00) { out += "FF"; continue; }      // ﬀ
-            if (cp == 0xFB01) { out += "FI"; continue; }      // ﬁ
-            if (cp == 0xFB02) { out += "FL"; continue; }      // ﬂ
-            if (cp == 0xFB03) { out += "FFI"; continue; }     // ﬃ
-            if (cp == 0xFB04) { out += "FFL"; continue; }     // ﬄ
-            if (cp == 0xFB05 || cp == 0xFB06) { out += "ST"; continue; }
-        } else {
-            if (cp == 0x130) { out += "i\xCC\x87"; continue; } // İ -> i̇
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        size_t len = 1;
+        bool valid = utf8DecodeStrictAt(s, i, cp, len);
+        if (!valid) {
+            // Invalid byte: preserve it exactly. Decoding it as a code
+            // point (0xFF -> U+00FF -> Ÿ) used to corrupt the bytes.
+            out += s[i];
+            i += 1;
+            continue;
         }
+        // One-to-one mappings only (caseMapCodePoint): ß, İ and the
+        // ligatures have no entry there, so they stay unchanged and
+        // the character count never changes.
         uint32_t mapped = caseMapCodePoint(cp, toUpper);
-        out += (mapped == cp) ? ch : utf8Encode(mapped);
+        if (mapped == cp) out.append(s, i, len);
+        else out += utf8Encode(mapped);
+        i += len;
     }
     return out;
+}
+
+// Unicode whitespace: the White_Space property, the same 25 code
+// points regex \s matches (SPEC section 13.4). trim() strips these,
+// not just ASCII space/tab/newline — a no-break space or ideographic
+// space at the edge of pasted text is whitespace too. Zero-width
+// space (U+200B) is NOT White_Space and is kept.
+inline bool isUnicodeWhitespace(uint32_t cp) {
+    return (cp >= 0x09 && cp <= 0x0D) || cp == 0x20 || cp == 0x85 ||
+           cp == 0xA0 || cp == 0x1680 ||
+           (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 ||
+           cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+inline std::string trimUnicodeWhitespace(const std::string& s) {
+    size_t begin = s.size(), end = 0;
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        size_t len = 1;
+        bool valid = utf8DecodeStrictAt(s, i, cp, len);
+        if (!valid || !isUnicodeWhitespace(cp)) {
+            if (begin == s.size()) begin = i;
+            end = i + len;
+        }
+        i += len;
+    }
+    if (begin == s.size()) return std::string();
+    return s.substr(begin, end - begin);
 }
 
 
@@ -1007,9 +1242,9 @@ inline bool valuesEqual(const Value& a0, const Value& b0) {
                     return n;
                 };
                 if (dataCount(a) != dataCount(b)) return false;
-                // Sets compare by member identity keys, so #{nan} ==
-                // #{nan} agrees with set_has/union (nan != nan as a
-                // number, but it is the same set member).
+                // Sets compare by member identity keys. (No member
+                // can contain nan — checkSetMember rejects it — so
+                // key equality and == cannot disagree.)
                 if (isSetMap(a) && isSetMap(b)) {
                     for (const auto& kv : *a.map)
                         if (!b.map->count(kv.first)) return false;
@@ -1103,6 +1338,54 @@ inline std::string typeName(const Value& v) {
         case Value::Kind::Dec: return "decimal";
     }
     return "?";
+}
+
+// Does this value contain nan anywhere inside it? nan != nan, so a
+// value containing nan is not equal to itself — and set membership
+// is defined by equality (§7.4), so such a value can never honestly
+// be a set member: #{nan} used to claim len 1 and set_has true
+// while nan == nan was false. Sets reject it (like group_by and
+// std/bag reject nan keys); testing membership of nan in an
+// existing set simply answers false, like array membership.
+// Iterative and cycle-aware, like == itself.
+inline bool containsNan(const Value& root) {
+    std::vector<Value> work{root};
+    std::unordered_set<const void*> seen;
+    while (!work.empty()) {
+        Value v = work.back();
+        work.pop_back();
+        switch (v.kind) {
+            case Value::Kind::Num:
+                if (std::isnan(v.n)) return true;
+                break;
+            case Value::Kind::Range:
+                if (std::isnan(v.rangeStart) || std::isnan(v.rangeEnd) ||
+                    std::isnan(v.rangeStep)) return true;
+                break;
+            case Value::Kind::Tensor:
+                for (double d : v.tensor->data)
+                    if (std::isnan(d)) return true;
+                break;
+            case Value::Kind::Arr:
+                if (!seen.insert(v.arr.get()).second) break;
+                for (const auto& e : *v.arr) work.push_back(e);
+                break;
+            case Value::Kind::Map:
+                if (!seen.insert(v.map.get()).second) break;
+                for (const auto& kv : *v.map) work.push_back(kv.second);
+                break;
+            default: break;
+        }
+    }
+    return false;
+}
+inline void checkSetMember(const Value& v, int line) {
+    if (containsNan(v))
+        throw RuntimeError(line,
+            "nan cannot be a set member — nan is not equal to itself "
+            "(nan != nan), so membership could never agree with ==. "
+            "How to fix: keep nan in a list, or replace it with a "
+            "marker value (nil, \"nan\") before building the set");
 }
 
 // Identity key for set membership / unique(): type-tagged so values that

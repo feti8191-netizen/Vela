@@ -302,13 +302,16 @@ int runLsp() {
                 int lineNo = std::max(0, e.line - 1);
                 int lineLen = lineNo < (int)lines.size()
                                   ? (int)lines[lineNo].size() : 0;
+                int startChar = e.col > 0
+                    ? std::min(e.col - 1, lineLen) : 0;
                 LspJson range = LspJson::object();
                 LspJson start = LspJson::object();
                 start.set("line", LspJson::num(lineNo));
-                start.set("character", LspJson::num(0));
+                start.set("character", LspJson::num(startChar));
                 LspJson end = LspJson::object();
                 end.set("line", LspJson::num(lineNo));
-                end.set("character", LspJson::num(lineLen));
+                end.set("character",
+                        LspJson::num(std::min(lineLen, startChar + 1)));
                 range.set("start", start);
                 range.set("end", end);
                 std::string message = e.what();
@@ -393,7 +396,7 @@ int runLsp() {
             caps.set("hoverProvider", LspJson::boolean(true));
             LspJson serverInfo = LspJson::object();
             serverInfo.set("name", LspJson::str("vela lsp"));
-            serverInfo.set("version", LspJson::str("1.9.0"));
+            serverInfo.set("version", LspJson::str("1.10.0"));
             LspJson result = LspJson::object();
             result.set("capabilities", caps);
             result.set("serverInfo", serverInfo);

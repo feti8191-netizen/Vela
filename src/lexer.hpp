@@ -34,15 +34,55 @@ struct ContractClause {
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
+// Position of the innermost expression/statement/token currently
+// being evaluated or parsed (1-based byte column; 0 = unknown).
+// Expr::eval / Stmt::exec wrappers and the lexer/parser keep this
+// current, so an error thrown deep in a helper or builtin — which
+// only knows its line, or no line at all — still carries the column
+// of the failing expression for the caret in the error report.
+// An explicit column always wins; the context is only borrowed when
+// the error's line matches the context line.
+inline thread_local int g_errLine = 0;
+inline thread_local int g_errCol = 0;
+struct ErrPosGuard {
+    int line, col;
+    bool active;
+    ErrPosGuard(int l, int c)
+        : line(g_errLine), col(g_errCol), active(c > 0) {
+        if (active) { g_errLine = l; g_errCol = c; }
+    }
+    ~ErrPosGuard() {
+        if (active) { g_errLine = line; g_errCol = col; }
+    }
+};
+inline int errColFor(int line, int col) {
+    return col > 0 ? col : (line > 0 && line == g_errLine ? g_errCol : 0);
+}
+
 struct ParseError : std::runtime_error {
     int line;
-    ParseError(int line, const std::string& msg) : std::runtime_error(msg), line(line) {}
+    int col;
+    ParseError(int line, const std::string& msg, int col = 0)
+        : std::runtime_error(msg), line(line), col(errColFor(line, col)) {}
 };
 
 struct RuntimeError : std::runtime_error {
     int line;
-    RuntimeError(int line, const std::string& msg) : std::runtime_error(msg), line(line) {}
+    int col;
+    RuntimeError(int line, const std::string& msg, int col = 0)
+        : std::runtime_error(msg), line(line), col(errColFor(line, col)) {}
 };
+// '<-' / '+=' on a pre-bound builtin name (log, exp, INF, rgb, ...):
+// the name was not created by the user's :=, so say what it is and
+// what actually works instead of blaming a := they never wrote.
+inline std::string builtinNameError(const std::string& name) {
+    return "cannot change '" + name + "' — it is a built-in name "
+           "(pre-bound and fixed). Inside a function, '" + name +
+           " <- ...' creates a changeable local that shadows it; "
+           "at top level rename yours (e.g. '" + name +
+           "_value'), shadow it fixed in a block with '" + name +
+           " := ...;', or take it as a parameter name";
+}
 // >0 while evaluating a match guard directly (reset inside user
 // function bodies): only a type mismatch raised by the guard's own
 // expression means "arm does not match" (LANG-02).
@@ -87,9 +127,38 @@ struct Token {
     bool big = false; // 123n arbitrary-precision literal
     bool dec = false; // 12.30d exact decimal literal
     bool bytes = false; // bytes"..." raw-byte literal
+    bool raw = false;   // raw"..." literal: no escapes, NO interpolation
     std::string str;
     int line = 1;
+    int col = 0; // 1-based byte column of the token's first character
 };
+
+// The reserved word a token spells, or "" if it is not one. and/or/not
+// lex to operator tokens but keep their word as the lexeme, so this
+// tells 'and' the keyword apart from '&&' the symbol.
+inline std::string reservedWord(const Token& t) {
+    switch (t.type) {
+        case Tok::When: case Tok::Else: case Tok::Loop: case Tok::Repeat:
+        case Tok::From: case Tok::To: case Tok::Through: case Tok::In:
+        case Tok::Bail: case Tok::Skip: case Tok::Assert: case Tok::Is:
+        case Tok::Throw: case Tok::Try: case Tok::Catch: case Tok::Record:
+        case Tok::New: case Tok::Match: case Tok::Import: case Tok::As:
+        case Tok::Enum: case Tok::Defer: case Tok::By: case Tok::Until:
+        case Tok::Unless: case Tok::Trait: case Tok::Impl: case Tok::For:
+        case Tok::Draw: case Tok::True: case Tok::False: case Tok::Nil:
+            return t.lexeme;
+        case Tok::AndAnd: case Tok::OrOr: case Tok::Bang:
+            return (t.lexeme == "and" || t.lexeme == "or" ||
+                    t.lexeme == "not") ? t.lexeme : "";
+        default: return "";
+    }
+}
+inline std::string reservedNameError(const std::string& word) {
+    return "'" + word + "' is a reserved word in Vela and cannot be "
+           "used as a name — rename it, e.g. '" + word + "_value' "
+           "(for a map key write it as text: %{\"" + word + "\": ...} "
+           "and read it with m[\"" + word + "\"])";
+}
 
 // ---------------------------------------------------------------------------
 // Lexer
@@ -134,7 +203,7 @@ public:
             }
         }
         // UTF-8 BOM (some Windows editors): not code, skip it (LANG-05).
-        if (src.compare(0, 3, "\xEF\xBB\xBF") == 0) pos = 3;
+        if (src.compare(0, 3, "\xEF\xBB\xBF") == 0) { pos = 3; lineStart = 3; }
         std::vector<Token> out;
         while (true) {
             skipWhitespaceAndComments();
@@ -142,16 +211,26 @@ public:
 
             int l = line;
             char c = src[pos];
+            size_t tokStart = pos;
+            int tokCol = static_cast<int>(pos - lineStart) + 1;
+            // A lexer error inside this token points at its start.
+            g_errLine = l; g_errCol = tokCol;
+            auto finish = [&](Token t) {
+                t.col = tokCol;
+                for (size_t i = tokStart; i < pos; i++)
+                    if (src[i] == '\n') lineStart = i + 1;
+                out.push_back(std::move(t));
+            };
 
-            if (std::isdigit(static_cast<unsigned char>(c))) { out.push_back(number()); continue; }
-            if (c == 'r' && src.compare(pos, 4, "raw\"") == 0) { out.push_back(rawString()); continue; }
-            if (c == 'b' && src.compare(pos, 6, "bytes\"") == 0) { out.push_back(bytesString()); continue; }
-            if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') { out.push_back(identifier()); continue; }
-            if (c == '"') { out.push_back(string()); continue; }
+            if (std::isdigit(static_cast<unsigned char>(c))) { finish(number()); continue; }
+            if (c == 'r' && src.compare(pos, 4, "raw\"") == 0) { finish(rawString()); continue; }
+            if (c == 'b' && src.compare(pos, 6, "bytes\"") == 0) { finish(bytesString()); continue; }
+            if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') { finish(identifier()); continue; }
+            if (c == '"') { finish(string()); continue; }
 
             pos++;
             auto emit = [&](Tok t, const std::string& lex) {
-                Token tok; tok.type = t; tok.lexeme = lex; tok.line = l; out.push_back(tok);
+                Token tok; tok.type = t; tok.lexeme = lex; tok.line = l; tok.col = tokCol; out.push_back(tok);
             };
 
             switch (c) {
@@ -259,6 +338,8 @@ public:
             }
         }
         Token eof; eof.type = Tok::Eof; eof.line = line;
+        eof.col = static_cast<int>(pos - lineStart) + 1;
+        g_errLine = 0; g_errCol = 0; // parse/runtime set their own
         out.push_back(eof);
         return out;
     }
@@ -267,6 +348,7 @@ private:
     std::string src;
     size_t pos = 0;
     int line = 1;
+    size_t lineStart = 0; // byte offset of the current line's first char
 
     char peek(size_t off = 0) const {
         size_t p = pos + off;
@@ -277,7 +359,7 @@ private:
         while (pos < src.size()) {
             char c = src[pos];
             if (c == ' ' || c == '\t' || c == '\r') { pos++; }
-            else if (c == '\n') { line++; pos++; }
+            else if (c == '\n') { line++; pos++; lineStart = pos; }
             else if (c == '/' && peek(1) == '/') {
                 while (pos < src.size() && src[pos] != '\n') pos++;
             }
@@ -305,7 +387,8 @@ private:
             pos++;
         }
         if (pos >= src.size()) throw ParseError(l, "unterminated raw string literal");
-        Token t; t.type = Tok::String; t.str = src.substr(start, pos - start);
+        Token t; t.type = Tok::String; t.raw = true;
+        t.str = src.substr(start, pos - start);
         t.lexeme = t.str; t.line = l;
         pos++; // closing quote
         return t;
@@ -552,9 +635,8 @@ private:
         else if (text == "nil")     type = Tok::Nil;
 
         Token t; t.type = type; t.lexeme = text; t.line = l;
-        if (type == Tok::Bang && text == "not") t.lexeme = "!";
-        if (type == Tok::AndAnd && text == "and") t.lexeme = "&&";
-        if (type == Tok::OrOr && text == "or") t.lexeme = "||";
+        // and/or/not keep their word as lexeme: reservedWord() needs
+        // it to tell the keyword from the && / || / ! symbol.
         return t;
     }
 

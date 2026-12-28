@@ -1,0 +1,231 @@
+// Round 8 scenarios B: semantics honesty fixes (LANGUAGE_REPORT
+// §5.1 items 4-9 + §5.2). Unknown enum variants in match error,
+// decimal negative powers never silently round to 0, whole-number
+// arguments throw on fractions under one rule, set_max_depth's cap
+// is documented and raised, call_depth counts user frames from 0,
+// nan cannot be a set member, map_delete removes keys in place,
+// `<-` inside a function creates a mutable local shadow of a
+// builtin, and non-variadic natives reject extra arguments.
+// Must agree under the bytecode VM and --no-vm.
+import "../std/check.vel" as C;
+import "../std/map.vel" as Map;
+import "../std/task.vel" as Task;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> {
+    try { f(); } catch e { -> true; }
+    -> false;
+};
+
+// --- Unknown enum variant in match is an error, never a fallback ---
+enum Colour { Red, Green }
+enum Shape { Dot, Circle(r)}
+check("unit variant still matches",
+      match Colour.Red { Colour.Red => "red", _ => "other" } == "red");
+check("payload variant still matches",
+      match Shape.Circle(2) { Shape.Circle(r) => r, _ => 0 } == 2);
+check("quoted variant name is a plain string pattern",
+      match "Colour.Purple" { "Colour.Purple" => "quoted", _ => "other" } == "quoted");
+check("unknown unit variant throws instead of falling back",
+      throws(() ==> match Colour.Red { Colour.Purple => "p", _ => "fallback" }));
+check("unknown variant throws even when subject is not an enum",
+      throws(() ==> match 1 { Colour.Purple => "p", _ => "fallback" }));
+check("unknown enum in pattern throws",
+      throws(() ==> match 1 { Nope.A => "a", _ => "fallback" }));
+check("unknown variant nested in a list pattern throws",
+      throws(() ==> match [Colour.Red] { [Colour.Purple] => "p", _ => "fallback" }));
+check("unknown variant in an or-pattern throws",
+      throws(() ==> match Colour.Red { Colour.Red | Colour.Purple => "p", _ => "fallback" }));
+check("wrong payload count still just does not match",
+      match Shape.Circle(2) { Shape.Circle(a, b) => "two", _ => "fallback" } == "fallback");
+
+// --- Decimal negative powers: exact, never a silent 0 --------------
+check("2d ** -2 is exactly 0.25", 2d ** -2 == 0.25d);
+check("2d ** -20 writes every exact place",
+      str(2d ** -20) == "0.00000095367431640625");
+check("2d ** -50 is exact and nonzero",
+      2d ** -50 == decimal("0.00000000000000088817841970012523233890533447265625"));
+check("2d ** -100 is nonzero", 2d ** -100 > 0d);
+check("pow() shares the exact reciprocal", pow(2d, -20) == 2d ** -20);
+check("plain base with decimal exponent is exact too", 2 ** -2d == 0.25d);
+check("0.5d ** -2 is 4", 0.5d ** -2 == 4d);
+check("negative base keeps its sign", (-2d) ** -3 == decimal("-0.125"));
+check("non-terminating reciprocal keeps its places",
+      str(3d ** -1) == "0.333333333333");
+check("tiny non-terminating reciprocal is not zero",
+      3d ** -50 > 0d and contains(str(3d ** -50), "139"));
+check("0d to a negative power throws", throws(() ==> 0d ** -1));
+
+// --- One fractional rule: whole-number arguments throw -------------
+check("is_prime refuses a fraction", throws(() ==> is_prime(2.5)));
+check("is_prime still works whole and exact",
+      is_prime(7) and is_prime(7n) and not is_prime(8));
+check("gcd refuses fractions", throws(() ==> gcd(4.5, 1.5)));
+check("lcm refuses fractions", throws(() ==> lcm(4.5, 1.5)));
+check("gcd exact kinds stay exact", gcd(12n, 18n) == 6n);
+check("chunks refuses a fractional size", throws(() ==> chunks([1, 2, 3], 1.5)));
+check("windows refuses a fractional size", throws(() ==> windows([1, 2, 3], 1.5)));
+check("substr refuses a fractional length",
+      throws(() ==> substr("hello", 0, 2.5)));
+check("substr refuses a fractional start",
+      throws(() ==> substr("hello", 0.5, 2)));
+check("pad_left refuses a fractional width",
+      throws(() ==> pad_left("x", 5.9, "ab")));
+check("pad_right refuses a fractional width",
+      throws(() ==> pad_right("x", 5.9, "ab")));
+check("pad still pads whole widths, first fill character only",
+      pad_left("x", 5, "ab") == "aaaax" and pad_right("x", 3) == "x  ");
+check("pad refuses an empty fill", throws(() ==> pad_left("x", 5, "")));
+check("set_max_depth refuses a fraction",
+      throws(() ==> set_max_depth(12.9)));
+check("tensor axis refuses a fraction",
+      throws(() ==> sum(tensor([[1, 2], [3, 4]]), 0.5)));
+check("tensor axis still works whole",
+      to_list(sum(tensor([[1, 2], [3, 4]]), 0)) == [4, 6]);
+check("set_seed refuses a fraction", throws(() ==> set_seed(42.9)));
+
+// --- call_depth counts user frames; cap is 8..4000 ------------------
+check("call_depth is 0 at top level", call_depth() == 0);
+depth_one() ==> call_depth();
+check("call_depth is 1 inside one user function", depth_one() == 1);
+depth_two() ==> depth_one() + 0;  // + 0 defeats the tail call
+check("call_depth counts nested user functions", depth_two() == 2);
+check("callback frame counts, the native does not",
+      map([1], (x) ==> call_depth()) == [1]);
+check("set_max_depth clamps low to 8", set_max_depth(5) == 8);
+check("set_max_depth clamps high to the documented cap",
+      set_max_depth(5000) == 4000);
+check("set_max_depth rejects nan", throws(() ==> set_max_depth(sqrt(-1))));
+check("set_max_depth accepts exact kinds", set_max_depth(2000n) == 2000);
+deep(n) ==> {
+    when n == 0 { -> 0; }
+    -> deep(n - 1) + 1;
+};
+check("recursion past the old 2000 cap works when raised",
+      set_max_depth(4000) == 4000 and deep(3900) == 3900);
+via_map(n) ==> {
+    when n == 0 { -> 0; }
+    -> map([n], (x) ==> via_map(x - 1))[0] + 1;
+};
+check("callback recursion near the cap is a clean answer or error",
+      via_map(1200) == 1200);
+flow deep_flow(n) {
+    give deep(n);
+}
+check("deep recursion inside a flow works",
+      [...deep_flow(3900)] == [3900]);
+task_deep := Task.spawn(() ==> deep(3900));
+Task.run();
+check("deep recursion inside a task works", Task.result(task_deep) == 3900);
+check("exceeding the limit is a catchable error",
+      set_max_depth(50) == 50 and throws(() ==> deep(500)));
+set_max_depth(2000);
+
+// --- nan cannot be a set member -------------------------------------
+nan_v := sqrt(-1);
+check("nan is not equal to itself", nan_v != nan_v);
+check("set literal rejects nan", throws(() ==> #{nan_v}));
+check("set() rejects nan", throws(() ==> set(1, nan_v)));
+check("set_add rejects nan", throws(() ==> set_add(#{1}, nan_v)));
+check("set comprehension rejects nan",
+      throws(() ==> #{x repeat x in [1, nan_v]}));
+check("a list containing nan cannot be a member",
+      throws(() ==> #{[nan_v]}));
+check("a map containing nan cannot be a member",
+      throws(() ==> #{ %{x: nan_v}}));
+check("membership tests answer false for nan",
+      not set_has(#{1}, nan_v) and not (nan_v in #{1}) and
+      not contains(#{1}, nan_v));
+check("unique keeps every nan", len(unique([nan_v, nan_v])) == 2);
+check("ordinary sets are unchanged",
+      len(#{1, 1, 2}) == 2 and set_has(#{1, 2}, 2));
+
+// --- map_delete removes a key in place -------------------------------
+user := %{name: "Ada", age: 36, nick: nil};
+alias := user;
+check("map_delete reports a removed key", map_delete(user, "age"));
+check("the key is really gone, through aliases too",
+      not has(user, "age") and not has(alias, "age") and len(user) == 2);
+check("deleting an absent key reports false",
+      not map_delete(user, "age"));
+check("a stored nil key deletes like any other",
+      has(user, "nick") and map_delete(user, "nick") and not has(user, "nick"));
+check("map_delete refuses a set",
+      throws(() ==> map_delete(#{1}, "x")));
+record Point { x: num, y: num }
+check("map_delete refuses a record",
+      throws(() ==> map_delete(Point(1, 2), "x")));
+check("map_delete refuses wrong shapes",
+      throws(() ==> map_delete(user, 1)) and
+      throws(() ==> map_delete(user)) and
+      throws(() ==> map_delete(user, "name", "extra")));
+check("Map.remove is the same in-place delete",
+      Map.remove(user, "name") and len(user) == 0);
+check("Map.omit still copies",
+      Map.omit(%{a: 1, b: 2}, ["b"]) == %{a: 1});
+
+// --- Mutable local shadow of a builtin via <- ------------------------
+shadow_log() ==> {
+    log <- [];
+    push(log, 1);
+    log <- [2];
+    -> log;
+};
+check("log <- [] inside a function creates a mutable local",
+      shadow_log() == [2]);
+check("the builtin is untouched outside", type(log) == "fn" and log(1) == 0);
+shadow_many() ==> {
+    len <- 5;
+    min <- "small";
+    keys <- [len, min];
+    -> keys;
+};
+check("several builtin names shadow as locals",
+      shadow_many() == [5, "small"] and len([1, 2]) == 2);
+shadow_capture() ==> {
+    log <- [1];
+    add() ==> { push(log, 2); -> log; };
+    -> add();
+};
+check("a closure captures the shadow local", shadow_capture() == [1, 2]);
+shadow_text() ==> {
+    line <- "a";
+    line <- line + "b";
+    line += "c";
+    -> line;
+};
+check("append and += work on the shadow local", shadow_text() == "abc");
+counter_global <- 0;
+bump_global() ==> {
+    counter_global <- counter_global + 1;
+    -> counter_global;
+};
+check("a user global still assigns the global, not a local",
+      bump_global() == 1 and bump_global() == 2 and counter_global == 2);
+check("immutable local shadow still cannot be changed",
+      throws(() ==> { f() ==> { log := []; log <- []; -> log; }; f(); }));
+
+// --- Extra arguments to non-variadic natives throw -------------------
+check("now rejects an argument", throws(() ==> now(1)));
+check("args rejects an argument", throws(() ==> args(1)));
+check("call_depth rejects an argument", throws(() ==> call_depth(1)));
+check("json_stringify rejects a second value",
+      throws(() ==> json_stringify(1, 2)));
+check("pad_left rejects a fourth argument",
+      throws(() ==> pad_left("x", 3, "0", "extra")));
+check("channel rejects a second argument",
+      throws(() ==> channel(1, 2)));
+check("tensor reduction rejects a fourth argument",
+      throws(() ==> sum(tensor([[1, 2]]), 0, true, "extra")));
+check("linspace rejects a fifth argument",
+      throws(() ==> linspace(0, 1, 3, "cpu", "extra")));
+check("readline rejects a second argument before reading",
+      throws(() ==> readline("a", "b")));
+check("variadic natives still take any count",
+      len(set(1, 2, 3)) == 3 and concat([1], [2]) == [1, 2]);
+
+print("scenarios_round8_b:", passed, "checks passed");

@@ -507,7 +507,7 @@ if "$VELA" fmt --check semi.vel >/dev/null 2>&1; then
 fi
 "$VELA" fmt semi.vel >/dev/null
 grep -qx 'x := 1; print(x);' semi.vel || fail "finisher fmt semicolon spacing wrong: $(cat semi.vel)"
-[ "$("$VELA" -e 'print(upper("ß")); print(1 in 1 through 5, 9 in 1 to 5);')" = "SS
+[ "$("$VELA" -e 'print(upper("ß")); print(1 in 1 through 5, 9 in 1 to 5);')" = "ß
 true false" ] || fail "finisher upper(ß) / in-range wrong"
 printf ':help\nf(x) ==> {\n-> x + 1;\n};\nprint(f(41));\n' | "$VELA" >repl.out 2>&1
 grep -q '42' repl.out || fail "finisher REPL :help/multiline failed"

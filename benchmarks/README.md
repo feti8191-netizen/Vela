@@ -28,6 +28,8 @@ Each benchmark runs 3 times; the best (least noisy) time is reported.
 | `bench_matmul.vel` | Native tensor matmul 256×256 @ 256×256, 20 times |
 | `bench_train.vel` | Train MLP [2, 32, 2] on 512 blob rows, 100 full-batch Adam epochs (autograd) |
 | `bench_tail.vel` | 100,000 tail calls in constant stack — trampoline cost per hop |
+| `bench_flow.vel` | 200,000 lazy flow pulls (`give`/`repeat`) — hand-off cost per value |
+| `bench_exotic.vel` | 100,000 `is` + slice tree-walk subtrees in a 60-local VM function |
 
 ## Measured
 
@@ -115,3 +117,26 @@ String append is the big mover since the VM table above
 measured ~10.7x faster in the core round after discarded
 assign-op results stopped copying the string). Loop and maps
 also improved; matmul/train are within noise of before.
+
+Flow/VM-exotic round measured 2026-12-28, same VM class (best of 3,
+`-O2` snapshot build; ratios on this machine are the signal).
+Before: flow hand-off parked on a condition variable per value, and
+a VM tree-walk subtree (`is`, slice, match, named args) materialized
+every local of its function. After: spin-then-park hand-off, and
+only referenced locals materialize.
+
+```
+bench_flow.vel        0.433 s   flow sum 20000100000   (park-only hand-off: ~3.7 s)
+bench_exotic.vel      0.208 s   exotic 200000          (is+slice, 60 locals)
+bench_tail.vel        0.074 s   tail count 100000
+bench_fib.vel         0.129 s   fib(25) = 75025
+bench_loop.vel        0.400 s   sum 2000001000000
+```
+
+Micro-benchmarks from the same round: 20,000 flow pulls 398 ms ->
+27 ms (~1.4 us/value); 100,000 `i is num` in a 60-local function
+1074 ms -> 48 ms (the same as with no extra locals); 100,000
+slices in a 60-local function 1295 ms -> 142 ms. A `try` in an
+outer frame no longer disables tail calls in deeper frames
+(200,000-deep tail recursion under an outer `try` now completes;
+it previously hit the 2,000-frame limit).

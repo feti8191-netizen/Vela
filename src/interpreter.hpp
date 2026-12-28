@@ -546,6 +546,7 @@ static void flowRunner(Interpreter* I, std::shared_ptr<FlowState> st) {
     g_activeInterp = I;
     g_currentFlow = st.get();
     g_flowNest = st->nestDepth;
+    flowSpinWait(st->turn, 1);
     {
         std::unique_lock<std::mutex> lk(st->m);
         st->cv.wait(lk, [&] { return st->resume; });
@@ -588,6 +589,7 @@ static void flowRunner(Interpreter* I, std::shared_ptr<FlowState> st) {
         st->resume = false;
         st->yielded = false;
     }
+    st->turn.store(0, std::memory_order_release);
     st->cv.notify_all();
     g_currentFlow = nullptr;
 }
@@ -622,7 +624,7 @@ void Interpreter::flowDrive(const std::shared_ptr<FlowState>& st, int line,
     st->ctxValid = false;
     if (startThread) {
         try {
-            st->th = std::thread(flowRunner, this, st);
+            st->th.start([this, st]() { flowRunner(this, st); });
         } catch (...) {
             st->ctx = captureFlowContext();
             st->ctxValid = true;
@@ -633,13 +635,16 @@ void Interpreter::flowDrive(const std::shared_ptr<FlowState>& st, int line,
                 st->resume = false;
             }
             liveFlows--;
+            st->turn.store(0, std::memory_order_release);
             throw RuntimeError(line, "could not start flow '" + st->displayName() + "' (thread creation failed)");
         }
     }
+    st->turn.store(1, std::memory_order_release);
     st->cv.notify_all();
     std::exception_ptr error;
     std::vector<std::pair<std::string, int>> frames;
     bool finished = false;
+    flowSpinWait(st->turn, 0);
     {
         std::unique_lock<std::mutex> lk(st->m);
         st->cv.wait(lk, [&] { return st->state != FlowState::State::Running; });
@@ -1087,6 +1092,7 @@ Value Interpreter::callOnce(const Value& callee, std::vector<Value>& args, int l
         NoMustReset() : saved(Interpreter::noMustDepth) { Interpreter::noMustDepth = 0; }
         ~NoMustReset() { Interpreter::noMustDepth = saved; }
     } noMustReset;
+    TryBaseGuard tryBaseGuard;
     funcDepth++;
     try {
         funcFiles.push_back(&fn->sourceFile);

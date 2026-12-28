@@ -1,9 +1,9 @@
 // ---------------------------------------------------------------------------
 // Expression evaluation
 // ---------------------------------------------------------------------------
-Value LiteralExpr::eval(const EnvPtr&, Interpreter&) { return value; }
+Value LiteralExpr::evalImpl(const EnvPtr&, Interpreter&) { return value; }
 
-Value VarExpr::eval(const EnvPtr& env, Interpreter&) {
+Value VarExpr::evalImpl(const EnvPtr& env, Interpreter&) {
     if (cacheEnv.get() == env.get() && cacheGen == envDefineGen && cacheOwner &&
         cacheIdx < cacheOwner->vars.entries.size() &&
         cacheOwner->vars.entries[cacheIdx].first == name)
@@ -96,7 +96,7 @@ bool evalPlus(Interpreter& I, const Value& a, const Value& b, int line, Value& o
     return true;
 }
 
-Value AssignExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value AssignExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     if (targetKind < 0)
         targetKind = dynamic_cast<VarExpr*>(target.get()) ? 0
                    : dynamic_cast<IndexExpr*>(target.get()) ? 1 : 2;
@@ -111,7 +111,9 @@ Value AssignExpr::eval(const EnvPtr& env, Interpreter& I) {
             Env* owner = env->owner(ve->name);
             if (!owner) throw RuntimeError(line, "undefined variable '" + ve->name + "' — create it first with := (fixed) or <- (changeable)");
             if (owner->consts.count(ve->name)) {
-                throw RuntimeError(line, "cannot assign to immutable variable '" + ve->name + "'");
+                throw RuntimeError(line, owner == I.builtins.get()
+                    ? builtinNameError(ve->name)
+                    : "cannot assign to immutable variable '" + ve->name + "'");
             }
             // Cache owner by identity: find its EnvPtr in the chain.
             for (EnvPtr e = env; e; e = e->parent)
@@ -131,6 +133,7 @@ Value AssignExpr::eval(const EnvPtr& env, Interpreter& I) {
         if (op == "+=" && slot.kind == Value::Kind::Str &&
             rhs.kind == Value::Kind::Str) {
             slot.s += rhs.s;
+            slot.noteStrAppended(); // grown text, old index cache is stale
             return slot;
         }
         if (bopCode == OP_ADD) {
@@ -153,7 +156,7 @@ Value AssignExpr::eval(const EnvPtr& env, Interpreter& I) {
     throw RuntimeError(line, "invalid assignment target");
 }
 
-Value BinaryExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value BinaryExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     if (opCode == OP_AND) {
         Value l = left->eval(env, I);
         if (!truthy(l)) return Value::Bool(false);
@@ -204,11 +207,11 @@ Value applyUnary(const std::string& op, const Value& v, int line) {
     throw RuntimeError(line, "unknown unary operator '" + op + "'");
 }
 
-Value UnaryExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value UnaryExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     return applyUnary(op, operand->eval(env, I), line);
 }
 
-Value MustExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value MustExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     // must is a return in expression clothing, so it needs a function
     // to return from. Checked before the operand runs: a misplaced
     // must must not fire the fallible call's side effects first.
@@ -483,7 +486,7 @@ void CallExpr::prepare(const EnvPtr& env, Interpreter& I, Value& calleeOut, std:
     calleeOut = callee; argsOut = vals;
 }
 
-Value CallExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value CallExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     bool tail = I.tailArmed;
     I.tailArmed = false; // arguments/callee are not in tail position
     Value callee; std::vector<Value> vals;
@@ -599,7 +602,7 @@ Value indexGetModule(Interpreter& I, Value obj, const Value& idx, int line) {
     return indexGet(obj, idx, line);
 }
 
-Value IndexExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value IndexExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     Value obj = object->eval(env, I);
     Value idx = index->eval(env, I);
     return indexGetModule(I, obj, idx, line);
@@ -753,11 +756,11 @@ Value fieldGet(Interpreter& I, Value obj, const std::string& field,
     throw TypeMismatchError(line, "cannot access field on type " + typeName(obj));
 }
 
-Value FieldExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value FieldExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     return fieldGet(I, object->eval(env, I), field, optional, line);
 }
 
-Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value SliceExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     Value obj = object->eval(env, I);
     long long stepVal = 1;
     if (step) {
@@ -803,8 +806,8 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
         return Value::Arr(out);
     }
     if (obj.kind == Value::Kind::Str) {
-        auto uchars = utf8Chars(obj.s);
-        long long n = static_cast<long long>(uchars.size());
+        auto offsets = utf8Offsets(obj);
+        long long n = static_cast<long long>(offsets.size()) - 1;
         long long s, e;
         if (stepVal > 0) {
             s = resolve(start, 0, n);
@@ -817,12 +820,23 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
             if (s >= n) s = n - 1;
         }
         std::string out;
-        if (stepVal > 0) {
+        if (stepVal == 1 && s < e) {
+            // Contiguous characters are one byte range in the source.
+            size_t begin = offsets[static_cast<size_t>(s)];
+            size_t finish = offsets[static_cast<size_t>(e)];
+            out = obj.s.substr(begin, finish - begin);
+        } else if (stepVal > 0) {
             for (long long i = s; i < e; i += stepVal)
-                if (i >= 0 && i < n) out += uchars[static_cast<size_t>(i)];
+                if (i >= 0 && i < n)
+                    out.append(obj.s, offsets[static_cast<size_t>(i)],
+                               offsets[static_cast<size_t>(i) + 1] -
+                                   offsets[static_cast<size_t>(i)]);
         } else {
             for (long long i = s; i > e; i += stepVal)
-                if (i >= 0 && i < n) out += uchars[static_cast<size_t>(i)];
+                if (i >= 0 && i < n)
+                    out.append(obj.s, offsets[static_cast<size_t>(i)],
+                               offsets[static_cast<size_t>(i) + 1] -
+                                   offsets[static_cast<size_t>(i)]);
         }
         return Value::Str(out);
     }
@@ -880,7 +894,7 @@ Value SliceExpr::eval(const EnvPtr& env, Interpreter& I) {
     throw RuntimeError(line, "slice expects array, string, bytes, or tensor");
 }
 
-Value IsExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value IsExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     Value v = operand->eval(env, I);
 
     // Readable emptiness checks: x is empty / x is not empty
@@ -1348,7 +1362,7 @@ std::string formatWithSpec(const Value& v, const std::string& specText, int line
     return leftText + base + rightText;
 }
 
-Value StringInterpExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value StringInterpExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     std::string out;
     for (const auto& p : parts) {
         if (p.isLiteral) out += p.text;
@@ -1358,7 +1372,7 @@ Value StringInterpExpr::eval(const EnvPtr& env, Interpreter& I) {
     return Value::Str(out);
 }
 
-Value DestructureGetExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value DestructureGetExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false;
     Value obj = object->eval(env, I);
     if (isMap) {
@@ -1406,7 +1420,7 @@ Value DestructureGetExpr::eval(const EnvPtr& env, Interpreter& I) {
         " by position — example: [a, b := 0] := [1];");
 }
 
-Value PeekExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value PeekExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false;
     Value* peekVal = env->lookup("peek");
     bool builtin = peekVal && peekVal->kind == Value::Kind::Native &&
@@ -1465,7 +1479,7 @@ Value PeekExpr::eval(const EnvPtr& env, Interpreter& I) {
     return value;
 }
 
-Value RangeExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value RangeExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     Value s = start->eval(env, I);
     Value e = end->eval(env, I);
     if (!isNumeric(s) || !isNumeric(e))
@@ -1482,7 +1496,7 @@ Value RangeExpr::eval(const EnvPtr& env, Interpreter& I) {
     return Value::Range(sd, ed, inclusive, st);
 }
 
-Value PipeExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value PipeExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     bool tail = I.tailArmed; I.tailArmed = false;
     Value leftVal = left->eval(env, I);
     // If right is a call, prepend leftVal to its arguments
@@ -1554,10 +1568,10 @@ static void patternEnumRefs(const Pattern& p, std::vector<std::string>& out) {
         for (const auto& e : p.elems) patternEnumRefs(e, out);
         return;
     }
-    std::string tag;
-    if (p.kind == Pattern::PKind::EnumData) tag = p.enumTag;
-    else if (p.kind == Pattern::PKind::Literal && p.literal.kind == Value::Kind::Str) tag = p.literal.s;
-    else return;
+    // Only unquoted enum patterns name an enum; a quoted "E.A"
+    // string pattern is a string, even if an enum E exists.
+    std::string tag = p.enumTag;
+    if (tag.empty()) return;
     size_t dot = tag.find('.');
     if (dot == std::string::npos) return;
     std::string name = tag.substr(0, dot);
@@ -1831,7 +1845,10 @@ static void validatePattern(const Pattern& p, Interpreter& I, const EnvPtr& env)
                     "bind the same names in every alternative or use _");
         }
     }
-    if (p.kind == Pattern::PKind::EnumData) {
+    if (!p.enumTag.empty()) {
+        // EnumData (Shape.Circle(r)) and unit variants (Color.Red,
+        // a Literal carrying enumTag) alike. A quoted "Color.Red"
+        // string pattern has no enumTag and is just a string.
         size_t dot = p.enumTag.find('.');
         std::string enumName = p.enumTag.substr(0, dot);
         std::string variant = dot == std::string::npos ? "" : p.enumTag.substr(dot + 1);
@@ -1859,7 +1876,7 @@ static void validatePattern(const Pattern& p, Interpreter& I, const EnvPtr& env)
     for (const auto& e : p.mapEntries) validatePattern(e.second, I, env);
 }
 
-Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value MatchExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     bool tail = I.tailArmed; I.tailArmed = false;
     for (const auto& arm : arms) validatePattern(arm.pat, I, env);
     Value subj = subject->eval(env, I);
@@ -1908,7 +1925,7 @@ Value MatchExpr::eval(const EnvPtr& env, Interpreter& I) {
     throw RuntimeError(line, "no matching arm in match — add a final _ => ... arm to cover remaining cases");
 }
 
-Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value ArrayExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false;
     auto v = gcMake<std::vector<Value>>(GcKind::Arr);
     for (const auto& e : elems) {
@@ -1980,7 +1997,7 @@ Value ArrayExpr::eval(const EnvPtr& env, Interpreter& I) {
     return Value::Arr(v);
 }
 
-Value MapExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value MapExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false;
     auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
     // Keys written out explicitly in this literal: writing one twice
@@ -2020,12 +2037,13 @@ Value MapExpr::eval(const EnvPtr& env, Interpreter& I) {
     return Value::Map(m);
 }
 
-Value SetLiteralExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value SetLiteralExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false;
     auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
     (*m)["__set"] = Value::Str(setToken());
     for (const auto& e : elems) {
         Value v = e->eval(env, I);
+        checkSetMember(v, line);
         (*m)[setKey(v)] = snapshotValue(v);
     }
     return Value::Map(m);
@@ -2108,7 +2126,7 @@ static std::vector<Value> iterableSnapshot(const Value& it, int line, Interprete
         " in a comprehension");
 }
 
-Value CompExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value CompExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     I.tailArmed = false;
     auto list = gcMake<std::vector<Value>>(GcKind::Arr);
     auto map = gcMake<std::map<std::string, Value>>(GcKind::Map);
@@ -2117,7 +2135,10 @@ Value CompExpr::eval(const EnvPtr& env, Interpreter& I) {
         if (ci == clauses.size()) {
             Value v = valueExpr->eval(scope, I);
             if (kind == 0) list->push_back(v);
-            else if (kind == 2) (*map)[setKey(v)] = snapshotValue(v);
+            else if (kind == 2) {
+                checkSetMember(v, line);
+                (*map)[setKey(v)] = snapshotValue(v);
+            }
             else {
                 Value k = keyExpr->eval(scope, I);
                 if (k.kind != Value::Kind::Str)
@@ -2140,7 +2161,7 @@ Value CompExpr::eval(const EnvPtr& env, Interpreter& I) {
     return kind == 0 ? Value::Arr(list) : Value::Map(map);
 }
 
-Value LambdaExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value LambdaExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     auto fn = gcMake<Function>(GcKind::Func);
     if (!I.fileStack.empty()) fn->sourceFile = I.fileStack.back();
     fn->name = "<lambda>";
@@ -2158,7 +2179,7 @@ Value LambdaExpr::eval(const EnvPtr& env, Interpreter& I) {
     return Value::Func(fn);
 }
 
-Value TernaryExpr::eval(const EnvPtr& env, Interpreter& I) {
+Value TernaryExpr::evalImpl(const EnvPtr& env, Interpreter& I) {
     bool tail = I.tailArmed; I.tailArmed = false;
     bool c = truthy(cond->eval(env, I));
     I.tailArmed = tail;

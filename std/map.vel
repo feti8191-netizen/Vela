@@ -8,8 +8,8 @@
 //
 // Conventions for this module:
 //   * Map keys are always text in Vela; a non-text key throws.
-//   * put CHANGES the map you pass in (and returns it, so calls can
-//     chain). Every other function here leaves its inputs untouched
+//   * put and remove CHANGE the map you pass in. Every other
+//     function here leaves its inputs untouched
 //     and returns a new map or value. Values inside are shared, not
 //     copied — changing a nested list/map is visible in both.
 //   * Bad input throws with a message naming the function.
@@ -37,6 +37,17 @@ put(m, key, val) ==> {
     when not (key is str) { throw "map.put: key must be text, got " + type(key); }
     m[key] <- val;
     -> m;
+};
+
+// remove(m, key) — delete key from m IN PLACE; true when a key was
+// removed, false when it was not there (removing twice is
+// harmless). Like put, every other name holding the same map sees
+// the change. Use omit(m, [key]) for a changed copy instead.
+// Throws: m is not a map, key is not text.
+remove(m, key) ==> {
+    when not (m is map) { throw "map.remove: m must be a map, got " + type(m); }
+    when not (key is str) { throw "map.remove: key must be text, got " + type(key); }
+    -> map_delete(m, key);
 };
 
 // key_list(m) — new list of m's keys, in sorted order.

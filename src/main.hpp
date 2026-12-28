@@ -115,7 +115,7 @@ static int velaMain(int argc, char** argv) {
                 for (const auto& tok : lex.scan())
                     std::cout << tok.line << "\t" << tok.lexeme << "\n";
             } catch (const ParseError& e) {
-                reportError("parse error", e.line, e.what());
+                reportError("parse error", e.line, e.what(), e.col);
                 return 1;
             }
             return 0;
@@ -188,7 +188,7 @@ static int velaMain(int argc, char** argv) {
                 try {
                     Lexer lex(probe); Parser parser(lex.scan()); parser.parseProgram();
                 } catch (const ParseError& e) {
-                    std::cerr << f << ": "; setSource(probe); reportError("parse error", e.line, e.what());
+                    std::cerr << f << ": "; setSource(probe); reportError("parse error", e.line, e.what(), e.col);
                     bad++; continue;
                 }
                 std::string formatted = formatSource(src);
@@ -2137,7 +2137,7 @@ static int velaMain(int argc, char** argv) {
                     else std::cout << "ok " << checkFile << "\n";
                 } catch (const ParseError& e) {
                     std::cerr << checkFile << ": ";
-                    reportError("parse error", e.line, e.what());
+                    reportError("parse error", e.line, e.what(), e.col);
                     bad++;
                 } catch (const std::exception& e) {
                     std::cerr << checkFile << ": error: " << e.what() << "\n"; bad++;
@@ -2285,7 +2285,7 @@ static int velaMain(int argc, char** argv) {
         } else if (a == "--tokens") {
             dumpTokens = true;
         } else if (a == "--version" || a == "-V") {
-            std::cout << "Vela 1.9.0\n";
+            std::cout << "Vela 1.10.0\n";
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::cout << "Vela — interpreted programming language\n"
@@ -2352,7 +2352,7 @@ static int velaMain(int argc, char** argv) {
                 std::cout << tok.line << "\t" << tok.lexeme << "\n";
             }
         } catch (const ParseError& e) {
-            reportError("parse error", e.line, e.what());
+            reportError("parse error", e.line, e.what(), e.col);
             return 1;
         }
         return 0;

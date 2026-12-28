@@ -1,0 +1,8 @@
+// Benchmark: lazy flow pulls — 200,000 values through give/repeat.
+// Expected output: flow sum 20000100000
+flow count(n) {
+    repeat i from 1 through n { give i; }
+}
+total <- 0;
+repeat v in count(200000) { total <- total + v; }
+print("flow sum", total);

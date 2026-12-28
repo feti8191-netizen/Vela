@@ -23,7 +23,7 @@ make
 ```
 
 The build can take a minute or two and prints little while it works; that
-is normal. `./vela --version` should print `Vela 1.9.0`.
+is normal. `./vela --version` should print `Vela 1.10.0`.
 
 **How to read the examples.** Every `vela` block is a complete program.
 After it, an **Output:** block shows exactly what it prints, so you can
@@ -111,7 +111,7 @@ replace_all(s, from, to) ==> ...   // BAD: from/to are keywords
 replace_all(s, src, dst) ==> ...   // GOOD
 ```
 
-Built-in function names also cannot be reused as your own names: `print := 1;` fails with `cannot use := on 'print' again`, because `print` already exists. The same applies to `map`, `set`, `range`, `type`, and every name in Part I.
+Built-in names (`print`, `log`, `exp`, `INF`, …) are pre-bound and fixed, but not reserved: `log := [];` shadows one fixed in the current scope, and a parameter named `log` is an ordinary changeable parameter. Inside a function `log <- [];` creates a changeable local that shadows it; only at top level does that fail, with an error that says so and lists the options (rename, `:=` shadow, or parameter). Using a reserved word as a name likewise errors with the reason and a suggested rename, e.g. `from_value`.
 
 ### Operators and punctuation
 
@@ -1668,7 +1668,7 @@ Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single p
 ## E2. What ships in `std/` — all 86 modules
 
 Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. There
-are 847 public functions across the 86 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
+are 848 public functions across the 86 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
 list:
 
 | Module | Functions |
@@ -1719,7 +1719,7 @@ list:
 | `std/list.vel` | chunks, drop, filter_list, flat, head, head_or, is_empty, last, last_or, len_list, map_list, rev, sorted_list, sum_list, tail, take, uniq, zip_lists |
 | `std/log.vel` | debug, error, info, level, make, set_level, set_sink, to_file, warn |
 | `std/logic.vel` | all_true, any_true, if_then, none_true |
-| `std/map.vel` | get, has_key, invert, key_list, map_values, merge, omit, pick, put, size_map, value_list |
+| `std/map.vel` | get, has_key, invert, key_list, map_values, merge, omit, pick, put, remove, size_map, value_list |
 | `std/math.vel` | abs_num, clamp, even, in_range, lerp, minmax, odd, round_to, sign |
 | `std/memo.vel` | empty, get, get_or, has_key, set, size |
 | `std/money.vel` | add, amount, compare, currency, format, is_money, is_zero, of, round, sub, times, zero |

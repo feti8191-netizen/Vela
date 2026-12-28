@@ -29,6 +29,16 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         throw RuntimeError(0, std::string(what) + " expects an array or a flow");
     };
 
+    // Whole-number argument rule (§13): an argument that names a
+    // count, size, width, index, axis or seed must be whole — a
+    // fraction throws instead of silently truncating, everywhere.
+    auto wholeAxis = [](const Value& v, const std::string& what) -> long long {
+        long long out = 0;
+        if (!numericWholeClamped(v, out))
+            throw RuntimeError(0, what + " axis must be a whole number — round first with floor(...) or round(...)");
+        return out;
+    };
+
     def("print", [](std::vector<Value>& args) -> Value {
         for (size_t i = 0; i < args.size(); i++) {
             if (i) std::cout << ' ';
@@ -41,18 +51,19 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("len", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1) throw RuntimeError(0, "len expects 1 argument");
         const Value& v = args[0];
-        if (v.kind == Value::Kind::Str) return Value::Num(static_cast<double>(utf8Len(v.s)));
+        if (v.kind == Value::Kind::Str) return Value::Num(static_cast<double>(utf8CharCount(v, false)));
         if (v.kind == Value::Kind::Bytes) return Value::Num(static_cast<double>(v.s.size()));
         if (v.kind == Value::Kind::Arr) return Value::Num(static_cast<double>(v.arr->size()));
         if (v.kind == Value::Kind::Map) {
             Value vv = v;
             if (g_activeInterp) syncModuleMap(vv, *g_activeInterp);
             bool shaped = isShapedMap(vv);
+            bool hasTag = vv.map->count("__tag") > 0;
             size_t n = 0;
             for (const auto& kv : *vv.map) {
                 if (shaped && isInternalKey(kv.first)) continue;
                 // enum payloads store fields twice (number + name)
-                if (vv.map->count("__tag") && !kv.first.empty() &&
+                if (hasTag && !kv.first.empty() &&
                     kv.first[0] >= '0' && kv.first[0] <= '9') continue;
                 n++;
             }
@@ -293,24 +304,33 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Nil();
     });
 
-    def("call_depth", [](std::vector<Value>&) -> Value {
-        return Value::Num(g_activeInterp ? static_cast<double>(g_activeInterp->depth) : 0);
+    def("call_depth", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "call_depth expects no arguments");
+        // User-function frames only: 0 at top level, 1 inside one
+        // user function. (The internal depth counter also charges
+        // natives, which leaked wrapper frames into the answer.)
+        return Value::Num(static_cast<double>(Interpreter::funcDepth));
     });
     def("set_max_depth", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || args[0].kind != Value::Kind::Num)
+        if (args.size() != 1 || !isNumeric(args[0]))
             throw RuntimeError(0, "set_max_depth expects a number");
         if (!g_activeInterp) return Value::Nil();
-        if (!std::isfinite(args[0].n))
-            throw RuntimeError(0, "set_max_depth expects a finite number");
+        long long want = 0;
+        if (!numericWholeClamped(args[0], want))
+            throw RuntimeError(0, "set_max_depth expects a whole number — round first with floor(...) or round(...)");
         // Clamp to a stack-safe maximum: each Vela frame is several
         // C++ frames, so an unbounded limit segfaults instead of
-        // erroring. 2000 is the proven-safe ceiling.
-        long long want = static_cast<long long>(args[0].n);
-        int d = want < 8 ? 8 : (want > 2000 ? 2000 : static_cast<int>(want));
+        // erroring. The ceiling is documented in SPEC §6.5; the
+        // returned value is the limit actually in force.
+        const long long kMaxDepthCap = 4000;
+        int d = want < 8 ? 8
+                : (want > kMaxDepthCap ? static_cast<int>(kMaxDepthCap)
+                                       : static_cast<int>(want));
         g_activeInterp->maxDepth = d;
         return Value::Num(static_cast<double>(d));
     });
-    def("mem_usage", [](std::vector<Value>&) -> Value {
+    def("mem_usage", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "mem_usage expects no arguments");
         std::ifstream in("/proc/self/status");
         std::string key; long kb = 0;
         while (in >> key) {
@@ -319,10 +339,12 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         }
         return Value::Num(static_cast<double>(kb * 1024L));
     });
-    def("cpu_time", [](std::vector<Value>&) -> Value {
+    def("cpu_time", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "cpu_time expects no arguments");
         return Value::Num(static_cast<double>(std::clock()) / double(CLOCKS_PER_SEC));
     });
-    def("stack_trace", [](std::vector<Value>&) -> Value {
+    def("stack_trace", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "stack_trace expects no arguments");
         auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
         if (g_activeInterp) {
             const auto& frames = !g_activeInterp->callStack.empty()
@@ -361,14 +383,19 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         Value v = args[0];
         if (g_activeInterp) syncModuleMap(v, *g_activeInterp);
         bool shaped = isShapedMap(v);
+        // Hoisted: isSetMap/count are map lookups and used to run
+        // once per element.
+        bool isSet = isSetMap(v);
+        bool hasTag = v.map->count("__tag") > 0;
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        out->reserve(v.map->size());
         for (const auto& kv : *v.map) {
             if (shaped && isInternalKey(kv.first)) continue;
-            if (v.map->count("__tag") && !kv.first.empty() &&
+            if (hasTag && !kv.first.empty() &&
                 kv.first[0] >= '0' && kv.first[0] <= '9') continue;
             // A set's keys are its members, never the internal encoding.
-            out->push_back(isSetMap(v) ? snapshotValue(kv.second)
-                                       : Value::Str(kv.first));
+            out->push_back(isSet ? snapshotValue(kv.second)
+                                 : Value::Str(kv.first));
         }
         return Value::Arr(out);
     });
@@ -380,10 +407,12 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (g_activeInterp) syncModuleMap(v, *g_activeInterp);
         bool shaped = isShapedMap(v);
         bool isSet = isSetMap(v);
+        bool hasTag = v.map->count("__tag") > 0;
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        out->reserve(v.map->size());
         for (const auto& kv : *v.map) {
             if (shaped && isInternalKey(kv.first)) continue;
-            if (v.map->count("__tag") && !kv.first.empty() &&
+            if (hasTag && !kv.first.empty() &&
                 kv.first[0] >= '0' && kv.first[0] <= '9') continue;
             out->push_back(isSet ? snapshotValue(kv.second) : kv.second);
         }
@@ -399,6 +428,22 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Bool(v.map->count(args[1].s) > 0);
     });
 
+    // map_delete(m, "key") — remove a key in place; true when a key
+    // was removed, false when it was not there (deleting twice is
+    // harmless). Before this, the only way to drop a key was
+    // rebuilding the whole map (std/map omit), which also broke
+    // aliasing: every other name holding the map kept the old key.
+    def("map_delete", [](std::vector<Value>& args) -> Value {
+        if (args.size() != 2 || args[0].kind != Value::Kind::Map ||
+            args[1].kind != Value::Kind::Str)
+            throw RuntimeError(0, "map_delete expects (map, \"key\") — example: map_delete(user, \"age\")");
+        if (isSetMap(args[0]))
+            throw RuntimeError(0, "map_delete: a set has no keys to delete — use set_remove(s, value)");
+        if (isShapedMap(args[0]))
+            throw RuntimeError(0, "map_delete: records, enums, modules and handles have a fixed shape and cannot lose keys — copy the fields you need into a plain map first");
+        return Value::Bool(args[0].map->erase(args[1].s) > 0);
+    });
+
     def("sum", [this, arrOrFlow](std::vector<Value>& args) -> Value {
         if (!args.empty() && args[0].kind == Value::Kind::Tensor) {
             const TensorData& t = *args[0].tensor;
@@ -407,9 +452,12 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                 for (double d : t.data) total += d;
                 return Value::Num(total);
             }
-            if (args.size() >= 2 && args[1].kind == Value::Kind::Num) {
+            if (args.size() >= 2 && args.size() <= 3 && args[1].kind == Value::Kind::Num) {
                 bool keep = args.size() >= 3 && truthy(args[2]);
-                return tensorReduce(t, static_cast<long long>(args[1].n), keep, false, 0);
+                long long axis = 0;
+                if (!numericWholeClamped(args[1], axis))
+                    throw RuntimeError(0, "sum axis must be a whole number");
+                return tensorReduce(t, axis, keep, false, 0);
             }
             throw RuntimeError(0, "sum(tensor) or sum(tensor, axis) — example: sum(x, 0)");
         }
@@ -511,9 +559,19 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         const std::string& s = args[0].s;
         const std::string& sep = args[1].s;
         if (sep.empty()) {
-            for (const auto& c : utf8Chars(s)) out->push_back(Value::Str(c));
+            // Walk offsets directly: utf8Chars built a throwaway
+            // vector<string> only to copy each char again.
+            out->reserve(utf8Len(s));
+            for (size_t i = 0; i < s.size();) {
+                size_t len = utf8Step(s, i);
+                out->push_back(Value::Str(s.substr(i, len)));
+                i += len;
+            }
             return Value::Arr(out);
         }
+        // Upper bound on pieces; capped so a 1-char separator on a
+        // huge string does not over-reserve wildly.
+        out->reserve(std::min(s.size() / (sep.size() + 1) + 1, size_t(1) << 20));
         size_t start = 0;
         size_t p;
         while ((p = s.find(sep, start)) != std::string::npos) {
@@ -527,7 +585,14 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("join", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Arr || args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "join expects an array and a string");
+        // toString per element is unavoidable, but the result
+        // string need not regrow through every append.
+        size_t total = args[0].arr->empty() ? 0
+            : args[1].s.size() * (args[0].arr->size() - 1);
+        for (const auto& v : *args[0].arr)
+            if (v.kind == Value::Kind::Str) total += v.s.size();
         std::string r;
+        r.reserve(total);
         for (size_t i = 0; i < args[0].arr->size(); i++) {
             if (i) r += args[1].s;
             r += (*args[0].arr)[i].toString(false);
@@ -543,16 +608,17 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (!numericWholeClamped(args[1], start) ||
             !numericWholeClamped(args[2], len))
             throw RuntimeError(0, "substr start and length must be whole numbers — round first with floor(...) or round(...)");
-        auto uchars = utf8Chars(args[0].s);
-        long long n = static_cast<long long>(uchars.size());
+        // Character offsets come from the string's lazy index cache:
+        // the first substr on a large string scans it once, later
+        // calls are O(1) instead of rebuilding every character.
+        long long n = static_cast<long long>(utf8CharCount(args[0], true));
         if (start < 0) start += n;
         if (start < 0) start = 0;
         if (start > n) start = n;
         if (len < 0) len = 0;
         if (start + len > n) len = n - start;
-        std::string out;
-        for (long long i = start; i < start + len; i++) out += uchars[static_cast<size_t>(i)];
-        return Value::Str(out);
+        return Value::Str(utf8SubstrChars(args[0], static_cast<size_t>(start),
+                                          static_cast<size_t>(len)));
     });
 
     def("find", [](std::vector<Value>& args) -> Value {
@@ -647,22 +713,52 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Num(std::atan2(numericToDouble(args[0]), numericToDouble(args[1])));
     });
 
-    def("min", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || !isNumeric(args[0]) || !isNumeric(args[1]))
-            throw RuntimeError(0, "min expects 2 numbers");
-        // Exact comparison, winning value keeps its kind (money stays
-        // decimal); nan propagates by position, as before.
-        if (args[0].kind == Value::Kind::Num && std::isnan(args[0].n)) return args[0];
-        if (args[1].kind == Value::Kind::Num && std::isnan(args[1].n)) return args[1];
-        return numericCmp(args[0], args[1]) <= 0 ? args[0] : args[1];
+    // min/max: two numbers as always, plus the forms people reach
+    // for from other languages — many numbers, or one list of them:
+    // max(a, b), max(a, b, c), max([a, b, c]). Exact comparison,
+    // winning value keeps its kind (money stays decimal); a nan
+    // anywhere in the fold propagates, as the binary form did.
+    auto minMax = [](std::vector<Value>& args, bool wantMax,
+                     const char* name) -> Value {
+        const std::vector<Value>* xs = &args;
+        if (args.size() == 1 && args[0].kind == Value::Kind::Arr)
+            xs = args[0].arr.get();
+        if (xs->empty())
+            throw RuntimeError(0, std::string(name) +
+                (args.size() == 1
+                    ? " of an empty list — there is no " +
+                      std::string(wantMax ? "largest" : "smallest") +
+                      " value; check len(xs) > 0 first (std/stats " +
+                      name + "_of returns nil for an empty list)"
+                    : " expects numbers — write " + std::string(name) +
+                      "(a, b), " + name + "(a, b, c), or " + name +
+                      "([a, b, c])"));
+        for (size_t i = 0; i < xs->size(); i++) {
+            if (!isNumeric((*xs)[i]))
+                throw RuntimeError(0, std::string(name) +
+                    " expects numbers — " +
+                    (xs == &args ? "argument " : "element ") +
+                    std::to_string(i + 1) + " is " +
+                    typeName((*xs)[i]) +
+                    "; write " + name + "(a, b), " + name +
+                    "(a, b, c), or " + name + "([a, b, c])");
+        }
+        Value best = (*xs)[0];
+        for (size_t i = 0; i < xs->size(); i++) {
+            const Value& v = (*xs)[i];
+            if (v.kind == Value::Kind::Num && std::isnan(v.n)) return v;
+            if (i > 0) {
+                int cmp = numericCmp(v, best);
+                if (wantMax ? cmp > 0 : cmp < 0) best = v;
+            }
+        }
+        return best;
+    };
+    def("min", [minMax](std::vector<Value>& args) -> Value {
+        return minMax(args, false, "min");
     });
-
-    def("max", [](std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || !isNumeric(args[0]) || !isNumeric(args[1]))
-            throw RuntimeError(0, "max expects 2 numbers");
-        if (args[0].kind == Value::Kind::Num && std::isnan(args[0].n)) return args[0];
-        if (args[1].kind == Value::Kind::Num && std::isnan(args[1].n)) return args[1];
-        return numericCmp(args[0], args[1]) >= 0 ? args[0] : args[1];
+    def("max", [minMax](std::vector<Value>& args) -> Value {
+        return minMax(args, true, "max");
     });
 
     def("random", [this](std::vector<Value>& args) -> Value {
@@ -784,9 +880,19 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             return Value::Bytes(out);
         }
         if (args.size() == 1 && args[0].kind == Value::Kind::Str) {
-            auto cs = utf8Chars(args[0].s);
+            // Collect character offsets, then append slices back to
+            // front — no per-character string allocation.
+            const std::string& s = args[0].s;
+            std::vector<size_t> starts;
+            starts.reserve(utf8Len(s));
+            for (size_t i = 0; i < s.size(); i += utf8Step(s, i))
+                starts.push_back(i);
             std::string out;
-            for (auto it = cs.rbegin(); it != cs.rend(); ++it) out += *it;
+            out.reserve(s.size());
+            for (size_t k = starts.size(); k-- > 0;) {
+                size_t end = k + 1 < starts.size() ? starts[k + 1] : s.size();
+                out.append(s, starts[k], end - starts[k]);
+            }
             return Value::Str(out);
         }
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
@@ -857,10 +963,10 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
             throw RuntimeError(0, "zip expects two arrays");
         size_t n = std::min(args[0].arr->size(), args[1].arr->size());
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        out->reserve(n);
         for (size_t i = 0; i < n; i++) {
-            auto pair = gcMake<std::vector<Value>>(GcKind::Arr);
-            pair->push_back((*args[0].arr)[i]);
-            pair->push_back((*args[1].arr)[i]);
+            auto pair = gcMake<std::vector<Value>>(GcKind::Arr,
+                std::vector<Value>{(*args[0].arr)[i], (*args[1].arr)[i]});
             out->push_back(Value::Arr(pair));
         }
         return Value::Arr(out);
@@ -882,7 +988,12 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "chars expects a string");
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
-        for (const auto& c : utf8Chars(args[0].s)) out->push_back(Value::Str(c));
+        out->reserve(utf8Len(args[0].s));
+        for (size_t i = 0; i < args[0].s.size();) {
+            size_t len = utf8Step(args[0].s, i);
+            out->push_back(Value::Str(args[0].s.substr(i, len)));
+            i += len;
+        }
         return Value::Arr(out);
     });
 
@@ -907,11 +1018,9 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
     def("trim", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str)
             throw RuntimeError(0, "trim expects a string");
-        const std::string& s = args[0].s;
-        size_t start = 0, end = s.size();
-        while (start < end && std::isspace(static_cast<unsigned char>(s[start]))) start++;
-        while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) end--;
-        return Value::Str(s.substr(start, end - start));
+        // Unicode whitespace (White_Space, like regex \s), not just
+        // ASCII: NBSP, ideographic space and friends strip too.
+        return Value::Str(trimUnicodeWhitespace(args[0].s));
     });
 
     
@@ -943,30 +1052,40 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
         return Value::Num(static_cast<double>(utf8Len(args[0].s.substr(0, p))));
     });
     def("pad_left", [](std::vector<Value>& args) -> Value {
-        if (args.size() < 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Num)
+        if (args.size() < 2 || args.size() > 3 ||
+            args[0].kind != Value::Kind::Str || !isNumeric(args[1]))
             throw RuntimeError(0, "pad_left expects (string, width, [fill])");
-        if (!std::isfinite(args[1].n) || args[1].n > 10000000)
-            throw RuntimeError(0, "pad_left width must be a finite number up to 10000000");
+        long long width = 0;
+        if (!numericWholeClamped(args[1], width) || width > 10000000)
+            throw RuntimeError(0, "pad_left width must be a whole number up to 10000000 — round first with floor(...) or round(...)");
         std::string s = args[0].s;
-        size_t w = static_cast<size_t>(args[1].n > 0 ? args[1].n : 0);
+        size_t w = static_cast<size_t>(width > 0 ? width : 0);
         std::string fill = " ";
-        if (args.size() >= 3 && args[2].kind == Value::Kind::Str && !args[2].s.empty())
+        if (args.size() == 3) {
+            if (args[2].kind != Value::Kind::Str || args[2].s.empty())
+                throw RuntimeError(0, "pad_left fill must be a non-empty string");
             fill = utf8Chars(args[2].s)[0];
+        }
         if (utf8Len(s) >= w) return Value::Str(s);
         std::string pad;
         for (size_t i = utf8Len(s); i < w; i++) pad += fill;
         return Value::Str(pad + s);
     });
     def("pad_right", [](std::vector<Value>& args) -> Value {
-        if (args.size() < 2 || args[0].kind != Value::Kind::Str || args[1].kind != Value::Kind::Num)
+        if (args.size() < 2 || args.size() > 3 ||
+            args[0].kind != Value::Kind::Str || !isNumeric(args[1]))
             throw RuntimeError(0, "pad_right expects (string, width, [fill])");
-        if (!std::isfinite(args[1].n) || args[1].n > 10000000)
-            throw RuntimeError(0, "pad_right width must be a finite number up to 10000000");
+        long long width = 0;
+        if (!numericWholeClamped(args[1], width) || width > 10000000)
+            throw RuntimeError(0, "pad_right width must be a whole number up to 10000000 — round first with floor(...) or round(...)");
         std::string s = args[0].s;
-        size_t w = static_cast<size_t>(args[1].n > 0 ? args[1].n : 0);
+        size_t w = static_cast<size_t>(width > 0 ? width : 0);
         std::string fill = " ";
-        if (args.size() >= 3 && args[2].kind == Value::Kind::Str && !args[2].s.empty())
+        if (args.size() == 3) {
+            if (args[2].kind != Value::Kind::Str || args[2].s.empty())
+                throw RuntimeError(0, "pad_right fill must be a non-empty string");
             fill = utf8Chars(args[2].s)[0];
+        }
         if (utf8Len(s) >= w) return Value::Str(s);
         std::string pad;
         for (size_t i = utf8Len(s); i < w; i++) pad += fill;
@@ -990,6 +1109,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         (*m)["__set"] = Value::Str(setToken());
         for (auto& a : args) {
+            checkSetMember(a, 0);
             (*m)[setKey(a)] = snapshotValue(a);
         }
         return Value::Map(m);
@@ -1005,6 +1125,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 2 || args[0].kind != Value::Kind::Map)
             throw RuntimeError(0, "set_add expects (set, value)");
         checkAnnotationMutation(args[0], args[1], 0, "set_add");
+        checkSetMember(args[1], 0);
         (*args[0].map)[setKey(args[1])] = snapshotValue(args[1]);
         return args[0];
     });
@@ -1324,77 +1445,83 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
 
     // ---- JSON (minimal) ----
     def("json_stringify", [](std::vector<Value>& args) -> Value {
-        if (args.size() < 1) throw RuntimeError(0, "json_stringify expects a value");
-        std::function<std::string(const Value&, int)> ser;
-        ser = [&](const Value& v, int depth) -> std::string {
+        if (args.size() != 1) throw RuntimeError(0, "json_stringify expects exactly 1 value — example: json_stringify(%{a: 1})");
+        // Append into one output string. Returning a fresh string
+        // per node copied every nested result at every level, so a
+        // depth-180 value cost quadratic copying in its own size.
+        std::string out;
+        std::function<void(const Value&, int)> ser;
+        auto serString = [&](const std::string& str) {
+            out += '"';
+            // Invalid UTF-8 bytes would emit invalid JSON;
+            // replace each bad byte with U+FFFD. Single pass:
+            // validate, escape and append together.
+            for (size_t i = 0; i < str.size();) {
+                unsigned char c = static_cast<unsigned char>(str[i]);
+                if (c == '"') { out += "\\\""; i++; continue; }
+                if (c == '\\') { out += "\\\\"; i++; continue; }
+                if (c == '\n') { out += "\\n"; i++; continue; }
+                if (c == '\t') { out += "\\t"; i++; continue; }
+                if (c == '\r') { out += "\\r"; i++; continue; }
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf; i++; continue;
+                }
+                size_t n = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 :
+                           (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+                bool ok = n > 0 && i + n <= str.size();
+                if (ok) for (size_t j = 1; j < n; j++)
+                    if ((static_cast<unsigned char>(str[i + j]) & 0xC0) != 0x80) ok = false;
+                if (ok) { out.append(str, i, n); i += n; }
+                else { out += "\xef\xbf\xbd"; i++; }
+            }
+            out += '"';
+        };
+        ser = [&](const Value& v, int depth) {
             if (depth > 200) throw RuntimeError(0, "json_stringify: value is nested too deeply or contains a cycle");
             switch (v.kind) {
-                case Value::Kind::Nil: return "null";
-                case Value::Kind::Bool: return v.b ? "true" : "false";
-                case Value::Kind::Big: return bigToString(*v.big);
-                case Value::Kind::Dec: return decToString(decOf(v));
+                case Value::Kind::Nil: out += "null"; return;
+                case Value::Kind::Bool: out += v.b ? "true" : "false"; return;
+                case Value::Kind::Big: out += bigToString(*v.big); return;
+                case Value::Kind::Dec: out += decToString(decOf(v)); return;
                 case Value::Kind::Num: {
                     // JSON has no nan/inf; writing null silently changed
                     // the data. Fail loudly instead.
                     if (!std::isfinite(v.n))
                         throw RuntimeError(0, "json_stringify: " + numToString(v.n) +
                                                   " has no JSON form — replace it with a finite number or nil first");
-                    std::ostringstream o; o << std::setprecision(17) << v.n; return o.str();
+                    std::ostringstream o; o << std::setprecision(17) << v.n;
+                    out += o.str();
+                    return;
                 }
-                case Value::Kind::Str: {
-                    std::string r = "\"";
-                    // Invalid UTF-8 bytes would emit invalid JSON;
-                    // replace each bad byte with U+FFFD.
-                    std::string clean;
-                    for (size_t i = 0; i < v.s.size();) {
-                        unsigned char c = static_cast<unsigned char>(v.s[i]);
-                        size_t n = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 :
-                                   (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
-                        bool ok = n > 0 && i + n <= v.s.size();
-                        if (ok) for (size_t j = 1; j < n; j++)
-                            if ((static_cast<unsigned char>(v.s[i + j]) & 0xC0) != 0x80) ok = false;
-                        if (ok) { clean.append(v.s, i, n); i += n; }
-                        else { clean += "\xef\xbf\xbd"; i++; }
-                    }
-                    for (char c : clean) {
-                        if (c == '"') r += "\\\"";
-                        else if (c == '\\') r += "\\\\";
-                        else if (c == '\n') r += "\\n";
-                        else if (c == '\t') r += "\\t";
-                        else if (c == '\r') r += "\\r";
-                        else if (static_cast<unsigned char>(c) < 0x20) {
-                            char buf[8];
-                            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
-                            r += buf;
-                        }
-                        else r += c;
-                    }
-                    return r + "\"";
-                }
+                case Value::Kind::Str: serString(v.s); return;
                 case Value::Kind::Arr: {
-                    std::string r = "[";
+                    out += '[';
                     for (size_t i = 0; i < v.arr->size(); i++) {
-                        if (i) r += ",";
-                        r += ser((*v.arr)[i], depth + 1);
+                        if (i) out += ',';
+                        ser((*v.arr)[i], depth + 1);
                     }
-                    return r + "]";
+                    out += ']';
+                    return;
                 }
                 case Value::Kind::Map: {
                     // Shaped values must not leak their internal markers:
-                    // a set used to encode as {"num\\u001f1":1,...} and an
+                    // a set used to encode as {"num\u001f1":1,...} and an
                     // enum payload as {"0":2,"r":2}. A set is a JSON array
                     // of its members; a record is an object of its fields
                     // (methods skipped); enum values have no JSON form.
                     if (isSetMap(v)) {
-                        std::string r = "[";
+                        out += '[';
                         bool first = true;
                         for (const auto& kv : *v.map) {
                             if (kv.first == "__set") continue;
-                            if (!first) r += ",";
+                            if (!first) out += ',';
                             first = false;
-                            r += ser(kv.second, depth + 1);
+                            ser(kv.second, depth + 1);
                         }
-                        return r + "]";
+                        out += ']';
+                        return;
                     }
                     auto tit = v.map->find("__tag");
                     if (tit != v.map->end() && tit->second.kind == Value::Kind::Str)
@@ -1405,7 +1532,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                         throw RuntimeError(0, "json_stringify: enum '" + eit->second.s +
                                                   "' itself has no JSON form — stringify one of its values instead");
                     bool isRecord = v.map->count("__record") > 0;
-                    std::string r = "{";
+                    out += '{';
                     bool first = true;
                     for (const auto& kv : *v.map) {
                         if (kv.first == "__record" || kv.first == "__record_id" || kv.first == "__record_token") continue;
@@ -1413,14 +1540,18 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                             throw RuntimeError(0, "json_stringify: a module/channel/database handle has no JSON form");
                         if (isRecord && (kv.second.kind == Value::Kind::Func ||
                                          kv.second.kind == Value::Kind::Native)) continue;
-                        if (!first) r += ",";
+                        if (!first) out += ',';
                         first = false;
-                        r += ser(Value::Str(kv.first), depth + 1) + ":" + ser(kv.second, depth + 1);
+                        serString(kv.first);
+                        out += ':';
+                        ser(kv.second, depth + 1);
                     }
-                    return r + "}";
+                    out += '}';
+                    return;
                 }
                 case Value::Kind::Tensor:
-                    return ser(tensorToList(*v.tensor), depth + 1);
+                    ser(tensorToList(*v.tensor), depth + 1);
+                    return;
                 case Value::Kind::Range:
                     throw RuntimeError(0, "json_stringify: a range has no JSON form — convert it with range(...) values in an array first");
                 case Value::Kind::Func:
@@ -1431,9 +1562,10 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 case Value::Kind::Bytes:
                     throw RuntimeError(0, "json_stringify: bytes have no JSON form — encode them first: bytes_base64(data) or bytes_hex(data)");
             }
-            return "null";
+            out += "null";
         };
-        return Value::Str(ser(args[0], 0));
+        ser(args[0], 0);
+        return Value::Str(out);
     });
 
     def("json_parse", [](std::vector<Value>& args) -> Value {
@@ -1626,7 +1758,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         }
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "flatten expects an array or a tensor");
+        size_t total = 0;
+        for (const auto& v : *args[0].arr)
+            total += v.kind == Value::Kind::Arr ? v.arr->size() : 1;
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        out->reserve(total);
         for (const auto& v : *args[0].arr) {
             if (v.kind == Value::Kind::Arr) {
                 for (const auto& x : *v.arr) out->push_back(x);
@@ -1639,15 +1775,20 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "unique expects an array");
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        out->reserve(args[0].arr->size());
         std::unordered_set<std::string> seen;
+        seen.reserve(args[0].arr->size() * 2);
         for (const auto& v : *args[0].arr) {
+            // A value containing nan is not equal to itself, so it
+            // is never a duplicate of anything: unique keeps each.
+            if (containsNan(v)) { out->push_back(v); continue; }
             std::string k = setKey(v);
             if (seen.insert(k).second) out->push_back(v);
         }
         return Value::Arr(out);
     });
 
-    def("concat", [](std::vector<Value>& args) -> Value {
+    def("concat", [wholeAxis](std::vector<Value>& args) -> Value {
         // Tensor form: concat([a, b], axis). Array form (older):
         // concat([1, 2], [3]) joins arrays. The first argument
         // decides: an array whose first item is a tensor.
@@ -1660,9 +1801,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             const TensorData& first = needTensor((*args[0].arr)[0], "concat", 0);
             long long axis = 0;
             if (args.size() == 2) {
-                if (args[1].kind != Value::Kind::Num)
-                    throw RuntimeError(0, "concat axis must be a number");
-                axis = normalizeAxis(static_cast<long long>(args[1].n),
+                axis = normalizeAxis(wholeAxis(args[1], "concat"),
                                      first.shape.size(), "concat", 0);
             }
             std::vector<long long> oshape = first.shape;
@@ -1708,7 +1847,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         for (auto& a : args)
             if (a.kind == Value::Kind::Tensor)
                 throw RuntimeError(0, "concat of tensors takes a list and an axis — example: concat([a, b], 0). How to fix: wrap the tensors in [ ] and pass the axis");
+        size_t total = 0;
+        for (auto& a : args)
+            total += a.kind == Value::Kind::Arr ? a.arr->size() : 1;
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        out->reserve(total);
         for (auto& a : args) {
             if (a.kind == Value::Kind::Arr) {
                 for (const auto& x : *a.arr) out->push_back(x);
@@ -1721,10 +1864,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Arr)
             throw RuntimeError(0, "enumerate expects an array");
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        out->reserve(args[0].arr->size());
         for (size_t i = 0; i < args[0].arr->size(); i++) {
-            auto pair = gcMake<std::vector<Value>>(GcKind::Arr);
-            pair->push_back(Value::Num(static_cast<double>(i)));
-            pair->push_back((*args[0].arr)[i]);
+            auto pair = gcMake<std::vector<Value>>(GcKind::Arr,
+                std::vector<Value>{Value::Num(static_cast<double>(i)),
+                                   (*args[0].arr)[i]});
             out->push_back(Value::Arr(pair));
         }
         return Value::Arr(out);
@@ -1737,11 +1881,14 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (!numericWholeClamped(args[1], sizeLL) || sizeLL < 1)
             throw RuntimeError(0, "chunks size must be a whole number > 0");
         size_t n = static_cast<size_t>(sizeLL);
+        size_t len = args[0].arr->size();
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
-        for (size_t i = 0; i < args[0].arr->size(); i += n) {
-            auto chunk = gcMake<std::vector<Value>>(GcKind::Arr);
-            for (size_t j = i; j < i + n && j < args[0].arr->size(); j++)
-                chunk->push_back((*args[0].arr)[j]);
+        out->reserve((len + n - 1) / n);
+        for (size_t i = 0; i < len; i += n) {
+            size_t take = std::min(n, len - i);
+            auto chunk = gcMake<std::vector<Value>>(GcKind::Arr,
+                std::vector<Value>(args[0].arr->begin() + (long)i,
+                                   args[0].arr->begin() + (long)(i + take)));
             out->push_back(Value::Arr(chunk));
         }
         return Value::Arr(out);
@@ -1779,6 +1926,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     }
 
     def("readline", [](std::vector<Value>& args) -> Value {
+        if (args.size() > 1) throw RuntimeError(0, "readline expects at most 1 argument (the prompt)");
         if (!args.empty()) std::cout << args[0].toString(false) << std::flush;
         std::string line;
         if (!std::getline(std::cin, line)) return Value::Nil();
@@ -1786,6 +1934,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
     // ask — same as readline (clearer word for prompts)
     def("ask", [](std::vector<Value>& args) -> Value {
+        if (args.size() > 1) throw RuntimeError(0, "ask expects at most 1 argument (the prompt)");
         if (!args.empty()) std::cout << args[0].toString(false) << std::flush;
         std::string line;
         if (!std::getline(std::cin, line)) return Value::Nil();
@@ -1970,11 +2119,13 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         vela_art::g.strokeW = std::max(1.0, args[0].n);
         return Value::Nil();
     });
-    def("no_ink", [](std::vector<Value>&) -> Value {
+    def("no_ink", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "no_ink expects no arguments");
         vela_art::g.doFill = false;
         return Value::Nil();
     });
-    def("no_edge", [](std::vector<Value>&) -> Value {
+    def("no_edge", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "no_edge expects no arguments");
         vela_art::g.doStroke = false;
         return Value::Nil();
     });
@@ -2225,11 +2376,13 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (!ok) throw RuntimeError(0, "save_art failed to write: " + path);
         return Value::Str(path);
     });
-    def("art_width", [](std::vector<Value>&) -> Value {
+    def("art_width", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "art_width expects no arguments");
         vela_art::g.ensure();
         return Value::Num(vela_art::g.w);
     });
-    def("art_height", [](std::vector<Value>&) -> Value {
+    def("art_height", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "art_height expects no arguments");
         vela_art::g.ensure();
         return Value::Num(vela_art::g.h);
     });
@@ -2280,17 +2433,20 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
 #endif
         return Value::Nil();
     });
-    def("args", [](std::vector<Value>&) -> Value {
+    def("args", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "args expects no arguments");
         auto arr = gcMake<std::vector<Value>>(GcKind::Arr);
         for (const auto& a : g_programArgs) arr->push_back(Value::Str(a));
         return Value::Arr(arr);
     });
-    def("cwd", [](std::vector<Value>&) -> Value {
+    def("cwd", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "cwd expects no arguments");
         char buf[PATH_MAX];
         if (!getcwd(buf, sizeof(buf))) throw RuntimeError(0, "cwd failed");
         return Value::Str(buf);
     });
-    def("script_dir", [](std::vector<Value>&) -> Value {
+    def("script_dir", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "script_dir expects no arguments");
         // Folder holding the main program (for a built app, the
         // folder holding the executable) — assets live beside the
         // program, not beside wherever the user happened to cd.
@@ -2315,7 +2471,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         std::this_thread::sleep_for(std::chrono::duration<double>(sec));
         return Value::Nil();
     });
-    def("platform", [](std::vector<Value>&) -> Value {
+    def("platform", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "platform expects no arguments");
 #ifdef _WIN32
         return Value::Str("windows");
 #elif __APPLE__
@@ -2356,7 +2513,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
 
     def("now", [](std::vector<Value>& args) -> Value {
-        (void)args;
+        if (!args.empty()) throw RuntimeError(0, "now expects no arguments");
         using namespace std::chrono;
         auto ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
         return Value::Num(static_cast<double>(ms));
@@ -2384,11 +2541,13 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         long long n = 0;
         if (!numericWholeClamped(args[1], n) || n <= 0)
             throw RuntimeError(0, "windows size must be a whole number > 0");
-        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         long long len = static_cast<long long>(args[0].arr->size());
+        auto out = gcMake<std::vector<Value>>(GcKind::Arr);
+        if (len >= n) out->reserve(static_cast<size_t>(len - n + 1));
         for (long long i = 0; i + n <= len; i++) {
-            auto w = gcMake<std::vector<Value>>(GcKind::Arr);
-            for (long long j = 0; j < n; j++) w->push_back((*args[0].arr)[static_cast<size_t>(i + j)]);
+            auto w = gcMake<std::vector<Value>>(GcKind::Arr,
+                std::vector<Value>(args[0].arr->begin() + (long)i,
+                                   args[0].arr->begin() + (long)(i + n)));
             out->push_back(Value::Arr(w));
         }
         return Value::Arr(out);
@@ -2444,20 +2603,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     def("ord", [](std::vector<Value>& args) -> Value {
         if (args.size() != 1 || args[0].kind != Value::Kind::Str || args[0].s.empty())
             throw RuntimeError(0, "ord expects a non-empty string, e.g. ord(\"A\") is 65");
-        const unsigned char* s = (const unsigned char*)args[0].s.data();
-        uint32_t cp; int len;
-        if (s[0] < 0x80) { cp = s[0]; len = 1; }
-        else if ((s[0] & 0xE0) == 0xC0) { cp = s[0] & 0x1F; len = 2; }
-        else if ((s[0] & 0xF0) == 0xE0) { cp = s[0] & 0x0F; len = 3; }
-        else if ((s[0] & 0xF8) == 0xF0) { cp = s[0] & 0x07; len = 4; }
-        else throw RuntimeError(0, "ord: string does not start with valid UTF-8");
-        if ((int)args[0].s.size() < len)
-            throw RuntimeError(0, "ord: string does not start with valid UTF-8");
-        for (int i = 1; i < len; i++) {
-            if ((s[i] & 0xC0) != 0x80)
-                throw RuntimeError(0, "ord: string does not start with valid UTF-8");
-            cp = (cp << 6) | (s[i] & 0x3F);
-        }
+        // An invalid UTF-8 byte is a single character (SPEC section
+        // 2.3), so ord answers its byte value (0-255) instead of
+        // throwing — ord(s[i]) then works for every i in any string.
+        uint32_t cp = 0;
+        size_t len = 1;
+        utf8DecodeStrictAt(args[0].s, 0, cp, len);
         return Value::Num(cp);
     });
     def("base64_decode", [](std::vector<Value>& args) -> Value {
@@ -4048,18 +4199,21 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         guiEval("after " + std::to_string((long long)args[0].n) + " " + cmd);
         return Value::Bool(true);
     });
-    def("gui_update", [this](std::vector<Value>&) -> Value {
+    def("gui_update", [this](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "gui_update expects no arguments");
         if (!guiInterp) throw RuntimeError(0, "no GUI window yet — call gui_open(title) first");
         int n = 0;
         while (n < 1000 && guiApi.doOneEvent(2 /* TCL_DONT_WAIT */)) n++;
         return Value::Num(n);
     });
-    def("gui_mainloop", [this](std::vector<Value>&) -> Value {
+    def("gui_mainloop", [this](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "gui_mainloop expects no arguments");
         if (!guiInterp) throw RuntimeError(0, "no GUI window yet — call gui_open(title) first");
         guiApi.mainLoop();
         return Value::Bool(true);
     });
-    def("gui_close", [guiEval](std::vector<Value>&) -> Value {
+    def("gui_close", [guiEval](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "gui_close expects no arguments");
         guiEval("destroy .");
         return Value::Bool(true);
     });
@@ -4243,7 +4397,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return makeTensor({n}, std::move(data), deviceArg(args, devIdx, "arange"));
     });
     def("linspace", [deviceArg](std::vector<Value>& args) -> Value {
-        if (args.size() < 3 || args[0].kind != Value::Kind::Num ||
+        if (args.size() < 3 || args.size() > 4 || args[0].kind != Value::Kind::Num ||
             args[1].kind != Value::Kind::Num || args[2].kind != Value::Kind::Num ||
             args[2].n < 0 || args[2].n != std::floor(args[2].n))
             throw RuntimeError(0, "linspace expects (start, end, count) — example: linspace(0, 1, 5)");
@@ -4257,11 +4411,11 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return makeTensor({n}, std::move(data), deviceArg(args, 3, "linspace"));
     });
     def("set_seed", [this](std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || args[0].kind != Value::Kind::Num ||
-            !std::isfinite(args[0].n))
-            throw RuntimeError(0, "set_seed expects a number — example: set_seed(42)");
-        rng.seed(static_cast<std::mt19937_64::result_type>(
-            static_cast<long long>(args[0].n)));
+        long long seed = 0;
+        if (args.size() != 1 || !isNumeric(args[0]) ||
+            !numericWholeClamped(args[0], seed))
+            throw RuntimeError(0, "set_seed expects a whole number — example: set_seed(42)");
+        rng.seed(static_cast<std::mt19937_64::result_type>(seed));
         return Value::Nil();
     });
     def("rand_tensor", [this, deviceArg](std::vector<Value>& args) -> Value {
@@ -4330,7 +4484,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         }
         return makeTensor(shape, t.data, t.device);
     });
-    def("transpose", [](std::vector<Value>& args) -> Value {
+    def("transpose", [wholeAxis](std::vector<Value>& args) -> Value {
         if (args.empty() || args.size() > 3)
             throw RuntimeError(0, "transpose expects (tensor) or (tensor, axis_a, axis_b)");
         const TensorData& t = needTensor(args[0], "transpose", 0);
@@ -4340,10 +4494,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         long long a = static_cast<long long>(t.shape.size()) - 2;
         long long b = static_cast<long long>(t.shape.size()) - 1;
         if (args.size() == 3) {
-            if (args[1].kind != Value::Kind::Num || args[2].kind != Value::Kind::Num)
-                throw RuntimeError(0, "transpose axes must be numbers");
-            a = normalizeAxis(static_cast<long long>(args[1].n), t.shape.size(), "transpose", 0);
-            b = normalizeAxis(static_cast<long long>(args[2].n), t.shape.size(), "transpose", 0);
+            a = normalizeAxis(wholeAxis(args[1], "transpose"), t.shape.size(), "transpose", 0);
+            b = normalizeAxis(wholeAxis(args[2], "transpose"), t.shape.size(), "transpose", 0);
         } else if (args.size() == 2) {
             throw RuntimeError(0, "transpose expects (tensor) or (tensor, axis_a, axis_b)");
         }
@@ -4443,9 +4595,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                 throw RuntimeError(0, "mean of an empty tensor — there is nothing to average");
             return Value::Num(total / static_cast<double>(t.data.size()));
         }
-        if (args.size() >= 2 && args[1].kind == Value::Kind::Num) {
+        if (args.size() >= 2 && args.size() <= 3 && args[1].kind == Value::Kind::Num) {
             bool keep = args.size() >= 3 && truthy(args[2]);
-            return tensorReduce(t, static_cast<long long>(args[1].n), keep, true, 0);
+            long long axis = 0;
+            if (!numericWholeClamped(args[1], axis))
+                throw RuntimeError(0, "mean axis must be a whole number");
+            return tensorReduce(t, axis, keep, true, 0);
         }
         throw RuntimeError(0, "mean(tensor) or mean(tensor, axis)");
     });
@@ -4461,11 +4616,13 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     if (wantMax ? t.data[i] > t.data[best] : t.data[i] < t.data[best]) best = i;
                 return Value::Num(wantIndex ? static_cast<double>(best) : t.data[best]);
             }
-            if (args[1].kind != Value::Kind::Num)
-                throw RuntimeError(0, what + " axis must be a number");
+            if (args.size() > 3)
+                throw RuntimeError(0, what + " expects (tensor[, axis[, keep]]) — example: " + what + "(x, 0)");
             bool keep = args.size() >= 3 && truthy(args[2]);
-            long long ax = normalizeAxis(static_cast<long long>(args[1].n),
-                                         t.shape.size(), what, 0);
+            long long rawAxis = 0;
+            if (!numericWholeClamped(args[1], rawAxis))
+                throw RuntimeError(0, what + " axis must be a whole number — round first with floor(...) or round(...)");
+            long long ax = normalizeAxis(rawAxis, t.shape.size(), what, 0);
             std::vector<long long> oshape = t.shape;
             oshape[static_cast<size_t>(ax)] = 1;
             std::vector<double> out(static_cast<size_t>(tensorNumel(oshape)), 0.0);
@@ -4566,15 +4723,13 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (args[0].kind == Value::Kind::Num) return Value::Num(f(args[0].n));
         return tensorUnary(needTensor(args[0], "sigmoid", 0), 2, f);
     });
-    def("softmax", [tensorExtreme](std::vector<Value>& args) -> Value {
+    def("softmax", [tensorExtreme, wholeAxis](std::vector<Value>& args) -> Value {
         if (args.empty() || args.size() > 2)
             throw RuntimeError(0, "softmax expects (tensor, axis) — example: softmax(logits, 1)");
         const TensorData& t = needTensor(args[0], "softmax", 0);
         long long axis = static_cast<long long>(t.shape.size()) - 1;
         if (args.size() == 2) {
-            if (args[1].kind != Value::Kind::Num)
-                throw RuntimeError(0, "softmax axis must be a number");
-            axis = normalizeAxis(static_cast<long long>(args[1].n), t.shape.size(), "softmax", 0);
+            axis = normalizeAxis(wholeAxis(args[1], "softmax"), t.shape.size(), "softmax", 0);
         }
         if (t.shape.empty() || t.shape[static_cast<size_t>(axis)] == 0)
             throw RuntimeError(0, "softmax of an empty tensor — there are no scores to turn into probabilities");
@@ -4661,7 +4816,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         int id = (int)tasks.size();
         tasks.push_back(st);
         Interpreter* self = this;
-        st->th = std::thread([self, st, id]() {
+        st->th.start([self, st, id]() {
             g_activeInterp = self;
             {
                 std::unique_lock<std::mutex> lk(*self->taskMutex);
@@ -4927,7 +5082,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         for (size_t i = 0; i < jobs.size(); i++) out->push_back(results[i]);
         return Value::Arr(out);
     });
-    def("yield_task", [this](std::vector<Value>&) -> Value {
+    def("yield_task", [this](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "yield_task expects no arguments");
         if (g_currentFlow)
             throw RuntimeError(0, "yield_task inside a flow is not supported — give a value to hand control back instead");
         // Find current task by turn token (only the turn holder runs).
@@ -4949,7 +5105,8 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         if (taskAbort) throw RuntimeError(0, "task stopped — the program ended while it was waiting");
         return Value::Nil();
     });
-    def("run_tasks", [this](std::vector<Value>&) -> Value {
+    def("run_tasks", [this](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "run_tasks expects no arguments");
         if (g_currentFlow)
             throw RuntimeError(0, "run_tasks inside a flow is not supported — run tasks outside the flow");
         if (taskTurn >= 0) throw RuntimeError(0, "run_tasks cannot be called from inside a task");
@@ -4999,6 +5156,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         return t->result;
     });
     def("channel", [this](std::vector<Value>& args) -> Value {
+        if (args.size() > 1) throw RuntimeError(0, "channel expects at most 1 argument (the capacity)");
         size_t cap = 0;
         if (!args.empty()) {
             if (args[0].kind != Value::Kind::Num || args[0].n < 0 || args[0].n != std::floor(args[0].n))
@@ -5092,10 +5250,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
     });
 
     // ---- Profiler ----
-    def("gc_collect", [](std::vector<Value>&) -> Value {
+    def("gc_collect", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "gc_collect expects no arguments");
         return Value::Num((double)gcCollect());
     });
-    def("gc_stats", [](std::vector<Value>&) -> Value {
+    def("gc_stats", [](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "gc_stats expects no arguments");
         auto m = gcMake<std::map<std::string, Value>>(GcKind::Map);
         long long live = 0;
         for (auto& e : gcRegistry()) if (!e.weak.expired()) live++;
@@ -5105,10 +5265,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
         (*m)["allocations"] = Value::Num((double)gcAllocTotal);
         return Value::Map(m);
     });
-    def("profile_start", [this](std::vector<Value>&) -> Value {
+    def("profile_start", [this](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "profile_start expects no arguments");
         profiling = true; profile.clear(); return Value::Nil();
     });
-    def("profile_stop", [this](std::vector<Value>&) -> Value {
+    def("profile_stop", [this](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "profile_stop expects no arguments");
         profiling = false;
         auto out = gcMake<std::vector<Value>>(GcKind::Arr);
         std::vector<std::pair<std::string, std::pair<long long, double>>> rows(profile.begin(), profile.end());
@@ -5160,10 +5322,12 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
             }
         return Value::Bool(false);
     });
-    def("loop_stop", [this](std::vector<Value>&) -> Value {
+    def("loop_stop", [this](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "loop_stop expects no arguments");
         loopStopped = true; return Value::Nil();
     });
-    def("run_loop", [this](std::vector<Value>&) -> Value {
+    def("run_loop", [this](std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError(0, "run_loop expects no arguments");
         loopStopped = false;
         while (!loopStopped) {
             timers.erase(std::remove_if(timers.begin(), timers.end(),
@@ -6093,7 +6257,7 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
 #endif
     });
     def("sqlite_exec", [this](std::vector<Value>& args) -> Value {
-        if (args.size() < 2 || args[0].kind != Value::Kind::Map || !args[0].map->count("__sqlite") ||
+        if (args.size() < 2 || args.size() > 3 || args[0].kind != Value::Kind::Map || !args[0].map->count("__sqlite") ||
             args[1].kind != Value::Kind::Str)
             throw RuntimeError(0, "sqlite_exec expects a database from sqlite_open, SQL text, and optional parameter array");
 #if defined(_WIN32)

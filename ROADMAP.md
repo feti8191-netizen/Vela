@@ -8,7 +8,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
 
 ## Status snapshot (2026-12-28)
 
-- Version **1.9.0** (`./vela --version`). "1.x" means the language in the
+- Version **1.10.0** (`./vela --version`). "1.x" means the language in the
   README is implemented and exercised; it does not mean a frozen spec, a
   stable std surface, or a package ecosystem. What a future 2.0 would
   promise is not yet defined.
@@ -17,7 +17,7 @@ the one ordered plan; dated fix detail lives in SPEC.md (§11–§12), not here.
   snapshots/contracts/checks/bytes/net/touches/supervise/archive/frame/
   chart/yaml/toml/parallel, plus a helper module; no 66–69, no 112), including
   `45_full_language_audit.vel` printing `FULL_AUDIT_OK`.
-- **86 standard-library modules** in `std/` — 847 public functions,
+- **86 standard-library modules** in `std/` — 848 public functions,
   each module header documenting its contract (bad input throws a
   named error; mutation is stated per function).
 - SPEC.md is a **working draft**, not a complete formal specification.

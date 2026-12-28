@@ -56,10 +56,10 @@ bool evalContractClause(const ContractClause& clause, const EnvPtr& env,
     try { std::rethrow_exception(orig); }
     catch (const RuntimeError& e) {
         throw RuntimeError(e.line, std::string(e.what()) +
-                           " (also, a defer failed: " + extra + ")");
+                           " (also, a defer failed: " + extra + ")", e.col);
     } catch (const ErrorSignal& e) {
         throw ErrorSignal{Value::Str(e.value.toString(false) +
-                           " (also, a defer failed: " + extra + ")"), e.line};
+                           " (also, a defer failed: " + extra + ")"), e.line, e.col};
     }
 }
 
@@ -174,7 +174,7 @@ void Interpreter::checkRecordAlways(const std::shared_ptr<RecordType>& rt,
     }
 }
 
-Value BlockStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value BlockStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     // line == -1 means flat block (destructuring) — share parent env
     if (line == -1) {
         for (const auto& s : stmts) { if (I.debugOn) I.debugHook(s->line, env); s->exec(env, I); if (I.returning) break; }
@@ -212,7 +212,7 @@ Value BlockStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value ExprStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value ExprStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     return expr->eval(env, I);
 }
 
@@ -277,7 +277,7 @@ if (recordType && !recordType->always.empty()) {
 (*obj.map)[field] = v;
 }
 
-Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value BindStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     // s <- s + text : append in place instead of copying the whole
     // string each time (quadratic in a loop). Strings are values, so
     // other names holding the old text keep their own copy.
@@ -310,6 +310,7 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
                                     Value rhs = be->right->eval(env, I);
                                     if (rhs.kind == Value::Kind::Str) {
                                         owner0->vars[ve0->name].s += rhs.s;
+                                        owner0->vars[ve0->name].noteStrAppended();
                                         return Value::Nil();
                                     }
                                     // fall through to normal error path
@@ -341,6 +342,21 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
             Env* owner = env->owner(ve->name);
             if (owner) {
                 if (owner->consts.count(ve->name)) {
+                    // Mutable local shadow of a builtin: inside a
+                    // function, `log <- []` creates a changeable
+                    // local in the current scope; the builtin itself
+                    // is untouched and visible again outside. At top
+                    // level it still throws — a global shadow would
+                    // silently replace the builtin for every later
+                    // function. A user global of the same name (owner
+                    // is the global/module env, not builtins) keeps
+                    // the usual assignment/immutability rules.
+                    if (owner == I.builtins.get() && I.funcDepth > 0) {
+                        env->define(ve->name, v, false);
+                        return Value::Nil();
+                    }
+                    if (owner == I.builtins.get())
+                        throw RuntimeError(line, builtinNameError(ve->name));
                     throw RuntimeError(line,
                         "cannot change '" + ve->name + "' — it was created with := (immutable). "
                         "Use <- when you first create it if it needs to change. "
@@ -444,13 +460,13 @@ Value BindStmt::exec(const EnvPtr& env, Interpreter& I) {
     throw RuntimeError(line, "invalid binding target");
 }
 
-Value IfStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value IfStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     if (truthy(cond->eval(env, I))) return thenB->exec(env, I);
     if (elseB) return elseB->exec(env, I);
     return Value::Nil();
 }
 
-Value WhileStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value WhileStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     while (!I.returning && truthy(cond->eval(env, I))) {
         try {
             body->exec(env, I);
@@ -463,7 +479,7 @@ Value WhileStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value DrawStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value DrawStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     Value wv = width->eval(env, I);
     Value hv = height->eval(env, I);
     if (wv.kind != Value::Kind::Num || hv.kind != Value::Kind::Num)
@@ -478,7 +494,7 @@ Value DrawStmt::exec(const EnvPtr& env, Interpreter& I) {
 }
 
 
-Value ForRangeStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value ForRangeStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     Value sv = start->eval(env, I);
     Value ev = end->eval(env, I);
     if (!isNumeric(sv) || !isNumeric(ev)) {
@@ -515,7 +531,7 @@ Value ForRangeStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value ForEachStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value ForEachStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     Value it = iterable->eval(env, I);
 
     auto runBody = [&](EnvPtr iter) {
@@ -796,7 +812,7 @@ void checkDeclaration(const EnvPtr& env, const std::string& name,
                        " in an inner scope.");
 }
 
-Value FuncDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value FuncDeclStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     checkDeclaration(env, name, "function", line);
     auto fn = gcMake<Function>(GcKind::Func);
     fn->name = name;
@@ -818,11 +834,14 @@ Value FuncDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value ReturnStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value ReturnStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     // Tail call: `-> f(args);` as the last act of a function reuses the
     // frame (trampoline in Interpreter::call), so tail recursion runs in
-    // constant stack. Skipped inside try, where catch must see errors.
-    if (value && I.funcDepth > 0 && I.tryDepth == 0) {
+    // constant stack. Skipped only inside a try in this same frame,
+    // where catch must see errors; a try in an outer frame stays on
+    // the stack under the trampoline and still catches, so it does
+    // not disable tail calls in deeper frames.
+    if (value && I.funcDepth > 0 && I.tryDepth == I.tryBase()) {
         // Tail position flows through match arms, ternary branches and
         // the right side of ?? — not only a bare call.
         // No tail call directly in a flow body: the trampoline would
@@ -851,15 +870,15 @@ Value ReturnStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value BreakStmt::exec(const EnvPtr&, Interpreter&) {
+Value BreakStmt::execImpl(const EnvPtr&, Interpreter&) {
     throw BreakSignal{};
 }
 
-Value ContinueStmt::exec(const EnvPtr&, Interpreter&) {
+Value ContinueStmt::execImpl(const EnvPtr&, Interpreter&) {
     throw ContinueSignal{};
 }
 
-Value AssertStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value AssertStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     if (!truthy(cond->eval(env, I))) {
         std::string msg = "assertion failed";
         if (message) msg = message->eval(env, I).toString(false);
@@ -868,12 +887,12 @@ Value AssertStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value DeferStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value DeferStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     I.defers.push_back({env, body, kind});
     return Value::Nil();
 }
 
-Value GiveStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value GiveStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     FlowState* st = g_currentFlow;
     if (!st)
         throw RuntimeError(line,
@@ -902,15 +921,22 @@ Value GiveStmt::exec(const EnvPtr& env, Interpreter& I) {
         }
     }
     // Hand the value over and park until the consumer pulls again
-    // (or closes us, which unwinds from exactly here).
+    // (or closes us, which unwinds from exactly here). Spin briefly
+    // first: the consumer is usually already waiting to pull again,
+    // and parking here would pay a futex wake-up per value.
     bool close = false;
     {
-        std::unique_lock<std::mutex> lk(st->m);
+        std::lock_guard<std::mutex> lk(st->m);
         st->yieldedValue = v;
         st->yielded = true;
         st->resume = false;
         st->state = FlowState::State::Suspended;
-        st->cv.notify_all();
+    }
+    st->turn.store(0, std::memory_order_release);
+    st->cv.notify_all();
+    flowSpinWait(st->turn, 1);
+    {
+        std::unique_lock<std::mutex> lk(st->m);
         st->cv.wait(lk, [&] { return st->resume; });
         close = st->closeRequested;
         if (close) st->closing = true;
@@ -919,7 +945,7 @@ Value GiveStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value CheckStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value CheckStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     // Skipped on a normal run: check blocks are tests, not program.
     if (!I.runChecks) return Value::Nil();
     // A check inside a check is just part of the outer check.
@@ -928,11 +954,11 @@ Value CheckStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value ThrowStmt::exec(const EnvPtr& env, Interpreter& I) {
-    throw ErrorSignal{value->eval(env, I), line};
+Value ThrowStmt::execImpl(const EnvPtr& env, Interpreter& I) {
+    throw ErrorSignal{value->eval(env, I), line, col};
 }
 
-Value TryCatchStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value TryCatchStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     try {
         I.tryDepth++;
         Value r;
@@ -954,7 +980,7 @@ Value TryCatchStmt::exec(const EnvPtr& env, Interpreter& I) {
     }
 }
 
-Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value RecordDeclStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     checkDeclaration(env, name, "record", line);
     for (size_t i = 0; i < fields.size(); i++)
         for (size_t j = i + 1; j < fields.size(); j++)
@@ -1022,7 +1048,7 @@ Value RecordDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value EnumDeclStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     checkDeclaration(env, name, "enum", line);
     for (size_t i = 0; i < variants.size(); i++) {
         for (size_t a = 0; a < variants[i].fields.size(); a++)
@@ -1090,7 +1116,7 @@ Value EnumDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value TraitDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value TraitDeclStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     checkDeclaration(env, name, "trait", line);
     for (size_t i = 0; i < methods.size(); i++) {
         for (size_t j = i + 1; j < methods.size(); j++)
@@ -1140,7 +1166,7 @@ Value TraitDeclStmt::exec(const EnvPtr& env, Interpreter& I) {
     return Value::Nil();
 }
 
-Value ImplStmt::exec(const EnvPtr& env, Interpreter& I) {
+Value ImplStmt::execImpl(const EnvPtr& env, Interpreter& I) {
     static const char* builtins[] = {"num", "bigint", "decimal", "str", "bytes", "bool",
         "arr", "array", "map", "set", "range", "fn", "function", "nil", "tensor", "flow", "any"};
     for (const char* b : builtins)
