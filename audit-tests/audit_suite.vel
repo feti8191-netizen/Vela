@@ -197,6 +197,15 @@ check("json unicode escape", json_parse("\"a\\u00e9b\"") == "aéb");
 check("json trailing throws", throws(() ==> json_parse("{\"a\":1} junk")));
 check("json bad literal throws", throws(() ==> json_parse("nul")));
 check("json round trip", json_parse(json_stringify(%{a: [1, true, nil]})) == %{a: [1, true, nil]});
+check("json duplicate keys throw, nested too",
+      throws(() ==> json_parse("{\"a\":1,\"a\":2}")) and
+      throws(() ==> json_parse("{\"x\":{\"a\":1,\"a\":2}}")) and
+      json_parse("{\"a\":1,\"b\":2}") == %{a: 1, b: 2});
+round_arity_msg <- "";
+try { round(1.234, 2); } catch e { round_arity_msg <- str(e); }
+check("round arity error names the problem plainly",
+      contains(round_arity_msg, "round expects 1 argument") and
+      contains(round_arity_msg, "round_to"));
 
 // Number literal out of range is a parse error, not a crash
 // (covered by audit runner: print(1e999);)

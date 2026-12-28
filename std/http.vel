@@ -56,6 +56,9 @@ request(method, url, opts := %{}) ==> {
 // get(url, opts := %{}) / post(url, body, opts := %{})
 get(url, opts := %{}) ==> request("GET", url, opts);
 post(url, body, opts := %{}) ==> {
+    when not (opts is map) {
+        throw "http.post: opts must be a map like %{headers: %{...}, timeout_ms: 5000}, got " + type(opts);
+    }
     // Copy opts: maps are shared, and adding body must never
     // change the caller's map (it would leak into their next call).
     _o <- %{};
@@ -75,6 +78,12 @@ get_json(url, opts := %{}) ==> {
 
 // post_json(url, value, opts := %{}) -> response map
 post_json(url, value, opts := %{}) ==> {
+    when not (opts is map) {
+        throw "http.post_json: opts must be a map like %{headers: %{...}, timeout_ms: 5000}, got " + type(opts);
+    }
+    when has(opts, "headers") and not (opts.headers is map) {
+        throw "http.post_json: headers must be a map of name -> text";
+    }
     // Copy opts and headers for the same reason as post().
     _o <- %{};
     repeat _k in keys(opts) { _o[_k] <- opts[_k]; }
@@ -97,6 +106,45 @@ post_json(url, value, opts := %{}) ==> {
 //   resume:   true continues a partial file already at path
 // Returns %{path, bytes, status}. A bad status (404...) throws.
 download(url, path, opts := %{}) ==> {
+    // Validate everything before any network or disk work: an unknown
+    // option is almost always a typo (sha265:), and silently ignoring
+    // it would skip the fingerprint check the caller asked for.
+    when type(url) != "str" or type(path) != "str" or path == "" {
+        throw "http.download: url and path must be text (path non-empty), got " +
+              type(url) + " and " + type(path);
+    }
+    when not (opts is map) {
+        throw "http.download: opts must be a map like %{sha256: \"...\", resume: true}, got " + type(opts);
+    }
+    repeat _k in keys(opts) {
+        when not contains(["sha256", "progress", "resume"], _k) {
+            throw "http.download: unknown option '" + _k +
+                  "' — use sha256, progress, or resume";
+        }
+    }
+    when has(opts, "sha256") {
+        _sha_ok <- type(opts.sha256) == "str" and len(opts.sha256) == 64;
+        when _sha_ok {
+            repeat _c in lower(opts.sha256) {
+                when not contains("0123456789abcdef", _c) {
+                    _sha_ok <- false;
+                }
+            }
+        }
+        when not _sha_ok {
+            throw "http.download: sha256 must be 64 hex characters, got " +
+                  str(opts.sha256);
+        }
+    }
+    when has(opts, "progress") and opts.progress != nil and
+         type(opts.progress) != "fn" {
+        throw "http.download: progress must be a function fn(got, total), got " +
+              type(opts.progress);
+    }
+    when has(opts, "resume") and type(opts.resume) != "bool" {
+        throw "http.download: resume must be true or false, got " +
+              type(opts.resume);
+    }
     _sha := has(opts, "sha256") ? lower(opts.sha256) : nil;
     _progress := has(opts, "progress") ? opts.progress : nil;
     _done <- 0;

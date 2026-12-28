@@ -126,6 +126,26 @@ struct VmChunk {
         bool isAlias = false;
     };
     std::vector<GCache> gcache;
+    // Monomorphic inline cache for module member access, one entry
+    // per VM_FIELD / VM_METHOD_CALL site (index in instr.c). A hit
+    // requires the identical namespace map object (held by shared_ptr
+    // so its address cannot be recycled under the cache), its
+    // "__module" entry still naming the same module path (user code
+    // can overwrite that key), and the module env slot still holding
+    // this field name. The value is read live from the module env
+    // slot on every hit, so a module variable changed by a module
+    // function — or the member rebound to a different function — is
+    // seen immediately; nothing is snapshotted. Any other shape
+    // (different module at the same site, plain map, record, missing
+    // or private member) misses and takes the shared slow path,
+    // which refills the entry when the access was a module member.
+    struct FieldCache {
+        std::shared_ptr<std::map<std::string, Value>> map;
+        EnvPtr modEnv;
+        std::string modPath;
+        size_t idx = 0;
+    };
+    std::vector<FieldCache> fcaches;
 };
 
 // ---- AST scanning helpers -------------------------------------------------
@@ -398,6 +418,10 @@ struct VmCompiler {
         chunk->names.push_back(n);
         chunk->gcache.push_back(VmChunk::GCache{});
         return (int)chunk->names.size() - 1;
+    }
+    int addFieldCache() {
+        chunk->fcaches.push_back(VmChunk::FieldCache{});
+        return (int)chunk->fcaches.size() - 1;
     }
     int allocSlot() { return slotCount++; }
     int allocTemp() { return slotCount++; }
@@ -725,7 +749,7 @@ bool VmCompiler::compileCall(CallExpr* e, bool tail, int pipeTemp) {
         if (pipeTemp >= 0) emit(VM_LOAD_LOCAL, pipeTemp, 0, 0, e->line);
         for (auto& a : e->args) if (!compileExpr(a.expr.get())) return false;
         emit(tail ? VM_TAIL_METHOD_CALL : VM_METHOD_CALL,
-             addName(fe->field), argc, 0, e->line);
+             addName(fe->field), argc, addFieldCache(), e->line);
         return true;
     }
     if (!compileExpr(e->callee.get())) return false;
@@ -982,7 +1006,8 @@ bool VmCompiler::compileExpr(Expr* e, bool tail, bool noResult) {
     }
     if (auto x = dynamic_cast<FieldExpr*>(e)) {
         if (!compileExpr(x->object.get())) return false;
-        emit(VM_FIELD, addName(x->field), x->optional ? 1 : 0, 0, x->line);
+        emit(VM_FIELD, addName(x->field), x->optional ? 1 : 0,
+             addFieldCache(), x->line);
         return true;
     }
     if (auto x = dynamic_cast<RangeExpr*>(e)) {
@@ -1616,6 +1641,129 @@ static void vmGlobalStore(VmFrame& fr, int nameIdx, const Value& v,
     vmGlobalCheckAssign(fr, nameIdx, line);
     VmGlobalHit hit = vmGlobalLookup(fr, nameIdx);
     hit.owner->vars.entries[hit.idx].second = v;
+}
+// Inline-cache hit for a module member read. See VmChunk::FieldCache
+// for the validation rules; the value comes live from the module
+// env slot, never from a snapshot taken at fill time.
+static bool vmFieldCacheHit(VmChunk& chunk, int cacheIdx, const Value& obj,
+                            const std::string& field, Value& out) {
+    if (obj.kind != Value::Kind::Map || cacheIdx < 0 ||
+        cacheIdx >= (int)chunk.fcaches.size())
+        return false;
+    const VmChunk::FieldCache& fc = chunk.fcaches[cacheIdx];
+    if (!fc.modEnv || fc.map != obj.map) return false;
+    // User code can overwrite the namespace map's "__module" key
+    // (Math["__module"] <- "x"); the slow path then stops treating
+    // the map as that module, and so must the cache.
+    auto mit = obj.map->find("__module");
+    if (mit == obj.map->end() || mit->second.kind != Value::Kind::Str ||
+        mit->second.s != fc.modPath)
+        return false;
+    const auto& entries = fc.modEnv->vars.entries;
+    if (fc.idx >= entries.size() || entries[fc.idx].first != field)
+        return false;
+    out = entries[fc.idx].second;
+    return true;
+}
+// Record a successful slow-path access when it was a public module
+// member. Anything else leaves the entry untouched (a polymorphic
+// site simply keeps missing to the slow path).
+static void vmFieldCacheFill(Interpreter& I, VmChunk& chunk, int cacheIdx,
+                             const Value& obj, const std::string& field) {
+    if (obj.kind != Value::Kind::Map || cacheIdx < 0 ||
+        cacheIdx >= (int)chunk.fcaches.size())
+        return;
+    if (field.empty() || field[0] == '_') return;
+    auto mit = obj.map->find("__module");
+    if (mit == obj.map->end() || mit->second.kind != Value::Kind::Str)
+        return;
+    auto cit = I.moduleCache.find(mit->second.s);
+    if (cit == I.moduleCache.end()) return;
+    auto vit = cit->second->vars.find(field);
+    if (vit == cit->second->vars.end()) return;
+    VmChunk::FieldCache& fc = chunk.fcaches[cacheIdx];
+    fc.map = obj.map;
+    fc.modEnv = cit->second;
+    fc.modPath = mit->second.s;
+    fc.idx = (size_t)(vit - cit->second->vars.entries.begin());
+}
+// Plain-map/record field read without fieldGet's six map lookups
+// (module check twice, __record, __tag, __set, then the field).
+// Exact only when the map is not a module namespace (no "__module"
+// key at all — a spoofed one takes the slow path, which decides
+// whether it names a loaded module) and the field is present and
+// not an internal "__" key: fieldGet returns that value for plain
+// maps, records, enum payloads and sets alike. Missing fields,
+// internal keys and non-maps miss to fieldGet for its errors.
+static bool vmPlainFieldHit(const Value& obj, const std::string& field,
+                            Value& out) {
+    if (obj.kind != Value::Kind::Map) return false;
+    if (field.size() >= 2 && field[0] == '_' && field[1] == '_')
+        return false;
+    auto it = obj.map->find(field);
+    if (it == obj.map->end()) return false;
+    if (obj.map->find("__module") != obj.map->end()) return false;
+    out = it->second;
+    return true;
+}
+// Plain-map index read/write without the slow path's repeated
+// shape probes. indexGetModule + indexGet walk the ordered map
+// seven times per read ("__module" in moduleMember, "__module"
+// again in syncModuleMap, "__set", "__record", "__tag", "__set"
+// again, then the key); indexSet walks it four times
+// ("__record", "__tag", "__set", then operator[]). Every internal
+// shape key ("__module", "__record", "__tag", "__set", and the
+// rest) starts with "__", and in the ordered map all "__*" keys
+// sort into one contiguous block starting at lower_bound("__")
+// (a key like "_a" sorts after the whole block, "_" before it),
+// so one lower_bound proves no internal key is present at all.
+// With none present the slow paths are exact no-ops around the
+// key lookup itself: no module namespace to sync or read a
+// member from, no record/enum/set shape to refuse, and a missing
+// key reads as nil. Any "__*" key at all — a real shape key, a
+// spoofed one, or a user's own "__foo" — misses to the shared
+// slow path, which decides what it means, so errors and shaped
+// semantics are unchanged. Nothing is cached across accesses, so
+// a map that gains or loses an internal key between two reads is
+// re-probed every time. Two tree walks instead of seven (read) or
+// four (write).
+static bool vmMapHasInternalKey(
+        const std::map<std::string, Value>& m) {
+    static const std::string kInternalPrefix = "__";
+    auto it = m.lower_bound(kInternalPrefix);
+    return it != m.end() && it->first.size() >= 2 &&
+           it->first[0] == '_' && it->first[1] == '_';
+}
+static bool vmPlainIndexGet(const Value& obj, const Value& idx,
+                            Value& out) {
+    if (obj.kind != Value::Kind::Map || idx.kind != Value::Kind::Str)
+        return false;
+    if (vmMapHasInternalKey(*obj.map)) return false;
+    auto it = obj.map->find(idx.s);
+    out = it == obj.map->end() ? Value::Nil() : it->second;
+    return true;
+}
+// Write twin of vmPlainIndexGet. A "__*" key itself always takes
+// the slow path (writing one can change the map's shape, and the
+// slow path owns that decision); writing any other key into a
+// map with no internal keys cannot create a shape. The
+// annotation guard check indexSet performs is kept, in the same
+// position (after the shape probes, before the mutation), and
+// lower_bound + emplace_hint reuses the one key walk for both
+// the existing-key and insert cases instead of operator[]'s
+// second walk.
+static bool vmPlainIndexSet(Value& obj, const Value& idx,
+                            const Value& val, int line) {
+    if (obj.kind != Value::Kind::Map || idx.kind != Value::Kind::Str)
+        return false;
+    if (idx.s.size() >= 2 && idx.s[0] == '_' && idx.s[1] == '_')
+        return false;
+    if (vmMapHasInternalKey(*obj.map)) return false;
+    checkAnnotationMutation(obj, val, line, "index assignment");
+    auto it = obj.map->lower_bound(idx.s);
+    if (it != obj.map->end() && it->first == idx.s) it->second = val;
+    else obj.map->emplace_hint(it, idx.s, val);
+    return true;
 }
 static std::string vmBopString(int code) {
     switch (code) {
@@ -2403,25 +2551,33 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                     fr.stack.resize(fr.stack.size() - argc);
                     Value obj = pop();
                     const std::string& field = chunk->names[in.a];
-                    syncModuleMap(obj, I);
                     Value callee;
                     bool hasSelf = false;
-                    if (obj.kind == Value::Kind::Map) {
-                        auto it = obj.map->find(field);
-                        if (it != obj.map->end() &&
-                            it->second.kind == Value::Kind::Func) {
-                            callee = it->second;
-                            if (!callee.func->params.empty() &&
-                                callee.func->params[0].name == "self")
-                                hasSelf = true;
-                        } else if (it != obj.map->end()) {
-                            callee = it->second;
+                    // Cache hit: read the member live from the module
+                    // env, skipping syncModuleMap's full namespace
+                    // rebuild (clear + copy of every public member)
+                    // that the slow path below pays on every call.
+                    bool cached = vmFieldCacheHit(*chunk, in.c, obj, field,
+                                                  callee);
+                    if (!cached) {
+                        syncModuleMap(obj, I);
+                        if (obj.kind == Value::Kind::Map) {
+                            auto it = obj.map->find(field);
+                            if (it != obj.map->end()) {
+                                callee = it->second;
+                            } else {
+                                callee = fieldGet(I, obj, field, false,
+                                                  in.line);
+                            }
                         } else {
                             callee = fieldGet(I, obj, field, false, in.line);
                         }
-                    } else {
-                        callee = fieldGet(I, obj, field, false, in.line);
+                        vmFieldCacheFill(I, *chunk, in.c, obj, field);
                     }
+                    if (callee.kind == Value::Kind::Func &&
+                        !callee.func->params.empty() &&
+                        callee.func->params[0].name == "self")
+                        hasSelf = true;
                     if (hasSelf) args.insert(args.begin(), obj);
                     bool inFlowBody = g_currentFlow &&
                         I.funcDepth == g_currentFlow->giveFuncDepth;
@@ -2500,13 +2656,24 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                 case VM_INDEX: {
                     Value idx = pop();
                     Value obj = pop();
-                    fr.stack.push_back(indexGetModule(I, obj, idx, in.line));
+                    Value v;
+                    if (!vmPlainIndexGet(obj, idx, v))
+                        v = indexGetModule(I, obj, idx, in.line);
+                    fr.stack.push_back(v);
                     break;
                 }
                 case VM_FIELD: {
                     Value obj = pop();
-                    fr.stack.push_back(fieldGet(I, obj, chunk->names[in.a],
-                                                in.b != 0, in.line));
+                    const std::string& field = chunk->names[in.a];
+                    Value v;
+                    if (vmFieldCacheHit(*chunk, in.c, obj, field, v) ||
+                        vmPlainFieldHit(obj, field, v)) {
+                        fr.stack.push_back(v);
+                        break;
+                    }
+                    v = fieldGet(I, obj, field, in.b != 0, in.line);
+                    vmFieldCacheFill(I, *chunk, in.c, obj, field);
+                    fr.stack.push_back(v);
                     break;
                 }
                 case VM_FIELD_SET: {
@@ -2524,12 +2691,18 @@ static Value vmRunChunk(Interpreter& I, const std::shared_ptr<VmChunk>& chunk,
                     std::function<void(Value&, size_t)> setAt =
                         [&](Value& cur, size_t d) {
                             if (d + 1 == idxs.size()) {
-                                indexSet(cur, idxs[d], v, in.line);
+                                if (!vmPlainIndexSet(cur, idxs[d], v,
+                                                     in.line))
+                                    indexSet(cur, idxs[d], v, in.line);
                                 return;
                             }
-                            Value child = indexGet(cur, idxs[d], in.line);
+                            Value child;
+                            if (!vmPlainIndexGet(cur, idxs[d], child))
+                                child = indexGet(cur, idxs[d], in.line);
                             setAt(child, d + 1);
-                            indexSet(cur, idxs[d], child, in.line);
+                            if (!vmPlainIndexSet(cur, idxs[d], child,
+                                                 in.line))
+                                indexSet(cur, idxs[d], child, in.line);
                         };
                     setAt(obj, 0);
                     // Stored value stays on the stack.

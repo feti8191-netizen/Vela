@@ -1,0 +1,49 @@
+// The reference package registry, in Vela: publish an
+// artifact with its SHA-256, record its index line, fetch it
+// back byte-exact, and audit the store. This example drives
+// the storage core directly; the HTTP server that speaks the
+// same protocol to `vela pkg publish/add/audit` is
+// projects/registry-server/main.vel.
+//
+// Run from the repo root: ./vela examples/130_registry_server.vel
+
+import "../projects/registry-server/registry.vel" as Registry;
+import "std/hash.vel" as Hash;
+import "std/fs.vel" as Fs;
+
+tmp := trim(run_argv(["mktemp", "-d"]).stdout);
+store := Registry.open(tmp + "/registry", "demo-token");
+
+// Only the token holder may publish; reads stay open.
+print("authorized:", store.authorized("Bearer demo-token"),
+      store.authorized("Bearer wrong"));
+
+// Publish: bytes first (hash verified on the way in), then
+// the index line that points at them.
+artifact := "pretend zip bytes for demo 1.0.0";
+digest := "sha256:" + Hash.sha256(artifact);
+stored := store.publish_artifact("demo-1.0.0.zip", artifact, digest);
+print("publish artifact:", stored.status, stored.message);
+recorded := store.publish_index(
+    "demo 1.0.0 artifacts/demo-1.0.0.zip - " + digest);
+print("publish index:", recorded.status, recorded.message);
+
+// Republishing the same bytes is fine; different bytes under
+// a published version are refused forever.
+print("republish same:",
+      store.publish_artifact("demo-1.0.0.zip", artifact, digest).status);
+print("republish different:",
+      store.publish_artifact("demo-1.0.0.zip", "tampered", "").status);
+
+// Fetch: the exact bytes and digest come back.
+found := store.fetch_artifact("demo-1.0.0.zip");
+print("fetch:", found.status, found.body == artifact,
+      found.sha256 == digest);
+print("index:", trim(store.index_text()));
+
+// Audit re-hashes everything the index claims.
+report := store.audit();
+print("audit:", report.ok, report.checked, "checked,",
+      len(report.problems), "problems");
+
+Fs.remove_tree(tmp);

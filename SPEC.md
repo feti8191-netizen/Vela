@@ -2,11 +2,11 @@
 
 Vela is an **interpreted**, dynamically typed language with its own syntax.
 This document is the topical reference for the language as implemented by
-`vela.cpp` + `src/*.hpp` section modules (version `Vela 1.8.0`): lexical structure, values, bindings,
+`vela.cpp` + `src/*.hpp` section modules (version `Vela 1.9.0`): lexical structure, values, bindings,
 operators, control flow, functions, collections, records/enums/traits/match,
 modules, errors, drawing, tensors and AI, the command line and REPL,
 the 262 built-in functions (plus the PI/E/TAU/INF constants), the
-84-module standard library (839 public functions), and known
+86-module standard library (847 public functions), and known
 limits.
 
 Where implementation and this SPEC disagree, that is a bug in one of them.
@@ -1505,7 +1505,7 @@ Full signatures are in §13.9.
 ./vela --vm file.vel        bytecode VM on (the default; §12.3)
 ./vela --no-vm file.vel     tree-walk only (VELA_VM=0 does the same)
 ./vela --vm-stats file.vel  print VM compile/fallback counts after running
-./vela --version            (also -V) prints "Vela 1.8.0"
+./vela --version            (also -V) prints "Vela 1.9.0"
 ./vela --help               (also -h)
 ```
 
@@ -1732,7 +1732,7 @@ backtracking engines hang.
 | Signature | Behaviour |
 |-----------|-----------|
 | `json_stringify(v)` | JSON text; extra arguments silently ignored (no pretty-print option) |
-| `json_parse(s)` | Parse JSON; duplicate keys: last wins |
+| `json_parse(s)` | Parse JSON; duplicate object keys throw, naming the key |
 
 A set encodes as a JSON array of its members, a record as an object of its
 fields (methods skipped), plain map keys are kept as-is. Functions,
@@ -1861,7 +1861,7 @@ beside each group; signatures may change with the wrapper.
 | `archive_zip archive_list archive_read archive_extract gzip_bytes gunzip_bytes` | `std/archive.vel` |
 | `parallel_together` | `std/parallel.vel` |
 
-## 14. Standard library (84 modules, 839 public functions)
+## 14. Standard library (86 modules, 847 public functions)
 
 Std modules are plain `.vel` files, **not auto-loaded**; import them by
 path (§9), e.g. `import "std/list.vel" as L;` then `L.head(xs)`, or by
@@ -1901,7 +1901,7 @@ copies), so editing a nested list is visible through both.
 **Internal helpers.** Top-level names starting with `_` are private
 to their module: namespace, selective, and bare imports all skip
 them (2026-12-23; before that, `_`-helpers such as `rand._trunc0`
-leaked). The 839 exported names are exactly the public functions.
+leaked). The 847 exported names are exactly the public functions.
 
 | Module | Exports (public) | Notes |
 |--------|------------------|-------|
@@ -1990,6 +1990,8 @@ leaked). The 839 exported names are exactly the public functions.
 | `std/cron.vel` | `parse is_valid matches next_after next_n describe` | Cron expressions (5 fields or @daily-style nicknames; lists, ranges, steps, JAN/MON names) in UTC epoch seconds; classic dom/dow either-matches rule; `next_after` searches five years then throws on impossible dates |
 | `std/i18n.vel` | `locales language_of direction plural_category format_number format_percent ordinal list_format catalog has_translation translate` | Locales for 24 languages (regional tags fall back to language, unsupported throws): CLDR plural categories, locale number/percent formats (incl. Arabic-Indic digits, Indian grouping), ordinals, list joining, and message catalogs with plural forms, {name} interpolation and en fallback |
 | `std/markdown.vel` | `parse to_html to_text headings links slug escape_html inline_html` | Markdown subset to HTML/plain text/outline/links: ATX+setext headings with deduplicated slug ids, emphasis/strike/code spans, fenced code, links/images/autolinks, nested blockquotes, bullet/ordered/task lists, aligned tables, rules, hard breaks. Raw HTML is escaped, never passed through, and `javascript:`/`data:`/`vbscript:`/`file:` addresses render as text only; reference links/footnotes/HTML blocks read as ordinary text |
+| `std/docs.vel` | `parse_module module_page index_page spec_page generate` | Documentation site generator: parses std module headers and public signatures into static HTML (index + one page per module), renders SPEC Markdown through std/markdown; line-based parsing in the shape std modules are written, private `_` names never documented. Tool shell: `projects/docs-site/main.vel` |
+| `std/coverage.vel` | `executable_lines measure report` | Line coverage: runs a program once under the interpreter debugger with a breakpoint per executable line and reports covered/uncovered lines with hit counts. Main file only (the debugger's limit); stdin-reading programs misreport; executable lines recognised by shape. Tool shell: `projects/coverage/main.vel` |
 
 **The exact-width padding rule** (shared by `text.pad_left`/
 `text.pad_right`, `str.pad`/`str.pad_end`, and `fmt.num_pad`): a fill
@@ -2092,7 +2094,12 @@ character and truncate fractional widths, §13.4.)
   registry answers directly), certificates are verified, and the
   transport is `curl`, as for https archive downloads. **No central
   Vela registry exists** and none is faked: the base address is a
-  server the user runs or trusts, proved in
+  server the user runs or trusts. A reference server written in
+  Vela itself ships in `projects/registry-server/` (storage core
+  plus a `std/web` shell; `GET /audit` re-hashes every indexed
+  artifact), proved against the real client in
+  `audit-tests/scenarios_registry_docs_coverage.vel`, and the
+  client protocol is also proved in
   `audit-tests/scenarios_round6_e.vel` against a local test server
   on `127.0.0.1` (publish/install round-trip in fresh folders,
   wrong-token and conflicting publishes refused, corrupted artifact
@@ -2136,7 +2143,7 @@ binary numbers (underscores may separate digits: `0xFF_FF`,
 `std/money.vel` beside the program, in the working directory, or
 beside the executable. Path imports keep working unchanged.
 
-**Everyday std modules** (84 modules, 839 public functions):
+**Everyday std modules** (86 modules, 847 public functions):
 `money` (exact decimal amount + currency; mixing currencies
 throws, plain fractional amounts are refused), `duration`
 (`parse("1h30m")`, arithmetic, `format`), `validate`

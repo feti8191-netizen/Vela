@@ -566,13 +566,19 @@ Interpreter::Interpreter() : rng(std::random_device{}()) {
                         int gpuCode = -1) {
         std::string nm = name;
         def(name, [fn, nm, gpuCode](std::vector<Value>& args) -> Value {
-            if (args.size() == 1 && args[0].kind == Value::Kind::Tensor) {
+            if (args.size() != 1)
+                throw RuntimeError(0, nm + " expects 1 argument, got " +
+                    std::to_string(args.size()) + " — example: " + nm + "(x)" +
+                    (nm == "round"
+                        ? "; for decimal places use Math.round_to(x, 2) from std/math.vel"
+                        : ""));
+            if (args[0].kind == Value::Kind::Tensor) {
                 if (args[0].tensor->device == "gpu" && gpuCode < 0)
                     throw RuntimeError(0, nm + " on a GPU tensor is not supported yet — "
                                                "move it with to_device(t, \"cpu\") first");
                 return tensorUnary(*args[0].tensor, gpuCode, fn);
             }
-            if (args.size() != 1 || !isNumeric(args[0]))
+            if (!isNumeric(args[0]))
                 throw RuntimeError(0, nm + " expects a number or a tensor");
             // Exact kinds stay exact where the operation is exact:
             // abs(-1.5d) is 1.5d, floor(19.99d) is 19d, abs(-5n) is 5n.
@@ -1559,6 +1565,9 @@ def("starts_with", [](std::vector<Value>& args) -> Value {
                     skip();
                     if (i >= s.size() || s[i] != ':') throw RuntimeError(0, "json: expected :");
                     i++;
+                    if (m->count(k.s))
+                        throw RuntimeError(0, "json: duplicate key '" + k.s +
+                            "' in object — keep one of them");
                     (*m)[k.s] = parse(depth + 1);
                     skip();
                     if (i < s.size() && s[i] == ',') { i++; continue; }

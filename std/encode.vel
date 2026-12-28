@@ -167,7 +167,7 @@ to_json(v) ==> {
 //   s:       string holding one JSON value; surrounding whitespace is
 //            fine, but trailing junk after the value is an error.
 //            Objects become maps, arrays lists, null becomes nil, and a
-//            repeated object key keeps its last value.
+//            repeated object key throws, naming the key.
 //   returns: the decoded value.
 //   throws:  when s is not a string, or the text is not valid JSON
 //            (including bad escapes and lone surrogates), with a message

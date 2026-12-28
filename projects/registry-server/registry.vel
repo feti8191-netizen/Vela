@@ -1,0 +1,341 @@
+// registry — the storage core of the reference Vela package
+// registry server (main.vel in this folder is the HTTP shell).
+//
+// This is the server half of the hosted-registry protocol in
+// SPEC.md ("Hosted registry client"): the same bytes a local
+// registry folder holds — index.txt lines plus
+// artifacts/<name>-<version>.zip files — served over HTTP so
+// `vela pkg publish/search/add/audit` can talk to it. There is
+// no central Vela registry; this is a server you run yourself.
+//
+// Import:  import "registry.vel" as Registry;
+//     store := Registry.open("registry-data", token);
+//     store.publish_artifact("demo-1.0.0.zip", bytes, sha);
+//     store.publish_index("demo 1.0.0 artifacts/demo-1.0.0.zip - sha256:…");
+//     store.fetch_artifact("demo-1.0.0.zip");
+//     store.audit();
+//
+// Every operation answers a map with a `status` (the HTTP status
+// the shell should send) instead of throwing for client mistakes:
+// 201 stored, 200 already there (identical republish is
+// idempotent), 400 malformed, 401 bad token, 404 missing, and
+// 409 for the one unforgivable thing — republishing a published
+// name+version with different bytes. Hashes are SHA-256 hex;
+// the index records them as "sha256:<hex>" exactly like
+// `vela pkg publish` writes them.
+//
+// An empty token means publishing is open to anyone who can
+// reach the server. That is for loopback development only.
+
+import "../../std/hash.vel" as _Hash;
+import "../../std/fs.vel" as _Fs;
+
+// _is_name(text) — a package name / version: one safe path piece.
+_is_name(text) ==> {
+    when type(text) != "str" or text == "" or len(text) > 100 {
+        -> false;
+    }
+    when starts_with(text, ".") or contains(text, "..") {
+        -> false;
+    }
+    repeat ch in text {
+        _ok := (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+            (ch >= "0" and ch <= "9") or ch == "-" or ch == "_" or
+            ch == "." or ch == "+";
+        when not _ok { -> false; }
+    }
+    -> true;
+};
+
+// _is_artifact_file(text) — exactly "<name>-<version>.zip".
+_is_artifact_file(text) ==> {
+    when type(text) != "str" or not ends_with(text, ".zip") {
+        -> false;
+    }
+    when contains(text, "/") or contains(text, "\\") {
+        -> false;
+    }
+    _stem := text[0:len(text) - 4];
+    _dash := index_of(_stem, "-");
+    when _dash <= 0 or _dash >= len(_stem) - 1 { -> false; }
+    -> _is_name(_stem);
+};
+
+// _digest(body) — "sha256:<hex>" of text or bytes, byte-exact.
+_digest(body) ==> "sha256:" + _Hash.sha256(body);
+
+// _normalise_digest(given) — accept "sha256:<hex>" or bare hex;
+// answer the canonical form, or nil when it is not a digest.
+_normalise_digest(given) ==> {
+    when type(given) != "str" { -> nil; }
+    _hex <- lower(trim(given));
+    when starts_with(_hex, "sha256:") { _hex <- _hex[7:]; }
+    when len(_hex) != 64 { -> nil; }
+    repeat ch in _hex {
+        when not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")) {
+            -> nil;
+        }
+    }
+    -> "sha256:" + _hex;
+};
+
+// _parse_line(line) — one index.txt line as a map, or nil.
+// Format: name version artifacts/<file>.zip deps sha256:<hex>
+// where deps is "-" or comma-joined name@constraint pieces.
+_parse_line(line) ==> {
+    _fields <- [];
+    repeat piece in split(trim(line), " ") {
+        when piece != "" { push(_fields, piece); }
+    }
+    when len(_fields) != 5 { -> nil; }
+    _digest_field := _normalise_digest(_fields[4]);
+    when not _is_name(_fields[0]) or not _is_name(_fields[1]) or
+         _digest_field == nil {
+        -> nil;
+    }
+    when not starts_with(_fields[2], "artifacts/") { -> nil; }
+    _file := _fields[2][10:];
+    when not _is_artifact_file(_file) { -> nil; }
+    when _file != _fields[0] + "-" + _fields[1] + ".zip" { -> nil; }
+    -> %{
+        name: _fields[0],
+        version: _fields[1],
+        source: _fields[2],
+        file: _file,
+        deps: _fields[3],
+        sha256: _digest_field,
+        line: join(_fields, " ")
+    };
+};
+
+// open(dir, token := "") — a registry store rooted at dir
+// (created, with artifacts/, when missing). The returned map's
+// functions are the whole protocol; main.vel only translates
+// HTTP to and from them.
+open(dir, token := "") ==> {
+    when type(dir) != "str" or dir == "" {
+        throw "registry.open: dir must be a folder path, got " + str(dir);
+    }
+    when type(token) != "str" {
+        throw "registry.open: token must be text (\"\" for open local publishing)";
+    }
+    _root <- dir;
+    until len(_root) <= 1 or not ends_with(_root, "/") {
+        _root <- _root[0:len(_root) - 1];
+    }
+    _Fs.make_dir(_root + "/artifacts", true);
+    _index_path := _root + "/index.txt";
+
+    _read_index := () ==> {
+        when not file_exists(_index_path) { -> ""; }
+        -> read_file(_index_path);
+    };
+
+    _entries := () ==> {
+        _out <- [];
+        repeat line in split(_read_index(), "\n") {
+            when trim(line) != "" {
+                _entry := _parse_line(line);
+                when _entry != nil { push(_out, _entry); }
+            }
+        }
+        -> _out;
+    };
+
+    // Write through a temp file + rename so a crash mid-write
+    // never leaves a torn artifact or index behind.
+    _write_atomic := (path, body) ==> {
+        _tmp := path + ".tmp-" + _Hash.token(16);
+        write_file(_tmp, body);
+        _Fs.rename(_tmp, path);
+        -> true;
+    };
+
+    -> %{
+        dir: _root,
+
+        // authorized(header) — the Authorization header value a
+        // publish request sent. Empty token: open (loopback dev).
+        authorized: (header) ==> {
+            when token == "" { -> true; }
+            when type(header) != "str" { -> false; }
+            -> _Hash.matches(header, "Bearer " + token);
+        },
+
+        // publish_artifact(file, body, given_digest := "")
+        // Store one artifact zip. A given digest (the client's
+        // X-Vela-Sha256 header) must match the bytes or nothing
+        // is stored. Different bytes under a published file
+        // name are refused with 409, forever.
+        publish_artifact: (file, body, given_digest := "") ==> {
+            when not _is_artifact_file(file) {
+                -> %{status: 400, message: "bad artifact name: " + str(file)};
+            }
+            when type(body) != "str" and type(body) != "bytes" {
+                -> %{status: 400, message: "artifact body must be bytes"};
+            }
+            _actual := _digest(body);
+            when given_digest != "" and given_digest != nil {
+                _given := _normalise_digest(given_digest);
+                when _given == nil {
+                    -> %{status: 400,
+                         message: "X-Vela-Sha256 is not a sha256 digest"};
+                }
+                when _given != _actual {
+                    -> %{status: 400,
+                         message: "hash header mismatch: header says " +
+                             _given + " but the bytes hash to " + _actual,
+                         sha256: _actual};
+                }
+            }
+            _path := _root + "/artifacts/" + file;
+            when file_exists(_path) {
+                _existing := _digest(read_file(_path));
+                when _existing != _actual {
+                    -> %{status: 409,
+                         message: file + " already published with " +
+                             "different bytes (" + _existing + ")",
+                         sha256: _existing};
+                }
+                -> %{status: 200, message: "already there",
+                     sha256: _actual};
+            }
+            _write_atomic(_path, body);
+            -> %{status: 201, message: "stored", sha256: _actual};
+        },
+
+        // publish_index(line) — record one index line. The
+        // artifact must already be stored and hash to the
+        // digest the line claims, so the index can never point
+        // at bytes that were not verified.
+        publish_index: (line) ==> {
+            when type(line) != "str" {
+                -> %{status: 400, message: "index line must be text"};
+            }
+            _entry := _parse_line(line);
+            when _entry == nil {
+                -> %{status: 400,
+                     message: "bad index line (want: name version " +
+                         "artifacts/<name>-<version>.zip deps sha256:<hex>)"};
+            }
+            _path := _root + "/artifacts/" + _entry.file;
+            when not file_exists(_path) {
+                -> %{status: 400,
+                     message: "artifact missing: upload " + _entry.file +
+                         " before publishing its index line"};
+            }
+            _actual := _digest(read_file(_path));
+            when _actual != _entry.sha256 {
+                -> %{status: 400,
+                     message: "hash mismatch: index claims " +
+                         _entry.sha256 + " but " + _entry.file +
+                         " hashes to " + _actual};
+            }
+            repeat old in _entries() {
+                when old.name == _entry.name and
+                     old.version == _entry.version {
+                    when old.line == _entry.line {
+                        -> %{status: 200, message: "already recorded",
+                             sha256: _actual};
+                    }
+                    -> %{status: 409,
+                         message: _entry.name + " " + _entry.version +
+                             " already published with different bytes",
+                         sha256: old.sha256};
+                }
+            }
+            _text <- _read_index();
+            when _text != "" and not ends_with(_text, "\n") {
+                _text <- _text + "\n";
+            }
+            _write_atomic(_index_path, _text + _entry.line + "\n");
+            -> %{status: 201, message: "recorded", sha256: _actual};
+        },
+
+        // index_text() — the exact bytes of index.txt ("" when
+        // nothing is published yet).
+        index_text: () ==> _read_index(),
+
+        // entries() — every parsed index entry, in index order.
+        entries: () ==> _entries(),
+
+        // packages(name) — index entries for one package.
+        packages: (name) ==> {
+            _out <- [];
+            repeat entry in _entries() {
+                when entry.name == name { push(_out, entry); }
+            }
+            -> _out;
+        },
+
+        // fetch_artifact(file) — the stored bytes plus their
+        // digest, or status 404. Bytes come back byte-exact.
+        fetch_artifact: (file) ==> {
+            when not _is_artifact_file(file) {
+                -> %{status: 400, message: "bad artifact name: " + str(file)};
+            }
+            _path := _root + "/artifacts/" + file;
+            when not file_exists(_path) {
+                -> %{status: 404, message: "no artifact: " + file};
+            }
+            _body := read_file(_path);
+            -> %{status: 200, body: _body, sha256: _digest(_body)};
+        },
+
+        // audit() — re-hash every indexed artifact and check
+        // the index itself: malformed lines, duplicates,
+        // missing files and hash mismatches are problems;
+        // stored-but-unindexed artifacts (an interrupted
+        // publish) are warnings, not corruption.
+        audit: () ==> {
+            _problems <- [];
+            _warnings <- [];
+            _seen <- %{};
+            _indexed_files <- %{};
+            _checked <- 0;
+            repeat line in split(_read_index(), "\n") {
+                when trim(line) != "" {
+                    _entry := _parse_line(line);
+                    when _entry == nil {
+                        push(_problems, "malformed index line: " + trim(line));
+                    } else {
+                        _key := _entry.name + "@" + _entry.version;
+                        when has(_seen, _key) {
+                            push(_problems, "duplicate index entry: " + _key);
+                        }
+                        _seen[_key] <- true;
+                        _indexed_files[_entry.file] <- true;
+                        _path := _root + "/artifacts/" + _entry.file;
+                        when not file_exists(_path) {
+                            push(_problems,
+                                "missing artifact: " + _entry.file);
+                        } else {
+                            _checked <- _checked + 1;
+                            _actual := _digest(read_file(_path));
+                            when _actual != _entry.sha256 {
+                                push(_problems, "hash mismatch: " +
+                                    _entry.file + " index says " +
+                                    _entry.sha256 + " bytes hash to " +
+                                    _actual);
+                            }
+                        }
+                    }
+                }
+            }
+            repeat name in list_dir(_root + "/artifacts") {
+                when _is_artifact_file(name) and
+                     not has(_indexed_files, name) {
+                    push(_warnings,
+                        "stored but not indexed: " + name);
+                }
+            }
+            -> %{
+                ok: len(_problems) == 0,
+                checked: _checked,
+                entries: len(_entries()),
+                problems: sorted(_problems),
+                warnings: sorted(_warnings)
+            };
+        }
+    };
+};

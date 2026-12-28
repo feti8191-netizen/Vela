@@ -1,0 +1,23 @@
+// `vela docs`, as a Vela program: generate the documentation
+// site from the std module headers and SPEC.md.
+//
+//     ./vela projects/docs-site/main.vel [std-dir] [out-dir] [spec]
+//
+// Defaults: std, site, SPEC.md (run from the repository root).
+// Writes site/index.html, site/modules/<name>.html and
+// site/spec.html — plain static files, no server needed.
+// The generator itself is std/docs.vel; this is only the
+// command-line shell around it.
+
+import "../../std/docs.vel" as Docs;
+
+argv := args();
+std_dir <- len(argv) >= 1 ? argv[0] : "std";
+out_dir <- len(argv) >= 2 ? argv[1] : "site";
+spec_path <- len(argv) >= 3 ? argv[2] : "SPEC.md";
+when spec_path == "-" { spec_path <- nil; }
+
+summary := Docs.generate(std_dir, out_dir, spec_path);
+print("docs: " + str(summary.modules) + " modules, " +
+      str(summary.functions) + " public functions, " +
+      str(summary.pages) + " pages -> " + summary.index);

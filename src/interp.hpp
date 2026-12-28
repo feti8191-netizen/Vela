@@ -8,6 +8,12 @@ struct Interpreter {
     // (or overwrite) the caller's globals, and vice versa.
     EnvPtr builtins;
     EnvPtr global;
+    // Live-interpreter count for the GC's final collect (ast.hpp):
+    // the member initializer runs for every construction, the
+    // destructor decrements. Copy-assigning a fresh Interpreter
+    // over a live one (REPL .clear) constructs then destroys the
+    // temporary, so the count stays exact there too.
+    int gcLiveToken = ++gcLiveInterpreters;
     inline static thread_local int depth = 0;
     int maxDepth = 2000;
     inline static thread_local int tryDepth = 0;   // >0 inside try: tail calls must not skip catch
@@ -131,7 +137,84 @@ struct Interpreter {
         // may still be unwinding through interpreter state.
         for (auto& t : tasks) if (t->th.joinable()) t->th.join();
     }
-    ~Interpreter() { shutdownFlows(); shutdownTasks(); closeNetStates(); }
+    ~Interpreter() {
+        shutdownFlows(); shutdownTasks(); closeNetStates();
+        // Release every root this interpreter holds, then collect.
+        // Without this the global/module env <-> function cycles
+        // (and the builtins env under them) outlived the process
+        // and LeakSanitizer reported them as exit leaks; see
+        // gcShutdownCollect in ast.hpp. Members would release
+        // these anyway, but only after this body runs — too late
+        // for a collect that must see them already dropped.
+        guiCallbacks.clear();
+        timers.clear();
+        pendingChecks.clear();
+        defers.clear();
+        tasks.clear();
+        channels.clear();
+        flows.clear();
+        traitImpls.clear();
+        plusImpls.clear();
+        bool last = --gcLiveInterpreters <= 0;
+        if (last) gcLiveInterpreters = 0;
+        if (last) {
+            // Every RecordType ever declared is reachable here,
+            // wherever it was declared. Its declEnv edge back to
+            // the declaring env is the one cycle edge the GC
+            // registry may not contain (an uncaptured env is never
+            // registered), so break it directly.
+            for (auto& kv : recordByToken) {
+                kv.second->declEnv.reset();
+                kv.second->methods.clear();
+                kv.second->defaults.clear();
+                kv.second->always.clear();
+            }
+        }
+        recordByToken.clear();
+        // An env nobody captured is not in the GC registry, so the
+        // shutdown collect cannot break a cycle that lives only in
+        // it — a top-level record with no function anywhere:
+        // global env -> recordDecls -> RecordType -> declEnv ->
+        // global env, with the builtins env as its parent. Clear
+        // the contents of the envs this interpreter owns before
+        // dropping them. Only when last, or sole owner: a
+        // copy-assigned temporary (REPL .clear) shares these envs
+        // with the live interpreter and must not clear them.
+        auto clearOwnedEnv = [&](EnvPtr& e) {
+            if (!e || (!last && e.use_count() > 1)) return;
+            e->vars.entries.clear();
+            e->vars.index.clear();
+            e->aliases.clear();
+            e->recordDecls.clear();
+            e->traitDecls.clear();
+            e->enumDecls.clear();
+            e->parent.reset();
+        };
+        for (auto& kv : moduleCache) clearOwnedEnv(kv.second);
+        moduleCache.clear();
+        clearOwnedEnv(global);
+        clearOwnedEnv(builtins);
+        global.reset();
+        builtins.reset();
+        if (last) {
+            // Last interpreter: also drop this thread's value
+            // stashes, which would otherwise root one last graph
+            // past the final collect.
+            returnValue = Value::Nil();
+            tailCallee = Value::Nil();
+            tailArgs.clear();
+            tailReturnTypes.clear();
+            tailPromises.clear();
+            callStack.clear();
+            errorStack.clear();
+            gcShutdownCollect();
+        } else {
+            // Another interpreter is still alive and shares the
+            // process-wide registry: only ordinary trial deletion
+            // may run, and it keeps that interpreter's graph.
+            gcCollect();
+        }
+    }
     struct ChannelState { std::deque<Value> q; size_t cap = 0; };
     std::unordered_map<long long, std::shared_ptr<ChannelState>> channels;
     long long nextChannelId = 1;

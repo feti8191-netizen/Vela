@@ -1,0 +1,290 @@
+// std/docs — generate a documentation site from Vela sources.
+//
+// Import:  import "std/docs.vel" as Docs;
+//     summary := Docs.generate("std", "site", "SPEC.md");
+//     print(summary.modules, summary.functions, summary.index);
+//
+// Or run the ready-made tool:  ./vela projects/docs-site/main.vel
+//
+// Every std module already opens with a header comment that is
+// its contract, and most public functions carry a comment line
+// above them. This module reads exactly that — no second copy
+// of the documentation to drift out of date — and writes plain
+// HTML: an index, one page per module, and (when a SPEC path
+// is given) the specification rendered through std/markdown.
+// The output is static files with inline CSS; serve the folder
+// with std/web, any static host, or open index.html directly.
+//
+// Words used here:
+//   parse_module(name, source)  header + public functions of one
+//                               module source, as data
+//   module_page(doc)            one module as a full HTML page
+//   index_page(docs, title)     the module index as HTML
+//   spec_page(markdown, title)  Markdown (the SPEC) as HTML
+//   generate(std_dir, out_dir, spec_path := nil)
+//                               write the whole site, answer a
+//                               summary map
+//
+// Honest limits: parsing is line-based, in the shape std
+// modules are actually written (public definitions at column
+// 0, a comment block directly above). A definition written
+// inside a multiline string at column 0 would be misread;
+// private `_` names are never documented.
+
+import "markdown.vel" as _Md;
+import "web.vel" as _Web;
+import "fs.vel" as _Fs;
+
+_docs_need_str(name, value) ==> {
+    when type(value) != "str" {
+        throw "docs." + name + ": expected text, got " + type(value);
+    }
+    -> true;
+};
+
+// _comment_text(line) — the words of a // line, or nil.
+_comment_text(line) ==> {
+    _trimmed := trim(line);
+    when not starts_with(_trimmed, "//") { -> nil; }
+    _rest <- _trimmed[2:];
+    when starts_with(_rest, " ") { _rest <- _rest[1:]; }
+    -> _rest;
+};
+
+// _is_ident_start / _ident_at — read a name at the line start.
+_ident_at(line) ==> {
+    _out <- "";
+    repeat ch in line {
+        _ok := (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+            ch == "_" or (_out != "" and ch >= "0" and ch <= "9");
+        when not _ok { bail; }
+        _out <- _out + ch;
+    }
+    -> _out;
+};
+
+_collapse(text) ==> {
+    _words <- [];
+    repeat word in split(replace(text, "\t", " "), " ") {
+        when word != "" { push(_words, word); }
+    }
+    -> join(_words, " ");
+};
+
+// parse_module(name, source) -> %{name, summary, header,
+// functions: [%{name, signature, doc}]}. The header is the
+// comment block the file opens with; the summary is its first
+// line with the "std/<name> —" prefix removed. A function is
+// a public definition at column 0; its doc is the comment
+// block directly above it ("" when there is none).
+parse_module(name, source) ==> {
+    _docs_need_str("parse_module", name);
+    _docs_need_str("parse_module", source);
+    _lines := split(replace(source, "\r\n", "\n"), "\n");
+
+    _header_lines <- [];
+    _i <- 0;
+    until _i >= len(_lines) {
+        _text := _comment_text(_lines[_i]);
+        when _text == nil { bail; }
+        push(_header_lines, _text);
+        _i <- _i + 1;
+    }
+    until len(_header_lines) == 0 or
+          _header_lines[len(_header_lines) - 1] != "" {
+        pop(_header_lines);
+    }
+    _summary <- "";
+    when len(_header_lines) > 0 {
+        _summary <- _header_lines[0];
+        _dash := index_of(_summary, " — ");
+        when _dash >= 0 { _summary <- _summary[_dash + 3:]; }
+    }
+
+    _functions <- [];
+    _pending_doc <- [];
+    until _i >= len(_lines) {
+        _line := _lines[_i];
+        _comment := _comment_text(_line);
+        when _comment != nil and _line == trim(_line) {
+            push(_pending_doc, _comment);
+            _i <- _i + 1;
+            next;
+        }
+        _name := _ident_at(_line);
+        _is_public := _name != "" and not starts_with(_name, "_") and
+            len(_line) > len(_name);
+        when _is_public {
+            _rest := trim(_line[len(_name):]);
+            when starts_with(_rest, "(") {
+                // A function: gather until the ==> that ends
+                // the signature (defaults may span lines).
+                _signature <- _line;
+                _j <- _i;
+                until contains(_signature, "==>") or _j + 1 >= len(_lines) {
+                    _j <- _j + 1;
+                    _signature <- _signature + " " + trim(_lines[_j]);
+                }
+                when contains(_signature, "==>") {
+                    _cut := index_of(_signature, "==>");
+                    push(_functions, %{
+                        name: _name,
+                        signature: _collapse(_signature[0:_cut]),
+                        doc: join(_pending_doc, "\n")
+                    });
+                    _i <- _j;
+                }
+            } else when starts_with(_rest, ":=") or
+                        starts_with(_rest, "<-") {
+                push(_functions, %{
+                    name: _name,
+                    signature: _name,
+                    doc: join(_pending_doc, "\n")
+                });
+            }
+        }
+        _pending_doc <- [];
+        _i <- _i + 1;
+    }
+
+    -> %{
+        name: name,
+        summary: _summary,
+        header: join(_header_lines, "\n"),
+        functions: _functions
+    };
+};
+
+_docs_style := "<style>" +
+    "body{font-family:Georgia,serif;max-width:46rem;margin:2rem auto;" +
+    "padding:0 1rem;color:#23201b;background:#faf7f0;line-height:1.55}" +
+    "h1,h2{font-family:Helvetica,Arial,sans-serif}" +
+    "code,pre{font-family:ui-monospace,Menlo,monospace;font-size:.92em}" +
+    "pre{background:#f0ead9;padding:.8rem 1rem;overflow-x:auto;" +
+    "border-radius:.4rem;white-space:pre-wrap}" +
+    "a{color:#5c6b3c}table{border-collapse:collapse;width:100%}" +
+    "td,th{border-bottom:1px solid #ddd3ba;padding:.35rem .5rem;" +
+    "text-align:left;vertical-align:top}" +
+    ".fn{margin:1.4rem 0}.doc{white-space:pre-wrap}" +
+    "</style>";
+
+_docs_page(title, body) ==>
+    "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">" +
+    "<meta name=\"viewport\" content=\"width=device-width," +
+    "initial-scale=1\"><title>" + _Web.escape(title) + "</title>" +
+    _docs_style + "</head><body>" + body + "</body></html>\n";
+
+// module_page(doc, back := "../index.html") — one module's page:
+// its header contract, then every public function with the
+// comment that documents it. All source text is escaped.
+module_page(doc, back := "../index.html") ==> {
+    when type(doc) != "map" or not has(doc, "name") or
+         not has(doc, "functions") {
+        throw "docs.module_page: doc must come from docs.parse_module";
+    }
+    _body <- "<p><a href=\"" + _Web.escape(back) +
+        "\">← all modules</a></p>";
+    _body <- _body + "<h1>std/" + _Web.escape(doc.name) + ".vel</h1>";
+    when doc.summary != "" {
+        _body <- _body + "<p>" + _Web.escape(doc.summary) + "</p>";
+    }
+    _body <- _body + "<pre>" + _Web.escape(doc.header) + "</pre>";
+    _body <- _body + "<h2>Public functions (" +
+        str(len(doc.functions)) + ")</h2>";
+    repeat fn in doc.functions {
+        _body <- _body + "<div class=\"fn\" id=\"" +
+            _Web.escape(fn.name) + "\"><h3><code>" +
+            _Web.escape(fn.signature) + "</code></h3>";
+        when fn.doc != "" {
+            _body <- _body + "<p class=\"doc\">" +
+                _Web.escape(fn.doc) + "</p>";
+        }
+        _body <- _body + "</div>";
+    }
+    -> _docs_page("std/" + doc.name + " — Vela", _body);
+};
+
+// index_page(docs, title := "Vela standard library") — a table
+// of modules with summaries and function counts, linking to
+// modules/<name>.html (the layout generate writes).
+index_page(docs, title := "Vela standard library") ==> {
+    when type(docs) != "arr" {
+        throw "docs.index_page: docs must be a list from parse_module";
+    }
+    _total <- 0;
+    repeat doc in docs { _total <- _total + len(doc.functions); }
+    _body <- "<h1>" + _Web.escape(title) + "</h1><p>" +
+        str(len(docs)) + " modules, " + str(_total) +
+        " public functions. Generated from the module headers " +
+        "themselves by std/docs — the docs cannot drift from " +
+        "the source because they are the source.</p>";
+    _body <- _body + "<table><tr><th>Module</th><th>What it does</th>" +
+        "<th>Functions</th></tr>";
+    repeat doc in docs {
+        _body <- _body + "<tr><td><a href=\"modules/" +
+            _Web.escape(doc.name) + ".html\">std/" +
+            _Web.escape(doc.name) + ".vel</a></td><td>" +
+            _Web.escape(doc.summary) + "</td><td>" +
+            str(len(doc.functions)) + "</td></tr>";
+    }
+    _body <- _body + "</table>";
+    -> _docs_page(title, _body);
+};
+
+// spec_page(markdown, title := "Vela specification") — Markdown
+// (SPEC.md) rendered to a full page through std/markdown,
+// which escapes raw HTML, so the spec cannot inject markup.
+spec_page(markdown, title := "Vela specification") ==> {
+    _docs_need_str("spec_page", markdown);
+    -> _docs_page(title,
+        "<p><a href=\"index.html\">← module index</a></p>" +
+        _Md.to_html(markdown));
+};
+
+// generate(std_dir, out_dir, spec_path := nil) — write the
+// site: out_dir/index.html, out_dir/modules/<name>.html for
+// every .vel file in std_dir, and out_dir/spec.html when
+// spec_path is given. Answers %{modules, functions, pages,
+// out_dir, index}. Existing files of the same names are
+// replaced; nothing else in out_dir is touched.
+generate(std_dir, out_dir, spec_path := nil) ==> {
+    _docs_need_str("generate", std_dir);
+    _docs_need_str("generate", out_dir);
+    when not _Fs.is_dir(std_dir) {
+        throw "docs.generate: '" + std_dir + "' is not a directory";
+    }
+    _names <- [];
+    repeat entry in list_dir(std_dir) {
+        when ends_with(entry, ".vel") {
+            push(_names, entry[0:len(entry) - 4]);
+        }
+    }
+    _names <- sorted(_names);
+    _Fs.make_dir(out_dir + "/modules", true);
+
+    _docs <- [];
+    _functions <- 0;
+    repeat name in _names {
+        _doc := parse_module(name,
+                             read_file(std_dir + "/" + name + ".vel"));
+        push(_docs, _doc);
+        _functions <- _functions + len(_doc.functions);
+        write_file(out_dir + "/modules/" + name + ".html",
+                   module_page(_doc));
+    }
+    write_file(out_dir + "/index.html", index_page(_docs));
+    _pages <- len(_docs) + 1;
+    when spec_path != nil {
+        _docs_need_str("generate", spec_path);
+        write_file(out_dir + "/spec.html",
+                   spec_page(read_file(spec_path)));
+        _pages <- _pages + 1;
+    }
+    -> %{
+        modules: len(_docs),
+        functions: _functions,
+        pages: _pages,
+        out_dir: out_dir,
+        index: out_dir + "/index.html"
+    };
+};

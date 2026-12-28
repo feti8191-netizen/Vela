@@ -5,9 +5,20 @@
 // Adding different currencies throws — convert explicitly first.
 // Amounts are exact decimals, never floats, so 0.1 + 0.2 is 0.3.
 
+_money_valid(m) ==> {
+    when type(m) != "map" or not has(m, "__money") or m["__money"] != true or
+         not has(m, "amount") or type(m.amount) != "decimal" or
+         not has(m, "currency") or type(m.currency) != "str" or
+         len(m.currency) != 3 {
+        -> false;
+    }
+    repeat _ch in m.currency {
+        when _ch < "A" or _ch > "Z" { -> false; }
+    }
+    -> true;
+};
 _money_check(m) ==> {
-    when type(m) != "map" or not has(m, "__money") or not has(m, "amount") or
-         type(m.amount) != "decimal" or not has(m, "currency") or type(m.currency) != "str" {
+    when not _money_valid(m) {
         throw "money: expected a money value from Money.of(amount, currency)";
     }
     -> m;
@@ -41,7 +52,10 @@ of(amount, currency) ==> {
     -> %{__money: true, amount: _amt, currency: _cur};
 };
 zero(currency) ==> of("0.00", currency);
-is_money(m) ==> type(m) == "map" and has(m, "__money");
+// is_money(m) — true only for a value Money.of could have made:
+// a forged %{__money: ...} map with a text amount or a lowercase
+// currency is not money.
+is_money(m) ==> _money_valid(m);
 amount(m) ==> _money_check(m).amount;
 currency(m) ==> _money_check(m).currency;
 

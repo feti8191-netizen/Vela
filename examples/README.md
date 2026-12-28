@@ -1,6 +1,6 @@
 # Vela examples
 
-125 `.vel` files: 124 numbered examples (`01`–`65`, `70`–`129`; there are
+129 `.vel` files: 128 numbered examples (`01`–`65`, `70`–`133`; there are
 no `66`–`69` and no `112`) plus `utils_mod.vel`, the helper module imported by
 `21_modules.vel`.
 
@@ -188,3 +188,7 @@ These write `.bmp` files into the current directory.
 | [127_borrow_callbacks_shapes.vel](127_borrow_callbacks_shapes.vel) | FFI callbacks and C shapes by value (`borrow`) |
 | [128_ffi_deeper.vel](128_ffi_deeper.vel) | Variadic borrow tails, nested/array C shapes |
 | [129_markdown_notes.vel](129_markdown_notes.vel) | Markdown notes to safe HTML with std/markdown |
+| [130_registry_server.vel](130_registry_server.vel) | Reference package registry core: publish/fetch/audit with SHA-256 |
+| [131_docs_site.vel](131_docs_site.vel) | Generate the docs site from std headers + SPEC with std/docs |
+| [132_coverage.vel](132_coverage.vel) | Line coverage with std/coverage: the lines that never ran |
+| [133_harbour_ledger.vel](133_harbour_ledger.vel) | One whole program: exact-money ledger, enum orders, flow deliveries, harbour graph route, glob filing, CSV round-trip |

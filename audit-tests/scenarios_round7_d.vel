@@ -1,0 +1,316 @@
+// Round 7 scenarios D: adversarial audit of the whole scope —
+// language core, std modules and their edges — written as one
+// long program of real checks, not one-line toys. Every check
+// here was first probed by hand against both the bytecode VM
+// and the tree-walker; the two must agree on all of it.
+//
+// Core issues this audit found — json_parse silently keeping
+// the last of duplicate keys, and round(x, 2) hiding its arity
+// problem behind a type message — were fixed in the integrator
+// pass and are pinned in audit_suite.vel.
+import "../std/check.vel" as C;
+import "../std/money.vel" as Money;
+import "../std/duration.vel" as Dur;
+import "../std/glob.vel" as Glob;
+import "../std/stats.vel" as Stats;
+import "../std/graph.vel" as Graph;
+import "../std/heap.vel" as Heap;
+import "../std/cron.vel" as Cron;
+import "../std/yaml.vel" as Yaml;
+import "../std/toml.vel" as Toml;
+import "../std/ini.vel" as Ini;
+import "../std/markdown.vel" as Md;
+import "../std/semver.vel" as Semver;
+import "../std/url.vel" as Url;
+import "../std/csv.vel" as Csv;
+import "../std/regex.vel" as Regex;
+import "../std/date.vel" as Date;
+import "../std/chunk.vel" as Chunk;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> {
+    try { f(); } catch e { -> true; }
+    -> false;
+};
+
+// --- Numbers: exact where promised, honest where not ----------------
+
+check("bigint stays exact past 2^64", 2n ** 64 == 18446744073709551616n);
+check("decimal money arithmetic is exact", 0.1d + 0.2d == 0.3d);
+check("mixed bigint division does not truncate", 10n / 4 == 2.5);
+check("plain literal past double range becomes bigint",
+      type(99999999999999999999999999) == "bigint");
+check("json big integer round-trips exactly",
+      json_stringify(json_parse("12345678901234567890")) ==
+      "12345678901234567890");
+check("division by zero throws, never inf",
+      throws(() ==> 1 / 0));
+nan_value := (-1) ** 0.5;
+check("nan is not equal to itself", nan_value != nan_value);
+check("sorted refuses nan instead of guessing an order",
+      throws(() ==> sorted([3, nan_value, 1])));
+check("nan set membership is consistent",
+      len(#{nan_value, nan_value}) == 1 and nan_value in #{nan_value});
+check("bitwise refuses fractions", throws(() ==> 5.5 & 3));
+check("shift past 62 throws", throws(() ==> 1 << 63));
+
+// --- Collections: sharing is visible, snapshots are snapshots -------
+
+shared := [1, [2]];
+alias := shared;
+alias[1][0] <- 99;
+check("list aliasing is shared, as documented", shared[1][0] == 99);
+spread_copy := [...shared];
+spread_copy[1][0] <- 7;
+check("spread copy still shares nested lists", shared[1][0] == 7);
+
+member := [1];
+snapshot_set := #{member};
+member[0] <- 2;
+check("set holds a snapshot of a mutable member",
+      [1] in snapshot_set and not ([2] in snapshot_set));
+
+check("range spread honours direction and step",
+      [...(5 through 1)] == [] and len([...(0 to 10 by 2)]) == 5);
+sliced := [1, 2, 3, 4];
+sliced[1:3] <- [9];
+check("slice assignment replaces the slice", sliced == [1, 9, 4]);
+check("negative index reads and writes from the end",
+      sliced[-1] == 4);
+check("sorted does not mutate its input",
+      sorted([3, 1, 2]) == [1, 2, 3]);
+
+growing := [1, 2, 3];
+seen_growing := [];
+repeat item in growing {
+    push(growing, 99);
+    push(seen_growing, item);
+}
+check("repeating a list visits the original items only",
+      seen_growing == [1, 2, 3]);
+
+cycle_a := [1];
+push(cycle_a, cycle_a);
+cycle_b := [1];
+push(cycle_b, cycle_b);
+check("cyclic values compare and print without hanging",
+      cycle_a == cycle_b and contains(str(cycle_a), "[...]"));
+check("json refuses a cycle instead of looping",
+      throws(() ==> json_stringify(cycle_a)));
+
+// --- Functions, closures, control -----------------------------------
+
+captured := [];
+repeat i in (0 to 3) { push(captured, () ==> i); }
+check("loop closures capture per iteration",
+      captured[0]() == 0 and captured[2]() == 2);
+
+fresh_default(a := []) ==> { push(a, 1); -> len(a); };
+check("mutable default is fresh on every call",
+      fresh_default() == 1 and fresh_default() == 1);
+
+named_sub(a, b) ==> a - b;
+check("named arguments bind by name", named_sub(b := 1, a := 5) == 4);
+check("duplicate named argument throws",
+      throws(() ==> named_sub(5, a := 6, b := 1)));
+check("unknown named argument throws",
+      throws(() ==> named_sub(a := 5, z := 1)));
+
+even(n) ==> { when n == 0 { -> true; } -> odd(n - 1); };
+odd(n) ==> { when n == 0 { -> false; } -> even(n - 1); };
+check("mutual tail calls run in constant stack", even(100000));
+
+deep(n) ==> { when n == 0 { -> 0; } -> deep(n - 1) + 1; };
+check("non-tail recursion hits a clean depth error",
+      throws(() ==> deep(5000)));
+
+defer_log := [];
+deferred() ==> {
+    defer push(defer_log, "first written");
+    defer push(defer_log, "second written");
+    throw "boom";
+};
+try { deferred(); } catch e { push(defer_log, "caught"); }
+check("defers run last-in-first-out, even on throw",
+      defer_log == ["second written", "first written", "caught"]);
+
+check("a throwing defer is not swallowed", throws(() ==> {
+    f() ==> { defer { throw "defer-boom"; }; -> 1; };
+    -> f();
+}));
+
+// --- Records, enums, match ------------------------------------------
+
+record Point { x: num, y: num }
+point := new Point{x: 3, y: 4};
+check("record equality is structural",
+      point == new Point{x: 3, y: 4});
+check("record typo field throws", throws(() ==> point.z));
+check("record missing field throws",
+      throws(() ==> new Point{x: 1}));
+check("record wrong field type throws",
+      throws(() ==> new Point{x: "hi", y: 1}));
+
+enum Signal { Red, Amber(seconds), Green }
+signal_text(s) ==> match s {
+    Signal.Red => "stop",
+    Signal.Amber(0) => "go now",
+    Signal.Amber(n) => "wait " + str(n),
+    Signal.Green => "go",
+};
+check("enum match unpacks payloads",
+      signal_text(Signal.Amber(3)) == "wait 3" and
+      signal_text(Signal.Green) == "go");
+check("non-exhaustive enum match throws naming the gap",
+      throws(() ==> match Signal.Green { Signal.Red => 1 }));
+
+check("match duplicate bindings must agree",
+      match [1, 2] { [a, a] => "same", _ => "diff" } == "diff");
+check("match missing map key falls through honestly",
+      match %{a: 1} { %{b: v} => v, _ => "none" } == "none");
+grade(score) ==> match score {
+    90 through 100 => "A",
+    0 through 89 => "keep practising",
+    _ => "not a score",
+};
+check("range patterns include both ends",
+      grade(90) == "A" and grade(101) == "not a score");
+
+// --- Flows ------------------------------------------------------------
+
+flow counted() {
+    give 1;
+    give 2;
+}
+counted_flow := counted();
+check("flow next answers done/value pairs",
+      counted_flow.next().value == 1 and
+      counted_flow.next().value == 2 and
+      counted_flow.next().done);
+check("a finished flow refuses a second pull",
+      throws(() ==> [...counted_flow]));
+
+flow_cleanup := [];
+flow watched() {
+    defer push(flow_cleanup, "closed");
+    give 1;
+    give 2;
+}
+repeat value in watched() { stop; }
+check("stopping a flow early still runs its defer",
+      flow_cleanup == ["closed"]);
+
+// --- Bytes and text ---------------------------------------------------
+
+raw := bytes"a\x00\xff";
+check("bytes hold NUL and 0xFF as ordinary data",
+      len(raw) == 3 and 0 in raw and 255 in raw);
+check("bytes cannot be edited in place",
+      throws(() ==> { raw[0] <- 65; }));
+check("text indexing counts characters, not bytes",
+      len("aé😀b") == 4 and "aé😀b"[2] == "😀");
+
+// --- Std: forged markers are not values -------------------------------
+
+check("money.is_money accepts real money",
+      Money.is_money(Money.of("1.00", "USD")));
+check("money.is_money rejects a forged text amount",
+      not Money.is_money(%{__money: true, amount: "x", currency: "USD"}));
+check("money.is_money rejects a false marker",
+      not Money.is_money(%{__money: false, amount: 1.00d, currency: "USD"}));
+check("money.is_money rejects a lowercase currency",
+      not Money.is_money(%{__money: true, amount: 1.00d, currency: "usd"}));
+check("money.amount rejects a forged value",
+      throws(() ==> Money.amount(
+          %{__money: true, amount: 1.00d, currency: "usd"})));
+check("duration rejects a forged false marker",
+      throws(() ==> Dur.format(%{__duration: false, seconds: 90})));
+
+// --- Std: duration formatting never drops time ------------------------
+
+check("duration format shows every unit",
+      Dur.format(Dur.seconds(90061)) == "1d 1h 1m 1s");
+check("duration format keeps the sign",
+      Dur.format(Dur.seconds(-90)) == "-1m 30s");
+check("duration format keeps fractional seconds",
+      Dur.format(Dur.seconds(90.5)) == "1m 30.5s");
+check("duration format of zero", Dur.format(Dur.seconds(0)) == "0s");
+check("duration parse rejects a missing number",
+      throws(() ==> Dur.parse("-5m")));
+
+// --- Std: glob character classes and hidden files ---------------------
+
+check("glob class range matches one letter",
+      Glob.matches("[a-z].vel", "q.vel") and
+      not Glob.matches("[a-z].vel", "Q.vel"));
+check("glob negated class", Glob.matches("[!a-z].vel", "Q.vel"));
+check("glob caret negated class", Glob.matches("[^a-z].vel", "9.vel"));
+check("glob class can contain a literal bracket",
+      Glob.matches("[]a].vel", "].vel"));
+check("glob class can contain a literal dash",
+      Glob.matches("[a-].vel", "-.vel") and
+      Glob.matches("[-a].vel", "-.vel"));
+check("glob unclosed class is a literal bracket",
+      Glob.matches("[.vel", "[.vel"));
+check("glob star does not swallow a leading dot",
+      not Glob.matches("*.vel", ".hidden.vel"));
+check("glob dot segment reaches hidden files on purpose",
+      Glob.matches(".*.vel", ".hidden.vel") and
+      Glob.matches("[.]hidden.vel", ".hidden.vel"));
+check("glob ** does not reach into hidden folders",
+      not Glob.matches("**/*.vel", ".git/x.vel"));
+check("glob ** reaches a hidden folder when named",
+      Glob.matches("**/.git/*.vel", ".git/x.vel"));
+
+// --- Std: honest errors at the edges ----------------------------------
+
+check("stats mean of nothing is nil, not zero",
+      Stats.mean([]) == nil and Stats.median([]) == nil);
+check("chunk size zero throws", throws(() ==> Chunk.of([1, 2], 0)));
+check("date rejects February 29 in a common year",
+      throws(() ==> Date.parse_iso("2026-02-29")));
+check("date add_months clamps to the shorter month",
+      starts_with(Date.iso(Date.add_months(
+          Date.parse_iso("2026-01-31"), 1)), "2026-02-28"));
+check("graph dijkstra refuses negative weights", throws(() ==> {
+    g <- Graph.empty();
+    g <- Graph.add_edge(g, "a", "b", -5);
+    -> Graph.dijkstra(g, "a");
+}));
+check("heap pop on empty throws",
+      throws(() ==> Heap.pop_h(Heap.make_heap())));
+check("cron February 30 never fires and says so",
+      throws(() ==> Cron.next_after("0 0 30 2 *", 0)));
+check("yaml duplicate key throws",
+      throws(() ==> Yaml.parse("a: 1\na: 2\n")));
+check("toml duplicate key throws",
+      throws(() ==> Toml.parse("a = 1\na = 2\n")));
+check("ini duplicate key throws",
+      throws(() ==> Ini.parse("[a]\nx = 1\nx = 2\n")));
+check("csv ragged rows throw",
+      throws(() ==> Csv.parse("a,b\n1")));
+check("semver leading zero throws",
+      throws(() ==> Semver.compare("01.2.3", "1.2.3")));
+check("semver prerelease ordering",
+      Semver.compare("1.0.0-alpha", "1.0.0") == -1);
+check("url parses an IPv6 host with port",
+      Url.parse("http://[::1]:8080/p").port == 8080);
+check("url bad percent escape throws",
+      throws(() ==> Url.decode_component("%zz")));
+check("markdown neutralises a javascript link",
+      not contains(Md.to_html("[x](javascript:alert(1))"), "javascript:"));
+check("regex catastrophic pattern answers instead of hanging",
+      not Regex.matches("^(a+)+$",
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"));
+check("tensor ragged rows throw",
+      throws(() ==> tensor([[1, 2], [3]])));
+check("private module names stay private", throws(() ==> {
+    import "../std/stats.vel" as StatsAgain;
+    -> StatsAgain._stats_need_list;
+}));
+
+print("scenarios_round7_d:", passed, "checks passed");

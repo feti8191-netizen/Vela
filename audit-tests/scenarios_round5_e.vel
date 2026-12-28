@@ -1,0 +1,127 @@
+// Round 5 worker E scenarios: hostile programs and std spot-deep
+// (net/web/http/ffi/ai/gui) — every hostile input below must be a
+// clean, named, catchable error or a correct answer, never a crash,
+// a hang, or a silent wrong answer. Pins the round-5 fixes:
+// http.download validates its options before any network/disk work
+// (a typo'd sha265: must not silently skip the fingerprint check),
+// web site builders validate eagerly instead of 500ing on the first
+// request, web.title/text_of do not mistake <titlex>/<scriptx> for
+// the real tags, and web.links reads unquoted hrefs.
+//
+// Run from the repo root:  ./vela audit-tests/scenarios_round5_e.vel
+// Success prints:          scenarios_round5_e: <N> checks passed
+import "../std/check.vel" as C;
+import "../std/web.vel" as Web;
+import "../std/http.vel" as Http;
+import "../std/net.vel" as Net;
+import "../std/ai.vel" as AI;
+import "../std/gui.vel" as Gui;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+error_of(f) ==> { try { f(); } catch e { -> str(e); } -> ""; };
+
+// --- web reading helpers: tag names must end where they end ---
+check("web title ignores titlex",
+    Web.title("<titlex>hi</title>") == "");
+check("web title still reads a real title",
+    Web.title("<title lang=en>Real</title>") == "Real");
+check("web text_of keeps scriptx content",
+    Web.text_of("<scriptx>evil</scriptx> hi") == "evil hi");
+check("web text_of keeps stylex content",
+    Web.text_of("<stylex>.a{}</stylex> hi") == ".a{} hi");
+check("web text_of drops real script, spaced close",
+    Web.text_of("<script>evil</script > hi") == "hi");
+check("web links reads unquoted href",
+    Web.links("<a href=/x>1</a><a href=\"/y\">2</a>") == ["/x", "/y"]);
+check("web links survives empty href",
+    Web.links("<a href=>3</a><a href='/z'>4</a>") == ["/z"]);
+
+// --- web site builders fail where the mistake was made ---
+site := Web.site();
+check("web page path must be text starting with /",
+    throws(() ==> site.page(42, (req) ==> "x")) and
+    throws(() ==> site.page("relative", (req) ==> "x")));
+check("web answer method must be text",
+    throws(() ==> site.answer(42, "/x", (req) ==> "x")));
+check("web files prefix/folder validated",
+    throws(() ==> site.files(42, 42)) and
+    throws(() ==> site.files("/static/", "public")) and
+    throws(() ==> site.files("/", "public")));
+check("web serve port validated before serving",
+    contains(error_of(() ==> site.serve(99999, 1)), "web.serve") and
+    throws(() ==> site.serve("8080", 1)) and
+    throws(() ==> site.serve(8080, -1)));
+check("web good routes still register",
+    site.page("/ok", (req) ==> "x") and
+    site.files("/static", "public"));
+
+// --- http.download: no silent option typos, no late surprises ---
+check("http download unknown option throws naming it",
+    contains(error_of(() ==> Http.download(
+        "http://127.0.0.1:1/x", "/tmp/x", %{sha265: "abc"})),
+        "unknown option 'sha265'"));
+check("http download sha256 must be 64 hex",
+    throws(() ==> Http.download(
+        "http://127.0.0.1:1/x", "/tmp/x", %{sha256: "xyz"})) and
+    throws(() ==> Http.download(
+        "http://127.0.0.1:1/x", "/tmp/x", %{sha256: 42})));
+check("http download progress/resume/opts types",
+    throws(() ==> Http.download(
+        "http://127.0.0.1:1/x", "/tmp/x", %{progress: 42})) and
+    throws(() ==> Http.download(
+        "http://127.0.0.1:1/x", "/tmp/x", %{resume: "yes"})) and
+    throws(() ==> Http.download(42, 42, 42)));
+check("http post/post_json opts must be maps",
+    contains(error_of(() ==> Http.post("http://x", "b", 42)),
+             "http.post: opts must be a map") and
+    contains(error_of(() ==> Http.post_json(
+        "http://x", %{}, %{headers: 42})),
+        "http.post_json: headers must be a map"));
+
+// --- hostile programs: clean catchable errors, process stays alive ---
+deep(n) ==> deep(n + 1) + 1;
+check("non-tail deep recursion is catchable", throws(() ==> deep(0)));
+cycle := [1];
+push(cycle, cycle);
+check("cycle prints with a marker, json refuses it",
+    str(cycle) == "[1, [...]]" and
+    throws(() ==> json_stringify(cycle)));
+check("NaN cannot sneak into sort/set/map key",
+    throws(() ==> sorted([3, 0 / 0, 1])) and
+    throws(() ==> #{0 / 0}) and
+    throws(() ==> { m := %{}; m[0 / 0] <- 1; }));
+check("huge allocations refuse instead of OOM",
+    throws(() ==> repeat_str("ab", 100000000)) and
+    throws(() ==> [...(0 to 100000000)]) and
+    throws(() ==> tensor_zeros([100000, 100000])));
+check("tensor shape abuse throws",
+    throws(() ==> tensor_zeros([-1, 3])) and
+    throws(() ==> tensor([[1, 2]]) @ tensor([[1], [2], [3]])) and
+    throws(() ==> tensor([[1], [2, 3]])));
+
+// --- net / ai / gui / ffi spot-deep ---
+check("net validation is named",
+    throws(() ==> Net.listen(99999)) and
+    throws(() ==> Net.serve(0, 42)) and
+    throws(() ==> Net.recv(42)));
+check("ai bad shapes/labels throw named errors",
+    throws(() ==> AI.mlp([0, -1])) and
+    throws(() ==> AI.roc_auc([1, 1], [0.9, 0.8])) and
+    throws(() ==> AI.load("/tmp/nope-xyz.vela-model")));
+check("gui bad window arguments throw",
+    throws(() ==> Gui.window(42, "wide", nil)));
+borrow "c" as LibC {
+    abs(x: int32): int32;
+    strlen(s: str): int;
+}
+check("ffi int32 edge and NUL guard",
+    LibC.abs(-2147483648) == -2147483648 and
+    throws(() ==> LibC.abs(9999999999)) and
+    throws(() ==> LibC.strlen("a\u0000bc")));
+
+print("scenarios_round5_e:", passed, "checks passed");

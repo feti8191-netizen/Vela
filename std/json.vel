@@ -24,8 +24,9 @@
 //   s:       string holding one JSON value. Surrounding whitespace is
 //            fine; trailing junk after the value is an error. Objects
 //            become maps, arrays become lists, null becomes nil, numbers
-//            become Vela numbers, and a repeated object key keeps its
-//            last value. Nesting deeper than 200 levels is rejected.
+//            become Vela numbers, and a repeated object key throws
+//            (naming the key) instead of silently keeping one value.
+//            Nesting deeper than 200 levels is rejected.
 //   returns: the decoded value: parse("null") is nil, parse("[1, 2]")
 //            is [1, 2], parse("\"hi\"") is "hi".
 //   throws:  when s is not a string, or the text is not valid JSON

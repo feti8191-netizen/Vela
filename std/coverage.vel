@@ -1,0 +1,251 @@
+// std/coverage — line coverage for a .vel program: which
+// executable lines actually ran, and which never did.
+//
+// Import:  import "std/coverage.vel" as Coverage;
+//     result := Coverage.measure("main.vel");
+//     print(Coverage.report(result));
+//     // main.vel: 7/9 lines covered (77.8%)
+//     // uncovered: 5, 12
+//
+// Or run the ready-made tool:
+//     ./vela projects/coverage/main.vel main.vel
+//
+// How it works: the interpreter's own debugger is the hook.
+// measure() works out the executable lines, starts
+// `vela debug <file> --break <line> …` as a child process,
+// answers "continue" at every stop, and records which lines
+// the debugger stopped on. The program runs for real, once,
+// with its real output captured in result.stdout — coverage
+// of a program that crashes still reports the lines that ran
+// before the crash, plus the child's exit status.
+//
+// Words used here:
+//   executable_lines(source)  line numbers that can run
+//   measure(path, options)    run once under the debugger;
+//                             options may carry %{bin: "path
+//                             to the vela binary"} (default:
+//                             $VELA_BIN, else "./vela")
+//   report(result)            the human-readable summary
+//
+// Honest limits, by construction: only the main file is
+// measured (the debugger's own limit — imported modules are
+// not traced); a program that reads stdin (ask/readline)
+// will eat the "continue" answers and misreport, so measure
+// programs that run to completion on their own; executable
+// lines are recognised by shape (see below), so a statement
+// split across lines counts once, at its first line; and a
+// program that prints a line starting "break line N:" could
+// fake a hit. Within those limits the numbers are exact:
+// a line is covered only if execution really reached it.
+
+_cov_need_str(name, value) ==> {
+    when type(value) != "str" {
+        throw "coverage." + name + ": expected text, got " + type(value);
+    }
+    -> true;
+};
+
+// _code_only(line) — the line with string literals and the
+// trailing comment blanked out, so brackets inside text do
+// not fool the depth counting. Interpolation braces inside a
+// string are blanked with it, which is what we want: they
+// open no block.
+_code_only(line) ==> {
+    _out <- "";
+    _i <- 0;
+    _in_string <- false;
+    until _i >= len(line) {
+        _ch := line[_i];
+        when _in_string {
+            when _ch == "\\" { _i <- _i + 2; next; }
+            when _ch == "\"" { _in_string <- false; }
+            _out <- _out + " ";
+            _i <- _i + 1;
+            next;
+        }
+        when _ch == "\"" {
+            _in_string <- true;
+            _out <- _out + " ";
+            _i <- _i + 1;
+            next;
+        }
+        when _ch == "/" and _i + 1 < len(line) and line[_i + 1] == "/" {
+            bail;
+        }
+        _out <- _out + _ch;
+        _i <- _i + 1;
+    }
+    -> _out;
+};
+
+// executable_lines(source) -> [line numbers, 1-based].
+// A line counts when it starts a statement or definition:
+// blank lines, comment-only lines, closing-brace/bracket
+// lines, `else` lines, match arms (`pattern => …`), lines
+// continuing a bracketed expression, and record/enum/trait
+// field lines do not. This matches where the debugger can
+// actually stop, which the audit suite pins down.
+executable_lines(source) ==> {
+    _cov_need_str("executable_lines", source);
+    _lines := split(replace(source, "\r\n", "\n"), "\n");
+    _out <- [];
+    _depth <- 0;          // ( and [ depth at the line start
+    _decl_depth <- -1;    // brace depth inside record/enum/trait
+    _brace_depth <- 0;
+    _in_block_comment <- false;
+    repeat idx in (0 to len(_lines)) {
+        _raw := _lines[idx];
+        _trimmed <- trim(_raw);
+        when _in_block_comment {
+            when contains(_trimmed, "*/") { _in_block_comment <- false; }
+            next;
+        }
+        when starts_with(_trimmed, "/*") and
+             not contains(_trimmed[2:], "*/") {
+            _in_block_comment <- true;
+            next;
+        }
+        _code := trim(_code_only(_raw));
+        _starts_decl := starts_with(_code, "record ") or
+            starts_with(_code, "enum ") or starts_with(_code, "trait ");
+        _is_executable <- _code != "" and _depth == 0 and
+            _decl_depth < 0 and
+            not starts_with(_code, "}") and
+            not starts_with(_code, "]") and
+            not starts_with(_code, ")") and
+            not starts_with(_code, "else") and
+            not contains(_code, " =>") and
+            not starts_with(_code, "/*") and
+            not starts_with(_code, "*");
+        when _is_executable { push(_out, idx + 1); }
+
+        // Track depths for the NEXT line from this line's code.
+        repeat ch in _code {
+            when ch == "(" or ch == "[" { _depth <- _depth + 1; }
+            when ch == ")" or ch == "]" { _depth <- _depth - 1; }
+            when ch == "{" { _brace_depth <- _brace_depth + 1; }
+            when ch == "}" { _brace_depth <- _brace_depth - 1; }
+        }
+        when _depth < 0 { _depth <- 0; }
+        when _starts_decl and contains(_code, "{") and
+             not contains(_code, "}") {
+            _decl_depth <- _brace_depth;
+        }
+        when _decl_depth >= 0 and _brace_depth < _decl_depth {
+            _decl_depth <- -1;
+        }
+    }
+    -> _out;
+};
+
+// measure(path, options := %{}) -> %{path, executable, covered,
+// uncovered, hits, percent, status, stdout, stderr}.
+// `hits` maps line number (as text, JSON-style) to how many
+// times execution reached it; covered/uncovered are sorted
+// line lists; percent is covered/executable as 0–100 (100
+// when there is nothing executable). The child runs with a
+// generous "continue" script; if the program loops forever
+// the child is killed by timeout and status says so.
+measure(path, options := %{}) ==> {
+    _cov_need_str("measure", path);
+    when type(options) != "map" {
+        throw "coverage.measure: options must be a map like %{bin: \"./vela\"}";
+    }
+    when not file_exists(path) {
+        throw "coverage.measure: no such file: " + path;
+    }
+    _bin <- "./vela";
+    when getenv("VELA_BIN") != nil and getenv("VELA_BIN") != "" {
+        _bin <- getenv("VELA_BIN");
+    }
+    when has(options, "bin") {
+        _cov_need_str("measure", options.bin);
+        _bin <- options.bin;
+    }
+    _timeout <- 60000;
+    when has(options, "timeout_ms") { _timeout <- options.timeout_ms; }
+
+    _executable := executable_lines(read_file(path));
+    _argv <- [_bin, "debug", path];
+    repeat line in _executable {
+        push(_argv, "--break");
+        push(_argv, str(line));
+    }
+    // One continue per possible stop, with room to spare: a
+    // loop body line can stop many times. Extra answers are
+    // simply never read once the program ends.
+    _answers <- "";
+    repeat _n in (0 to 100000) { _answers <- _answers + "continue\n"; }
+    _run := run_argv(_argv, _answers, _timeout);
+
+    _hits <- %{};
+    _wanted <- %{};
+    repeat line in _executable { _wanted[str(line)] <- true; }
+    repeat out_line in split(_run.stdout, "\n") {
+        _at := index_of(out_line, "break line ");
+        when _at >= 0 {
+            _rest := out_line[_at + 11:];
+            _colon := index_of(_rest, ":");
+            when _colon > 0 {
+                _num_text := trim(_rest[0:_colon]);
+                when has(_wanted, _num_text) {
+                    _before <- 0;
+                    when has(_hits, _num_text) {
+                        _before <- _hits[_num_text];
+                    }
+                    _hits[_num_text] <- _before + 1;
+                }
+            }
+        }
+    }
+
+    _covered <- [];
+    _uncovered <- [];
+    repeat line in _executable {
+        when has(_hits, str(line)) { push(_covered, line); }
+        else { push(_uncovered, line); }
+    }
+    _percent <- 100;
+    when len(_executable) > 0 {
+        _percent <- floor(len(_covered) * 1000 / len(_executable)) / 10;
+    }
+    -> %{
+        path: path,
+        executable: _executable,
+        covered: _covered,
+        uncovered: _uncovered,
+        hits: _hits,
+        percent: _percent,
+        status: _run.status,
+        timed_out: _run.timed_out,
+        stdout: _run.stdout,
+        stderr: _run.stderr
+    };
+};
+
+// report(result) — the summary a human reads, with the
+// uncovered source lines quoted so the gaps are obvious.
+report(result) ==> {
+    when type(result) != "map" or not has(result, "covered") or
+         not has(result, "uncovered") {
+        throw "coverage.report: result must come from coverage.measure";
+    }
+    _out <- result.path + ": " + str(len(result.covered)) + "/" +
+        str(len(result.executable)) + " lines covered (" +
+        str(result.percent) + "%)";
+    when len(result.uncovered) == 0 {
+        -> _out + "\nno uncovered lines";
+    }
+    _source_lines <- [];
+    try { _source_lines <- split(read_file(result.path), "\n"); }
+    catch _e { _source_lines <- []; }
+    _out <- _out + "\nuncovered:";
+    repeat line in result.uncovered {
+        _text <- "";
+        when line >= 1 and line <= len(_source_lines) {
+            _text <- trim(_source_lines[line - 1]);
+        }
+        _out <- _out + "\n  " + str(line) + ": " + _text;
+    }
+    -> _out;
+};

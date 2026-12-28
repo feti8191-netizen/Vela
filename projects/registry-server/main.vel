@@ -1,0 +1,135 @@
+// The reference Vela package registry server, written in Vela
+// on std/web. It speaks the hosted-registry protocol from
+// SPEC.md, so the real client works against it unchanged:
+//
+//     VELA_REGISTRY_TOKEN=secret ./vela projects/registry-server/main.vel 8734 registry-data
+//
+//     # in a package folder:
+//     VELA_REGISTRY=http://127.0.0.1:8734 \
+//     VELA_REGISTRY_TOKEN=secret ./vela pkg publish
+//
+//     # anywhere else:
+//     VELA_REGISTRY=http://127.0.0.1:8734 ./vela pkg search
+//     VELA_REGISTRY=http://127.0.0.1:8734 ./vela pkg add demo@^1.0.0
+//     VELA_REGISTRY=http://127.0.0.1:8734 ./vela pkg audit
+//
+// Endpoints:
+//     GET  /                              what this is (JSON)
+//     GET  /index.txt                     the index (fetch)
+//     GET  /artifacts/<name>-<ver>.zip    one artifact (fetch)
+//     GET  /packages/<name>               entries for a package (JSON)
+//     GET  /audit                         re-hash everything (JSON;
+//                                         200 when clean, 409 when not)
+//     PUT  /artifacts/<name>-<ver>.zip    publish bytes (token;
+//                                         X-Vela-Sha256 verified)
+//     POST /publish                       publish one index line (token)
+//
+// Arguments: [port] [data-dir]. Defaults: 8734 and
+// ./registry-data. The publish token comes from the
+// VELA_REGISTRY_TOKEN environment variable — never from argv,
+// where other processes could read it. Without a token,
+// publishing is open: loopback development only. Plain http
+// beyond loopback is refused by the pkg client for a reason;
+// put a TLS-terminating proxy in front for real hosting.
+
+import "../../std/web.vel" as Web;
+import "registry.vel" as Registry;
+
+argv := args();
+port <- 8734;
+data_dir <- "registry-data";
+when len(argv) >= 1 {
+    _parsed := try_num(argv[0]);
+    when _parsed == nil or _parsed != floor(_parsed) or
+         _parsed < 1 or _parsed > 65535 {
+        print("usage: vela projects/registry-server/main.vel [port] [data-dir]");
+        exit(2);
+    }
+    port <- _parsed;
+}
+when len(argv) >= 2 { data_dir <- argv[1]; }
+token := getenv("VELA_REGISTRY_TOKEN") ?? "";
+
+store := Registry.open(data_dir, token);
+site := Web.site();
+
+_json(status, value) ==>
+    Web.reply(status, json_stringify(value),
+              "application/json; charset=utf-8");
+_text(status, body) ==>
+    Web.reply(status, body, "text/plain; charset=utf-8");
+
+// Publish endpoints share the token gate; reads stay open,
+// exactly like the client expects (it only sends the token
+// on the two publish requests).
+_gate(req) ==> {
+    when store.authorized(req.headers["authorization"]) { -> nil; }
+    -> _text(401, "bad or missing registry token\n");
+};
+
+site.page("/", (req) ==> _json(200, %{
+    service: "vela-registry",
+    protocol: "index.txt + artifacts/<name>-<version>.zip (SPEC.md)",
+    endpoints: [
+        "GET /index.txt",
+        "GET /artifacts/<name>-<version>.zip",
+        "GET /packages/<name>",
+        "GET /audit",
+        "PUT /artifacts/<name>-<version>.zip (token, X-Vela-Sha256)",
+        "POST /publish (token, one index line)"
+    ],
+    entries: len(store.entries()),
+    publishing: token == "" ? "open (no token set)" : "token required"
+}));
+
+site.page("/index.txt", (req) ==> _text(200, store.index_text()));
+
+site.page("/artifacts/:file", (req) ==> {
+    _found := store.fetch_artifact(req.params.file);
+    when _found.status != 200 {
+        -> _text(_found.status, _found.message + "\n");
+    }
+    -> Web.reply(200, _found.body, "application/zip");
+});
+
+site.page("/packages/:name", (req) ==> {
+    _rows <- [];
+    repeat entry in store.packages(req.params.name) {
+        push(_rows, %{
+            name: entry.name,
+            version: entry.version,
+            source: entry.source,
+            deps: entry.deps,
+            sha256: entry.sha256
+        });
+    }
+    when len(_rows) == 0 {
+        -> _json(404, %{error: "no package named " + req.params.name});
+    }
+    -> _json(200, %{package: req.params.name, versions: _rows});
+});
+
+site.page("/audit", (req) ==> {
+    _report := store.audit();
+    -> _json(_report.ok ? 200 : 409, _report);
+});
+
+site.answer("PUT", "/artifacts/:file", (req) ==> {
+    _refused := _gate(req);
+    when _refused != nil { -> _refused; }
+    _result := store.publish_artifact(req.params.file, req.body,
+                                      req.headers["x-vela-sha256"] ?? "");
+    -> _text(_result.status, _result.message + "\n");
+});
+
+site.answer("POST", "/publish", (req) ==> {
+    _refused := _gate(req);
+    when _refused != nil { -> _refused; }
+    _result := store.publish_index(trim(req.body));
+    -> _text(_result.status, _result.message + "\n");
+});
+
+print("Vela registry serving " + store.dir + " on port " + str(port) +
+      (token == "" ? " (publishing OPEN — set VELA_REGISTRY_TOKEN)"
+                   : " (publish token required)"));
+site.serve(port);

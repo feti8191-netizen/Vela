@@ -45,6 +45,9 @@ test: $(TARGET)
 	./vela audit-tests/scenarios_round6_c.vel
 	./vela audit-tests/scenarios_round6_d.vel
 	./vela audit-tests/scenarios_round6_e.vel
+	./vela audit-tests/scenarios_round5_e.vel
+	./vela audit-tests/scenarios_registry_docs_coverage.vel
+	./vela audit-tests/scenarios_round7_d.vel
 	sh audit-tests/tools_test.sh
 	sh audit-tests/vm_test.sh
 	python3 audit-tests/docs_check.py
@@ -68,12 +71,29 @@ build-asan/%.o: %.cpp
 -include $(ASAN_OBJECTS:.o=.d)
 
 clean:
-	rm -f $(TARGET) vela-asan
+	rm -f $(TARGET) vela-asan vela.exe
 	rm -rf build build-asan
 
-# Windows cross-compile (needs mingw-w64; POSIX process/socket shims
-# are the remaining porting work — see ROADMAP item 11).
-windows: $(SOURCES) $(wildcard src/*.hpp)
-	x86_64-w64-mingw32-g++ -std=c++17 -O3 -Wall -Wextra -static -o vela.exe $(SOURCES) -lws2_32
+# Windows build (ROADMAP item 11). The supported spelling is
+# mingw-w64: cross-compile from Linux/macOS with the triplet
+# compiler, or build natively in an MSYS2 mingw64 shell with
+# `make windows WINDOWS_CXX=g++` (that is what CI does — see
+# .github/workflows/ci.yml). Guarded shims live in
+# src/platform.hpp (Winsock startup, LoadLibrary, path spelling,
+# honest fork/wait refusal) and src/ffi.hpp (LoadLibraryA borrow).
+# -D_WIN32_WINNT=0x0601 sets the Windows 7 floor the socket code
+# assumes (inet_pton); -static keeps vela.exe runnable without
+# mingw runtime DLLs beside it; ws2_32 is Winsock. There is no
+# `windows-test` target: `make test` drives POSIX shell scripts,
+# so Windows CI runs a smoke pass (--version + examples) and says
+# so, instead of claiming the full gate ran there.
+WINDOWS_CXX ?= x86_64-w64-mingw32-g++
+WINDOWS_CXXFLAGS ?= -std=c++17 -O3 -Wall -Wextra -pedantic -pthread
+WINDOWS_TARGET = vela.exe
+
+windows: $(WINDOWS_TARGET)
+
+$(WINDOWS_TARGET): $(SOURCES) $(wildcard src/*.hpp)
+	$(WINDOWS_CXX) $(WINDOWS_CXXFLAGS) -D_WIN32_WINNT=0x0601 -static -static-libgcc -static-libstdc++ -o $(WINDOWS_TARGET) $(SOURCES) -lws2_32
 
 .PHONY: all test asan clean windows

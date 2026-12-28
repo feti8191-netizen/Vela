@@ -6,7 +6,8 @@
 // A duration is a map %{seconds: n}; seconds may be fractional.
 
 _dur_check(d) ==> {
-    when type(d) != "map" or not has(d, "__duration") or not has(d, "seconds") or
+    when type(d) != "map" or not has(d, "__duration") or d["__duration"] != true or
+         not has(d, "seconds") or
          type(d.seconds) != "num" or d.seconds - d.seconds != 0 {
         throw "duration: expected a duration from Dur.parse or Dur.minutes(...)";
     }
@@ -80,29 +81,26 @@ compare(a, b) ==> {
     _x := _dur_check(a).seconds; _y := _dur_check(b).seconds;
     -> match { _x < _y => -1, _x > _y => 1, _ => 0 };
 };
-// format(d) -> "1h 30m", "2d 4h", "45s", "0s". Largest two units.
+// format(d) -> "1h 30m", "2d 4h", "45s", "0s". Every non-zero
+// unit is shown — 90061 seconds is "1d 1h 1m 1s", never a
+// silently shortened "1d 1h".
 format(d) ==> {
     _sec <- _dur_check(d).seconds;
     _sign <- "";
-    when _sec < 0 { _sign := "-"; _sec <- -_sec; }
+    when _sec < 0 { _sign <- "-"; _sec <- -_sec; }
     when _sec == 0 { -> "0s"; }
     _units := [["w", 604800], ["d", 86400], ["h", 3600], ["m", 60], ["s", 1]];
     _parts <- [];
     repeat _u in _units {
-        when _sec >= _u[1] and len(_parts) < 2 {
+        when _u[0] == "s" {
+            // Seconds keep any fraction: 90.5s is "1m 30.5s".
+            when _sec > 0 { push(_parts, str(_sec) + "s"); }
+        } else when _sec >= _u[1] {
             _n := floor(_sec / _u[1]);
             push(_parts, str(_n) + _u[0]);
             _sec <- _sec - _n * _u[1];
         }
     }
-    when _sec > 0 and len(_parts) > 0 and len(_parts) < 2 {
-        push(_parts, str(_sec) + "s");
-    }
-    when _sec > 0 and len(_parts) == 2 and _sec != floor(_sec) {
-        // Keep the fractional tail instead of silently dropping it:
-        // 90.5s is "1m 30.5s", never "1m 30s".
-        _parts[1] <- str(try_num(substr(_parts[1], 0, len(_parts[1]) - 1)) + _sec) + "s";
-    }
-    when len(_parts) == 0 { push(_parts, str(_sec) + "s"); }
+    when len(_parts) == 0 { push(_parts, "0s"); }
     -> _sign + join(_parts, " ");
 };

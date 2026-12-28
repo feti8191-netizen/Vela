@@ -23,7 +23,7 @@ make
 ```
 
 The build can take a minute or two and prints little while it works; that
-is normal. `./vela --version` should print `Vela 1.8.0`.
+is normal. `./vela --version` should print `Vela 1.9.0`.
 
 **How to read the examples.** Every `vela` block is a complete program.
 After it, an **Output:** block shows exactly what it prints, so you can
@@ -1665,10 +1665,10 @@ print(Lib.double(21));
 
 Running `./vela main.vel` prints `42`. (Verified as a pair; it is not a single paste-and-run block like the others.)
 
-## E2. What ships in `std/` — all 84 modules
+## E2. What ships in `std/` — all 86 modules
 
 Import as `import "std/<name>.vel" as X;` then call `X.fn(...)`. There
-are 839 public functions across the 84 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
+are 847 public functions across the 86 modules (including `std/ai.vel` and `std/tensor.vel`, Part N). This is the complete
 list:
 
 | Module | Functions |
@@ -1709,6 +1709,8 @@ list:
 | `std/http.vel` | download, get, get_json, post, post_json, request |
 | `std/i18n.vel` | catalog, direction, format_number, format_percent, has_translation, language_of, list_format, locales, ordinal, plural_category, translate |
 | `std/markdown.vel` | escape_html, headings, inline_html, links, parse, slug, to_html, to_text |
+| `std/docs.vel` | generate, index_page, module_page, parse_module, spec_page |
+| `std/coverage.vel` | executable_lines, measure, report |
 | `std/image.vel` | average_color, blur, brightness, contrast, crop, flip_h, flip_v, from_rows, get, grayscale, histogram, invert, make, parse, read, resize, rotate90, set, threshold, to_bmp, to_pgm, to_ppm, to_rows, write |
 | `std/ini.vel` | get, get_bool, get_num, has_key, has_section, parse, sections, stringify |
 | `std/io.vel` | append, exists, list, read, remove, write |
@@ -1856,7 +1858,7 @@ them from the repo root (so `std/...` imports resolve):
 
 ```bash
 ./vela audit-tests/audit_suite.vel            # regression checks in numbered sections
-./vela audit-tests/std_all.vel                # behaviour checks, all 84 std modules
+./vela audit-tests/std_all.vel                # behaviour checks, all 86 std modules
 ./vela audit-tests/scenarios_core.vel         # 7 real programs, 46 checks
 ./vela audit-tests/scenarios_text.vel         # 131 checks
 ./vela audit-tests/scenarios_collections.vel  # 194 checks
@@ -3168,6 +3170,6 @@ named arguments, defaults) without warning on sound code.
 | `SPEC.md` | Working behavior specification |
 | `ROADMAP.md` | What is done vs later |
 | `examples/` | Runnable programs (01–65, art 70–80, AI 81–93, 94–129, plus `utils_mod.vel`) |
-| `std/` | The 83 standard modules (E2) |
+| `std/` | The 86 standard modules (E2) |
 
 Vela is large; you do not need every builtin on day one. Master **names, control flow, functions, collections, and errors** first — then art and `std/` become tools on top of the same rules.

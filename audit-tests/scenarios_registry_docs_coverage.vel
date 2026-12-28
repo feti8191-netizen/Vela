@@ -1,0 +1,260 @@
+// Round 5 worker D scenarios: the reference registry server
+// (projects/registry-server, in Vela on std/web), the docs
+// site generator (std/docs), and line coverage (std/coverage
+// over the debugger). The registry proof is the real client:
+// `vela pkg publish/search/add/audit` against the Vela server
+// on loopback, plus curl-level publish/fetch/audit checks and
+// a tampered artifact the audit endpoint must catch.
+//
+// Run from the repo root:
+//   ./vela audit-tests/scenarios_registry_docs_coverage.vel
+// Success prints:
+//   scenarios_registry_docs_coverage: <N> checks passed
+import "../std/check.vel" as C;
+import "../std/fs.vel" as Fs;
+import "../std/hash.vel" as Hash;
+import "../std/docs.vel" as Docs;
+import "../std/coverage.vel" as Coverage;
+import "../projects/registry-server/registry.vel" as Registry;
+
+passed <- 0;
+check(name, cond) ==> {
+    C.assert_true(cond, "FAILED: " + name);
+    passed <- passed + 1;
+};
+throws(f) ==> { try { f(); } catch e { -> true; } -> false; };
+q(s) ==> "'" + replace(s, "'", "'\\''") + "'";
+root := canonical_path(script_dir() + "/..");
+vela_bin := root + "/vela";
+tmp := trim(run_argv(["mktemp", "-d"]).stdout);
+check("tmp dir", tmp != "" and Fs.is_dir(tmp));
+defer Fs.remove_tree(tmp);
+
+// --- registry core: statuses, hashes, conflicts ---
+store := Registry.open(tmp + "/core", "sekrit");
+check("registry token gate", store.authorized("Bearer sekrit") and
+    not store.authorized("Bearer wrong") and
+    not store.authorized(nil));
+open_store := Registry.open(tmp + "/open");
+check("registry open store authorizes anyone (loopback dev)",
+    open_store.authorized(nil));
+
+body := "artifact bytes " + chr(0) + chr(1) + " with binary";
+digest := "sha256:" + Hash.sha256(body);
+check("registry bad artifact names refused",
+    store.publish_artifact("../evil-1.0.0.zip", body, "").status == 400 and
+    store.publish_artifact("noversion.zip", body, "").status == 400 and
+    store.fetch_artifact("../../etc/passwd").status == 400);
+check("registry hash header mismatch stores nothing",
+    store.publish_artifact("demo-1.0.0.zip", body,
+        "sha256:" + "0000000000000000000000000000000000000000000000000000000000000000").status == 400 and
+    store.fetch_artifact("demo-1.0.0.zip").status == 404);
+check("registry index before artifact refused",
+    store.publish_index("demo 1.0.0 artifacts/demo-1.0.0.zip - " +
+        digest).status == 400);
+check("registry publish artifact 201",
+    store.publish_artifact("demo-1.0.0.zip", body, digest).status == 201);
+check("registry identical republish idempotent",
+    store.publish_artifact("demo-1.0.0.zip", body, digest).status == 200);
+conflict := store.publish_artifact("demo-1.0.0.zip", "tampered", "");
+check("registry conflicting republish 409 naming the digest",
+    conflict.status == 409 and conflict.sha256 == digest);
+check("registry publish index 201, again 200",
+    store.publish_index("demo 1.0.0 artifacts/demo-1.0.0.zip - " +
+        digest).status == 201 and
+    store.publish_index("demo 1.0.0 artifacts/demo-1.0.0.zip - " +
+        digest).status == 200);
+check("registry index line with wrong digest refused",
+    store.publish_index("demo 2.0.0 artifacts/demo-2.0.0.zip - " +
+        digest).status == 400);
+fetched := store.fetch_artifact("demo-1.0.0.zip");
+check("registry fetch byte-exact with digest",
+    fetched.status == 200 and fetched.body == body and
+    fetched.sha256 == digest);
+check("registry entries and packages",
+    len(store.entries()) == 1 and
+    store.packages("demo")[0].version == "1.0.0" and
+    len(store.packages("nope")) == 0);
+clean := store.audit();
+check("registry audit clean",
+    clean.ok and clean.checked == 1 and len(clean.problems) == 0);
+// An interrupted publish: stored, never indexed -> warning.
+store.publish_artifact("orphan-0.1.0.zip", "orphan", "");
+warned := store.audit();
+check("registry audit warns on unindexed artifact, still ok",
+    warned.ok and len(warned.warnings) == 1);
+// Tamper with the stored bytes: audit must catch the hash.
+run("printf x >> " + q(tmp + "/core/artifacts/demo-1.0.0.zip"));
+dirty := store.audit();
+check("registry audit catches tampered artifact",
+    not dirty.ok and len(dirty.problems) == 1 and
+    contains(dirty.problems[0], "hash mismatch"));
+
+// --- registry server: real pkg client round-trip ---
+pkg_dir := tmp + "/pkg";
+consumer_dir := tmp + "/consumer";
+Fs.make_dir(pkg_dir, true);
+Fs.make_dir(consumer_dir, true);
+write_file(pkg_dir + "/vela.toml",
+    "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n\n[dependencies]\n");
+write_file(pkg_dir + "/demo.vel", "greet(name) ==> \"hello \" + name;\n");
+port := trim(run_argv(["python3", "-c",
+    "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); " +
+    "print(s.getsockname()[1]); s.close()"]).stdout);
+check("registry free port found", try_num(port) != nil);
+started := run_argv(["sh", "-c",
+    "cd " + q(root) + " && VELA_REGISTRY_TOKEN=sekrit " + q(vela_bin) +
+    " projects/registry-server/main.vel " + port + " " +
+    q(tmp + "/server-data") + " >" + q(tmp + "/server.log") +
+    " 2>&1 & echo $!"]);
+server_pid := trim(started.stdout);
+defer run("kill " + server_pid + " 2>/dev/null");
+base := "http://127.0.0.1:" + port;
+up <- false;
+waited <- 0;
+until up or waited > 100 {
+    _probe := run_argv(["curl", "-s", "-o", "/dev/null", "-w",
+                        "%{http_code}", base + "/"]);
+    up <- trim(_probe.stdout) == "200";
+    when not up { sleep(0.05); waited <- waited + 1; }
+}
+check("registry server up on loopback", up);
+pkg(dir, env, args) ==> run(
+    "cd " + q(dir) + " && " + env + " " + q(vela_bin) + " pkg " + args +
+    " 2>&1");
+registry_env := "VELA_REGISTRY=" + q(base);
+wrong := pkg(pkg_dir, registry_env + " VELA_REGISTRY_TOKEN=wrong",
+             "publish");
+check("registry publish wrong token refused 401",
+    wrong.status != 0 and contains(wrong.stdout, "401"));
+published := pkg(pkg_dir, registry_env + " VELA_REGISTRY_TOKEN=sekrit",
+                 "publish");
+check("registry pkg publish round-trip",
+    published.status == 0 and
+    contains(published.stdout, "published demo 1.0.0 -> " + base +
+             "/artifacts/demo-1.0.0.zip"));
+again := pkg(pkg_dir, registry_env + " VELA_REGISTRY_TOKEN=sekrit",
+             "publish");
+check("registry pkg republish idempotent", again.status == 0);
+index_text := run_argv(["curl", "-s", base + "/index.txt"]).stdout;
+check("registry curl fetch index with sha256",
+    contains(index_text, "demo 1.0.0 artifacts/demo-1.0.0.zip - sha256:"));
+curl_fetch := run_argv(["curl", "-s", base + "/artifacts/demo-1.0.0.zip",
+                        "-o", tmp + "/fetched.zip"]);
+check("registry curl fetch artifact hash verifies",
+    curl_fetch.status == 0 and
+    "sha256:" + Hash.sha256_file(tmp + "/fetched.zip") ==
+        trim(split(index_text, " ")[4]));
+audit_json := run_argv(["curl", "-s", "-w", "\n%{http_code}",
+                        base + "/audit"]).stdout;
+check("registry curl audit endpoint clean 200",
+    contains(audit_json, "\"ok\":true") and
+    ends_with(trim(audit_json), "200"));
+found := pkg(consumer_dir, registry_env, "search demo");
+check("registry pkg search", found.status == 0 and
+    contains(found.stdout, "demo 1.0.0"));
+added := pkg(consumer_dir, registry_env, "add 'demo@^1.0.0'");
+check("registry pkg add installs", added.status == 0 and
+    file_exists(consumer_dir + "/packages/demo/demo.vel"));
+write_file(consumer_dir + "/main.vel",
+    "import \"demo\" as D;\nprint(D.greet(\"world\"));\n");
+ran := run("cd " + q(consumer_dir) + " && " + q(vela_bin) + " main.vel");
+check("registry installed package runs",
+    ran.status == 0 and trim(ran.stdout) == "hello world");
+audited := pkg(consumer_dir, registry_env, "audit");
+check("registry pkg audit ok",
+    audited.status == 0 and contains(audited.stdout, "audit: ok"));
+run("printf x >> " + q(tmp + "/server-data/artifacts/demo-1.0.0.zip"));
+bad_audit := run_argv(["curl", "-s", "-w", "\n%{http_code}",
+                       base + "/audit"]).stdout;
+check("registry audit endpoint catches tamper with 409",
+    contains(bad_audit, "\"ok\":false") and
+    contains(bad_audit, "hash mismatch") and
+    ends_with(trim(bad_audit), "409"));
+run("kill " + server_pid + " 2>/dev/null");
+
+// --- docs: parse, escape, generate ---
+hash_doc := Docs.parse_module("hash",
+                              read_file(root + "/std/hash.vel"));
+check("docs parse summary and functions",
+    hash_doc.summary ==
+        "SHA-256 hashing, HMAC, secure random tokens, UUIDs." and
+    len(hash_doc.functions) == 8 and
+    hash_doc.functions[0].signature == "sha256(text)" and
+    contains(hash_doc.functions[0].doc, "64-char"));
+evil := Docs.module_page(%{
+    name: "evil",
+    summary: "<script>alert(1)</script>",
+    header: "// <b>not markup</b>",
+    functions: [%{name: "f", signature: "f(x)", doc: "<i>doc</i>"}]
+});
+check("docs module page escapes source text",
+    not contains(evil, "<script>alert") and
+    contains(evil, "&lt;script&gt;") and
+    contains(evil, "id=\"f\""));
+check("docs spec page escapes raw html",
+    contains(Docs.spec_page("# Title\n\n<script>x</script>"),
+             "&lt;script&gt;"));
+site := Docs.generate(root + "/std", tmp + "/site");
+std_count := len([e repeat e in list_dir(root + "/std")
+                  when ends_with(e, ".vel")]);
+check("docs generate counts every module",
+    site.modules == std_count and site.pages == std_count + 1 and
+    site.functions > 800);
+check("docs index links module pages",
+    contains(read_file(site.index), "modules/hash.html") and
+    contains(read_file(site.index), "modules/coverage.html") and
+    contains(read_file(tmp + "/site/modules/docs.html"),
+             "generate(std_dir, out_dir, spec_path := nil)"));
+check("docs bad input throws naming the function",
+    throws(() ==> Docs.parse_module("x", 42)) and
+    throws(() ==> Docs.generate(tmp + "/nope", tmp + "/out")));
+
+// --- coverage: exact known lines ---
+sample_source := join([
+    "// a comment",
+    "add(a, b) ==> {",
+    "    -> a + b;",
+    "};",
+    "total := add(2,",
+    "    3);",
+    "when total > 10 {",
+    "    print(\"big\");",
+    "} else {",
+    "    print(\"small\");",
+    "}",
+    "repeat i in [1, 2, 3] {",
+    "    print(i);",
+    "}",
+    "print(match total {",
+    "    5 => \"five\",",
+    "    _ => \"other\",",
+    "});"
+], "\n") + "\n";
+check("coverage executable lines by shape",
+    Coverage.executable_lines(sample_source) ==
+        [2, 3, 5, 7, 8, 10, 12, 13, 15]);
+sample := tmp + "/sample.vel";
+write_file(sample, sample_source);
+result := Coverage.measure(sample, %{bin: vela_bin});
+check("coverage covered and uncovered exact",
+    result.covered == [2, 3, 5, 7, 10, 12, 13, 15] and
+    result.uncovered == [8] and result.status == 0);
+check("coverage percent and loop hits",
+    result.percent == 88.8 and result.hits["13"] == 3 and
+    result.hits["3"] == 1);
+check("coverage report quotes the uncovered line",
+    contains(Coverage.report(result), "8/9 lines covered (88.8%)") and
+    contains(Coverage.report(result), "8: print(\"big\");"));
+// A crashing program still reports the lines that ran.
+crash := tmp + "/crash.vel";
+write_file(crash, "x <- 1;\nprint(x / 0);\nprint(\"never\");\n");
+crashed := Coverage.measure(crash, %{bin: vela_bin});
+check("coverage of a crash keeps partial truth",
+    crashed.status != 0 and crashed.covered == [1, 2] and
+    crashed.uncovered == [3]);
+check("coverage bad input throws",
+    throws(() ==> Coverage.measure(tmp + "/missing.vel")) and
+    throws(() ==> Coverage.executable_lines(42)));
+
+print("scenarios_registry_docs_coverage:", passed, "checks passed");

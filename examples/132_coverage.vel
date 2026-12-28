@@ -1,0 +1,33 @@
+// Line coverage: which lines of a program actually ran?
+// std/coverage runs the program once under the interpreter's
+// debugger and reports the lines execution never reached —
+// here, the else branch and the body of a function nobody
+// calls.
+//
+// Run from the repo root: ./vela examples/132_coverage.vel
+
+import "std/coverage.vel" as Coverage;
+import "std/fs.vel" as Fs;
+
+tmp := trim(run_argv(["mktemp", "-d"]).stdout);
+program := tmp + "/sample.vel";
+write_file(program, join([
+    "grade(score) ==> {",
+    "    when score >= 50 {",
+    "        -> \"pass\";",
+    "    } else {",
+    "        -> \"fail\";",
+    "    }",
+    "};",
+    "never_called(x) ==> {",
+    "    -> x * 99;",
+    "};",
+    "print(grade(80));",
+    "print(\"done\");"
+], "\n") + "\n");
+
+result := Coverage.measure(program);
+print(Coverage.report(result));
+print("covered lines:", result.covered);
+
+Fs.remove_tree(tmp);

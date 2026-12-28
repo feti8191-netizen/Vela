@@ -1,0 +1,28 @@
+// Line coverage from the command line, as a Vela program.
+//
+//     ./vela projects/coverage/main.vel <file.vel> [vela-binary]
+//
+// Runs the program once under the interpreter's debugger and
+// prints which executable lines ran and which never did.
+// Exits 1 when coverage is incomplete, so it can gate a
+// script; exits 0 at 100%. The measuring itself is
+// std/coverage.vel; this is only the command-line shell.
+// Set VELA_BIN when ./vela is not the binary to measure with.
+
+import "../../std/coverage.vel" as Coverage;
+
+argv := args();
+when len(argv) < 1 {
+    print("usage: vela projects/coverage/main.vel <file.vel> [vela-binary]");
+    exit(2);
+}
+options <- %{};
+when len(argv) >= 2 { options["bin"] <- argv[1]; }
+
+result := Coverage.measure(argv[0], options);
+print(Coverage.report(result));
+when result.status != 0 {
+    print("note: the program itself exited with status " +
+          str(result.status));
+}
+when len(result.uncovered) > 0 { exit(1); }

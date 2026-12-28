@@ -1,0 +1,171 @@
+// The harbour ledger: one whole small program, not a feature tour.
+// A chandlery sells rope, sails and lamp oil; some orders are paid,
+// some wait, one comes back. The day's work is priced in exact
+// money, routed around the harbour, filed by name pattern, and
+// summarised — and every total is checked before it is printed,
+// so a wrong answer stops the program instead of reaching the page.
+//
+// Run from the repo root: ./vela examples/133_harbour_ledger.vel
+
+import "std/money.vel" as Money;
+import "std/duration.vel" as Dur;
+import "std/glob.vel" as Glob;
+import "std/stats.vel" as Stats;
+import "std/graph.vel" as Graph;
+import "std/csv.vel" as Csv;
+import "std/result.vel" as Result;
+
+// --- The shapes of the day -------------------------------------------
+
+record Order {
+    customer: str,
+    item: str,
+    quantity: num,
+    unit_price: str,
+}
+
+enum Status {
+    Paid,
+    Waiting(days),
+    Returned(reason),
+}
+
+orders := [
+    [new Order{customer: "Ada", item: "rope", quantity: 3, unit_price: "12.30"},
+     Status.Paid],
+    [new Order{customer: "Bo", item: "sail", quantity: 1, unit_price: "199.99"},
+     Status.Waiting(2)],
+    [new Order{customer: "Cy", item: "lamp oil", quantity: 4, unit_price: "0.10"},
+     Status.Paid],
+    [new Order{customer: "Di", item: "rope", quantity: 2, unit_price: "12.30"},
+     Status.Returned("wrong length")],
+    [new Order{customer: "Ed", item: "sail", quantity: 2, unit_price: "199.99"},
+     Status.Waiting(5)],
+];
+
+// Exact money: 0.10 four times is 0.40, never 0.4000000000000000222.
+line_total(order) ==> Money.times(
+    Money.of(order.unit_price, "AED"), order.quantity);
+
+describe(status) ==> match status {
+    Status.Paid => "paid",
+    Status.Waiting(1) => "waiting 1 day",
+    Status.Waiting(days) => "waiting " + str(days) + " days",
+    Status.Returned(reason) => "returned: " + reason,
+};
+
+paid_total <- Money.zero("AED");
+waiting_total <- Money.zero("AED");
+quantities := [];
+repeat entry in orders {
+    order := entry[0];
+    status := entry[1];
+    push(quantities, order.quantity);
+    print(order.customer, "—", order.quantity, "x", order.item,
+          "=", Money.format(line_total(order)), "(" + describe(status) + ")");
+    match status {
+        Status.Paid => {
+            paid_total <- Money.add(paid_total, line_total(order));
+        },
+        Status.Waiting(_) => {
+            waiting_total <- Money.add(waiting_total, line_total(order));
+        },
+        Status.Returned(_) => {
+            // Returned goods are not income; they go back on the shelf.
+        },
+    };
+}
+print("paid today:  ", Money.format(paid_total));
+print("still owing: ", Money.format(waiting_total));
+assert(Money.format(paid_total) == "37.30 AED", "paid total drifted");
+assert(Money.format(waiting_total) == "599.97 AED", "waiting total drifted");
+assert(Money.is_money(paid_total));
+assert(not Money.is_money(%{__money: true, amount: "37.30", currency: "AED"}));
+
+print("average order size:", Stats.mean(quantities), "items");
+
+// --- A flow of deliveries, pulled only as far as needed --------------
+
+flow deliveries() {
+    defer print("delivery book closed");
+    give "north pier";
+    give "lighthouse steps";
+    give "south pier";
+    give "dry dock";
+}
+
+route := [];
+repeat stop_name in deliveries() {
+    push(route, stop_name);
+    when len(route) == 2 { stop; }
+}
+print("first stops:", join(route, " -> "));
+
+// --- The shortest walk around the harbour ----------------------------
+
+harbour <- Graph.empty();
+harbour <- Graph.add_undirected(harbour, "shop", "north pier", 4);
+harbour <- Graph.add_undirected(harbour, "north pier", "lighthouse steps", 6);
+harbour <- Graph.add_undirected(harbour, "shop", "south pier", 3);
+harbour <- Graph.add_undirected(harbour, "south pier", "lighthouse steps", 9);
+harbour <- Graph.add_undirected(harbour, "south pier", "dry dock", 2);
+walk := Graph.shortest_path(harbour, "shop", "lighthouse steps");
+print("shortest walk:", join(walk.path, " -> "), "(" + str(walk.distance) + " minutes)");
+assert(join(walk.path, ">") == "shop>north pier>lighthouse steps");
+assert(walk.distance == 10);
+
+// --- Filing the day's papers by name ---------------------------------
+// Character classes pick one letter; a leading dot stays hidden
+// unless the pattern asks for it on purpose.
+
+papers := ["ledger-2026.csv", "ledger-2025.csv", "notes.txt",
+           ".till-key.txt", "invoice-a.pdf", "invoice-9.pdf"];
+filed := [name repeat name in papers when Glob.matches("ledger-[0-9]*.csv", name)];
+print("ledgers:", join(filed, ", "));
+assert(len(filed) == 2);
+assert(not Glob.matches("*.txt", ".till-key.txt"));
+assert(Glob.matches(".*.txt", ".till-key.txt"));
+assert(Glob.matches("invoice-[a-z].pdf", "invoice-a.pdf"));
+assert(not Glob.matches("invoice-[a-z].pdf", "invoice-9.pdf"));
+
+// --- Time, honestly ---------------------------------------------------
+// Every unit shows: a long crossing is never rounded down in print.
+
+crossing := Dur.add(Dur.parse("1d 1h"), Dur.seconds(61));
+print("crossing time:", Dur.format(crossing));
+assert(Dur.format(crossing) == "1d 1h 1m 1s");
+assert(Dur.format(Dur.seconds(-90)) == "-1m 30s");
+
+// --- The ledger as CSV, and back --------------------------------------
+
+rows := [["customer", "item", "quantity"]];
+repeat entry in orders {
+    push(rows, [entry[0].customer, entry[0].item, str(entry[0].quantity)]);
+}
+text := Csv.stringify(rows);
+back := Csv.parse(text);
+assert(len(back) == 6 and back[1][0] == "Ada" and back[5][2] == "2");
+print("csv rows kept:", len(back) - 1);
+
+// --- A Result the caller must look at ---------------------------------
+
+find_order(name) ==> {
+    repeat entry in orders {
+        when entry[0].customer == name { -> Result.ok(entry[0]); }
+    }
+    -> Result.err("no order for " + name);
+};
+
+found := find_order("Cy");
+missing := find_order("Zed");
+print("Cy ordered:", found.value.item);
+print("Zed:", missing.error);
+assert(found.ok and not missing.ok);
+
+// --- Exact big numbers for the harbour's star count -------------------
+
+stars := 2n ** 64;
+print("stars over the harbour (2^64):", stars);
+assert(stars == 18446744073709551616n);
+
+print("harbour ledger: all checks passed");

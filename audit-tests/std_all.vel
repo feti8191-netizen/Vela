@@ -1,5 +1,5 @@
 // =====================================================================
-// Vela std smoke + behaviour suite — all 83 std modules, exercised.
+// Vela std smoke + behaviour suite — all 86 std modules, exercised.
 //
 // WHY THIS FILE EXISTS
 // This file used to only IMPORT each module and print how many names
@@ -1125,6 +1125,57 @@ check("i18n: bad locale, missing value and bad catalog throw",
               %{en: %{files: %{one: "x"}}})));
 done("i18n", I18nModule);
 
-// Every one of the 83 modules must have been exercised above.
-check("std_all: all 83 modules exercised", modules_done == 83);
+// --- markdown: render, extract, and refuse unsafe markup ---
+import "std/markdown.vel" as MarkdownModule;
+check("markdown: heading, emphasis, safe link",
+      MarkdownModule.to_html("# Hi\n\n**bold** [x](https://e.example)")
+          == "<h1 id=\"hi\">Hi</h1>\n<p><strong>bold</strong> "
+             + "<a href=\"https://e.example\">x</a></p>");
+check("markdown: raw html and unsafe schemes are neutralised",
+      MarkdownModule.to_html("Hi <script>alert(1)</script> "
+                             + "[click](javascript:alert(1))")
+          == "<p>Hi &lt;script&gt;alert(1)&lt;/script&gt; click</p>");
+check("markdown: headings, links, plain text",
+      MarkdownModule.headings("# A\n\n# A")
+          == [%{level: 1, text: "A", slug: "a"},
+              %{level: 1, text: "A", slug: "a-2"}]
+          and MarkdownModule.links("[a](/x) ![p](/p.png)")
+              == [%{text: "a", url: "/x", image: false},
+                  %{text: "p", url: "/p.png", image: true}]
+          and MarkdownModule.to_text("# Hi **there**") == "Hi there");
+done("markdown", MarkdownModule);
+
+// --- docs: module headers become pages, no drift copy --------------
+import "std/docs.vel" as DocsModule;
+docs_doc := DocsModule.parse_module("hash", read_file("std/hash.vel"));
+check("docs: parse_module reads the real header and functions",
+      len(docs_doc.functions) > 0 and docs_doc.summary != "" and
+      contains(DocsModule.module_page(docs_doc), "hash") and
+      contains(DocsModule.index_page([docs_doc]),
+               "modules/hash.html") and
+      contains(DocsModule.spec_page("# Title\n\nBody."),
+               "Title"));
+done("docs", DocsModule);
+
+// --- coverage: executable lines and a real measured run -------------
+import "std/coverage.vel" as CoverageModule;
+check("coverage: executable_lines skips comments and blanks",
+      CoverageModule.executable_lines(
+          "// note\n\nx := 1;\nprint(x);\n") == [3, 4]);
+cov_tmp := trim(run_argv(["mktemp", "-d"]).stdout);
+cov_prog := cov_tmp + "/sample.vel";
+write_file(cov_prog,
+           "x := 1;\nwhen x > 5 {\n    print(\"big\");\n}\n" +
+           "print(\"done\");\n");
+cov_result := CoverageModule.measure(cov_prog);
+check("coverage: measure reports the branch that never ran",
+      cov_result.status == 0 and
+      contains(cov_result.stdout, "done") and
+      len(cov_result.uncovered) == 1 and
+      contains(CoverageModule.report(cov_result), "lines covered"));
+run_argv(["rm", "-rf", cov_tmp]);
+done("coverage", CoverageModule);
+
+// Every one of the 86 modules must have been exercised above.
+check("std_all: all 86 modules exercised", modules_done == 86);
 print("std_all:", passed, "checks passed across", modules_done, "modules");

@@ -676,6 +676,12 @@ inline long long gcNextCollectAt = 8192;
 inline long long gcCollections = 0;
 inline long long gcCollectedTotal = 0;
 inline bool gcRunning = false;
+// Interpreters alive right now (incremented by a member initializer
+// in interp.hpp, decremented in ~Interpreter). The last one's
+// destructor runs gcShutdownCollect(); while another interpreter is
+// still alive only the ordinary trial-deletion collect is safe,
+// because the registry is process-wide and shared between them.
+inline int gcLiveInterpreters = 0;
 
 inline long long gcCollect(); // defined below, after gcMake
 
@@ -766,10 +772,26 @@ inline void gcEdgesOf(const GcEntry& e, void* self,
                 if (al.second.first) { out.push_back(al.second.first.get()); counted.push_back(al.second.first.get()); }
             for (auto& d : env->recordDecls) {
                 bool first = seenHolders.insert(d.second.get()).second;
+                // The RecordType also holds its declaring env (the
+                // scope defaults/invariants evaluate in). That edge
+                // was not counted, so a record's env always looked
+                // externally rooted and its cycle never collected.
+                if (d.second->declEnv) {
+                    out.push_back(d.second->declEnv.get());
+                    if (first) counted.push_back(d.second->declEnv.get());
+                }
                 for (auto& m : d.second->methods)
                     if (m.second) {
                         out.push_back(m.second.get());
                         if (first) counted.push_back(m.second.get());
+                    }
+            }
+            for (auto& d : env->traitDecls) {
+                bool first = seenHolders.insert(d.second.get()).second;
+                for (auto& m : d.second->methods)
+                    if (m.defaultFn) {
+                        out.push_back(m.defaultFn.get());
+                        if (first) counted.push_back(m.defaultFn.get());
                     }
             }
             break;
@@ -781,6 +803,15 @@ inline void gcEdgesOf(const GcEntry& e, void* self,
                 if (cell) {
                     if (seenHolders.insert(cell.get()).second) pushValue(cell->v);
                     else reachValue(cell->v);
+                }
+            // Pooled frame envs are held by this function alone
+            // (CachedEnv::release only pools an env nothing else
+            // holds, cleared and parentless). Count that reference
+            // or a pooled env looks externally rooted forever.
+            for (auto& pooled : fn->frameCache.freeEnvs)
+                if (pooled) {
+                    out.push_back(pooled.get());
+                    counted.push_back(pooled.get());
                 }
             break;
         }
@@ -794,6 +825,41 @@ inline void gcEdgesOf(const GcEntry& e, void* self,
             for (auto& kv : *m) pushValue(kv.second);
             break;
         }
+    }
+}
+
+// Break every outgoing edge of one registered object so shared_ptr
+// destruction can finish it. The object itself stays alive until
+// the caller's snapshot (or the last outside holder) releases it.
+inline void gcBreakObject(GcKind kind, void* self) {
+    switch (kind) {
+        case GcKind::Env: {
+            Env* env = static_cast<Env*>(self);
+            env->vars.entries.clear();
+            env->vars.index.clear();
+            env->consts.names.clear();
+            env->aliases.clear();
+            env->declKinds.entries.clear();
+            env->recordDecls.clear();
+            env->traitDecls.clear();
+            env->enumDecls.clear();
+            env->parent.reset();
+            break;
+        }
+        case GcKind::Func: {
+            Function* fn = static_cast<Function*>(self);
+            fn->closure.reset();
+            fn->vmUpvalues.clear();
+            fn->vmChunk.reset();
+            fn->frameCache.freeEnvs.clear();
+            break;
+        }
+        case GcKind::Arr:
+            static_cast<std::vector<Value>*>(self)->clear();
+            break;
+        case GcKind::Map:
+            static_cast<std::map<std::string, Value>*>(self)->clear();
+            break;
     }
 }
 
@@ -856,33 +922,7 @@ inline long long gcCollect() {
     for (auto& o : live) {
         if (o.reachable) continue;
         collected++;
-        void* self = o.keep.get();
-        switch (o.kind) {
-            case GcKind::Env: {
-                Env* env = static_cast<Env*>(self);
-                env->vars.entries.clear();
-                env->vars.index.clear();
-                env->aliases.clear();
-                env->recordDecls.clear();
-                env->traitDecls.clear();
-                env->enumDecls.clear();
-                env->parent.reset();
-                break;
-            }
-            case GcKind::Func: {
-                Function* fn = static_cast<Function*>(self);
-                fn->closure.reset();
-                fn->vmUpvalues.clear();
-                fn->vmChunk.reset();
-                break;
-            }
-            case GcKind::Arr:
-                static_cast<std::vector<Value>*>(self)->clear();
-                break;
-            case GcKind::Map:
-                static_cast<std::map<std::string, Value>*>(self)->clear();
-                break;
-        }
+        gcBreakObject(o.kind, o.keep.get());
     }
     gcCollectedTotal += collected;
     long long liveCount = (long long)live.size() - collected;
@@ -891,5 +931,49 @@ inline long long gcCollect() {
     gcRunning = false;
     return collected;
     // `live` snapshot releases here; broken cycles now destruct.
+}
+
+// Final collect, run by the last Interpreter's destructor after it
+// has released its own roots (see interp.hpp). Trial deletion alone
+// cannot free the interpreter's own graph at exit: the global env
+// holds every named function and each function closes over that
+// env, module envs do the same, and a record's RecordType points
+// back at its declaring env — all reachable for the whole run, so
+// gcCollect correctly kept them, and after the interpreter died
+// nobody ran a collect at all. LeakSanitizer then reported the
+// whole graph (~150-220 KB for a program with one named function
+// or one std import, builtins env included) as leaked at exit.
+// Some edges also cannot be counted by gcEdgesOf (AST slot caches
+// in VarExpr/AssignExpr, VM field caches in a chunk), which makes
+// their targets look externally rooted even to a final gcCollect.
+// At this point no interpreter is alive and no Vela value can be
+// called again in this process, so break every registered object
+// unconditionally and drop the registry's capacity too. A later
+// Interpreter (REPL .clear, the next LSP request) starts from an
+// empty registry; gcAllocTotal keeps counting so gc_stats stays
+// monotonic within the process.
+inline long long gcShutdownCollect() {
+    if (gcRunning) return 0;
+    gcRunning = true;
+    gcCollections++;
+    struct Live {
+        std::shared_ptr<void> keep;
+        GcKind kind;
+    };
+    std::vector<Live> live;
+    live.reserve(gcRegistry().size());
+    for (auto& e : gcRegistry())
+        if (auto p = e.weak.lock()) live.push_back({p, e.kind});
+    // Empty the registry (capacity included) before breaking
+    // objects: destructors triggered below must not see stale
+    // entries, and the vector's own buffer is not left behind.
+    std::vector<GcEntry>().swap(gcRegistry());
+    for (auto& o : live) gcBreakObject(o.kind, o.keep.get());
+    long long collected = (long long)live.size();
+    gcCollectedTotal += collected;
+    gcNextCollectAt = gcAllocTotal + 8192;
+    gcRunning = false;
+    return collected;
+    // `live` snapshot releases here; the broken graph destructs.
 }
 

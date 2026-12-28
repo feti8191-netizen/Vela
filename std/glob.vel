@@ -2,8 +2,10 @@
 //     import "std/glob.vel" as Glob;
 //     Glob.find("src/**/*.vel")     // ** crosses folders
 //     Glob.find("*.md", "docs")     // * stays in one folder, ? is one char
-// Returns sorted paths. Hidden files are included when the pattern
-// segment starts with a dot.
+//     Glob.find("[a-m]*.vel")       // [abc], [a-z], [!a-z] pick one char
+// Returns sorted paths. Hidden files are included only when the
+// pattern segment itself can start with a dot (".*", "[.]hidden");
+// "*" and "**" never swallow a leading dot.
 
 import "fs.vel" as _Fs;
 
@@ -22,32 +24,103 @@ _match_parts(p, pi, s, si) ==> {
         _k <- si;
         until _k > len(s) {
             when _match_parts(p, pi + 1, s, _k) { -> true; }
+            // ** may skip whole folders, but never a hidden one:
+            // "**/*.vel" does not reach into ".git/".
+            when _k < len(s) and starts_with(s[_k], ".") { -> false; }
             _k <- _k + 1;
         }
         -> false;
     }
     when si >= len(s) { -> false; }
+    when starts_with(s[si], ".") and not _can_start_dot(p[pi]) { -> false; }
     when not _match_segment(p[pi], s[si]) { -> false; }
     -> _match_parts(p, pi + 1, s, si + 1);
 };
-_match_segment(pattern, text) ==> {
-    _pi <- 0; _ti <- 0; _star <- -1; _retry <- 0;
-    until _ti >= len(text) {
-        when _pi < len(pattern) and (pattern[_pi] == "?" or pattern[_pi] == text[_ti]) {
-            _pi <- _pi + 1; _ti <- _ti + 1;
-        } else when _pi < len(pattern) and pattern[_pi] == "*" {
-            _star <- _pi; _retry <- _ti; _pi <- _pi + 1;
-        } else when _star >= 0 {
-            _pi <- _star + 1; _retry <- _retry + 1; _ti <- _retry;
+// One pattern segment becomes tokens: ["star"], ["any"],
+// ["lit", ch] or ["class", negated, [[lo, hi], ...]]. A "["
+// with no closing "]" is a plain literal "[", and a "]" right
+// after "[" or "[!" is a member of the class, as in shell globs.
+_glob_tokens(pattern) ==> {
+    _tokens <- [];
+    _i <- 0;
+    until _i >= len(pattern) {
+        _ch := pattern[_i];
+        when _ch == "*" {
+            push(_tokens, ["star"]);
+            _i <- _i + 1;
+        } else when _ch == "?" {
+            push(_tokens, ["any"]);
+            _i <- _i + 1;
+        } else when _ch == "[" {
+            _j <- _i + 1;
+            _neg <- false;
+            when _j < len(pattern) and (pattern[_j] == "!" or pattern[_j] == "^") {
+                _neg <- true;
+                _j <- _j + 1;
+            }
+            _body_start := _j;
+            when _j < len(pattern) and pattern[_j] == "]" { _j <- _j + 1; }
+            until _j >= len(pattern) or pattern[_j] == "]" { _j <- _j + 1; }
+            when _j >= len(pattern) {
+                push(_tokens, ["lit", "["]);
+                _i <- _i + 1;
+            } else {
+                _ranges <- [];
+                _k <- _body_start;
+                until _k >= _j {
+                    when _k + 2 < _j and pattern[_k + 1] == "-" {
+                        push(_ranges, [pattern[_k], pattern[_k + 2]]);
+                        _k <- _k + 3;
+                    } else {
+                        push(_ranges, [pattern[_k], pattern[_k]]);
+                        _k <- _k + 1;
+                    }
+                }
+                push(_tokens, ["class", _neg, _ranges]);
+                _i <- _j + 1;
+            }
         } else {
-            -> false;
+            push(_tokens, ["lit", _ch]);
+            _i <- _i + 1;
         }
     }
-    until _pi >= len(pattern) {
-        when pattern[_pi] != "*" { -> false; }
-        _pi <- _pi + 1;
+    -> _tokens;
+};
+_token_matches(token, ch) ==> {
+    when token[0] == "any" { -> true; }
+    when token[0] == "lit" { -> token[1] == ch; }
+    _inside <- false;
+    repeat _range in token[2] {
+        when ch >= _range[0] and ch <= _range[1] { _inside <- true; }
     }
-    -> true;
+    -> _inside != token[1];
+};
+// Can this segment match a name starting with "." on purpose?
+_can_start_dot(segment) ==> {
+    when starts_with(segment, ".") { -> true; }
+    _tokens := _glob_tokens(segment);
+    when len(_tokens) == 0 { -> false; }
+    when _tokens[0][0] == "class" { -> _token_matches(_tokens[0], "."); }
+    -> false;
+};
+_match_segment(pattern, text) ==> {
+    _tokens := _glob_tokens(pattern);
+    _prev <- [];
+    repeat _j from 0 through len(text) { push(_prev, _j == 0); }
+    repeat _token in _tokens {
+        _cur <- [];
+        repeat _j from 0 through len(text) { push(_cur, false); }
+        repeat _j from 0 through len(text) {
+            when _token[0] == "star" {
+                _cur[_j] <- _prev[_j] or (_j > 0 and _cur[_j - 1]);
+            } else {
+                _cur[_j] <- _j > 0 and _prev[_j - 1] and
+                            _token_matches(_token, text[_j - 1]);
+            }
+        }
+        _prev <- _cur;
+    }
+    -> _prev[len(text)];
 };
 
 // find(pattern, root := ".") -> sorted matching file paths under root.
@@ -63,7 +136,8 @@ find(pattern, root := ".") ==> {
     // find("std/*.vel") never scans the whole tree.
     _walk_root <- root;
     repeat _seg in split(pattern, "/") {
-        when contains(_seg, "*") or contains(_seg, "?") { bail; }
+        when contains(_seg, "*") or contains(_seg, "?") or
+             contains(_seg, "[") { bail; }
         _candidate := _walk_root + "/" + _seg;
         when _Fs.is_dir(_candidate) { _walk_root <- _candidate; }
         else { bail; }

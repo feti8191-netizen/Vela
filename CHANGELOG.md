@@ -4,6 +4,36 @@ Notable changes to Vela, newest first. Dates are when the change was made
 and checked (all examples, the audit suite, the std behaviour suite, and
 the scenario suites pass before a change is recorded here).
 
+## v1.9.0 — 2026-12-28
+
+- **std/docs + std/coverage** (86 modules, 847 public functions;
+  examples 130–133, 128 numbered examples): documentation site
+  generated from the std module headers and SPEC
+  (`projects/docs-site`), line coverage over the debugger
+  (`projects/coverage`), a reference package-registry server in
+  Vela (`projects/registry-server`, example 130), and example 133
+  `133_harbour_ledger.vel`, one whole program combining exact
+  money, enum orders, flows, graph routes, glob filing and CSV.
+  `std_all` now exercises all 86 modules, docs and coverage
+  included.
+- **ASan exit leaks fixed**: the interpreter's own graph no longer
+  leaks at normal exit under LeakSanitizer
+  (`detect_leaks=1` clean on the probe set; see
+  `audit-tests/asan_exit_leaks.md`). Sanitizer CI now gates exit
+  leaks on its smoke examples.
+- **json_parse rejects duplicate object keys**, naming the key —
+  the same rule map literals and the yaml/toml/ini parsers already
+  enforced; it used to silently keep the last value.
+- **Plain arity errors for math builtins**: `round(x, 2)` now says
+  `round expects 1 argument, got 2` and points at
+  `Math.round_to(x, 2)` instead of a misleading type message.
+- **CI workflows**: Linux full gate, macOS build+smoke, Windows
+  mingw build+smoke (MSVC manual probe, not claimed), sanitizers,
+  docs-site generation, and an honest GPU/OpenCL-via-pocl probe
+  that does not claim real-GPU proof.
+- **Round-7 adversarial scenarios** (`scenarios_round7_d.vel`)
+  wired into `make test`.
+
 ## v1.8.0 — 2026-12-26
 
 - **Separate translation units**: unity build split into 14 TUs

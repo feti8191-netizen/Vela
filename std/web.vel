@@ -130,11 +130,33 @@ _decode(text) ==> {
 
 // --- reading pages other people wrote -------------------------------
 
+// Index of a real "<tag" opening in already-lowered text, or -1.
+// The character after the name must end it (>, space, /, ...), so a
+// custom element like <scriptx> or <titlex> is not mistaken for the
+// real tag and its content is not swallowed.
+_tag_open(_lower, _tag) ==> {
+    _needle := "<" + _tag;
+    _scan <- 0;
+    loop {
+        _found := index_of(_lower[_scan:], _needle);
+        when _found < 0 { -> -1; }
+        _at := _scan + _found;
+        _next_at := _at + len(_needle);
+        when _next_at >= len(_lower) { -> _at; }
+        _next := _lower[_next_at];
+        when _next == ">" or _next == " " or _next == "\t" or
+             _next == "\n" or _next == "/" {
+            -> _at;
+        }
+        _scan <- _at + 1;
+    }
+};
+
 // title(html) — the text inside <title>...</title>, or "".
 title(html) ==> {
     when type(html) != "str" { throw "web.title: html must be text, got " + type(html); }
     _lower := lower(html);
-    _a := index_of(_lower, "<title");
+    _a := _tag_open(_lower, "title");
     when _a < 0 { -> ""; }
     _b := index_of(_lower[_a:], "</title>");
     when _b < 0 { -> ""; }
@@ -176,6 +198,17 @@ links(html) ==> {
             when _end < 0 { bail; }
             push(_out, _rest[1:_end + 1]);
             _rest <- _rest[_end + 2:];
+        } else when len(_rest) > 0 {
+            // Unquoted href=/path is valid HTML: it ends at the
+            // first space or the tag's closing >.
+            _end <- 0;
+            until _end >= len(_rest) or
+                  contains(" \t\n>", _rest[_end]) {
+                _end <- _end + 1;
+            }
+            when _end > 0 { push(_out, _rest[0:_end]); }
+            _rest <- _rest[_end:];
+            when _end == 0 { _rest <- _rest[1:]; }
         }
     }
     -> _out;
@@ -187,11 +220,14 @@ text_of(html) ==> {
     _clean <- html;
     repeat _tag in ["script", "style"] {
         loop {
-            _open_at := index_of(lower(_clean), "<" + _tag);
+            _open_at := _tag_open(lower(_clean), _tag);
             when _open_at < 0 { bail; }
-            _close_at := index_of(lower(_clean[_open_at:]), "</" + _tag + ">");
+            _close_at := index_of(lower(_clean[_open_at:]), "</" + _tag);
             when _close_at < 0 { _clean <- _clean[0:_open_at]; bail; }
-            _clean <- _clean[0:_open_at] + " " + _clean[_open_at + _close_at + len(_tag) + 3:];
+            _close_end := index_of(_clean[_open_at + _close_at:], ">");
+            when _close_end < 0 { _clean <- _clean[0:_open_at]; bail; }
+            _clean <- _clean[0:_open_at] + " " +
+                _clean[_open_at + _close_at + _close_end + 1:];
         }
     }
     html <- _clean;
@@ -240,6 +276,17 @@ site() ==> {
     _folders <- [];
 
     _add := (method, path, handler) ==> {
+        // Fail here, where the mistake was made — not as a 500 on
+        // the first request that happens to reach this route.
+        when type(method) != "str" or method == "" or
+             contains(method, " ") {
+            throw "web: the method must be text like \"GET\", got " +
+                  str(method);
+        }
+        when type(path) != "str" or not starts_with(path, "/") {
+            throw "web: the path must be text starting with \"/\", got " +
+                  str(path);
+        }
         when type(handler) != "fn" {
             throw "web: the handler for " + path + " must be a function";
         }
@@ -319,12 +366,30 @@ site() ==> {
         page: (path, handler) ==> _add("GET", path, handler),
         answer: (method, path, handler) ==> _add(method, path, handler),
         files: (prefix, folder) ==> {
+            when type(prefix) != "str" or not starts_with(prefix, "/") or
+                 prefix == "/" or ends_with(prefix, "/") {
+                throw "web.files: the prefix must be text like \"/static\" " +
+                      "(starting with /, no trailing /), got " + str(prefix);
+            }
+            when type(folder) != "str" or folder == "" {
+                throw "web.files: the folder must be non-empty text, got " +
+                      str(folder);
+            }
             push(_folders, %{prefix: prefix, folder: folder});
             -> true;
         },
         // serve(port, most := 0) — answer until stopped; most > 0
         // answers that many requests then returns (for tests).
         serve: (port, most := 0) ==> {
+            when type(port) != "num" or port != floor(port) or
+                 port < 0 or port > 65535 {
+                throw "web.serve: port must be a whole number from 0 " +
+                      "to 65535, got " + str(port);
+            }
+            when type(most) != "num" or most != floor(most) or most < 0 {
+                throw "web.serve: most must be a whole number from 0 " +
+                      "(0 = serve until stopped), got " + str(most);
+            }
             print("Serving at http://127.0.0.1:" + str(port) + "/  (Ctrl+C stops)");
             -> _http_serve(port, _handle, most);
         }

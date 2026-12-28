@@ -9,6 +9,7 @@ std module and count its namespace keys (private `_` helpers excluded).
 import ast
 import glob
 import os
+import re
 import subprocess
 import sys
 
@@ -59,6 +60,32 @@ def main():
         if f"{len(numbered)} numbered" not in docs[name] and \
            f"{len(numbered)}/{len(numbered)} numbered" not in docs[name]:
             fail(f"{name} does not say {len(numbered)} numbered examples")
+
+    # Presence of the right count is not enough: a stale count elsewhere
+    # in the same file contradicts it (README once said both 122 and 124
+    # numbered examples, 83 and 84 modules). Every count claim of these
+    # shapes must equal the recount. Historical counts belong in
+    # CHANGELOG.md, which is deliberately not scanned.
+    claims = [
+        (r"(\d+)\s+numbered\s+(?:example|program)", len(numbered),
+         "numbered examples"),
+        (r"(\d+)/(\d+)\s+numbered", None, "numbered examples passing"),
+        (r"(\d+)\s+(?:standard-library|standard)\s+modules",
+         len(modules), "std modules"),
+        (r"all\s+(\d+)\s+modules", len(modules), "std modules"),
+        (r"(\d+)-module\s+standard\s+library", len(modules), "std modules"),
+        (r"(\d+)\s+modules\s+in\s+`std/`", len(modules), "std modules"),
+        (r"(\d+)\s+public\s+functions", exports, "public functions"),
+    ]
+    for name, text in docs.items():
+        for pattern, want, label in claims:
+            for match in re.finditer(pattern, text):
+                got = [int(g) for g in match.groups()]
+                expected = [len(numbered)] * len(got) if want is None \
+                    else [want]
+                if got != expected:
+                    fail(f"{name} claims {match.group(0)!r} but recount "
+                         f"is {expected} {label}")
 
     # Every std module is named in SPEC and TUTORIAL tables.
     for path in modules:

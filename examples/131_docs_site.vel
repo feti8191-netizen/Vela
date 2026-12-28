@@ -1,0 +1,32 @@
+// Generate the documentation site from the std module
+// headers and SPEC.md — the docs are the source comments,
+// so they cannot drift from the code. Writes a throwaway
+// site in a temp folder and shows what came out; run
+// ./vela projects/docs-site/main.vel to build a real one.
+//
+// Run from the repo root: ./vela examples/131_docs_site.vel
+
+import "std/docs.vel" as Docs;
+import "std/fs.vel" as Fs;
+
+// One module as data: header summary + public functions.
+hash_doc := Docs.parse_module("hash", read_file("std/hash.vel"));
+print("std/hash —", hash_doc.summary);
+repeat fn in hash_doc.functions {
+    print(" ", fn.signature);
+}
+
+// The whole site: index + one page per module + the SPEC.
+tmp := trim(run_argv(["mktemp", "-d"]).stdout);
+summary := Docs.generate("std", tmp + "/site", "SPEC.md");
+print("site:", summary.modules, "modules,",
+      summary.functions, "public functions,",
+      summary.pages, "pages");
+index_html := read_file(summary.index);
+print("index links the hash page:",
+      contains(index_html, "modules/hash.html"));
+print("spec page rendered:",
+      contains(read_file(tmp + "/site/spec.html"),
+               "Vela Language Specification"));
+
+Fs.remove_tree(tmp);
